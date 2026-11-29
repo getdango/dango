@@ -1,0 +1,404 @@
+name: T06B installed runtime discriminator
+
+on:
+  # Root's external exact-reviewed-head gate authorizes a push; this executes only that event SHA.
+  push:
+    branches: [feat/t06b-pinned-executor-01]
+    paths:
+      - dango/transformation/executor.py
+      - dango/transformation/CLAUDE.md
+      - tests/unit/test_dbt2_executor.py
+      - dango/transformation/executor_records.py
+      - dango/transformation/executor_prepare.py
+      - dango/transformation/artifacts.py
+      - tests/unit/test_dbt2_artifacts.py
+      - tests/integration/native_executor.py
+      - tests/integration/executor_cases.py
+      - tests/integration/test_dbt2_process.py
+      - .github/workflows/t06b-native-executor.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t06b-installed-discriminator
+  cancel-in-progress: false
+
+jobs:
+  installed-discriminator:
+    if: github.repository == 'getdango/dango' && github.ref == 'refs/heads/feat/t06b-pinned-executor-01' && github.event_name == 'push' && github.sha == github.event.after
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      QUALIFIED_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Enforce reused controls and inspect only installed components
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1
+          TASK_ROOT="$RUNNER_TEMP/t06b-$GITHUB_RUN_ID"
+          mkdir -m700 "$TASK_ROOT"
+          mkdir -m700 "$TASK_ROOT/evidence"
+          printf '%s\n' "$TASK_ROOT" > "$RUNNER_TEMP/t06b-root"
+          stage() { printf '%s\n' "$1" | tee "$TASK_ROOT/evidence/stage.txt"; }
+          finish() {
+            result=$?
+            trap - EXIT
+            printf '{"exit_code":%s,"last_fixed_stage":"%s"}\n' "$result" "$(cat "$TASK_ROOT/evidence/stage.txt")" > "$TASK_ROOT/evidence/execution.json"
+            exit "$result"
+          }
+          trap finish EXIT
+          stage source_identity
+          test "$(git rev-parse HEAD)" = "$QUALIFIED_COMMIT"
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = x86_64
+          test "$(. /etc/os-release; echo "$VERSION_ID")" = 24.04
+          test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
+          for tool in docker jq systemd-run systemctl fallocate mkfs.ext4 mount losetup findmnt flock git; do command -v "$tool"; done
+          /usr/bin/python3 "$GITHUB_WORKSPACE/tests/integration/native_executor.py" --runner-git "$TASK_ROOT/evidence/runner-git.json"
+          jq -e '.status=="OBSERVED" and .exit_code==0' "$TASK_ROOT/evidence/runner-git.json"
+          CGROUP_DRIVER=$(docker info --format '{{.CgroupDriver}}')
+          test "$(docker info --format '{{.CgroupVersion}}')" = 2
+          case "$CGROUP_DRIVER" in systemd|cgroupfs) ;; *) exit 1;; esac
+          stage exclusive_slice
+          systemctl show -p LoadState -p ActiveState -p FragmentPath -p DropInPaths -p ControlGroup t06b.slice > "$TASK_ROOT/evidence/slice-before.txt"
+          test ! -e /run/systemd/system/t06b.slice && test ! -L /run/systemd/system/t06b.slice
+          test "$(systemctl show -p ActiveState --value t06b.slice)" = inactive
+          test -z "$(systemctl show -p FragmentPath --value t06b.slice)"
+          test -z "$(systemctl show -p DropInPaths --value t06b.slice)"
+          if test -d /sys/fs/cgroup/t06b.slice; then
+            test "$(awk '$1=="populated" {print $2}' /sys/fs/cgroup/t06b.slice/cgroup.events)" = 0
+            test -z "$(find /sys/fs/cgroup/t06b.slice -mindepth 1 -type d -print -quit)"
+          fi
+          sudo /usr/bin/python3 -c 'import os,sys; fd=os.open("/run/systemd/system/t06b.slice",os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644); os.write(fd,sys.stdin.buffer.read()); os.close(fd)' <<'UNIT'
+          [Unit]
+          Description=Bounded T06B installed component
+          [Slice]
+          CPUAccounting=yes
+          MemoryAccounting=yes
+          TasksAccounting=yes
+          CPUQuota=400%
+          MemoryMax=4831838208
+          MemorySwapMax=0
+          UNIT
+          stat -c %d:%i /run/systemd/system/t06b.slice > "$TASK_ROOT/owns-slice"
+          sudo systemctl daemon-reload
+          sudo systemctl start t06b.slice
+          stage controller_start
+          sudo systemd-run --quiet --wait --pipe --collect --unit=t06bcontroller --slice=t06b.slice \
+            --property=Type=exec --setenv="TASK_ROOT=$TASK_ROOT" --setenv="SOURCE=$GITHUB_WORKSPACE" \
+            --setenv="COMMIT=$QUALIFIED_COMMIT" --setenv="OWNER=t06b-$GITHUB_RUN_ID" --setenv="CGROUP_DRIVER=$CGROUP_DRIVER" \
+            --setenv="EVIDENCE_UID=$(id -u)" --setenv="EVIDENCE_GID=$(id -g)" \
+            /bin/bash --noprofile --norc -euo pipefail <<'CONTROLLER'
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 DOCKER_CONFIG="$TASK_ROOT/docker-config"
+          mkdir -m700 "$DOCKER_CONFIG"
+          stage() { printf '%s\n' "$1" | tee "$TASK_ROOT/evidence/stage.txt"; }
+          SLICE=/sys/fs/cgroup/t06b.slice
+          test "$(systemctl show -p ControlGroup --value t06b.slice)" = /t06b.slice
+          case "$CGROUP_DRIVER" in systemd) CGROUP_PARENT=t06b.slice ;; cgroupfs) CGROUP_PARENT=/t06b.slice ;; *) exit 1;; esac
+          jq -n --rawfile memory_max "$SLICE/memory.max" --rawfile swap_max "$SLICE/memory.swap.max" --rawfile cpu_max "$SLICE/cpu.max" --rawfile placement "/proc/$$/cgroup" \
+            '{memory_max:$memory_max,swap_max:$swap_max,cpu_max:$cpu_max,controller_placement:$placement}' > "$TASK_ROOT/evidence/aggregate-controls.json"
+          test "$(cat "$SLICE/memory.max")" = 4831838208
+          test "$(cat "$SLICE/memory.swap.max")" = 0
+          read -r QUOTA PERIOD < "$SLICE/cpu.max"
+          test "$QUOTA" != max && test "$QUOTA" -gt 0 && test "$QUOTA" -le "$((4 * PERIOD))"
+          grep -Fq ':/t06b.slice/' "/proc/$$/cgroup"
+          DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
+          DRIVER=$(docker info --format '{{.Driver}}')
+          docker info --format '{{json .DriverStatus}}' > "$TASK_ROOT/evidence/driver-status.json"
+          # Only the already bounded classic overlay2 representation is admitted here.
+          # A different content/snapshot store stops before acquisition for resource reassessment.
+          test "$DRIVER" = overlay2
+          test -d "$DOCKER_ROOT/overlay2" && test -d "$DOCKER_ROOT/image/overlay2/layerdb"
+          ! grep -Eq 'containerd.snapshotter|driver-type' "$TASK_ROOT/evidence/driver-status.json"
+          BACKING_BYTES=6442450944
+          IMAGE_BOUND=2689458884
+          OUTSIDE_BOUND=285212672
+          PAYLOAD_PEAK=3388770492
+          HEADROOM=2147483648
+          TOTAL_BOUND=$((BACKING_BYTES + IMAGE_BOUND + OUTSIDE_BOUND))
+          test "$TOTAL_BOUND" = 9417122500 && test "$TOTAL_BOUND" -le 10000000000
+          CHECKOUT_BYTES=$(du -sx --block-size=1 "$SOURCE" | cut -f1)
+          test "$CHECKOUT_BYTES" -lt 134217728
+          BACKING="$TASK_ROOT/payload.ext4"
+          PAYLOAD="$TASK_ROOT/payload"
+          CLIENT='' LOOP=''
+          NEW_IMAGES=()
+          MIN_FREE=9223372036854775807
+          PAYLOAD_MAX=0
+          DOCKER_BEFORE=$(du -sx --block-size=1 "$DOCKER_ROOT" | cut -f1)
+          CONTAINERD_BEFORE=0
+          test ! -d /var/lib/containerd || CONTAINERD_BEFORE=$(du -sx --block-size=1 /var/lib/containerd | cut -f1)
+          OWNED_SAMPLED_MAX=0
+          RESOURCE_FAILURE=0
+          free_bytes() { df --output=avail -B1 "$1" | tail -1 | tr -d ' '; }
+          outside_gate() {
+            local remaining=$1 free path
+            for path in "$TASK_ROOT" "$DOCKER_ROOT" /var/lib/containerd "$SOURCE"; do
+              if test -e "$path"; then
+                free=$(free_bytes "$path") || return 1
+                [[ "$free" =~ ^[0-9]+$ ]] || return 1
+                if test "$free" -lt "$MIN_FREE"; then MIN_FREE=$free; fi
+                if ! test "$free" -ge "$((remaining + HEADROOM))"; then
+                  RESOURCE_FAILURE=1
+                  printf '{"gate":"outside","free":%s,"remaining":%s,"headroom":%s}\n' "$free" "$remaining" "$HEADROOM" > "$TASK_ROOT/evidence/resource-failure.json"
+                  return 1
+                fi
+              fi
+            done
+            return 0
+          }
+          inside_gate() {
+            local used free remaining task_bytes docker_now containerd_now docker_delta containerd_delta observed
+            used=$(du -sx --block-size=1 "$PAYLOAD" | cut -f1) || return 1
+            if test "$used" -gt "$PAYLOAD_MAX"; then PAYLOAD_MAX=$used; fi
+            test "$used" -le "$PAYLOAD_PEAK" || return 1
+            remaining=$((PAYLOAD_PEAK - used))
+            free=$(free_bytes "$PAYLOAD") || return 1
+            [[ "$free" =~ ^[0-9]+$ ]] || return 1
+            if test "$free" -lt "$MIN_FREE"; then MIN_FREE=$free; fi
+            if ! test "$free" -ge "$((HEADROOM + remaining))"; then
+              RESOURCE_FAILURE=1
+              printf '{"gate":"inside","free":%s,"remaining":%s,"headroom":%s}\n' "$free" "$remaining" "$HEADROOM" > "$TASK_ROOT/evidence/resource-failure.json"
+              return 1
+            fi
+            outside_gate "$OUTSIDE_BOUND" || return 1
+            docker_now=$(du -sx --block-size=1 "$DOCKER_ROOT" | cut -f1) || return 1
+            containerd_now=0
+            if test -d /var/lib/containerd; then
+              containerd_now=$(du -sx --block-size=1 /var/lib/containerd | cut -f1) || return 1
+            fi
+            docker_delta=$((docker_now > DOCKER_BEFORE ? docker_now - DOCKER_BEFORE : 0))
+            containerd_delta=$((containerd_now > CONTAINERD_BEFORE ? containerd_now - CONTAINERD_BEFORE : 0))
+            task_bytes=$(du -sx --block-size=1 "$TASK_ROOT" | cut -f1) || return 1
+            observed=$((task_bytes + CHECKOUT_BYTES + docker_delta + containerd_delta))
+            if test "$observed" -gt "$OWNED_SAMPLED_MAX"; then OWNED_SAMPLED_MAX=$observed; fi
+            test "$observed" -le 10000000000 || return 1
+            return 0
+          }
+          cleanup() {
+            original=$?
+            trap - EXIT
+            set +e
+            failure=0
+            if test -n "$CLIENT"; then
+              if test "$(docker inspect --format '{{index .Config.Labels "t06b.owner"}}' "$CLIENT")" = "$OWNER"; then
+                docker stop --time=10 "$CLIENT" >/dev/null || failure=1
+                docker rm "$CLIENT" >/dev/null || failure=1
+                docker inspect "$CLIENT" >/dev/null 2>&1 && failure=1
+              else failure=1; fi
+            fi
+            if mountpoint -q "$PAYLOAD"; then
+              # An export/headroom/owned-child failure preserves backing and the original evidence.
+              if test "$failure" = 0 && outside_gate "$OUTSIDE_BOUND" && \
+                /usr/bin/python3 "$SOURCE/tests/integration/native_executor.py" --export "$PAYLOAD/work" "$TASK_ROOT/evidence"; then
+                umount "$PAYLOAD" || failure=1
+              else
+                failure=1
+                printf '%s\n' 'unexported_component_evidence' > "$TASK_ROOT/preserve-backing"
+                printf '%s\n' '{"backing_retained":true,"cleanup_confirmed":false,"reason":"export_or_headroom_or_child_failure"}' > "$TASK_ROOT/evidence/cleanup-retention.json"
+              fi
+            fi
+            for image in "${NEW_IMAGES[@]-}"; do
+              test -n "$image" || continue
+              docker image rm "$image" >/dev/null || failure=1
+            done
+            if ! mountpoint -q "$PAYLOAD" && test ! -e "$TASK_ROOT/preserve-backing"; then
+              test -z "$LOOP" || losetup -d "$LOOP" || failure=1
+              if test -z "$(losetup -j "$BACKING")"; then
+                if test -f "$BACKING"; then
+                  if test "$(stat -c %h "$BACKING")" = 1 && test "$(stat -c %d:%i:%s "$BACKING")" = "$(cat "$TASK_ROOT/owns-backing")"; then
+                    rm "$BACKING" || failure=1
+                  else failure=1; fi
+                fi
+              else failure=1; fi
+            else failure=1; fi
+            jq -n --argjson original "$original" --argjson cleanup "$failure" --argjson bound "$TOTAL_BOUND" --argjson min_free "$MIN_FREE" \
+              --argjson payload_max "$PAYLOAD_MAX" --argjson checkout "$CHECKOUT_BYTES" --argjson docker_before "$DOCKER_BEFORE" \
+              --argjson docker_after "$(du -sx --block-size=1 "$DOCKER_ROOT" | cut -f1)" --argjson evidence "$(du -sx --block-size=1 "$TASK_ROOT/evidence" | cut -f1)" \
+              --argjson owned_sampled_max "$OWNED_SAMPLED_MAX" --argjson containerd_before "$CONTAINERD_BEFORE" \
+              --arg memory_peak "$(cat "$SLICE/memory.peak")" --arg events "$(cat "$SLICE/memory.events")" --arg cpu "$(cat "$SLICE/cpu.stat")" \
+              '{original_exit:$original,cleanup_failure:$cleanup,owned_bound:$bound,observed_min_free:$min_free,payload_sampled_peak:$payload_max,task_plus_positive_store_delta_sampled_peak:$owned_sampled_max,containerd_store_before:$containerd_before,checkout_bytes:$checkout,docker_store_before:$docker_before,docker_store_after:$docker_after,evidence_bytes:$evidence,aggregate_memory_peak:$memory_peak,memory_events:$events,cpu_stat:$cpu,infrastructure:"Existing Docker/containerd/runner/kernel overhead outside task slice is separately observed; store delta is not exact task attribution"}' > "$TASK_ROOT/evidence/resources.json"
+            ps -eo comm,rss | awk '$1 ~ /^(dockerd|containerd.*|systemd|Runner.Listener|Runner.Worker)$/ {print}' > "$TASK_ROOT/evidence/infrastructure-final.txt"
+            chown -R "$EVIDENCE_UID:$EVIDENCE_GID" "$TASK_ROOT/evidence" || failure=1
+            if test "$original" != 0; then exit "$original"; fi
+            exit "$failure"
+          }
+          trap cleanup EXIT
+          stage bounded_storage
+          ps -eo comm,rss | awk '$1 ~ /^(dockerd|containerd.*|systemd|Runner.Listener|Runner.Worker)$/ {print}' > "$TASK_ROOT/evidence/infrastructure-before.txt"
+          outside_gate "$TOTAL_BOUND"
+          (set -o noclobber; : > "$BACKING")
+          fallocate -l "$BACKING_BYTES" "$BACKING"
+          test "$(stat -c %s "$BACKING")" = "$BACKING_BYTES"
+          test "$(( $(stat -c %b "$BACKING") * 512 ))" -ge "$BACKING_BYTES"
+          stat -c %d:%i:%s "$BACKING" > "$TASK_ROOT/owns-backing"
+          mkfs.ext4 -q -m0 "$BACKING"
+          mkdir "$PAYLOAD"
+          LOOP=$(losetup --find --show "$BACKING")
+          test "$(losetup -n -O BACK-FILE "$LOOP")" = "$BACKING"
+          mount -o nosuid,nodev "$LOOP" "$PAYLOAD"
+          test "$(findmnt -n -o SOURCE -T "$PAYLOAD")" = "$LOOP"
+          mkdir -m700 "$PAYLOAD/work" "$PAYLOAD/gate"
+          inside_gate
+          /usr/bin/python3 - "$SOURCE/tests/fixtures/runtime_profiles.json" > "$PAYLOAD/image-pins.json" <<'IMAGE_PINS'
+          import hashlib,json,sys
+          from pathlib import Path
+          raw=Path(sys.argv[1]).read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=='b6879d50f7220b8afa1a1b6b6266e27db6c3492a8fa2bc71747656c6411af449'
+          rows={r['component']['component_id']:r for r in json.loads(raw)['artifacts']}
+          r=rows['t44a-image-node']
+          print(json.dumps({'ref':r['component']['artifact_ref'],'config':r['native_hashes']['config'],'diff_ids':[v for k,v in r['native_hashes'].items() if k!='config']}))
+          IMAGE_PINS
+          CLIENT_IMAGE=$(jq -r .ref "$PAYLOAD/image-pins.json")
+          if ! docker image inspect "$CLIENT_IMAGE" >/dev/null 2>&1; then
+            outside_gate "$((IMAGE_BOUND + OUTSIDE_BOUND))"
+            NEW_IMAGES+=("$CLIENT_IMAGE")
+            printf '%s\n' "$CLIENT_IMAGE" >> "$TASK_ROOT/new-images"
+            docker pull --platform=linux/amd64 "$CLIENT_IMAGE" >/dev/null
+          fi
+          docker image inspect "$CLIENT_IMAGE" > "$TASK_ROOT/evidence/client-image.json"
+          jq -e --slurpfile pins "$PAYLOAD/image-pins.json" '.[0] as $i | $pins[0] as $p | $i.Os=="linux" and $i.Architecture=="amd64" and $i.RootFS.Layers==$p.diff_ids and ($i.Id==$p.config or ($i.Id==($p.ref|split("@")[1]) and $i.Descriptor.digest==($p.ref|split("@")[1]))) and ($i.RepoDigests|index($p.ref)!=null) and $i.GraphDriver.Name=="overlay2"' "$TASK_ROOT/evidence/client-image.json" >/dev/null
+          DOCKER_AFTER_PULL=$(du -sx --block-size=1 "$DOCKER_ROOT" | cut -f1)
+          test "$((DOCKER_AFTER_PULL - DOCKER_BEFORE))" -le "$IMAGE_BOUND"
+          printf '{"driver":"overlay2","compressed_representations_reserved":1,"expanded_representations_reserved":3,"image_bound":%s,"store_before":%s,"store_after_pull":%s}\n' "$IMAGE_BOUND" "$DOCKER_BEFORE" "$DOCKER_AFTER_PULL" > "$TASK_ROOT/evidence/image-storage.json"
+          inside_gate
+          stage exact_artifact_acquisition
+          /usr/bin/python3 "$SOURCE/tests/integration/native_executor.py" --acquire "$PAYLOAD"
+          inside_gate
+          /usr/bin/python3 - "$SOURCE" "$COMMIT" > "$PAYLOAD/work/source-binding.json" <<'SOURCE_BINDING'
+          import hashlib,json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          files=['dango/transformation/executor.py','dango/transformation/executor_records.py','dango/transformation/executor_prepare.py','dango/transformation/artifacts.py','tests/integration/native_executor.py','tests/integration/executor_cases.py','tests/fixtures/runtime_profiles.json']
+          print(json.dumps({'commit':sys.argv[2],'files':{n:hashlib.sha256((root/n).read_bytes()).hexdigest() for n in files}}))
+          SOURCE_BINDING
+          chown -R 501:20 "$PAYLOAD/work"
+          chmod 755 "$PAYLOAD/gate"
+          stage ordinary_component_container
+          CLIENT=$(docker create --platform=linux/amd64 --cgroup-parent="$CGROUP_PARENT" --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges:true --pids-limit=128 --log-driver=json-file --log-opt=max-size=8m --log-opt=max-file=1 \
+            --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=67108864,mode=1777 --label="t06b.owner=$OWNER" \
+            --name "$OWNER-client" --user=501:20 --cpus=3 --memory=3221225472 --memory-swap=3221225472 --network=none \
+            --mount="type=bind,src=$PAYLOAD/tools,dst=/tools,readonly" --mount="type=bind,src=$SOURCE,dst=/source,readonly" \
+            --mount="type=bind,src=$PAYLOAD/work,dst=/work" --mount="type=bind,src=$PAYLOAD/gate,dst=/gate,readonly" \
+            --env=TMPDIR=/work/tmp --env=PYTHONDONTWRITEBYTECODE=1 --env=PYTHONPATH=/work/site:/source \
+            --env=PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring --env=PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            --env=XDG_CONFIG_HOME=/work/config --env=XDG_CACHE_HOME=/work/cache --env=AWS_EC2_METADATA_DISABLED=true \
+            --env=GCE_METADATA_DISABLED=true --env="TASK_COMMIT=$COMMIT" --workdir=/work \
+            --entrypoint=/bin/sh "$CLIENT_IMAGE" -ec 'while [ ! -f /gate/component ]; do sleep .1; done; mkdir /work/tmp /work/config /work/cache; /tools/python/bin/python3.14 /source/tests/integration/native_executor.py --install-site /work; exec /tools/python/bin/python3.14 /source/tests/integration/native_executor.py --installed /work --commit "$TASK_COMMIT"')
+          docker inspect "$CLIENT" | jq -e --arg owner "$OWNER" --arg parent "$CGROUP_PARENT" --arg image "$CLIENT_IMAGE" --arg payload "$PAYLOAD" --arg source "$SOURCE" \
+            '.[0] | .HostConfig as $h | .State.Running==false and .Config.User=="501:20" and .Config.Labels["t06b.owner"]==$owner and .Config.Image==$image and $h.CgroupParent==$parent and $h.Memory==3221225472 and $h.MemorySwap==3221225472 and $h.NanoCpus==3000000000 and $h.NetworkMode=="none" and $h.ReadonlyRootfs and ($h.Privileged|not) and $h.CapDrop==["ALL"] and ($h.CapAdd|length)==0 and $h.SecurityOpt==["no-new-privileges:true"] and $h.PidsLimit==128 and ($h.PortBindings|length)==0 and ($h.Devices|length)==0 and $h.PidMode=="" and $h.IpcMode=="private" and $h.LogConfig=={"Type":"json-file","Config":{"max-size":"8m","max-file":"1"}} and $h.Tmpfs=={"/tmp":"rw,noexec,nosuid,nodev,size=67108864,mode=1777"} and ((.Mounts|map([.Source,.Destination,.RW])|sort)==([[$payload+"/tools","/tools",false],[$source,"/source",false],[$payload+"/work","/work",true],[$payload+"/gate","/gate",false]]|sort))' >/dev/null
+          docker start "$CLIENT" >/dev/null
+          pid=$(docker inspect --format '{{.State.Pid}}' "$CLIENT")
+          case "$CGROUP_DRIVER" in systemd) expected="0::/t06b.slice/docker-$CLIENT.scope" ;; cgroupfs) expected="0::/t06b.slice/$CLIENT" ;; esac
+          grep -Fxq "$expected" "/proc/$pid/cgroup"
+          printf '%s\n' "$expected" > "$TASK_ROOT/evidence/container-placement.txt"
+          inside_gate
+          stage installed_component_only_no_warehouse
+          touch "$PAYLOAD/gate/component"
+          while test "$(docker inspect --format '{{.State.Running}}' "$CLIENT")" = true; do
+            inside_gate
+            test "$(cat "$SLICE/memory.swap.current")" = 0
+            sleep 1
+          done
+          code=$(docker inspect --format '{{.State.ExitCode}}' "$CLIENT")
+          printf '{"exit_code":%s,"stage":"installed_discriminator"}\n' "$code" > "$TASK_ROOT/evidence/component-exit.json"
+          test "$code" = 0
+          jq -e --arg commit "$COMMIT" '.status=="PASS_INSTALLED_INSPECTION" and .phase=="installed_discriminator" and .commit==$commit and .native_services_started==false and .warehouse_connections==false and .warehouse_rows=={"1":"UNRUN","2":"UNRUN","3":"UNRUN","4":"UNRUN"} and .readiness=="UNRESOLVED_NATIVE_BINDINGS"' "$PAYLOAD/work/evidence/installed-result.json" >/dev/null
+          jq -e '.status=="PASS" and .executor_import_guarded==true and .temporary_sqlite_bootstrap==true and .native_services_started==false and .warehouse_connections==false' "$PAYLOAD/work/target-import.json" >/dev/null
+          jq -e '.status=="PASS" and .whitelist_count==30 and .download_compressed_bytes==249931964 and .archive_metadata_reserve==1048576 and .duplicate_site_or_venv==false and .total_owned_bound==9417122500' "$PAYLOAD/work/executor-acquisition.json" >/dev/null
+          inside_gate
+          test "$(awk '$1=="oom_kill" {print $2}' "$SLICE/memory.events")" = 0
+          test "$(cat "$SLICE/memory.swap.current")" = 0
+          stage installed_inspection_complete_all_warehouse_rows_unrun
+          CONTROLLER
+      - name: Verify owned absence and remove only the task slice
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if test -f "$RUNNER_TEMP/t06b-root"; then
+            TASK_ROOT=$(cat "$RUNNER_TEMP/t06b-root")
+            test "$TASK_ROOT" = "$RUNNER_TEMP/t06b-$GITHUB_RUN_ID"
+            cleanup_stage=unowned_slice_untouched
+            finish() {
+              result=$?
+              trap - EXIT
+              printf '{"exit_code":%s,"last_fixed_stage":"%s"}\n' "$result" "$cleanup_stage" > "$TASK_ROOT/evidence/cleanup-execution.json"
+              exit "$result"
+            }
+            trap finish EXIT
+            if test -f "$TASK_ROOT/owns-slice"; then
+              cleanup_stage=owned_slice_cleanup
+              test -f /run/systemd/system/t06b.slice
+              test "$(stat -c %d:%i /run/systemd/system/t06b.slice)" = "$(cat "$TASK_ROOT/owns-slice")"
+              sudo systemd-run --quiet --wait --pipe --collect --unit=t06bcleanup --slice=t06b.slice \
+                --property=Type=exec --setenv="TASK_ROOT=$TASK_ROOT" --setenv="OWNER=t06b-$GITHUB_RUN_ID" --setenv="SOURCE=$GITHUB_WORKSPACE" \
+                --setenv="EVIDENCE_UID=$(id -u)" --setenv="EVIDENCE_GID=$(id -g)" \
+                /bin/bash --noprofile --norc -euo pipefail <<'CLEANUP'
+              export PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1 DOCKER_CONFIG="$TASK_ROOT/docker-config"
+              for id in $(docker ps -aq --filter "label=t06b.owner=$OWNER"); do
+                test "$(docker inspect --format '{{index .Config.Labels "t06b.owner"}}' "$id")" = "$OWNER"
+                test "$(docker inspect --format '{{.Name}}' "$id")" = "/$OWNER-client"
+                docker stop --time=10 "$id" >/dev/null
+                docker rm "$id" >/dev/null
+              done
+              if test -f "$TASK_ROOT/new-images"; then
+                while read -r image; do
+                  test "$image" = node@sha256:e1582112fb9f152ed38eefcd712efc93fee1becb519fdfa57574d5e07eaa5e7d
+                  if docker image inspect "$image" >/dev/null 2>&1; then docker image rm "$image" >/dev/null; fi
+                done < "$TASK_ROOT/new-images"
+              fi
+              if test -e "$TASK_ROOT/preserve-backing"; then
+                chown -R "$EVIDENCE_UID:$EVIDENCE_GID" "$TASK_ROOT/evidence"
+                exit 1
+              fi
+              backing="$TASK_ROOT/payload.ext4"
+              payload="$TASK_ROOT/payload"
+              loop=$(losetup -j "$backing" -n -O NAME)
+              if mountpoint -q "$payload"; then
+                test -n "$loop" && test "$(findmnt -n -o SOURCE -T "$payload")" = "$loop"
+                free=$(df --output=avail -B1 "$TASK_ROOT" | tail -1 | tr -d ' ')
+                if ! test "$free" -ge 2432696320 || ! /usr/bin/python3 "$SOURCE/tests/integration/native_executor.py" --export "$payload/work" "$TASK_ROOT/evidence"; then
+                  printf '%s\n' 'unexported_component_evidence' > "$TASK_ROOT/preserve-backing"
+                  printf '%s\n' '{"backing_retained":true,"cleanup_confirmed":false,"reason":"fallback_export_or_headroom_failure"}' > "$TASK_ROOT/evidence/cleanup-retention.json"
+                  chown -R "$EVIDENCE_UID:$EVIDENCE_GID" "$TASK_ROOT/evidence"
+                  exit 1
+                fi
+                umount "$payload"
+              fi
+              test -z "$loop" || losetup -d "$loop"
+              test -z "$(losetup -j "$backing")"
+              if test -e "$backing"; then
+                test -f "$backing" && test ! -L "$backing" && test "$(stat -c %u "$backing")" = 0
+                test "$(stat -c %h "$backing")" = 1
+                test "$(stat -c %d:%i:%s "$backing")" = "$(cat "$TASK_ROOT/owns-backing")"
+                rm "$backing"
+              fi
+              test -z "$(docker ps -aq --filter "label=t06b.owner=$OWNER")"
+              printf '%s\n' '{"owned_containers_absent":true,"owned_loop_absent":true,"owned_backing_absent":true,"verified":true,"warehouse_never_started":true}' > "$TASK_ROOT/evidence/final-cleanup.json"
+              chown -R "$EVIDENCE_UID:$EVIDENCE_GID" "$TASK_ROOT/evidence"
+          CLEANUP
+              cleanup_stage=owned_slice_removal
+              sudo systemctl stop t06b.slice
+              test "$(stat -c %d:%i /run/systemd/system/t06b.slice)" = "$(cat "$TASK_ROOT/owns-slice")"
+              sudo rm /run/systemd/system/t06b.slice
+              sudo systemctl daemon-reload
+              cleanup_stage=owned_cleanup_completed
+            fi
+          fi
+      - name: Retain bounded allowlisted component evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: t06b-installed-discriminator
+          path: ${{ runner.temp }}/t06b-${{ github.run_id }}/evidence/**
+          retention-days: 7
+          if-no-files-found: error

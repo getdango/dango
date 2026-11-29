@@ -10,6 +10,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ __all__ = [
     "NodeOutcome",
     "SupportFeature",
     "parse_artifacts",
+    "inspect_project_inventory",
 ]
 INVOCATION_FILE = "invocation.json"
 MACRO_DIGEST = "3ce57b4d7e6c253042e03517ad1a8179ea9108958265fc43dee2a7e79fa80b60"
@@ -144,7 +146,9 @@ def _metadata(value: dict[str, Any], name: str, invocation: str) -> None:
         raise ArtifactError()
 
 
-def _inventory(manifest: dict[str, Any], binding: InvocationBinding) -> tuple[SupportFeature, ...]:
+def _inventory(
+    manifest: dict[str, Any], evidence: ArtifactEvidence, supplied_project_files: Mapping[str, str]
+) -> tuple[SupportFeature, ...]:
     result: list[SupportFeature] = []
     root = _text(_map(manifest["metadata"])["project_name"])
     macros = _map(manifest["macros"])
@@ -160,7 +164,7 @@ def _inventory(manifest: dict[str, Any], binding: InvocationBinding) -> tuple[Su
                 feature=feature,
                 identity=identity,
                 disposition="observed_admitted" if supported else "unsupported",
-                evidence_refs=(binding.artifacts["manifest.json"].evidence_ref + pointer, COVERAGE),
+                evidence_refs=(evidence.evidence_ref + pointer, COVERAGE),
             )
         )
 
@@ -194,7 +198,7 @@ def _inventory(manifest: dict[str, Any], binding: InvocationBinding) -> tuple[Su
                 add("python", key + ":" + language, False, "#/nodes/" + key)
         materialization = _text(config["materialized"])
         admitted = {
-            "model": {"table", "incremental"},
+            "model": {"table", "view", "incremental"},
             "seed": {"seed"},
             "test": {"test"},
             "snapshot": {"snapshot"},
@@ -232,7 +236,7 @@ def _inventory(manifest: dict[str, Any], binding: InvocationBinding) -> tuple[Su
             package in {"dbt", "dbt_duckdb"} and digest == MACRO_DIGEST,
             "#/macros",
         )
-    for path in binding.supplied_project_files:
+    for path in supplied_project_files:
         if path.endswith(".py"):
             add("python", path, False, "#declared-project-files")
         elif path.startswith("macros/"):
@@ -240,6 +244,39 @@ def _inventory(manifest: dict[str, Any], binding: InvocationBinding) -> tuple[Su
         elif path in {"packages.yml", "dependencies.yml", "package-lock.yml"}:
             add("package", path, False, "#declared-project-files")
     return tuple(result)
+
+
+def inspect_project_inventory(
+    manifest_bytes: bytes,
+    evidence: ArtifactEvidence,
+    supplied_project_files: Mapping[str, str],
+) -> tuple[SupportFeature, ...]:
+    """Inspect exact native content without granting source completeness or runner authority.
+
+    The executor owns origin, complete committed source and nonmutating preparation.
+    This pure inspection never fabricates an invocation, exit status or node result.
+    """
+    try:
+        evidence = ArtifactEvidence.model_validate(evidence.model_dump())
+        if type(manifest_bytes) is not bytes or (
+            len(manifest_bytes) != evidence.byte_length
+            or hashlib.sha256(manifest_bytes).hexdigest() != evidence.sha256
+        ):
+            raise ArtifactError("artifact_binding_mismatch")
+        checked = {}
+        for name, digest in supplied_project_files.items():
+            logical_path(name)
+            if type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ArtifactError()
+            checked[name] = digest
+        manifest = _map(_json(manifest_bytes))
+        invocation = _text(_map(manifest["metadata"])["invocation_id"])
+        _metadata(manifest, "manifest.json", invocation)
+        return _inventory(manifest, evidence, checked)
+    except ArtifactError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        raise ArtifactError() from None
 
 
 def _outcomes(
@@ -355,7 +392,11 @@ def parse_artifacts(
             },
             node_outcomes=_outcomes(manifest, results, binding),
             binding=binding,
-            support_inventory=_inventory(manifest, binding),
+            support_inventory=inspect_project_inventory(
+                _read(descriptor, "manifest.json"),
+                binding.artifacts["manifest.json"],
+                binding.supplied_project_files,
+            ),
         )
     except ArtifactError:
         raise

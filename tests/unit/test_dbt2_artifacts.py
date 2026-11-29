@@ -440,3 +440,39 @@ def test_supplied_unsupported_features_refuse_success(tmp_path, factor):
     assert any(f.disposition == "unsupported" for f in parsed.support_inventory)
     with pytest.raises(ValidationError):
         receipt(parsed)
+
+
+def test_pure_preflight_inventory_has_no_process_or_binding(tmp_path):
+    from dango.transformation.artifacts import ArtifactEvidence, inspect_project_inventory
+
+    target, binding = fixture(tmp_path)
+    raw = (target / "manifest.json").read_bytes()
+    evidence = ArtifactEvidence(**binding["artifacts"]["manifest.json"])
+    with patch("subprocess.run", side_effect=AssertionError("native process")):
+        features = inspect_project_inventory(raw, evidence, {})
+    assert features and all(f.disposition == "observed_admitted" for f in features)
+    with pytest.raises(ArtifactError):
+        inspect_project_inventory(raw + b" ", evidence, {})
+    with pytest.raises(ArtifactError):
+        inspect_project_inventory(raw, evidence, {"../escape.sql": "a" * 64})
+
+
+def test_preflight_view_extension_is_narrow_synthetic_parser_control(tmp_path):
+    from dango.transformation.artifacts import ArtifactEvidence, inspect_project_inventory
+
+    target, _ = fixture(tmp_path)
+    native = json.loads((target / "manifest.json").read_bytes())
+    node = native["nodes"]["model.t44a_probe.orders"]
+    node["config"]["materialized"] = "view"
+    raw = json.dumps(native).encode()
+    evidence = ArtifactEvidence(
+        sha256=digest(raw), byte_length=len(raw), evidence_ref="synthetic:view"
+    )
+    features = inspect_project_inventory(raw, evidence, {})
+    assert all(f.disposition == "observed_admitted" for f in features)
+    node["config"]["materialized"] = "unknown_custom"
+    raw = json.dumps(native).encode()
+    evidence = ArtifactEvidence(
+        sha256=digest(raw), byte_length=len(raw), evidence_ref="synthetic:custom"
+    )
+    assert any(f.disposition == "unsupported" for f in inspect_project_inventory(raw, evidence, {}))
