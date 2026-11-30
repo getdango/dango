@@ -55,7 +55,9 @@ def verify_file(path: Path, expected: dict) -> None:
     }
 
 
-def needed_libraries(raw: bytes) -> tuple[str, ...]:
+def needed_libraries(
+    raw: bytes, *, object_key: object = None, diagnostic: Path | None = None
+) -> tuple[str, ...]:
     """Read bounded ELF64 little-endian x86_64 DT_NEEDED metadata, never execute the object."""
     assert raw[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", raw, 18)[0] == 62
     offset = struct.unpack_from("<Q", raw, 32)[0]
@@ -84,7 +86,35 @@ def needed_libraries(raw: bytes) -> tuple[str, ...]:
         if tag == 1:
             assert value < len(strings)
             name = strings[value:].split(b"\0", 1)[0].decode("ascii")
-            assert re.fullmatch(r"[A-Za-z0-9_.+-]{1,255}", name)
+            allowed = re.fullmatch(r"[A-Za-z0-9_.+-]{1,255}", name)
+            if not allowed and diagnostic is not None:
+                key = json.dumps(object_key, ensure_ascii=True).encode("ascii")
+                name_bytes = name.encode("ascii")
+                record = {
+                    "phase": "invalid_dt_needed_basename",
+                    "object_key_json_ascii_prefix_hex": key[:512].hex(),
+                    "object_key_bytes": len(key),
+                    "object_key_sha256": hashlib.sha256(key).hexdigest(),
+                    "object_key_truncated": len(key) > 512,
+                    "object_sha256": hashlib.sha256(raw).hexdigest(),
+                    "object_bytes": len(raw),
+                    "needed_name_ascii_prefix_hex": name_bytes[:256].hex(),
+                    "needed_name_bytes": len(name_bytes),
+                    "needed_name_sha256": hashlib.sha256(name_bytes).hexdigest(),
+                    "needed_name_truncated": len(name_bytes) > 256,
+                }
+                encoded = json.dumps(record, sort_keys=True).encode("ascii")
+                assert len(encoded) <= 4096
+                with diagnostic.open("wb") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                descriptor = os.open(diagnostic.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+            assert allowed
             names.append(name)
     assert len(names) <= 128
     return tuple(names)
@@ -164,7 +194,10 @@ def host_bindings(payload: Path, unit_prefix: str) -> dict:
         match = re.fullmatch(r"\s*(\S+) \(([^)]+)\) => (/\S+)", line)
         if match and "x86-64" in match[2]:
             cache.setdefault(match[1], []).append(match[3])
-    pending = [name for raw in native.values() for name in needed_libraries(raw)]
+    diagnostic = payload / "work/host-dependency-stage.json"
+    pending = []
+    for object_key, raw in native.items():
+        pending.extend(needed_libraries(raw, object_key=object_key, diagnostic=diagnostic))
     seen = set()
     while pending:
         name = pending.pop()
@@ -185,7 +218,9 @@ def host_bindings(payload: Path, unit_prefix: str) -> dict:
         file_identity(Path(source))
         for target in (*candidates, source):
             bindings[target] = source
-        pending.extend(needed_libraries(Path(source).read_bytes()))
+        pending.extend(
+            needed_libraries(Path(source).read_bytes(), object_key=source, diagnostic=diagnostic)
+        )
     # Kernel ELF interpreter is not DT_NEEDED. Admit the existing x86_64 loader explicitly.
     loader = Path("/lib64/ld-linux-x86-64.so.2").resolve(strict=True)
     file_identity(loader)
