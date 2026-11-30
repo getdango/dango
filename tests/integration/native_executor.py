@@ -159,13 +159,18 @@ def export_evidence(work: Path, destination: Path) -> None:
         "source-binding.json",
         "component-stage.json",
         "component-error.json",
+        "host-bindings.json",
+        "host-dependency-stage.json",
     )
     evidence_names = (
         "installed-runtime.json",
         "launcher-observation.json",
         "wheel-layout.json",
         "wheel-provenance.json",
-        "client-git.json",
+        "host-result.json",
+        "host-isolation-bootstrap.json",
+        "host-isolation-prepare.json",
+        "fixture-staging.json",
         "installed-result.json",
     )
     paths = [(work / name, Path(name)) for name in root_names]
@@ -174,7 +179,15 @@ def export_evidence(work: Path, destination: Path) -> None:
         "dbc-install",
         "pip-install",
         "pip-check",
-        "git-pinned-client-image",
+        "host-git-version",
+        "host-git-exec",
+        "host-ld-cache",
+        "fixture-git-init",
+        "fixture-git-add",
+        "fixture-git-commit",
+        "fixture-git-head",
+        "parse-a",
+        "parse-b",
         "version",
         "top-help",
         "build-help",
@@ -196,6 +209,13 @@ def export_evidence(work: Path, destination: Path) -> None:
     while not parent.exists():
         parent = parent.parent
         directories.add(parent)
+    paths += [
+        (
+            work / ("parse-" + revision) / "manifest.json",
+            Path("parse-" + revision) / "manifest.json",
+        )
+        for revision in ("A", "B")
+    ]
     total = 0
     for source, name in paths:
         if not source.exists():
@@ -228,48 +248,6 @@ def export_evidence(work: Path, destination: Path) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-
-
-def git_provenance(destination: Path, label: str) -> dict:
-    """Observe actual Git in this environment; missing Git is unresolved, never an install fallback."""
-    import shutil
-    import stat
-
-    from executor_cases import digest
-
-    found = shutil.which("git")
-    if found is None:
-        value = {"status": "UNRESOLVED", "environment": label, "reason": "git_not_installed"}
-    else:
-        path = Path(found).resolve(strict=True)
-        info = path.stat()
-        assert stat.S_ISREG(info.st_mode)
-        from executor_cases import require_success, run_command
-
-        record = run_command(
-            (str(path), "--version"),
-            destination.parent,
-            "git-" + label.replace("_", "-"),
-            dict(os.environ),
-        )
-        require_success(record)
-        result = destination.parent / ("git-" + label.replace("_", "-"))
-        value = {
-            "status": "OBSERVED",
-            "environment": label,
-            "path": str(path),
-            "sha256": digest(path),
-            "device": info.st_dev,
-            "inode": info.st_ino,
-            "links": info.st_nlink,
-            "uid": info.st_uid,
-            "mode": info.st_mode,
-            "exit_code": record["wait"]["exit_code"],
-            "stdout": (result / "stdout.log").read_text(),
-            "stderr": (result / "stderr.log").read_text(),
-        }
-    destination.write_text(json.dumps(value))
-    return value
 
 
 def install_site(work: Path) -> None:
@@ -327,40 +305,140 @@ def guarded_imports(root: Path) -> None:
     path.write_text(json.dumps(value))
 
 
-def run(work: Path, commit: str) -> None:
-    """Inspect only an explicitly owned Linuxamd64 runtime; no warehouse/profile credentials exist."""
-    from executor_cases import inspect_component
+def run_host(work: Path, commit: str, phase: str) -> None:
+    """Exercise host placement/preparation only; the incomplete run_candidate is not invoked."""
+    from executor_cases import (
+        create_fixture,
+        fixture_plan,
+        installed_runtime,
+        require_success,
+        run_command,
+    )
+    from executor_host import check_placement
 
-    assert sys.version_info[:3] == (3, 14, 10)
-    assert platform.system() == "Linux" and platform.machine() == "x86_64" and os.getuid() == 501
-    assert len(commit) == 40 and all(c in "0123456789abcdef" for c in commit)
+    assert (
+        sys.version_info[:3] == (3, 14, 10)
+        and platform.system() == "Linux"
+        and platform.machine() == "x86_64"
+    )
     provenance = json.loads((work / "source-binding.json").read_text())
     assert provenance["commit"] == commit
     for name, expected in provenance["files"].items():
         assert hashlib.sha256((Path("/source") / name).read_bytes()).hexdigest() == expected
-    (work / "component-stage.json").write_text(json.dumps({"phase": "guarded_import_bootstrap"}))
-    try:
-        guarded_imports(work / "import-project")
-        result = inspect_component(work, Path("/tools"), commit)
-    except Exception as error:
-        import traceback
+    import time
 
-        frames = [
-            {"file": Path(frame.filename).name, "line": frame.lineno, "function": frame.name}
-            for frame in traceback.extract_tb(error.__traceback__)
-        ]
-        (work / "component-error.json").write_text(
-            json.dumps(
-                {
-                    "status": "FAILED_COMPONENT",
-                    "error_type": type(error).__name__,
-                    "frames": frames,
-                    "warehouse_rows": {str(i): "UNRUN" for i in range(1, 5)},
-                }
-            )
+    deadline = time.monotonic() + 60
+    while not Path("/gate/release-" + phase).exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    check_placement(work, phase)
+    if phase == "bootstrap":
+        install_site(work)
+        guarded_imports(work / "import-project")
+        installed_runtime(work / "site", Path("/tools"), work, work / "evidence")
+        from dango.transformation.executor_prepare import committed_project, stage_project
+
+        fixture_commit = create_fixture(Path("/fixture"), work / "evidence")
+        inventories = {}
+        for revision, amount in (("A", 200), ("B", 210)):
+            files = committed_project(Path("/fixture"), fixture_plan(fixture_commit, revision))
+            assert files["models/base.sql"] == f"select {amount}::INTEGER amount\n".encode()
+            assert set(files) == {
+                "dbt_project.yml",
+                "profiles.yml",
+                "models/base.sql",
+                "models/child.sql",
+            }
+            destination = Path("/staged") / revision
+            destination.mkdir(mode=0o700)
+            inventories[revision] = stage_project(destination, files)
+        (work / "evidence/fixture-staging.json").write_text(
+            json.dumps({"commit": fixture_commit, "inventories": inventories})
         )
-        raise
-    assert result["warehouse_rows"] == {str(i): "UNRUN" for i in range(1, 5)}
+        for path in (work / "site/.t06b-readonly", work / "adbc/.t06b-readonly"):
+            path.write_text("owned read-only boundary probe")
+        return
+    from dango.transformation.artifacts import ArtifactEvidence, inspect_project_inventory
+    from dango.transformation.executor_prepare import committed_project, verify_stage
+    from dango.transformation.executor_records import InstalledRuntime
+
+    runtime = InstalledRuntime.model_validate_json(
+        (work / "evidence/installed-runtime.json").read_text()
+    )
+    runtime.verify()
+    original = json.loads((work / "evidence/fixture-staging.json").read_text())
+    observed = {}
+    for revision, amount in (("A", 200), ("B", 210)):
+        files = committed_project(Path("/fixture"), fixture_plan(original["commit"], revision))
+        inventory = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
+        assert inventory == original["inventories"][revision]
+        assert files["models/base.sql"] == f"select {amount}::INTEGER amount\n".encode()
+        project = Path("/staged") / revision
+        verify_stage(project, inventory)
+        target = work / ("parse-" + revision)
+        target.mkdir(mode=0o700)
+        argv = (
+            runtime.launcher.path,
+            "parse",
+            "--project-dir",
+            str(project),
+            "--profiles-dir",
+            str(project),
+            "--target-path",
+            str(target),
+            "--log-path",
+            str(work / ("logs-" + revision)),
+            "--log-level-file",
+            "off",
+            "--packages-install-path",
+            str(work / "packages"),
+            "--write-json",
+            "--no-manage-state",
+            "--no-version-check",
+            "--no-send-anonymous-usage-stats",
+        )
+        record = run_command(argv, work / "evidence", "parse-" + revision.lower(), dict(os.environ))
+        require_success(record)
+        raw = (target / "manifest.json").read_bytes()
+        evidence = ArtifactEvidence(
+            evidence_ref="private:manifest.json",
+            byte_length=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),
+        )
+        features = inspect_project_inventory(raw, evidence, inventory)
+        manifest = json.loads(raw)
+        assert len(manifest["macros"]) == 523 and all(
+            f.disposition == "observed_admitted" for f in features
+        )
+        assert set(manifest["nodes"]) == {"model.t06b_probe.base", "model.t06b_probe.child"}
+        assert (
+            manifest["nodes"]["model.t06b_probe.base"]["raw_code"]
+            == f"select {amount}::INTEGER amount"
+        )
+        assert manifest["parent_map"]["model.t06b_probe.child"] == ["model.t06b_probe.base"]
+        verify_stage(project, inventory)
+        runtime.verify()
+        observed[revision] = {
+            "manifest": evidence.model_dump(),
+            "support": [f.model_dump() for f in features],
+            "invocation_id": manifest["metadata"]["invocation_id"],
+            "inventory": inventory,
+        }
+    check_placement(work, phase)
+    (work / "evidence/host-result.json").write_text(
+        json.dumps(
+            {
+                "status": "PASS_HOST_PLACEMENT_PREPARATION",
+                "commit": commit,
+                "fixture_commit": original["commit"],
+                "preparation": observed,
+                "warehouse_connections": False,
+                "native_services_started": False,
+                "warehouse_rows": dict.fromkeys(("1", "2", "3", "4"), "UNRUN"),
+                "claims": "manifest/DAG preparation only; no native selection/build/run_candidate acceptance",
+            }
+        )
+    )
 
 
 def main() -> None:
@@ -368,9 +446,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--acquire", type=Path)
-    group.add_argument("--runner-git", type=Path)
     group.add_argument("--check-imports", type=Path)
-    group.add_argument("--installed", type=Path)
+    group.add_argument("--host-bootstrap", type=Path)
+    group.add_argument("--host-prepare", type=Path)
+    group.add_argument("--host-bindings", type=Path)
+    parser.add_argument("--unit-prefix")
     group.add_argument("--install-site", type=Path)
     group.add_argument("--export", type=Path, nargs=2)
     parser.add_argument("--commit")
@@ -381,13 +461,28 @@ def main() -> None:
         acquire(args.acquire)
     elif args.install_site:
         install_site(args.install_site)
-    elif args.runner_git:
-        git_provenance(args.runner_git, "actions_runner")
+    elif args.host_bindings:
+        from executor_host import host_bindings
+
+        host_bindings(args.host_bindings, args.unit_prefix)
     elif args.check_imports:
         guarded_imports(args.check_imports)
     else:
         assert args.commit
-        run(args.installed, args.commit)
+        work = args.host_bootstrap or args.host_prepare
+        try:
+            run_host(work, args.commit, "bootstrap" if args.host_bootstrap else "prepare")
+        except Exception as error:
+            (work / "component-error.json").write_text(
+                json.dumps(
+                    {
+                        "status": "FAILED_HOST_COMPONENT",
+                        "error_type": type(error).__name__,
+                        "warehouse_rows": dict.fromkeys(("1", "2", "3", "4"), "UNRUN"),
+                    }
+                )
+            )
+            raise
 
 
 if __name__ == "__main__":

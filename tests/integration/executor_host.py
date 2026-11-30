@@ -1,0 +1,318 @@
+"""tests/integration/executor_host.py
+
+Observe finite host prerequisites and ordinary namespace isolation; import starts no activity.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import stat
+import struct
+import zipfile
+from pathlib import Path
+
+
+def file_identity(path: Path, uid: int = 0) -> dict:
+    """Snapshot a canonical non-writable host prerequisite without copying its payload."""
+    assert path.is_absolute() and path.resolve(strict=True) == path
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        assert stat.S_ISREG(before.st_mode) and before.st_uid == uid
+        assert not before.st_mode & 0o6022
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1048576), b""):
+            digest.update(chunk)
+        after = os.fstat(stream.fileno())
+    keys = (
+        "st_dev",
+        "st_ino",
+        "st_uid",
+        "st_gid",
+        "st_mode",
+        "st_size",
+        "st_mtime_ns",
+        "st_ctime_ns",
+    )
+    assert all(getattr(before, key) == getattr(after, key) for key in keys)
+    return {
+        "path": str(path),
+        "sha256": digest.hexdigest(),
+        **{key: getattr(after, key) for key in keys},
+    }
+
+
+def verify_file(path: Path, expected: dict) -> None:
+    """Refuse a substituted or changed prerequisite using its exact recorded identity/content."""
+    assert not path.is_symlink()
+    actual = file_identity(path.resolve(strict=True), expected["st_uid"])
+    assert {k: v for k, v in actual.items() if k != "path"} == {
+        k: v for k, v in expected.items() if k != "path"
+    }
+
+
+def needed_libraries(raw: bytes) -> tuple[str, ...]:
+    """Read bounded ELF64 little-endian x86_64 DT_NEEDED metadata, never execute the object."""
+    assert raw[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", raw, 18)[0] == 62
+    offset = struct.unpack_from("<Q", raw, 32)[0]
+    size, count = struct.unpack_from("<HH", raw, 54)
+    assert size == 56 and count <= 128 and offset + size * count <= len(raw)
+    segments = [struct.unpack_from("<IIQQQQQQ", raw, offset + i * size) for i in range(count)]
+    dynamic = [row for row in segments if row[0] == 2]
+    if not dynamic:
+        return ()
+    assert len(dynamic) == 1 and dynamic[0][5] <= 65536
+    entries = []
+    for pos in range(dynamic[0][2], dynamic[0][2] + dynamic[0][5], 16):
+        tag, value = struct.unpack_from("<qQ", raw, pos)
+        if tag == 0:
+            break
+        entries.append((tag, value))
+    address = [value for tag, value in entries if tag == 5]
+    lengths = [value for tag, value in entries if tag == 10]
+    assert len(address) == len(lengths) == 1 and lengths[0] <= 1048576
+    loads = [row for row in segments if row[0] == 1 and row[3] <= address[0] < row[3] + row[5]]
+    assert len(loads) == 1
+    start = loads[0][2] + address[0] - loads[0][3]
+    strings = raw[start : start + lengths[0]]
+    names = []
+    for tag, value in entries:
+        if tag == 1:
+            assert value < len(strings)
+            name = strings[value:].split(b"\0", 1)[0].decode("ascii")
+            assert re.fullmatch(r"[A-Za-z0-9_.+-]{1,255}", name)
+            names.append(name)
+    assert len(names) <= 128
+    return tuple(names)
+
+
+def host_bindings(payload: Path, unit_prefix: str) -> dict:
+    """Bind verified existing Git/helper/loader/library files RO in an owned private view."""
+    from executor_cases import frozen_components, require_success, run_command
+
+    assert os.getuid() == 0 and payload.resolve(strict=True) == payload
+    assert re.fullmatch(r"t06b-[0-9]+", unit_prefix)
+    evidence = payload / "work/evidence"
+    evidence.mkdir(mode=0o700, exist_ok=True)
+    environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+    for handle, argv in (
+        ("host-git-version", ("/usr/bin/git", "--version")),
+        ("host-git-exec", ("/usr/bin/git", "--exec-path")),
+        ("host-ld-cache", ("/sbin/ldconfig", "-p")),
+    ):
+        file_identity(Path(argv[0]).resolve(strict=True))
+        require_success(run_command(argv, evidence, handle, environment))
+    execute = Path((evidence / "host-git-exec/stdout.log").read_text().strip()).resolve(strict=True)
+    assert execute.is_dir() and str(execute).startswith("/usr/lib/")
+    assert execute.stat().st_uid == 0 and not execute.stat().st_mode & 0o022
+    helper_files = []
+    native = {}
+    for path in sorted(execute.rglob("*")):
+        if path.is_dir():
+            assert (
+                not path.is_symlink()
+                and path.stat().st_uid == 0
+                and not path.stat().st_mode & 0o022
+            )
+            continue
+        resolved = path.resolve(strict=True)
+        assert resolved.is_relative_to(execute) or resolved == Path("/usr/bin/git")
+        value = file_identity(resolved)
+        helper_files.append({"name": str(path.relative_to(execute)), "identity": value})
+        raw = resolved.read_bytes()
+        if raw.startswith(b"\x7fELF"):
+            native.setdefault((value["st_dev"], value["st_ino"]), raw)
+    assert len(helper_files) <= 512
+    bindings = {str(execute): str(execute)}
+    for name in ("/usr/bin/git", "/bin/sh", "/etc/ld.so.cache"):
+        resolved = Path(name).resolve(strict=True)
+        file_identity(resolved)
+        bindings[name] = str(resolved)
+        bindings[str(resolved)] = str(resolved)
+        raw = resolved.read_bytes()
+        if raw.startswith(b"\x7fELF"):
+            native[str(resolved)] = raw
+    tools = payload / "tools"
+    for name in ("python/bin/python3.14", "dbc-tool/dbc"):
+        native[str(tools / name)] = (tools / name).read_bytes()
+    # Archives were hash/member-verified by acquire(); inspect bytes only, never extract a second site.
+    vendored = set()
+    for path in sorted((tools / "python").rglob("*.so*")):
+        if path.is_file():
+            resolved = path.resolve(strict=True)
+            assert resolved.is_relative_to(tools / "python")
+            raw = resolved.read_bytes()
+            if raw.startswith(b"\x7fELF"):
+                vendored.add(path.name)
+                native[str(resolved)] = raw
+    for path in sorted((tools / "artifacts").glob("*.whl")):
+        with zipfile.ZipFile(path) as archive:
+            for item in archive.infolist():
+                if item.filename.endswith(".so") or ".so." in item.filename:
+                    assert item.file_size <= 218804224
+                    raw = archive.read(item)
+                    if raw.startswith(b"\x7fELF"):
+                        vendored.add(Path(item.filename).name)
+                        native[path.name + ":" + item.filename] = raw
+    assert sum(map(len, native.values())) <= 1073741824
+    cache = {}
+    for line in (evidence / "host-ld-cache/stdout.log").read_text().splitlines():
+        match = re.fullmatch(r"\s*(\S+) \(([^)]+)\) => (/\S+)", line)
+        if match and "x86-64" in match[2]:
+            cache.setdefault(match[1], []).append(match[3])
+    pending = [name for raw in native.values() for name in needed_libraries(raw)]
+    seen = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or (name in vendored and name not in cache):
+            continue
+        seen.add(name)
+        candidates = cache.get(name, [])
+        stage = json.dumps(
+            {"phase": "resolve_existing_library", "name": name, "candidates": candidates}
+        )
+        assert len(stage.encode()) <= 65536
+        (payload / "work/host-dependency-stage.json").write_text(stage)
+        assert candidates and len(seen) <= 128
+        canonical = {str(Path(value).resolve(strict=True)) for value in candidates}
+        assert len(canonical) == 1  # No guessed alternative ABI/search-order fallback.
+        source = canonical.pop()
+        assert source.startswith(("/usr/lib/", "/lib/", "/lib64/"))
+        file_identity(Path(source))
+        for target in (*candidates, source):
+            bindings[target] = source
+        pending.extend(needed_libraries(Path(source).read_bytes()))
+    # Kernel ELF interpreter is not DT_NEEDED. Admit the existing x86_64 loader explicitly.
+    loader = Path("/lib64/ld-linux-x86-64.so.2").resolve(strict=True)
+    file_identity(loader)
+    bindings["/lib64/ld-linux-x86-64.so.2"] = str(loader)
+    bindings[str(loader)] = str(loader)
+    rows = []
+    for target, source in sorted(bindings.items()):
+        assert not re.search(r"[\s:]", target + source)
+        rows.append(
+            {
+                "target": target,
+                "source": source,
+                "identity": None if Path(source).is_dir() else file_identity(Path(source)),
+            }
+        )
+    value = {
+        "bindings": rows,
+        "git_helpers": helper_files,
+        "unit_prefix": unit_prefix,
+        "controller_namespaces": {
+            name: os.readlink("/proc/self/ns/" + name) for name in ("mnt", "net")
+        },
+        "host_tools": {
+            name: file_identity(Path(name).resolve(strict=True))
+            for name in ("/usr/bin/git", "/sbin/ldconfig")
+        },
+        "artifacts": "same30; no host prerequisite copied",
+        "warehouse_rows": dict.fromkeys(("1", "2", "3", "4"), "UNRUN"),
+    }
+    raw = json.dumps(value, sort_keys=True).encode()
+    assert len(raw) <= 2097152 and frozen_components()
+    (payload / "gate/host-bindings.json").write_bytes(raw)
+    (payload / "gate/host-bindings.json").chmod(0o644)
+    (payload / "work/host-bindings.json").write_bytes(raw)
+    return value
+
+
+def check_placement(work: Path, phase: str) -> dict:
+    """Observe actual ordinary filesystem/network/process isolation, without reading credential values."""
+    assert phase in {"bootstrap", "prepare"} and os.getuid() == os.getgid() == 501
+    assert set(os.getgroups()) <= {501}
+    binding = json.loads(Path("/gate/host-bindings.json").read_text())
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+    for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
+        assert int(status[name].strip(), 16) == 0
+    assert status["NoNewPrivs"].strip() == "1"
+    unit = binding["unit_prefix"] + "-" + phase + ".service"
+    assert Path("/proc/self/cgroup").read_text().strip() == "0::/t06b.slice/" + unit
+    for name, before in binding["controller_namespaces"].items():
+        assert os.readlink("/proc/self/ns/" + name) != before
+    blocked = (
+        "/usr/bin/sudo",
+        "/usr/bin/docker",
+        "/run/docker.sock",
+        "/var/run/docker.sock",
+        "/run/containerd/containerd.sock",
+        "/home/runner/.ssh",
+        "/root/.ssh",
+        "/proc/1/root",
+    )
+    for name in blocked:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        else:
+            os.close(fd)
+            raise AssertionError("host boundary visible")
+    assert not set(os.environ) & {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "SSH_AUTH_SOCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "DOCKER_HOST",
+    }
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            candidate = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        else:
+            candidate.close()
+            raise AssertionError("internet socket allowed")
+    mounts = {}
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        fields = line.split()
+        mounts[fields[4]] = set(fields[5].split(","))
+    readonly = ["/", "/source", "/tools"]
+    readonly += ["/fixture", "/staged", "/work/site", "/work/adbc"] if phase == "prepare" else []
+    assert all("ro" in mounts.get(path, set()) for path in readonly)
+    assert "rw" in mounts.get("/work", set())
+    if phase == "prepare":
+        for path in (
+            "/fixture/.git/HEAD",
+            "/staged/A/models/base.sql",
+            "/work/site/.t06b-readonly",
+            "/work/adbc/.t06b-readonly",
+        ):
+            try:
+                fd = os.open(path, os.O_WRONLY)
+            except OSError as error:
+                assert error.errno == 30  # EROFS, not merely ordinary file-mode denial.
+            else:
+                os.close(fd)
+                raise AssertionError("protected mount writable")
+    for row in binding["bindings"]:
+        if row["identity"] is not None:
+            expected = row["identity"]
+            assert expected["st_uid"] == 0
+            verify_file(Path(row["target"]), expected)
+    for row in binding["git_helpers"]:
+        actual = file_identity(Path(row["identity"]["path"]))
+        assert actual == row["identity"]
+    value = {
+        "phase": phase,
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "unit": unit,
+        "caps_zero": True,
+        "no_new_privileges": True,
+        "private_namespaces": True,
+        "host_access_denied": True,
+        "internet_sockets_denied": True,
+        "readonly_mounts": readonly,
+        "host_prerequisites_unchanged": True,
+    }
+    (work / "evidence" / ("host-isolation-" + phase + ".json")).write_text(json.dumps(value))
+    return value

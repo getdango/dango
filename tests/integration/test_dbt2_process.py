@@ -333,9 +333,7 @@ def test_resource_gate_propagates_in_conditional(tmp_path, free, expected):
     document = yaml.safe_load(
         (Path(__file__).parents[2] / ".github/workflows/t06b-native-executor.yml").read_text()
     )
-    block = next(
-        s["run"] for s in document["jobs"]["installed-discriminator"]["steps"] if "run" in s
-    )
+    block = next(s["run"] for s in document["jobs"]["host-placement"]["steps"] if "run" in s)
     function = block[block.index("outside_gate() {") : block.index("\ninside_gate() {")]
     (tmp_path / "evidence").mkdir()
     script = (
@@ -370,7 +368,7 @@ def test_component_over_output_is_actively_bounded_and_recorded(tmp_path, monkey
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("handle", ["dbc-install", "parse-help"])
+@pytest.mark.parametrize("handle", ["dbc-install"])
 def test_component_timeout_zero_exit_is_not_success(tmp_path, monkeypatch, handle):
     monkeypatch.syspath_prepend(str(Path(__file__).parent))
     import executor_cases
@@ -387,72 +385,43 @@ def test_component_timeout_zero_exit_is_not_success(tmp_path, monkeypatch, handl
     }
     monkeypatch.setattr(executor_cases, "run_command", lambda *args, **kwargs: record)
     with pytest.raises((AssertionError, RuntimeError)):
-        if handle == "parse-help":
-
-            class Runtime:
-                profile_id = "synthetic"
-                environment = {}
-                launcher = type("Launcher", (), {"path": "/synthetic/dbt"})()
-
-                def verify(self):
-                    pass
-
-            monkeypatch.setattr("native_executor.git_provenance", lambda *args: {})
-            monkeypatch.setattr(executor_cases, "installed_runtime", lambda *args: (Runtime(), {}))
-
-            def fake_run(argv, root, name, env):
-                directory = root / name
-                directory.mkdir()
-                (directory / "stdout.log").write_text(
-                    "dbt-oss 2.0.8\n" if name == "version" else "  parse  Prepare manifest\n"
-                )
-                (directory / "stderr.log").write_text("")
-                return (
-                    record
-                    if name == "parse-help"
-                    else {"wait": record["wait"] | {"timed_out": False}, "overflow": False}
-                )
-
-            monkeypatch.setattr(executor_cases, "run_command", fake_run)
-            executor_cases.inspect_component(tmp_path, tmp_path, "a" * 40)
-        else:
-            site = tmp_path / "site"
-            site.mkdir()
-            (site / "bin").mkdir()
-            (site / "bin/dbt").write_text(
-                f"#!{Path(sys.executable).resolve()}\nfrom foo import cli\ncli()\n"
-            )
-            (site / "foo.py").write_bytes(b"fixture")
-            tools = tmp_path / "tools"
-            (tools / "dbc-tool").mkdir(parents=True)
-            dbc = tools / "dbc-tool/dbc"
-            dbc.write_bytes(b"synthetic, never executed")
-            monkeypatch.setattr(
-                executor_cases,
-                "wheel_members",
-                lambda path: {
-                    "foo.py": b"fixture",
-                    "fixture.dist-info/entry_points.txt": b"[console_scripts]\ndbt=foo:cli\n",
+        site = tmp_path / "site"
+        site.mkdir()
+        (site / "bin").mkdir()
+        (site / "bin/dbt").write_text(
+            f"#!{Path(sys.executable).resolve()}\nfrom foo import cli\ncli()\n"
+        )
+        (site / "foo.py").write_bytes(b"fixture")
+        tools = tmp_path / "tools"
+        (tools / "dbc-tool").mkdir(parents=True)
+        dbc = tools / "dbc-tool/dbc"
+        dbc.write_bytes(b"synthetic, never executed")
+        monkeypatch.setattr(
+            executor_cases,
+            "wheel_members",
+            lambda path: {
+                "foo.py": b"fixture",
+                "fixture.dist-info/entry_points.txt": b"[console_scripts]\ndbt=foo:cli\n",
+            },
+        )
+        monkeypatch.setattr(
+            executor_cases,
+            "frozen_components",
+            lambda: {
+                "t44a-dbc-linux-amd64-0.3.1.tar.gz": {
+                    "native_hashes": {"dbc": executor_cases.digest(dbc)}
                 },
-            )
-            monkeypatch.setattr(
-                executor_cases,
-                "frozen_components",
-                lambda: {
-                    "t44a-dbc-linux-amd64-0.3.1.tar.gz": {
-                        "native_hashes": {"dbc": executor_cases.digest(dbc)}
-                    },
-                },
-            )
-            original_glob = Path.glob
+            },
+        )
+        original_glob = Path.glob
 
-            def downstream(path, pattern):
-                if path == tmp_path / "adbc":
-                    raise ValueError("interrupted installer reached downstream metadata")
-                return original_glob(path, pattern)
+        def downstream(path, pattern):
+            if path == tmp_path / "adbc":
+                raise ValueError("interrupted installer reached downstream metadata")
+            return original_glob(path, pattern)
 
-            monkeypatch.setattr(Path, "glob", downstream)
-            executor_cases.installed_runtime(site, tools, tmp_path, tmp_path)
+        monkeypatch.setattr(Path, "glob", downstream)
+        executor_cases.installed_runtime(site, tools, tmp_path, tmp_path)
 
 
 @pytest.mark.integration
@@ -483,3 +452,28 @@ def test_bootstrap_payload_and_actual_timeout_are_distinct(tmp_path, monkeypatch
         assert record["wait"]["timed_out"] and record["failure"] == "timeout"
         with pytest.raises(AssertionError):
             require_success(record)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("change", ["none", "content", "mode", "symlink"])
+def test_host_prerequisite_refuses_changed_identity(tmp_path, monkeypatch, change):
+    monkeypatch.syspath_prepend(str(Path(__file__).parent))
+    from executor_host import file_identity, verify_file
+
+    path = tmp_path / "library"
+    path.write_bytes(b"independent known library bytes")
+    path.chmod(0o644)
+    expected = file_identity(path, os.getuid())
+    if change == "content":
+        path.write_bytes(b"different library bytes")
+    elif change == "mode":
+        path.chmod(0o666)
+    elif change == "symlink":
+        other = tmp_path / "substitute"
+        path.rename(other)
+        path.symlink_to(other)
+    if change == "none":
+        verify_file(path, expected)
+    else:
+        with pytest.raises(AssertionError):
+            verify_file(path, expected)

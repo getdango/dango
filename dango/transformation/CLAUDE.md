@@ -138,3 +138,22 @@ later resource cleanup cannot turn an earlier component failure into a successfu
 Evidence export synchronizes each retained file's content/mode and then containing directory
 entries through the retained root/necessary parent, including equal-existing retries. A
 write/flush/sync failure propagates before cleanup may destroy the sole raw backing.
+
+
+## Ordinary host preparation qualification
+
+The next task-private stage uses executor_host.py for existing-host Git/ELF prerequisite
+identity and private namespace observations; native_executor.py is the explicit entrypoint,
+and executor_cases.py retains bounded capture, installed binding and the finite A/B fixture.
+Dependency direction is entrypoint → host helper → cases; cases has no reverse import.
+The existing workflow remains the sole root controller, using the same backing and aggregate
+slice with two sequential ordinary services. Host Git/helpers/libraries are RO binds, never
+copied or acquired. Preparation sees tools/source, fixture/staged projects, the same site and
+ADBC root RO; only private work/target is RW. No host home/credential/daemon or internet
+access is admitted; actual identity/caps/NNP/namespaces/cgroup/mount/write-denial gates apply.
+Bootstrap calls real committed_project/stage_project for A/B in one owned fixture commit;
+preparation rechecks that exact commit/inventory before plain credential-free memory parse.
+Native manifest/DAG and the unchanged523-macro admission are required. This does not prove
+native selection/defer/warehouse execution or run_candidate completion. All four warehouse
+rows remain UNRUN until later reviewed writer/smoke work. Run46237775704 at5af1de66 retains
+its installed-only evidence; help replay is retired here, never relabelled as host acceptance.

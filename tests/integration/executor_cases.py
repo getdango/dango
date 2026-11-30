@@ -271,7 +271,7 @@ def run_command(
     return record
 
 
-def installed_runtime(site: Path, tools: Path, work: Path, evidence: Path):
+def installed_runtime(site: Path, tools: Path, work: Path, evidence: Path, *, install_driver=True):
     """Bind actual installed entrypoint/payload/interpreter and normal local ADBC installation."""
     import tomllib
 
@@ -343,16 +343,8 @@ def installed_runtime(site: Path, tools: Path, work: Path, evidence: Path):
         or module.replace(".", "/") + "/__init__.py" in members
     )
     components = frozen_components()
-    dbc = tools / "dbc-tool/dbc"
-    assert digest(dbc) == components["t44a-dbc-linux-amd64-0.3.1.tar.gz"]["native_hashes"]["dbc"]
-    environment = dict(os.environ, ADBC_DRIVER_PATH=str(work / "adbc"))
-    installation = run_command(
-        (str(dbc), "install", str(tools / "artifacts/duckdb_linux_amd64_v2.0.0.tar.gz"), "--json"),
-        evidence,
-        "dbc-install",
-        environment,
-    )
-    require_success(installation)
+    if install_driver:
+        install_adbc(tools, work, evidence)
     manifests = list((work / "adbc").glob("*.toml"))
     libraries = list((work / "adbc").rglob("libduckdb.so"))
     assert len(manifests) == len(libraries) == 1
@@ -400,94 +392,94 @@ def installed_runtime(site: Path, tools: Path, work: Path, evidence: Path):
     return runtime, members
 
 
-def inspect_component(work: Path, tools: Path, commit: str) -> dict:
-    """Capture only actual version/help/bundled docs; keep every warehouse obligation UNRUN."""
-    evidence = work / "evidence"
-    from native_executor import git_provenance
-
-    evidence.mkdir(mode=0o700, exist_ok=True)
-    git = git_provenance(evidence / "client-git.json", "pinned_client_image")
-    runtime, members = installed_runtime(work / "site", tools, work, evidence)
-    environment = dict(
-        os.environ,
-        **dict(runtime.environment),
-        DBT_SEND_ANONYMOUS_USAGE_STATS="false",
-        DO_NOT_TRACK="1",
-        NO_COLOR="1",
+def install_adbc(tools: Path, work: Path, evidence: Path) -> None:
+    """Install only the already verified local archive with bounded command evidence."""
+    components = frozen_components()
+    dbc = tools / "dbc-tool/dbc"
+    assert digest(dbc) == components["t44a-dbc-linux-amd64-0.3.1.tar.gz"]["native_hashes"]["dbc"]
+    environment = dict(os.environ, ADBC_DRIVER_PATH=str(work / "adbc"))
+    installation = run_command(
+        (str(dbc), "install", str(tools / "artifacts/duckdb_linux_amd64_v2.0.0.tar.gz"), "--json"),
+        evidence,
+        "dbc-install",
+        environment,
     )
-    commands = {}
-    for name, args in (
-        ("version", ("--version",)),
-        ("top-help", ("--help",)),
-        ("build-help", ("build", "--help")),
-        ("snapshot-help", ("snapshot", "--help")),
-        ("docs-help", ("docs", "--help")),
-    ):
-        runtime.verify()
-        record = run_command((runtime.launcher.path, *args), evidence, name, environment)
-        commands[name] = record
-        require_success(record)
-    version = (evidence / "version/stdout.log").read_text() + (
-        evidence / "version/stderr.log"
-    ).read_text()
-    assert re.search(r"^dbt-oss 2\.0\.8(?:\s|$)", version, re.MULTILINE)
-    help_text = (evidence / "top-help/stdout.log").read_text() + (
-        evidence / "top-help/stderr.log"
-    ).read_text()
-    clean = re.sub(r"\x1b\[[0-9;]*m", "", help_text)
-    advertised_parse = bool(re.search(r"^\s*parse\s", clean, re.MULTILINE))
-    if advertised_parse:
-        runtime.verify()
-        commands["parse-help"] = run_command(
-            (runtime.launcher.path, "parse", "--help"), evidence, "parse-help", environment
+    require_success(installation)
+
+
+def create_fixture(repo: Path, evidence: Path) -> str:
+    """Commit finite A/B once, then exercise actual product committed-source staging."""
+    assert not (repo / ".git").exists()
+    for revision, amount in (("A", 200), ("B", 210)):
+        project = repo / "dbt" / revision
+        (project / "models").mkdir(parents=True)
+        (project / "dbt_project.yml").write_text(
+            "name: t06b_probe\nversion: '1.0'\nconfig-version: 2\nprofile: probe\n"
         )
-        require_success(commands["parse-help"])
-    documents = []
-    selected = [
-        (name, raw)
-        for name, raw in members.items()
-        if any(word in name.lower() for word in ("schema", "catalog", "profile", "config"))
-        and name.endswith((".json", ".toml", ".md", ".yaml", ".yml"))
-        and len(raw) <= 262144
-    ]
-    assert len(selected) <= 64 and sum(len(raw) for _, raw in selected) <= 4194304
-    docs = evidence / "bundled"
-    docs.mkdir(mode=0o700)
-    for index, (name, raw) in enumerate(selected):
-        output = docs / (str(index) + ".txt")
-        output.write_bytes(raw)
-        documents.append(
-            {
-                "member": name,
-                "sha256": hashlib.sha256(raw).hexdigest(),
-                "bytes": len(raw),
-                "retained": "bundled/" + output.name,
-            }
+        (project / "profiles.yml").write_text(
+            "probe:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
+            "      path: ':memory:'\n      database: memory\n      schema: sales\n      threads: 2\n"
         )
-    result = {
-        "status": "PASS_INSTALLED_INSPECTION",
-        "commit": commit,
-        "phase": "installed_discriminator",
-        "profile": runtime.profile_id,
-        "native_services_started": False,
-        "warehouse_connections": False,
-        "warehouse_rows": {str(i): "UNRUN" for i in range(1, 5)},
-        "readiness": "UNRESOLVED_NATIVE_BINDINGS",
-        "client_git": git,
-        "commands": commands,
-        "advertised_parse": advertised_parse,
-        "bundled_documents": documents,
-        "capabilities": dict.fromkeys(
+        (project / "models/base.sql").write_text(f"select {amount}::INTEGER amount\n")
+        (project / "models/child.sql").write_text("select * from {{ ref('base') }}\n")
+    for handle, args in (
+        ("init", ("init", "--template=")),
+        ("add", ("add", "dbt")),
+        (
+            "commit",
             (
-                "actor_metadata_schema",
-                "captured_read_only",
-                "captured_state_defer",
-                "native_selected_closure",
-                "read_authorized_preparation",
+                "-c",
+                "user.name=T06B fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-m",
+                "immutable A/B",
             ),
-            "UNRESOLVED",
         ),
-        "claims": "actual component outputs only; no smoke/matrix/support promotion",
+        ("head", ("rev-parse", "HEAD")),
+    ):
+        record = run_command(
+            ("/usr/bin/git", "-C", str(repo), *args),
+            evidence,
+            "fixture-git-" + handle,
+            dict(os.environ),
+        )
+        require_success(record)
+    commit = (evidence / "fixture-git-head/stdout.log").read_text().strip()
+    return commit
+
+
+def fixture_plan(commit: str, revision: str):
+    """Describe source staging only, never fabricate a workspace/input capture or execution receipt."""
+    from dango.transformation.artifacts import BuildPlan
+
+    value = {
+        "command": "build",
+        "plan_id": "preparation-only",
+        "workspace_id": "UNRUN",
+        "input_set_id": "UNRUN",
+        "code_commit": commit,
+        "definition_revision": revision,
     }
-    (evidence / "installed-result.json").write_text(json.dumps(result))
-    return result
+    for key in (
+        "selectors",
+        "start_nodes",
+        "included_descendants",
+        "deferred_upstreams",
+        "expected_outputs",
+        "destructive_changes",
+        "required_capabilities",
+        "known_impacts",
+        "possible_impacts",
+        "unknown_impacts",
+    ):
+        value[key] = ()
+    value["plan_hash"] = hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return BuildPlan(**value)
