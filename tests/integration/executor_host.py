@@ -88,6 +88,48 @@ def exact_python_reference(raw: bytes, object_key: object, name: str, root: Path
         return None
 
 
+# Frozen adapter libduckdb.so needs7,830,397B; finite next-power-of-two metadata allowance.
+ELF_STRING_TABLE_LIMIT = 8388608
+
+
+def elf_refusal(raw, object_key, diagnostic, condition, facts, name_bytes=None) -> None:
+    """Persist bounded object/condition facts before refusing malformed or unadmitted metadata."""
+    if diagnostic is None:
+        return
+    key = json.dumps(object_key, ensure_ascii=True).encode("ascii")
+    record = {
+        "phase": "invalid_dt_needed_basename"
+        if condition == "needed_basename"
+        else "elf_metadata_refusal",
+        "condition": condition,
+        "facts": facts,
+        "object_key_json_ascii_prefix_hex": key[:512].hex(),
+        "object_key_bytes": len(key),
+        "object_key_sha256": hashlib.sha256(key).hexdigest(),
+        "object_key_truncated": len(key) > 512,
+        "object_sha256": hashlib.sha256(raw).hexdigest(),
+        "object_bytes": len(raw),
+    }
+    if name_bytes is not None:
+        record.update(
+            needed_name_ascii_prefix_hex=name_bytes[:256].hex(),
+            needed_name_bytes=len(name_bytes),
+            needed_name_sha256=hashlib.sha256(name_bytes).hexdigest(),
+            needed_name_truncated=len(name_bytes) > 256,
+        )
+    encoded = json.dumps(record, sort_keys=True).encode("ascii")
+    assert len(encoded) <= 4096
+    with diagnostic.open("wb") as stream:
+        stream.write(encoded)
+        stream.flush()
+        os.fsync(stream.fileno())
+    descriptor = os.open(diagnostic.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def needed_libraries(
     raw: bytes,
     *,
@@ -96,71 +138,100 @@ def needed_libraries(
     python_root: Path | None = None,
     reference_audit: list[dict] | None = None,
 ) -> tuple[str, ...]:
-    """Read bounded ELF64 little-endian x86_64 DT_NEEDED metadata, never execute the object."""
-    assert raw[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", raw, 18)[0] == 62
+    """Read finite ELF64 metadata with condition-specific durable refusal, never execute it."""
+
+    def require(ok, condition, name_bytes=None, **facts):
+        if not ok:
+            elf_refusal(raw, object_key, diagnostic, condition, facts, name_bytes)
+            raise AssertionError(condition)
+
+    require(len(raw) >= 64, "header_size", actual=len(raw), minimum=64)
+    require(
+        raw[:6] == b"\x7fELF\x02\x01",
+        "elf_ident",
+        magic=int.from_bytes(raw[:4], "little"),
+        elf_class=raw[4],
+        endian=raw[5],
+    )
+    machine = struct.unpack_from("<H", raw, 18)[0]
+    require(machine == 62, "elf_machine", actual=machine, expected=62)
     offset = struct.unpack_from("<Q", raw, 32)[0]
     size, count = struct.unpack_from("<HH", raw, 54)
-    assert size == 56 and count <= 128 and offset + size * count <= len(raw)
+    require(size == 56, "program_header_size", actual=size, expected=56)
+    require(count <= 128, "program_header_count", actual=count, maximum=128)
+    require(
+        offset + size * count <= len(raw),
+        "program_header_bounds",
+        offset=offset,
+        count=count,
+        file_bytes=len(raw),
+    )
     segments = [struct.unpack_from("<IIQQQQQQ", raw, offset + i * size) for i in range(count)]
     dynamic = [row for row in segments if row[0] == 2]
     if not dynamic:
         return ()
-    assert len(dynamic) == 1 and dynamic[0][5] <= 65536
+    require(len(dynamic) == 1, "dynamic_segment_count", actual=len(dynamic), expected=1)
+    start, length = dynamic[0][2], dynamic[0][5]
+    require(length <= 65536, "dynamic_segment_size", actual=length, maximum=65536)
+    require(length % 16 == 0, "dynamic_entry_alignment", actual=length, alignment=16)
+    require(
+        start + length <= len(raw),
+        "dynamic_segment_bounds",
+        offset=start,
+        length=length,
+        file_bytes=len(raw),
+    )
     entries = []
-    for pos in range(dynamic[0][2], dynamic[0][2] + dynamic[0][5], 16):
+    terminated = False
+    for pos in range(start, start + length, 16):
         tag, value = struct.unpack_from("<qQ", raw, pos)
         if tag == 0:
+            terminated = True
             break
         entries.append((tag, value))
+    require(terminated, "dynamic_termination", entries=len(entries))
     address = [value for tag, value in entries if tag == 5]
     lengths = [value for tag, value in entries if tag == 10]
-    assert len(address) == len(lengths) == 1 and lengths[0] <= 1048576
+    require(len(address) == 1, "string_table_address_count", actual=len(address), expected=1)
+    require(len(lengths) == 1, "string_table_size_count", actual=len(lengths), expected=1)
+    require(
+        lengths[0] <= ELF_STRING_TABLE_LIMIT,
+        "string_table_size_limit",
+        actual=lengths[0],
+        maximum=ELF_STRING_TABLE_LIMIT,
+    )
     loads = [row for row in segments if row[0] == 1 and row[3] <= address[0] < row[3] + row[5]]
-    assert len(loads) == 1
+    require(len(loads) == 1, "string_table_mapping", address=address[0], matches=len(loads))
     start = loads[0][2] + address[0] - loads[0][3]
+    require(
+        start + lengths[0] <= len(raw),
+        "string_table_bounds",
+        offset=start,
+        length=lengths[0],
+        file_bytes=len(raw),
+    )
     strings = raw[start : start + lengths[0]]
+    required = [value for tag, value in entries if tag == 1]
+    require(len(required) <= 128, "needed_count", actual=len(required), maximum=128)
     names = []
-    for tag, value in entries:
-        if tag == 1:
-            assert value < len(strings)
-            name = strings[value:].split(b"\0", 1)[0].decode("ascii")
-            allowed = re.fullmatch(r"[A-Za-z0-9_.+-]{1,255}", name)
-            if not allowed and python_root is not None:
-                reference = exact_python_reference(raw, object_key, name, python_root)
-                if reference is not None:
-                    if reference_audit is not None:
-                        reference_audit.append(reference)
-                    continue  # Already in the Python tree/ELF scan, never a host-cache lookup.
-            if not allowed and diagnostic is not None:
-                key = json.dumps(object_key, ensure_ascii=True).encode("ascii")
-                name_bytes = name.encode("ascii")
-                record = {
-                    "phase": "invalid_dt_needed_basename",
-                    "object_key_json_ascii_prefix_hex": key[:512].hex(),
-                    "object_key_bytes": len(key),
-                    "object_key_sha256": hashlib.sha256(key).hexdigest(),
-                    "object_key_truncated": len(key) > 512,
-                    "object_sha256": hashlib.sha256(raw).hexdigest(),
-                    "object_bytes": len(raw),
-                    "needed_name_ascii_prefix_hex": name_bytes[:256].hex(),
-                    "needed_name_bytes": len(name_bytes),
-                    "needed_name_sha256": hashlib.sha256(name_bytes).hexdigest(),
-                    "needed_name_truncated": len(name_bytes) > 256,
-                }
-                encoded = json.dumps(record, sort_keys=True).encode("ascii")
-                assert len(encoded) <= 4096
-                with diagnostic.open("wb") as stream:
-                    stream.write(encoded)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                descriptor = os.open(diagnostic.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
-            assert allowed
-            names.append(name)
-    assert len(names) <= 128
+    for value in required:
+        require(value < len(strings), "needed_index", actual=value, table_bytes=len(strings))
+        end = strings.find(b"\0", value)
+        require(end >= value, "needed_termination", index=value, table_bytes=len(strings))
+        name_bytes = strings[value:end]
+        require(
+            name_bytes.isascii(), "needed_ascii", name_bytes=name_bytes, byte_length=len(name_bytes)
+        )
+        name = name_bytes.decode("ascii")
+        allowed = re.fullmatch(r"[A-Za-z0-9_.+-]{1,255}", name)
+        if not allowed and python_root is not None:
+            reference = exact_python_reference(raw, object_key, name, python_root)
+            if reference is not None:
+                if reference_audit is not None:
+                    reference_audit.append(reference)
+                continue  # Already in the Python tree/ELF scan, never a host-cache lookup.
+        require(allowed, "needed_basename", name_bytes=name_bytes, byte_length=len(name_bytes))
+        names.append(name)
     return tuple(names)
 
 
