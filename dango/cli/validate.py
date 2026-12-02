@@ -278,8 +278,9 @@ class ProjectValidator:
                     "warn",
                     f"Source '{escape(name)}' loads into the schema {escape(schema)}, which dlt "
                     f"also uses for the merge-staging tables of source '{escape(other)}'. "
-                    f"A sync of '{escape(other)}' can overwrite same-named tables there. "
-                    "Rename one of the two sources (or set another dataset_name on one of them).",
+                    f"dlt empties same-named tables there after every sync of '{escape(other)}', "
+                    f"so `dango sync` refuses to sync '{escape(other)}' until one of the two "
+                    "sources is renamed (or given another dataset_name).",
                 )
             )
 

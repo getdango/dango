@@ -121,17 +121,15 @@ def staging_collisions(sources: Iterable[Any]) -> list[tuple[str, str, str]]:
     dlt writes the staging copies of a merge load into ``<dataset>_staging``; a source whose own
     schema has that name shares those tables with it. Sources are compared whether enabled or not.
     """
-    from dango.config.source_datasets import schemas_of, staging_schema_of
+    from dango.config.source_datasets import schemas_of, staging_schemas_of
 
     listed = list(sources)
-    found = []
+    found = set()
     for other in listed:
-        schema = staging_schema_of(other)
-        if schema is None:
-            continue
-        for source in listed:
-            if source.name != other.name and schema in schemas_of(source):
-                found.append((source.name, other.name, schema))
+        for schema in staging_schemas_of(other):
+            for source in listed:
+                if source.name != other.name and schema in schemas_of(source):
+                    found.add((source.name, other.name, schema))
     return sorted(found)
 
 

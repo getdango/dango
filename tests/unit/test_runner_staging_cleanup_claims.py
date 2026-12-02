@@ -86,45 +86,58 @@ def run(
 
 
 class TestASchemaAConfiguredSourceLoadsIntoIsKept:
+    """Source `a` loads into dataset `custom`: it is picked by the cleanup (a source that synced
+    named `a`) but its own staging schema is `custom_staging`, so no sync refusal applies."""
+
     def test_a_source_called_x_staging_keeps_its_data_when_x_syncs(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        a, a_staging = source_of("a"), source_of("a_staging")
-        root = project(tmp_path, "p", entry("a"), entry("a_staging"))
+        a, a_staging = source_of("a", "custom"), source_of("a_staging")
+        root = project(tmp_path, "p", entry("a", dataset_name="custom"), entry("a_staging"))
         assert run(root, [a_staging], rows=5)["success_sources"] == ["a_staging"]
         assert ids(root, "a_staging") == upto(5)
 
         assert run(root, [a], rows=5)["success_sources"] == ["a"]
 
         assert ids(root, "a_staging") == upto(5)
-        assert ids(root, "a") == upto(5)
+        assert ids_in(root, "custom") == upto(5)
         assert "Cleaned up" not in capsys.readouterr().out
         assert run(root, [a_staging], rows=8)["success_sources"] == ["a_staging"]
         assert ids(root, "a_staging") == upto(8)  # its cursor still matches its data
 
     def test_the_schema_of_a_disabled_source_is_kept_too(self, tmp_path: Path) -> None:
-        root = project(tmp_path, "p", entry("a"), {**entry("a_staging"), "enabled": False})
+        root = project(
+            tmp_path,
+            "p",
+            entry("a", dataset_name="custom"),
+            {**entry("a_staging"), "enabled": False},
+        )
         assert run(root, [source_of("a_staging")])["success_sources"] == ["a_staging"]
 
-        assert run(root, [source_of("a")])["success_sources"] == ["a"]
+        assert run(root, [source_of("a", "custom")])["success_sources"] == ["a"]
 
         assert ids(root, "a_staging") == upto(5)
 
     def test_a_dataset_dlt_rewrites_to_a_staging_schema_is_kept(self, tmp_path: Path) -> None:
         """`Raw-A-Staging` is written as `raw_a_staging`: the claim is the name dlt writes."""
-        root = project(tmp_path, "p", entry("a"), entry("b", dataset_name="Raw-A-Staging"))
+        root = project(
+            tmp_path,
+            "p",
+            entry("a", dataset_name="custom"),
+            entry("b", dataset_name="Raw-A-Staging"),
+        )
         assert run(root, [source_of("b", "Raw-A-Staging")])["success_sources"] == ["b"]
         assert ids_in(root, "raw_a_staging") == upto(5)
 
-        assert run(root, [source_of("a")])["success_sources"] == ["a"]
+        assert run(root, [source_of("a", "custom")])["success_sources"] == ["a"]
 
         assert ids_in(root, "raw_a_staging") == upto(5)
 
     def test_a_source_given_to_the_sync_counts_even_when_it_is_not_in_sources_yml(
         self, tmp_path: Path
     ) -> None:
-        root = project(tmp_path, "p", entry("a"))
-        summary = run(root, [source_of("a"), source_of("a_staging")])
+        root = project(tmp_path, "p", entry("a", dataset_name="custom"))
+        summary = run(root, [source_of("a", "custom"), source_of("a_staging")])
         assert sorted(summary["success_sources"]) == ["a", "a_staging"]
 
         assert ids(root, "a_staging") == upto(5)

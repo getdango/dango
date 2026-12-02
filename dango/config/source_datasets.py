@@ -22,6 +22,7 @@ __all__ = [
     "pipeline_name_of",
     "schemas_of",
     "staging_schema_of",
+    "staging_schemas_of",
     "tables_of",
 ]
 
@@ -89,14 +90,22 @@ def claimed_schemas(sources: Iterable[DataSource]) -> set[str]:
     return {schema for source in sources for schema in schemas_of(source)}
 
 
-def staging_schema_of(source: DataSource) -> str | None:
-    """Lower-case schema dlt writes the merge-staging tables of *source* into (None: file source).
+def staging_schemas_of(source: DataSource) -> list[str]:
+    """Lower-case schemas dlt may write the merge-staging tables of *source* into (none: file source).
 
-    dlt names it ``<configured dataset>_staging`` and rewrites that like any dataset name.
+    dlt names it ``<configured dataset>_staging`` and rewrites that like any dataset name, unless
+    its dataset-name normalization is turned off: both spellings are returned, the default first.
     """
     if source.type in FILE_SOURCES:
-        return None
-    return _as_dlt_names(f"{dataset_name_of(source)}_staging").casefold()
+        return []
+    configured = f"{dataset_name_of(source)}_staging".casefold()
+    rewritten = _as_dlt_names(f"{dataset_name_of(source)}_staging").casefold()
+    return [rewritten] if rewritten == configured else [rewritten, configured]
+
+
+def staging_schema_of(source: DataSource) -> str | None:
+    """The merge-staging schema of *source* under dlt's default naming (None: file source)."""
+    return next(iter(staging_schemas_of(source)), None)
 
 
 def tables_of(source: DataSource) -> set[str] | None:
