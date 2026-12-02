@@ -55,8 +55,46 @@ def verify_file(path: Path, expected: dict) -> None:
     }
 
 
+EXACT_PYTHON_REFERENCE = "$ORIGIN/../lib/libpython3.14.so.1.0"
+EXACT_PYTHON_MEMBERS = (
+    ("lib/libpython3.so", 8608, "cbddfb799dcb3b732aa88f7ec4fd16f1f7f58ec1308f067b46013ba7e01c572c"),
+    (
+        "lib/libpython3.14.so.1.0",
+        137486728,
+        "ee2cd49a8f87f47b1d7682cfd13db1ae43e0c92c69ee34b7e0fd2b5049314572",
+    ),
+)
+
+
+def exact_python_reference(raw: bytes, object_key: object, name: str, root: Path) -> dict | None:
+    """Admit only the observed pinned Python pair, never search or relax generic path policy."""
+    if name != EXACT_PYTHON_REFERENCE or object_key != str(root / EXACT_PYTHON_MEMBERS[0][0]):
+        return None
+    try:
+        assert root.is_absolute() and root.is_dir() and root.resolve(strict=True) == root
+        source, target = (root / row[0] for row in EXACT_PYTHON_MEMBERS)
+        assert len(raw) == EXACT_PYTHON_MEMBERS[0][1]
+        assert hashlib.sha256(raw).hexdigest() == EXACT_PYTHON_MEMBERS[0][2]
+        records = []
+        for path, (_, size, expected) in zip((source, target), EXACT_PYTHON_MEMBERS, strict=True):
+            assert path.is_relative_to(root) and path.resolve(strict=True) == path
+            record = file_identity(path)
+            assert record["st_size"] == size and record["sha256"] == expected
+            records.append(record)
+        resolved = (source.parent / "../lib/libpython3.14.so.1.0").resolve(strict=True)
+        assert resolved == target and resolved.is_relative_to(root)
+        return {"reference": name, "source": records[0], "target": records[1]}
+    except (AssertionError, OSError, RuntimeError):
+        return None
+
+
 def needed_libraries(
-    raw: bytes, *, object_key: object = None, diagnostic: Path | None = None
+    raw: bytes,
+    *,
+    object_key: object = None,
+    diagnostic: Path | None = None,
+    python_root: Path | None = None,
+    reference_audit: list[dict] | None = None,
 ) -> tuple[str, ...]:
     """Read bounded ELF64 little-endian x86_64 DT_NEEDED metadata, never execute the object."""
     assert raw[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", raw, 18)[0] == 62
@@ -87,6 +125,12 @@ def needed_libraries(
             assert value < len(strings)
             name = strings[value:].split(b"\0", 1)[0].decode("ascii")
             allowed = re.fullmatch(r"[A-Za-z0-9_.+-]{1,255}", name)
+            if not allowed and python_root is not None:
+                reference = exact_python_reference(raw, object_key, name, python_root)
+                if reference is not None:
+                    if reference_audit is not None:
+                        reference_audit.append(reference)
+                    continue  # Already in the Python tree/ELF scan, never a host-cache lookup.
             if not allowed and diagnostic is not None:
                 key = json.dumps(object_key, ensure_ascii=True).encode("ascii")
                 name_bytes = name.encode("ascii")
@@ -196,8 +240,18 @@ def host_bindings(payload: Path, unit_prefix: str) -> dict:
             cache.setdefault(match[1], []).append(match[3])
     diagnostic = payload / "work/host-dependency-stage.json"
     pending = []
+    references = []
     for object_key, raw in native.items():
-        pending.extend(needed_libraries(raw, object_key=object_key, diagnostic=diagnostic))
+        pending.extend(
+            needed_libraries(
+                raw,
+                object_key=object_key,
+                diagnostic=diagnostic,
+                python_root=tools / "python",
+                reference_audit=references,
+            )
+        )
+    assert len(references) == 1
     seen = set()
     while pending:
         name = pending.pop()
@@ -238,6 +292,7 @@ def host_bindings(payload: Path, unit_prefix: str) -> dict:
         )
     value = {
         "bindings": rows,
+        "verified_python_reference": references[0],
         "git_helpers": helper_files,
         "unit_prefix": unit_prefix,
         "controller_namespaces": {
