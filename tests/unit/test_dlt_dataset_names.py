@@ -16,7 +16,12 @@ import pytest
 
 from dango.config.models import DataSource, DltNativeConfig, SourceType
 from dango.config.source_checks import staging_collisions
-from dango.config.source_datasets import claimed_schemas, dlt_dataset_name, staging_schema_of
+from dango.config.source_datasets import (
+    claimed_schemas,
+    dlt_dataset_name,
+    staging_schema_of,
+    staging_schemas_of,
+)
 from dango.ingestion.staging_cleanup import staging_schemas_to_drop
 from tests.factories.dlt_state_projects import FIXTURE_MODULE, entry, isolate_home, project
 
@@ -78,6 +83,15 @@ def test_a_file_source_has_no_dlt_staging_schema() -> None:
     csv = DataSource(name="a", type=SourceType.LOCAL_FILES)
     assert staging_schema_of(csv) is None
     assert staging_schema_of(native("a")) == "raw_a_staging"
+
+
+def test_the_staging_schemas_of_a_source_cover_dlt_with_and_without_normalization() -> None:
+    """Default first: `x_` -> `x__staging` rewritten to `x_staging`; unchanged when it is turned off."""
+    assert staging_schemas_of(native("a")) == ["raw_a_staging"]
+    assert staging_schemas_of(native("a", "x_")) == ["x_staging", "x__staging"]
+    assert staging_schemas_of(native("a", "Raw-Dash")) == ["raw_dash_staging", "raw-dash_staging"]
+    assert staging_schemas_of(DataSource(name="a", type=SourceType.LOCAL_FILES)) == []
+    assert staging_schema_of(native("a", "x_")) == "x_staging"
 
 
 def test_claimed_schemas_cover_enabled_and_disabled_sources_as_configured_and_as_written() -> None:
