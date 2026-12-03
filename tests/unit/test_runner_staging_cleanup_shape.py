@@ -188,6 +188,18 @@ class TestMergeStagingIsStillDropped:
         assert ids_in(root, "raw_a") == ONE_TO_FIVE
 
 
+class TestAnEmptySchema:
+    @pytest.mark.parametrize("schema", ["a_staging", "raw_a_staging"])
+    def test_it_is_dropped_even_when_made_by_hand(self, tmp_path: Path, schema: str) -> None:
+        """It holds nothing, and nothing tells it apart from one an interrupted load left."""
+        root = project(tmp_path, "p", entry_of("dlt_native", "a"))
+        execute(root, f"CREATE SCHEMA {schema}")
+
+        sync_a(root)  # an append load: dlt does not write into a staging schema
+
+        assert schema not in schemas(root)
+
+
 class TestWhatAnInterruptedMergeLoadLeaves:
     @pytest.mark.parametrize(
         ("step", "left"),
