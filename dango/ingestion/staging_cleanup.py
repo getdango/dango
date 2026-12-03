@@ -2,7 +2,8 @@
 
 Which dlt staging schemas (`<dataset>_staging`) the end of a sync may drop, which sources a sync
 must refuse because of them, and when a staged full refresh must not run because it would drop a
-schema it did not make. A schema a configured source loads into is never dropped: a source
+schema it did not make. At the end of a sync only a schema shaped like dlt's merge staging is
+dropped. A schema a configured source loads into is never dropped: a source
 called `a_staging` writes `raw_a_staging`, the same name dlt uses for the merge-staging tables of
 source `a`, and dlt empties same-named tables there after every sync of `a`, so `a` is not synced
 while that source exists. Local code: runs on Windows, macOS and Linux.
@@ -19,10 +20,12 @@ from dango.config.models import DataSource
 from dango.config.source_checks import staging_collisions
 from dango.config.source_datasets import claimed_schemas, schemas_of
 from dango.logging import get_logger
+from dango.validation import quote_identifier
 
 logger = get_logger(__name__)
 
 __all__ = [
+    "drop_merge_staging_schemas",
     "staged_refresh_claim_refusal",
     "staged_refresh_content_refusal",
     "staging_collision_refusals",
@@ -31,6 +34,8 @@ __all__ = [
 
 # dlt creates this table in the same transaction as the other tables of a schema it writes
 _DLT_VERSION_TABLE = "_dlt_version"
+# dlt records every load in this table of a dataset; its merge-staging schemas never have it
+_DLT_LOADS_TABLE = "_dlt_loads"
 
 
 def _claimed_by_configuration(project_root: Path, given: Iterable[DataSource]) -> set[str] | None:
@@ -70,6 +75,55 @@ def staging_schemas_to_drop(
     if kept:
         logger.debug("staging_schema_kept_a_source_loads_into_it", schemas=kept)
     return [name for name in candidates if name.casefold() not in claimed]
+
+
+def _tables_in(connection: Any, schema: str) -> list[str]:
+    """The tables and views of *schema*."""
+    rows = connection.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE lower(table_schema) = lower(?) ORDER BY table_name",
+        [schema],
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _drop_if_merge_staging(connection: Any, schema: str) -> bool:
+    """Drop *schema* if it is empty or holds dlt's `_dlt_version` and no `_dlt_loads`."""
+    import duckdb  # lazy, as in the runner
+
+    drop = f"DROP SCHEMA IF EXISTS {quote_identifier(schema)}"
+    try:
+        # Without CASCADE DuckDB refuses a schema that holds anything (table, view, sequence,
+        # macro or type), so this only ever removes an empty one
+        connection.execute(drop)
+        return True
+    except duckdb.DependencyException:
+        pass
+    tables = {table.lower() for table in _tables_in(connection, schema)}
+    if _DLT_VERSION_TABLE not in tables or _DLT_LOADS_TABLE in tables:
+        logger.debug("staging_schema_kept_not_merge_staging", schema=schema)
+        return False
+    connection.execute(f"{drop} CASCADE")
+    return True
+
+
+def drop_merge_staging_schemas(connection: Any, schemas: Iterable[str]) -> list[str]:
+    """Drop those of *schemas* that are shaped like dlt's merge staging; return the dropped ones.
+
+    A name alone does not show who made a schema: a hand-made schema, or the kept data of a removed
+    source called `<x>_staging`, has the same name as the merge staging of source `x`. What dlt
+    leaves there is `_dlt_version` plus copies of the merged tables, or nothing when a load was
+    interrupted before creating them. Anything else is kept, as is a schema that cannot be read.
+    An empty schema made by hand cannot be told apart from an empty one left by dlt.
+    """
+    dropped = []
+    for schema in schemas:
+        try:
+            if _drop_if_merge_staging(connection, schema):
+                dropped.append(schema)
+        except Exception as exc:
+            logger.debug("staging_schema_kept_on_error", schema=schema, error=type(exc).__name__)
+    return dropped
 
 
 def _names(claimants: list[str]) -> str:
@@ -156,12 +210,7 @@ def staged_refresh_content_refusal(
     from a leftover; sources.yml is what protects that (`staged_refresh_claim_refusal`).
     """
     for schema in schemas:
-        rows = connection.execute(
-            "SELECT table_name FROM information_schema.tables "
-            "WHERE lower(table_schema) = lower(?) ORDER BY table_name",
-            [schema],
-        ).fetchall()
-        tables = [str(row[0]) for row in rows]
+        tables = _tables_in(connection, schema)
         if not tables or _DLT_VERSION_TABLE in {table.lower() for table in tables}:
             continue
         shown = ", ".join(tables[:5]) + (f" and {len(tables) - 5} more" if len(tables) > 5 else "")
