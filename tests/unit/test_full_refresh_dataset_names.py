@@ -159,6 +159,8 @@ class TestStagedRefreshOfAnyDatasetName:
             ):
                 con.execute(f'CREATE SCHEMA "{leftover}"')
                 con.execute(f'CREATE TABLE "{leftover}"."events" AS SELECT 999 AS id')
+                # dlt writes this table with the others; without it the schema is not a leftover
+                con.execute(f'CREATE TABLE "{leftover}"."_dlt_version" AS SELECT 1 AS version')
         finally:
             con.close()
 

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -28,7 +28,7 @@ from dango.config.models import (
     PlatformSettings,
     SourceType,
 )
-from dango.config.source_datasets import dlt_dataset_name
+from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schemas
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError, SyncTimeoutError
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.empty_guard import (
@@ -53,7 +53,12 @@ from dango.ingestion.interrupts import (
 )
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.sources.registry import get_source_metadata
-from dango.ingestion.staging_cleanup import staging_collision_refusals, staging_schemas_to_drop
+from dango.ingestion.staging_cleanup import (
+    staged_refresh_claim_refusal,
+    staged_refresh_content_refusal,
+    staging_collision_refusals,
+    staging_schemas_to_drop,
+)
 from dango.ingestion.status_codes import has_status_code
 from dango.utils.dlt_error_text import rewrite_dlt_advice
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_skipped
@@ -424,6 +429,9 @@ class DltPipelineRunner:
         runner = DltPipelineRunner(project_root)
         result = runner.run_source(source_config)
     """
+
+    # The sources of the running sync (set by run_sync): their schemas are claimed too
+    sources_of_this_sync: Sequence[DataSource] = ()
 
     def __init__(self, project_root: Path):
         """
@@ -3475,10 +3483,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
             _written_dataset(pipeline) if pipeline is not None else dlt_dataset_name(dataset_name)
         )
         staging_pipeline_name = f"{pipeline_name}_fullrefresh_staging"
-        staging_dataset_name = f"{dataset_name}_fullrefresh_staging"
-        # dlt's own internal artifact for merge writes (confirmed live: named
+        # The second is dlt's own internal artifact for merge writes (confirmed live: named
         # f"{staging_dataset_name}_staging", not documented anywhere).
-        staging_internal_dataset = f"{staging_dataset_name}_staging"
+        staging_dataset_name, staging_internal_dataset = refresh_staging_schemas(dataset_name)
 
         def _cleanup_staging(staging_pipeline_obj: Any = None, *, strict: bool = False) -> None:
             """Drop both staging schemas (the intentional one and dlt's own internal
@@ -3518,6 +3525,20 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     f"  ⚠️  Could not clean up full-refresh staging schema: {self._rich_err(e)}"
                 )
             self._clear_local_pipeline_cache(staging_pipeline_name, strict=strict)
+
+        # Both schemas are dropped below, so first make sure neither holds anyone else's data
+        refusal = self._staged_refresh_refusal(
+            source_name, [staging_dataset_name, staging_internal_dataset]
+        )
+        if refusal is not None:
+            console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+            return {
+                "status": "failed",
+                "source": source_name,
+                "error": refusal,
+                "rows_loaded": 0,
+                "uses_replace_mode": uses_replace_mode,
+            }
 
         # Always start from a guaranteed-clean slate -- see docstring for the verified
         # stale-leftover-contamination failure mode this prevents. Strict: if the old
@@ -3718,6 +3739,24 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 "rows_loaded": 0,
                 "uses_replace_mode": uses_replace_mode,
             }
+
+    def _staged_refresh_refusal(self, source_name: str, schemas: list[str]) -> str | None:
+        """Why the staged full refresh must not use (and drop) *schemas*, or None."""
+        refusal = staged_refresh_claim_refusal(
+            self.project_root, source_name, schemas, self.sources_of_this_sync
+        )
+        if refusal is not None:
+            return refusal
+        db = _connect_with_lock_retry(
+            self.duckdb_path,
+            source_name,
+            "fullrefresh-staging-check",
+            project_root=self.project_root,
+        )
+        try:
+            return staged_refresh_content_refusal(db, source_name, schemas)
+        finally:
+            db.close()
 
     def _adopt_staged_cursor(
         self, pipeline: Any, staged_state: dict[str, Any], source_name: str
@@ -4085,6 +4124,7 @@ def run_sync(
     """
     runner = DltPipelineRunner(project_root)
     runner.allow_schema_changes = allow_schema_changes
+    runner.sources_of_this_sync = list(sources)
 
     results = []
     success_sources = []

@@ -133,6 +133,26 @@ def staging_collisions(sources: Iterable[Any]) -> list[tuple[str, str, str]]:
     return sorted(found)
 
 
+def refresh_staging_collisions(sources: Iterable[Any]) -> list[tuple[str, str, str]]:
+    """``(source, other, schema)`` where a staged full refresh of *other* drops *source*'s schema.
+
+    File sources have no staged refresh. Sources are compared whether enabled or not.
+    """
+    from dango.config.source_datasets import FILE_SOURCES, refresh_staging_schemas, schemas_of
+
+    listed = list(sources)
+    found = set()
+    for other in listed:
+        if other.type in FILE_SOURCES:
+            continue
+        for dataset in schemas_of(other):
+            for schema in refresh_staging_schemas(dataset):
+                for source in listed:
+                    if source.name != other.name and schema in schemas_of(source):
+                        found.add((source.name, other.name, schema))
+    return sorted(found)
+
+
 def _staging_file_source(name: str, configured: set[str]) -> tuple[str, bool] | None:
     """(source the generated file belongs to, whether that source is configured), or None.
 
