@@ -18,6 +18,8 @@ import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dango.platform.cloud.restore_rename import RENAME_COMMAND, SAME_FILESYSTEM_ERROR
+
 if TYPE_CHECKING:
     from dango.platform.cloud.ssh import SSHManager
 
@@ -237,10 +239,6 @@ def restore_file_cmd(src: str, dest: str, before: list[str] | None = None) -> st
 #: Project directories a restore replaces instead of merging into: a restricted runner can
 #: write them, so a merge could follow a link it planted and overwrite another file.
 REPLACE_ON_RESTORE = ("notebooks",)
-SAME_FILESYSTEM_ERROR = (
-    "restore refused: the project directory and the restore holding area are on different "
-    "filesystems, so the old directory cannot be moved aside by a rename"
-)
 
 
 def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | None = None) -> str:
@@ -249,8 +247,9 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
     Merges by default.  With *replace*, the old *dest* is renamed to *kept* (a path that does
     not exist yet, in a directory runners cannot reach; a symlinked *dest* is renamed as a
     link, never followed), then *dest* is recreated and filled.  A rename needs no access to
-    the contents, so nothing a runner planted inside can block it.  If the copy fails the
-    old directory is put back.  The caller removes *kept* and re-applies any ACL the new
+    the contents, so nothing a runner planted inside can block it; where a rename is not
+    possible the step fails with nothing changed (see ``restore_rename``).  If the copy fails
+    the old directory is put back.  The caller removes *kept* and re-applies any ACL the new
     directory lost.
     """
     q_dest = shlex.quote(dest)
@@ -267,10 +266,11 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
             f' = "$({AS_SERVICE_USER} stat -c %d {q_kept_dir})" ]'
         )
         refuse = f"echo {shlex.quote(SAME_FILESYSTEM_ERROR)} >&2; false"
-        # A rename across filesystems degrades to copy-then-delete, which a runner can interrupt.
+        move = f"{AS_SERVICE_USER} {RENAME_COMMAND}"
+        # An early refusal by device number; the rename itself also refuses across mounts.
         aside = (
             f"if [ -e {q_dest} ] || [ -L {q_dest} ]; then"
-            f" {{ {same_fs} || {{ {refuse}; }}; }} && {AS_SERVICE_USER} mv {q_dest} {q_kept}; fi"
+            f" {{ {same_fs} || {{ {refuse}; }}; }} && {move} {q_dest} {q_kept}; fi"
         )
         # Runner-planted read-only or mode-000 directories in the archive must not block the copy.
         fill = (
@@ -280,9 +280,9 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
         # The half-copied directory is renamed aside, never emptied in place: a rename does
         # not depend on what the directory contains.
         undo = (
-            f"{{ {AS_SERVICE_USER} mv {q_dest} {q_failed};"
+            f"{{ {move} {q_dest} {q_failed};"
             f" if {{ [ -e {q_kept} ] || [ -L {q_kept} ]; }} && [ ! -e {q_dest} ] && [ ! -L {q_dest} ];"
-            f" then {AS_SERVICE_USER} mv {q_kept} {q_dest}; fi; false; }}"
+            f" then {move} {q_kept} {q_dest}; fi; false; }}"
         )
         steps = [aside, f"{{ {fill} || {undo}; }}"]
     else:
