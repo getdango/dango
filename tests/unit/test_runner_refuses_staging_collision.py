@@ -120,6 +120,17 @@ class TestNothingElseIsRefused:
         assert [f["name"] for f in summary["failed_sources"]] == ["a"]
         assert ids(root, "a_staging") == upto(5)
 
+    def test_the_claimant_synced_on_its_own_is_not_refused(
+        self, tmp_path: Path, entry: Any, source: Any
+    ) -> None:
+        root = project(tmp_path, "p", entry("a"), entry("a_staging"))
+
+        summary, called = run(root, [source("a_staging")])
+
+        assert called == ["a_staging"]
+        assert summary["failed_count"] == 0
+        assert ids(root, "a_staging") == upto(5)
+
     def test_sources_with_no_collision_sync_as_before(
         self, tmp_path: Path, entry: Any, source: Any
     ) -> None:
