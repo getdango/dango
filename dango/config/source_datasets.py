@@ -20,6 +20,7 @@ __all__ = [
     "dataset_name_of",
     "dlt_dataset_name",
     "pipeline_name_of",
+    "refresh_staging_schemas",
     "schemas_of",
     "staging_schema_of",
     "staging_schemas_of",
@@ -106,6 +107,15 @@ def staging_schemas_of(source: DataSource) -> list[str]:
 def staging_schema_of(source: DataSource) -> str | None:
     """The merge-staging schema of *source* under dlt's default naming (None: file source)."""
     return next(iter(staging_schemas_of(source)), None)
+
+
+def refresh_staging_schemas(dataset: str) -> list[str]:
+    """The schemas a staged `--full-refresh` of the written schema *dataset* creates and drops.
+
+    The refresh stages into the first; dlt writes its merge-staging copies into the second.
+    """
+    staging = f"{dataset}_fullrefresh_staging"
+    return [staging, f"{staging}_staging"]
 
 
 def tables_of(source: DataSource) -> set[str] | None:

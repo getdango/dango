@@ -264,8 +264,8 @@ class ProjectValidator:
             )
 
     def _check_dataset_collisions(self):
-        """Warn when a source loads into the schema dlt uses for another source's merge staging."""
-        from dango.config.source_checks import staging_collisions
+        """Warn when a source loads into a staging schema that belongs to another source."""
+        from dango.config.source_checks import refresh_staging_collisions, staging_collisions
 
         try:
             sources = ConfigLoader(self.project_root).load_sources_config().sources
@@ -281,6 +281,18 @@ class ProjectValidator:
                     f"dlt empties same-named tables there after every sync of '{escape(other)}', "
                     f"so `dango sync` refuses to sync '{escape(other)}' until one of the two "
                     "sources is renamed (or given another dataset_name).",
+                )
+            )
+        for name, other, schema in refresh_staging_collisions(sources):
+            self.results.append(
+                ValidationResult(
+                    f"Dataset: {escape(name)}",
+                    "warn",
+                    f"Source '{escape(name)}' loads into the schema {escape(schema)}, where a "
+                    f"full refresh of source '{escape(other)}' stages its merge and append tables "
+                    f"and which it then drops, so `dango sync {escape(other)} --full-refresh` is "
+                    "refused until one of the two sources is renamed (or given another "
+                    "dataset_name).",
                 )
             )
 
