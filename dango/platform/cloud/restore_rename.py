@@ -32,9 +32,9 @@ MOUNT_TABLE = "/proc/self/mountinfo"
 _PROGRAM = r"""import errno, os, re, sys
 src, dst = sys.argv[1], sys.argv[2]
 table = sys.argv[3] if len(sys.argv) > 3 else None
-# A symlinked source moves only the link, so nothing mounted under its target goes with it.
-if table and not os.path.islink(src):
-    # Mount points are real paths: resolve any link in the parent before comparing.
+if table:
+    # Mount points are real paths, so links in the parent are resolved.  The last name is not:
+    # a symlinked source moves only the link, and no mount point lies below a link.
     top = os.fsencode(os.path.join(os.path.realpath(os.path.dirname(src)), os.path.basename(src)))
     unreadable = f"restore refused: the mount table {table} cannot be read, so {src} is not moved"
     try:
