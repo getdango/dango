@@ -18,6 +18,7 @@ import pytest
 from dlt.destinations.impl.duckdb.duck import DuckDbClient
 
 from dango.ingestion import dlt_runner
+from dango.ingestion.staging_cleanup import staging_schemas_to_drop
 from tests.factories.custom_dataset_projects import ids_in, plant, tables_by_schema
 from tests.factories.dlt_state_projects import isolate_home, project, write_sources
 from tests.factories.full_refresh_runs import METHODS, entry_of, source_of, sync_all
@@ -266,3 +267,12 @@ class TestTheOtherConditionsStillHoldForMergeShapedSchemas:
 
         assert summary["success_sources"] == ["a"]
         assert "raw_a_staging" in schemas(root)
+
+    def test_a_source_of_the_sync_missing_from_sources_yml_still_protects_its_schema(
+        self, tmp_path: Path
+    ) -> None:
+        root = project(tmp_path, "p", entry_of("dlt_native", "a"))
+        given = [source_of("dlt_native", "a_staging")]
+
+        assert staging_schemas_to_drop(["raw_a_staging"], ["a"], root, []) == ["raw_a_staging"]
+        assert staging_schemas_to_drop(["raw_a_staging"], ["a"], root, given) == []

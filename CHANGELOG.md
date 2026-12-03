@@ -28,7 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The cleanup at the end of a sync no longer deletes a schema only because its name looks like a staging schema (for example `<source>_staging`). It now removes only dlt's temporary merge staging schemas and empty ones; a schema you created yourself, or data kept from a removed source, stays.
+- The cleanup at the end of a sync no longer deletes a schema only because its name looks like a staging schema (for example `<source>_staging`). It now removes only dlt's temporary merge staging schemas and empty ones; a schema you created yourself, or the schema a removed source left behind, is no longer removed by this cleanup.
 
 - **A server restore moves the old `notebooks/` aside only by a plain rename.** It could previously fall back to copying and then deleting the directory when the project directory was a separate mount, which could leave it half-moved if that failed. The restore now stops with a message and leaves `notebooks/` as it is when it cannot be renamed, and also when something is mounted inside it.
 
