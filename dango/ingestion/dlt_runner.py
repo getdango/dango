@@ -54,6 +54,7 @@ from dango.ingestion.interrupts import (
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
+    drop_merge_staging_schemas,
     staged_refresh_claim_refusal,
     staged_refresh_content_refusal,
     staging_collision_refusals,
@@ -4220,7 +4221,7 @@ def run_sync(
 
     console.print(f"{'=' * 60}\n")
 
-    # Clean up empty dlt staging schemas after successful sync
+    # Clean up dlt's merge-staging schemas after successful sync
     if success_sources:
         try:
             conn = _connect_with_lock_retry(
@@ -4231,12 +4232,12 @@ def run_sync(
                     "SELECT schema_name FROM information_schema.schemata "
                     "WHERE schema_name LIKE '%\\_staging' ESCAPE '\\'"
                 ).fetchall()
-                # Only schemas of sources that synced and that no configured source loads into
-                dropped = staging_schemas_to_drop(
+                # Only schemas of sources that synced and that no configured source loads into,
+                # and of those only the ones that look like merge staging
+                candidates = staging_schemas_to_drop(
                     [row[0] for row in schemas], success_sources, project_root, sources
                 )
-                for schema_name_val in dropped:
-                    conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name_val}" CASCADE')
+                dropped = drop_merge_staging_schemas(conn, candidates)
                 if dropped:
                     console.print(f"[dim]🧹 Cleaned up {len(dropped)} staging schema(s)[/dim]")
             finally:

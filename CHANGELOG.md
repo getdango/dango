@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The cleanup at the end of a sync no longer deletes a schema only because its name looks like a staging schema (for example `<source>_staging`). It now removes only dlt's temporary merge staging schemas and empty ones; a schema you created yourself, or the schema a removed source left behind, is no longer removed by this cleanup.
+
 - **A server restore moves the old `notebooks/` aside only by a plain rename.** It could previously fall back to copying and then deleting the directory when the project directory was a separate mount, which could leave it half-moved if that failed. The restore now stops with a message and leaves `notebooks/` as it is when it cannot be renamed, and also when something is mounted inside it.
 
 - **A source named `<x>_staging` no longer has its schema dropped when source `<x>` syncs, and a colliding pair is refused with a clear message.** The cleanup at the end of a sync dropped every `*_staging` schema of a source that had just synced, which included the schema of another configured source whose name or `dataset_name` ends in `_staging` (for example `a_staging` next to `a`). It now leaves any schema a configured source (enabled or not) loads into, and drops nothing when `sources.yml` cannot be read. Because dlt writes the merge-staging copies of `<x>` into `raw_<x>_staging` and empties the same-named tables there after every merge sync, `dango sync` now refuses to sync `<x>` while a source loads into that schema, with a message naming both sources and the fix (rename one of them, or set another `dataset_name`); `dango validate` warns about the pair. Other sources of the same sync run as usual.
