@@ -18,7 +18,11 @@ import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from dango.platform.cloud.restore_rename import RENAME_COMMAND, SAME_FILESYSTEM_ERROR
+from dango.platform.cloud.restore_rename import (
+    MOUNT_TABLE,
+    RENAME_COMMAND,
+    SAME_FILESYSTEM_ERROR,
+)
 
 if TYPE_CHECKING:
     from dango.platform.cloud.ssh import SSHManager
@@ -248,9 +252,9 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
     not exist yet, in a directory runners cannot reach; a symlinked *dest* is renamed as a
     link, never followed), then *dest* is recreated and filled.  A rename needs no access to
     the contents, so nothing a runner planted inside can block it; where a rename is not
-    possible the step fails with nothing changed (see ``restore_rename``).  If the copy fails
-    the old directory is put back.  The caller removes *kept* and re-applies any ACL the new
-    directory lost.
+    possible, or something is mounted inside *dest*, the step fails with nothing changed
+    (see ``restore_rename``).  If the copy fails the old directory is put back.  The caller
+    removes *kept* and re-applies any ACL the new directory lost.
     """
     q_dest = shlex.quote(dest)
     q_src = shlex.quote(src)
@@ -270,7 +274,8 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
         # An early refusal by device number; the rename itself also refuses across mounts.
         aside = (
             f"if [ -e {q_dest} ] || [ -L {q_dest} ]; then"
-            f" {{ {same_fs} || {{ {refuse}; }}; }} && {move} {q_dest} {q_kept}; fi"
+            f" {{ {same_fs} || {{ {refuse}; }}; }}"
+            f" && {move} {q_dest} {q_kept} {shlex.quote(MOUNT_TABLE)}; fi"
         )
         # Runner-planted read-only or mode-000 directories in the archive must not block the copy.
         fill = (
