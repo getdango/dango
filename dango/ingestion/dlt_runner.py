@@ -28,6 +28,7 @@ from dango.config.models import (
     PlatformSettings,
     SourceType,
 )
+from dango.config.source_datasets import dlt_dataset_name
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError, SyncTimeoutError
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.empty_guard import (
@@ -52,6 +53,7 @@ from dango.ingestion.interrupts import (
 )
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.sources.registry import get_source_metadata
+from dango.ingestion.staging_cleanup import staging_collision_refusals, staging_schemas_to_drop
 from dango.ingestion.status_codes import has_status_code
 from dango.utils.dlt_error_text import rewrite_dlt_advice
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_skipped
@@ -65,6 +67,19 @@ if TYPE_CHECKING:
     import duckdb
 
 console = Console()
+
+
+def _written_dataset(pipeline: Any) -> str:
+    """The schema dlt writes for *pipeline*, by its own normalization as configured.
+
+    ``pipeline.dataset_name`` keeps the name as configured; dlt's client applies the rewrite (or
+    none, when ``enable_dataset_name_normalization`` is false). Opens no connection.
+    """
+    try:
+        return str(pipeline.sql_client().dataset_name)
+    except Exception:
+        return dlt_dataset_name(pipeline.dataset_name)
+
 
 # Suppress confusing dlt paginator warnings via logging filter.
 # dlt may emit "Fallback paginator used: SinglePagePaginator" through
@@ -477,6 +492,11 @@ class DltPipelineRunner:
             message=f"Sync blocked: {message}",
         )
         return {"status": "failed", "source": source_name, "error": message, "rows_loaded": 0}
+
+    def refuse_source(self, source_name: str, message: str, full_refresh: bool) -> dict[str, Any]:
+        """Failed result for a source that must not sync (nothing is loaded); history and log say why."""
+        start_time = datetime.now(tz=timezone.utc)
+        return self._env_file_failure(source_name, ValueError(message), full_refresh, start_time)
 
     def _load_credentials(self):
         """
@@ -1494,10 +1514,10 @@ class DltPipelineRunner:
 
         # Always capture pre-refresh row count for empty replace protection
         pre_refresh_rows = self._get_source_total_rows(
-            source_name, schema_name=pipeline.dataset_name
+            source_name, schema_name=_written_dataset(pipeline)
         )
         pre_table_counts = self._get_source_table_rows(
-            source_name, schema_name=pipeline.dataset_name
+            source_name, schema_name=_written_dataset(pipeline)
         )
 
         # Full refresh: for merge/append sources, drop schema + state to force a
@@ -1662,7 +1682,7 @@ class DltPipelineRunner:
                 and not allow_empty_replace
             ):
                 post_table_counts = self._get_source_table_rows(
-                    source_name, schema_name=pipeline.dataset_name
+                    source_name, schema_name=_written_dataset(pipeline)
                 )
                 if post_table_counts is not None:
                     truncated_tables: list[tuple[str, int]] = []
@@ -1988,10 +2008,10 @@ class DltPipelineRunner:
 
         # Always capture pre-refresh row count for empty replace protection
         pre_refresh_rows = self._get_source_total_rows(
-            source_name, schema_name=pipeline.dataset_name
+            source_name, schema_name=_written_dataset(pipeline)
         )
         pre_table_counts = self._get_source_table_rows(
-            source_name, schema_name=pipeline.dataset_name
+            source_name, schema_name=_written_dataset(pipeline)
         )
 
         # Full refresh: for merge/append sources, drop schema + state to force a
@@ -2160,7 +2180,7 @@ class DltPipelineRunner:
                 and not allow_empty_replace
             ):
                 post_table_counts = self._get_source_table_rows(
-                    source_name, schema_name=pipeline.dataset_name
+                    source_name, schema_name=_written_dataset(pipeline)
                 )
                 if post_table_counts is not None:
                     truncated_tables: list[tuple[str, int]] = []
@@ -2189,7 +2209,7 @@ class DltPipelineRunner:
                 total_row_count = sum(post_table_counts.values()) if post_table_counts else 0
             else:
                 total_row_count = self._get_source_total_rows(
-                    source_name, schema_name=pipeline.dataset_name
+                    source_name, schema_name=_written_dataset(pipeline)
                 )
             if total_row_count is not None:
                 stats["total_row_count"] = total_row_count
@@ -2853,7 +2873,8 @@ class DltPipelineRunner:
         """
         import duckdb
 
-        schema = schema_name or f"raw_{source_name}"
+        # callers pass the schema dlt wrote (`_written_dataset`); the default is dlt's default rewrite
+        schema = schema_name or dlt_dataset_name(f"raw_{source_name}")
         try:
             conn = duckdb.connect(str(self.duckdb_path), config={"access_mode": "read_only"})
             try:
@@ -3447,6 +3468,12 @@ Need help? Visit: https://github.com/getdango/dango/issues
         real data, which both this task's own acceptance criteria and the pre-existing
         product behavior for every other full-refresh path require to be blocked.
         """
+        # The schema dlt really writes: dlt rewrites a configured dataset name (`raw-dash` ->
+        # `raw_dash`, `x_` -> `xx`) unless its normalization is turned off, and keeps the
+        # configured one on the pipeline. The staging names built from it are then in dlt's form.
+        dataset_name = (
+            _written_dataset(pipeline) if pipeline is not None else dlt_dataset_name(dataset_name)
+        )
         staging_pipeline_name = f"{pipeline_name}_fullrefresh_staging"
         staging_dataset_name = f"{dataset_name}_fullrefresh_staging"
         # dlt's own internal artifact for merge writes (confirmed live: named
@@ -4064,21 +4091,29 @@ def run_sync(
     failed_sources = []
     skipped_sources = []
 
+    # A source whose dlt staging schema belongs to another source is not synced (see the module)
+    refused = staging_collision_refusals(project_root, sources)
+
     for source_config in sources:
         if not source_config.enabled:
             console.print(f"\n⏭️  Skipping disabled source: {source_config.name}")
             skipped_sources.append(source_config.name)
             continue
 
-        result = runner.run_source(
-            source_config,
-            start_date,
-            end_date,
-            full_refresh,
-            limit=limit,
-            allow_empty_replace=allow_empty_replace,
-            max_lock_wait=max_lock_wait,
-        )
+        if source_config.name in refused:
+            result = runner.refuse_source(
+                source_config.name, refused[source_config.name], full_refresh
+            )
+        else:
+            result = runner.run_source(
+                source_config,
+                start_date,
+                end_date,
+                full_refresh,
+                limit=limit,
+                allow_empty_replace=allow_empty_replace,
+                max_lock_wait=max_lock_wait,
+            )
         results.append(result)
 
         if result.get("status") == "interrupted":
@@ -4156,13 +4191,12 @@ def run_sync(
                     "SELECT schema_name FROM information_schema.schemata "
                     "WHERE schema_name LIKE '%\\_staging' ESCAPE '\\'"
                 ).fetchall()
-                dropped = []
-                for (schema_name_val,) in schemas:
-                    base_name = schema_name_val.removesuffix("_staging")
-                    source_name = base_name.removeprefix("raw_")
-                    if source_name in success_sources or base_name in success_sources:
-                        conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name_val}" CASCADE')
-                        dropped.append(schema_name_val)
+                # Only schemas of sources that synced and that no configured source loads into
+                dropped = staging_schemas_to_drop(
+                    [row[0] for row in schemas], success_sources, project_root, sources
+                )
+                for schema_name_val in dropped:
+                    conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name_val}" CASCADE')
                 if dropped:
                     console.print(f"[dim]🧹 Cleaned up {len(dropped)} staging schema(s)[/dim]")
             finally:
