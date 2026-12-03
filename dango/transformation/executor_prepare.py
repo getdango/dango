@@ -14,15 +14,20 @@ import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from dango.operations.contracts import OperationContext, OperationRequest, request_digest
-from dango.storage.catalogs import CatalogBinding
+from dango.operations.store import EffectInspection
+from dango.storage.catalogs import CatalogBinding, _quote
 from dango.storage.inputs import InputSet
 from dango.storage.workspace_records import Workspace
 from dango.storage.workspace_state import current_binding
-from dango.transformation.artifacts import ArtifactError, BuildPlan, BuildReceipt
-from dango.transformation.executor_records import ExecutorServices, OwnPin
+from dango.transformation.artifacts import ArtifactError, BuildPlan, selected_nodes
+from dango.transformation.executor_records import ExecutorServices, InstalledRuntime, OwnPin
+from dango.transformation.executor_records import finalize_artifacts as finalize_artifacts
+
+if TYPE_CHECKING:
+    from dango.transformation.executor import ProcessPort
 
 OPERATION = "transformation.run_candidate"
 
@@ -40,17 +45,10 @@ def admitted(
     plan = BuildPlan.model_validate(plan.model_dump())
     workspace = Workspace.model_validate(workspace.model_dump())
     inputs = InputSet.model_validate_json(inputs.model_dump_json())
-    payload: dict[str, object] = {
-        "plan": plan.model_dump(mode="json"),
-        "workspace": workspace.model_dump(mode="json"),
-        "inputs": inputs.model_dump(mode="json"),
-    }
-    expected = request_digest(context, OperationRequest(operation_name=OPERATION, payload=payload))
-    inspection = services.workspaces.store.inspect_effect(context, context.operation_id, OPERATION)
+    inspection = execution_identity(services, context, plan, workspace, inputs)
+    expected = inspection.request_digest
     if (
-        inspection.operation_name != OPERATION
-        or inspection.request_digest != expected
-        or inspection.state == "finalized"
+        inspection.state == "finalized"
         or (context.project_id, context.actor_id) != (workspace.project_id, workspace.actor_id)
         or (context.project_id, context.actor_id) != (inputs.project_id, inputs.actor_id)
         or (plan.workspace_id, plan.code_commit, plan.input_set_id)
@@ -81,14 +79,6 @@ def acquire_pins(
         pin = services.workspaces.acquire_pin(context, identity, "build", handle)
         pins.append(OwnPin(workspace_id=identity, pin_id=pin.pin_id))
     return tuple(pins)
-
-
-def release_pins(
-    services: ExecutorServices, context: OperationContext, pins: tuple[OwnPin, ...]
-) -> None:
-    """Release exactly recorded build pins, only after the caller has confirmed child exit."""
-    for pin in pins:
-        services.workspaces.release_pin(context, pin.workspace_id, pin.pin_id)
 
 
 @contextmanager
@@ -317,150 +307,192 @@ def verify_stage(directory: Path, inventory: Mapping[str, str]) -> None:
         raise ArtifactError("artifact_binding_mismatch")
 
 
-def selected_nodes(manifest: Mapping[str, object], plan: BuildPlan) -> tuple[str, ...]:
-    """Validate the finite closure using native manifest edges, not a second SQL/DAG parser."""
-    nodes, children, parents = (manifest[key] for key in ("nodes", "child_map", "parent_map"))
-    if not all(type(v) is dict for v in (nodes, children, parents)):
-        raise ArtifactError()
-    assert isinstance(nodes, dict) and isinstance(children, dict) and isinstance(parents, dict)
-    if plan.command == "docs_generate":
-        if plan.start_nodes or plan.included_descendants or plan.expected_outputs:
-            raise ArtifactError("artifact_binding_mismatch")
-        return ()
-    for values in (
-        plan.start_nodes,
-        plan.included_descendants,
-        plan.deferred_upstreams,
-        plan.expected_outputs,
-        plan.selectors,
-    ):
-        if len(set(values)) != len(values):
-            raise ArtifactError("artifact_binding_mismatch")
-    starts = set(plan.start_nodes)
-    if not starts or len(starts) != len(plan.start_nodes) or not starts <= nodes.keys():
-        raise ArtifactError("artifact_binding_mismatch")
-    closure, todo = set(starts), list(starts)
-    while todo:
-        identity = todo.pop()
-        edges = children.get(identity, [])
-        if type(edges) is not list or any(type(v) is not str for v in edges):
-            raise ArtifactError()
-        for child in edges:
-            if child not in nodes:
-                raise ArtifactError()
-            if child not in closure:
-                closure.add(child)
-                todo.append(child)
-    if (
-        closure - starts != set(plan.included_descendants)
-        or not set(plan.expected_outputs) <= closure
-    ):
-        raise ArtifactError("artifact_binding_mismatch")
-    deferred: set[str] = set()
-    for identity in closure:
-        edges = parents.get(identity, [])
-        if type(edges) is not list or any(type(v) is not str for v in edges):
-            raise ArtifactError()
-        deferred.update(parent for parent in edges if parent not in closure)
-    if deferred != set(plan.deferred_upstreams):
-        raise ArtifactError("artifact_binding_mismatch")
-    return tuple(sorted(closure))
+def native_catalog_recipe(
+    directory: Path,
+    output: CatalogBinding,
+    captured: CatalogBinding,
+    credentials: Mapping[str, dict[str, str]],
+) -> None:
+    """Write only checked v2 DuckLake namespace/RO fields; values remain private, never argv."""
+    from dango.storage.catalogs import _dsn
+
+    rows = []
+    for alias, binding, read_only in (("candidate", output, False), ("captured", captured, True)):
+        rows.append(
+            {
+                "name": alias,
+                "type": "ducklake",
+                "table_format": "default",
+                "config": {
+                    "duckdb": {
+                        "metadata_path": "postgres:" + _dsn(credentials[binding.binding_id]),
+                        "metadata_schema": binding.metadata_schema,
+                        "data_path": binding.data_root_ref,
+                        "catalog_database": alias,
+                        "automatic_migration": False,
+                        "create_if_not_exists": False,
+                        "read_only": read_only,
+                        "data_inlining_row_limit": 0,
+                    }
+                },
+            }
+        )
+    atomic_json(directory, "catalogs.yml", json.dumps({"catalogs": rows}).encode())
 
 
-def finalize_artifacts(
-    target: Path,
+def prepare_invocation(
+    directory: Path,
+    files: Mapping[str, bytes],
     plan: BuildPlan,
-    bundle_id: str,
-    exit_code: int,
-    required: tuple[str, ...],
-    source_files: Mapping[str, str],
-) -> BuildReceipt:
-    """Publish final binding only from current native bytes and an actual known wait exit.
-
-    Caller must have confirmed owned group exit and created a fresh target for this
-    invocation. Opaque diagnostics remain private; they never override node outcomes.
-    """
-    from uuid import UUID
-
+    runtime: InstalledRuntime,
+    inputs: InputSet,
+    port: ProcessPort,
+    environment: dict[str, str],
+) -> tuple[Path, dict[str, str], Path, tuple[str, ...], tuple[str, ...]]:
+    """Parse exact source without warehouse credentials; validate support/DAG before native writes."""
     from dango.transformation.artifacts import (
         ArtifactEvidence,
-        InvocationBinding,
         _json,
         _read,
-        parse_artifacts,
+        inspect_project_inventory,
     )
 
-    if type(exit_code) is not int:
-        raise ArtifactError("build_recovery_required")
+    if {"profiles.yml", "catalogs.yml"} & files.keys() or plan.command != "build":
+        raise ArtifactError("artifact_unsupported")
+    stage = private_directory(directory, ("project",))
+    inventory = stage_project(stage, files)
+    config = private_directory(directory, ("profiles",))
+    output_profile = {
+        "type": "duckdb",
+        "path": ":memory:",
+        "database": "memory",
+        "schema": "sales",
+        "threads": 2,
+        "extensions": ["postgres_scanner", "ducklake"],
+        "settings": {
+            "memory_limit": "512MB",
+            "max_temp_directory_size": "512MB",
+            "extension_directory": str(Path(runtime.extensions[0].path).parent),
+        },
+    }
+    profile = {"probe": {"target": "dev", "outputs": {"dev": output_profile}}}
+    atomic_json(config, "profiles.yml", json.dumps(profile).encode())
+    target = private_directory(directory, ("parse-target",))
+    parse_cwd = private_directory(directory, ("parse-process",))
+    common = (
+        "--project-dir",
+        str(stage),
+        "--profiles-dir",
+        str(config),
+        "--log-path",
+        str(directory / "native-logs"),
+        "--log-format",
+        "json",
+    )
+    result = port.run(
+        (runtime.launcher.path, "parse", *common, "--target-path", str(target)),
+        cwd=parse_cwd,
+        env=environment,
+        timeout_seconds=120,
+        invocation_id=directory.name + "-parse",
+    )
+    if result.exit_code != 0 or result.timed_out:
+        raise ArtifactError("build_failed")
+    verify_stage(stage, inventory)
     fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        entries = {}
-        for name in ("manifest.json", "run_results.json", "catalog.json"):
-            try:
-                raw = _read(fd, name)
-            except FileNotFoundError:
-                if name == "catalog.json":
-                    continue
-                raise ArtifactError("artifact_missing") from None
-            entries[name] = (
-                raw,
-                ArtifactEvidence(
-                    sha256=hashlib.sha256(raw).hexdigest(),
-                    byte_length=len(raw),
-                    evidence_ref="private:sha256:" + hashlib.sha256(raw).hexdigest(),
-                ),
-            )
-        native = _json(entries["manifest.json"][0])["metadata"]["invocation_id"]
-        if type(native) is not str or str(UUID(native)) != native:
-            raise ArtifactError("artifact_binding_mismatch")
-        binding = InvocationBinding(
-            schema_version=1,
-            plan=plan,
-            invocation_id=native,
-            bundle_id=bundle_id,
-            exit_code=exit_code,
-            warn_policy="error",
-            required_node_ids=required,
-            native_profile="t44a-dbt-oss-2.0.8-manifest12-results6",
-            artifacts={name: data[1] for name, data in entries.items()},
-            supplied_project_files=source_files,
-            diagnostics={},
-        )
-        try:
-            os.stat("invocation.json", dir_fd=fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise ArtifactError("artifact_binding_mismatch")
-        atomic_json(target, "invocation.json", binding.model_dump_json().encode())
-    except (ValueError, TypeError, KeyError):
-        raise ArtifactError("artifact_binding_mismatch") from None
+        raw = _read(fd, "manifest.json")
     finally:
         os.close(fd)
-    artifacts = parse_artifacts(target, plan.code_commit, plan.input_set_id, plan.command)
-    successful = exit_code == 0 and all(n.status == "success" for n in artifacts.node_outcomes)
-    successful = successful and all(
-        f.disposition == "observed_admitted" for f in artifacts.support_inventory
+    evidence = ArtifactEvidence(
+        sha256=hashlib.sha256(raw).hexdigest(),
+        byte_length=len(raw),
+        evidence_ref="private:parse-manifest",
     )
-    return BuildReceipt(
-        plan_hash=plan.plan_hash,
-        workspace_id=plan.workspace_id,
-        input_set_id=plan.input_set_id,
-        code_commit=plan.code_commit,
-        bundle_id=bundle_id,
-        invocation_id=native,
-        exit_code=exit_code,
-        status="success" if successful else "failed",
-        artifacts=artifacts,
-        error_code=None if successful else "build_failed",
-        action=None if successful else "inspect_private_build_evidence",
+    if any(
+        f.disposition != "observed_admitted"
+        for f in inspect_project_inventory(raw, evidence, inventory)
+    ):
+        raise ArtifactError("artifact_unsupported")
+    manifest = _json(raw)
+    required = selected_nodes(manifest, plan)
+    # Only exact native names selecting the proven closure may reach the CLI.
+    selectors = tuple(manifest["nodes"][node]["name"] + "+" for node in plan.start_nodes)
+    if plan.selectors != selectors or not set(plan.expected_outputs) <= set(required):
+        raise ArtifactError("artifact_binding_mismatch")
+    relations = {r.relation_id: r for r in inputs.selected_upstream_relations}
+    used = set()
+    for identity in plan.deferred_upstreams:
+        node = manifest["nodes"][identity]
+        relation_id = node["config"].get("meta", {}).get("captured_relation_id")
+        if relation_id not in relations or relation_id in used:
+            raise ArtifactError("artifact_binding_mismatch")
+        used.add(relation_id)
+        relation = relations[relation_id]
+        node.update(
+            database="captured",
+            schema=relation.schema_name,
+            alias=relation.table_name,
+            relation_name=".".join(
+                map(_quote, ("captured", relation.schema_name, relation.table_name))
+            ),
+        )
+        node["config"].update(
+            catalog_name="captured",
+            database="captured",
+            schema=relation.schema_name,
+            alias=relation.table_name,
+        )
+    if used != relations.keys():
+        raise ArtifactError("artifact_binding_mismatch")
+    state = private_directory(directory, ("captured-state",))
+    atomic_json(state, "manifest.json", json.dumps(manifest).encode())
+    target = private_directory(directory, ("target",))
+    argv = (
+        runtime.launcher.path,
+        "build",
+        *common,
+        "--target-path",
+        str(target),
+        "--select",
+        *plan.selectors,
+        "--no-manage-state",
+        "--defer",
+        "--favor-state",
+        "--state",
+        str(state),
     )
+    return stage, inventory, target, required, argv
 
 
-def native_catalog_recipe() -> None:
-    """Refuse the unqualified namespace/read-only/defer join instead of inventing driver keys.
+def execution_identity(
+    services: ExecutorServices,
+    context: OperationContext,
+    plan: BuildPlan,
+    workspace: Workspace,
+    inputs: InputSet,
+) -> EffectInspection:
+    """Check exact original request even for immutable historical replay, before private IO."""
+    expected = request_digest(
+        context,
+        OperationRequest(
+            operation_name="transformation.run_candidate",
+            payload={
+                "plan": plan.model_dump(mode="json"),
+                "workspace": workspace.model_dump(mode="json"),
+                "inputs": inputs.model_dump(mode="json"),
+            },
+        ),
+    )
+    state = services.workspaces.store.inspect_effect(context, context.operation_id, "build")
+    if state.request_digest != expected or state.operation_name != "transformation.run_candidate":
+        raise ArtifactError("artifact_binding_mismatch")
+    return state
 
-    The bounded installed-help/config stage must establish actual supported options
-    before this internal capability boundary can be implemented and admitted.
-    """
-    raise ArtifactError("artifact_unsupported")
+
+def release_pins(
+    services: ExecutorServices, context: OperationContext, pins: tuple[OwnPin, ...]
+) -> None:
+    """Release exactly recorded build pins, only after the caller has confirmed child exit."""
+    for pin in pins:
+        services.workspaces.release_pin(context, pin.workspace_id, pin.pin_id)

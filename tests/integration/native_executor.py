@@ -9,7 +9,6 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import sys
 import tarfile
 import textwrap
@@ -17,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 WHITELIST_HASH = "e41ee8514493e9055d80fa25ab6781b4c81273eb0c7bb82b518d87af27235bed"
-TOTAL_BOUND = 9417122500
+TOTAL_BOUND = 12000000000
 EXTRAS = {
     "sqlglot-30.31.0-py3-none-any.whl": (
         811981,
@@ -74,6 +73,13 @@ def acquire(root: Path) -> None:
     )
     assert sum(row[3] for row in rows) == 249931964
     base_acquire(root)
+    # Reuse the qualified DuckDB version/platform cache layout without duplicating native bytes.
+    cache = root / "tools/extensions/v2.0.0/linux_amd64"
+    cache.mkdir(parents=True)
+    for name in EXTENSIONS:
+        target = cache / (name + ".duckdb_extension")
+        target.symlink_to("../../" + name + ".duckdb_extension")
+        assert target.resolve(strict=True) == root / "tools/extensions" / target.name
     upper = json.loads((root / "work/acquisition.json").read_text())["wheel_allocated_upper"]
     observations = []
     for name, (size, expanded_bound) in EXTRAS.items():
@@ -161,6 +167,8 @@ def export_evidence(work: Path, destination: Path) -> None:
         "component-error.json",
         "host-bindings.json",
         "host-dependency-stage.json",
+        "client-error.json",
+        "client-stage.json",
     )
     evidence_names = (
         "installed-runtime.json",
@@ -172,6 +180,15 @@ def export_evidence(work: Path, destination: Path) -> None:
         "host-isolation-prepare.json",
         "fixture-staging.json",
         "installed-result.json",
+        "client-boundary.json",
+        "smoke-result.json",
+        "expansion-gate.json",
+        "build-receipt.json",
+        "git-provenance.json",
+        "native-commands.json",
+        "native-diagnostics.json",
+        "captured-profile-denial.json",
+        "captured-profile-diagnostic.txt",
     )
     paths = [(work / name, Path(name)) for name in root_names]
     paths += [(work / "evidence" / name, Path(name)) for name in evidence_names]
@@ -215,6 +232,28 @@ def export_evidence(work: Path, destination: Path) -> None:
             Path("parse-" + revision) / "manifest.json",
         )
         for revision in ("A", "B")
+    ]
+    paths += [
+        (work / "evidence/native-build" / name, Path("native-build") / name)
+        for name in ("manifest.json", "run_results.json", "invocation.json")
+    ]
+    paths += [
+        (work / "evidence/captured-profile-denial" / name, Path("captured-profile-denial") / name)
+        for name in ("manifest.json", "run_results.json")
+    ]
+    paths.append(
+        (
+            work / "evidence/captured-write-probe/command.json",
+            Path("captured-write-probe/command.json"),
+        )
+    )
+    paths += [
+        (
+            work / "evidence" / ("native-" + phase + "-" + stream + ".log"),
+            Path("native-" + phase + "-" + stream + ".log"),
+        )
+        for phase in ("parse", "build")
+        for stream in ("stdout", "stderr")
     ]
     total = 0
     for source, name in paths:
@@ -305,184 +344,132 @@ def guarded_imports(root: Path) -> None:
     path.write_text(json.dumps(value))
 
 
-def run_host(work: Path, commit: str, phase: str) -> None:
-    """Exercise host placement/preparation only; the incomplete run_candidate is not invoked."""
-    from executor_cases import (
-        create_fixture,
-        fixture_plan,
-        installed_runtime,
-        require_success,
-        run_command,
-    )
-    from executor_host import check_placement
+def client(work: Path, commit: str, phase: str) -> None:
+    """Bootstrap once, then run the real executor smoke in a fresh ordinary RO-runtime client."""
+    from executor_cases import create_fixture, installed_runtime, require_success, run_command
+    from executor_host import check_client, expansion_gate, smoke
 
-    assert (
-        sys.version_info[:3] == (3, 14, 10)
-        and platform.system() == "Linux"
-        and platform.machine() == "x86_64"
+    evidence = work / "evidence"
+    evidence.mkdir(mode=0o700, exist_ok=True)
+    (work / "client-stage.json").write_text(
+        json.dumps({"phase": phase, "stage": "ordinary_boundary"})
     )
-    provenance = json.loads((work / "source-binding.json").read_text())
-    assert provenance["commit"] == commit
-    for name, expected in provenance["files"].items():
-        assert hashlib.sha256((Path("/source") / name).read_bytes()).hexdigest() == expected
-    import time
-
-    deadline = time.monotonic() + 60
-    while not Path("/gate/release-" + phase).exists():
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
-    check_placement(work, phase)
+    (evidence / "client-boundary.json").write_text(json.dumps(check_client(work)))
     if phase == "bootstrap":
+        (work / "tmp").mkdir(mode=0o700)
+        (work / "client-stage.json").write_text(
+            json.dumps({"phase": phase, "stage": "offline_site_import_runtime"})
+        )
         install_site(work)
         guarded_imports(work / "import-project")
-        installed_runtime(work / "site", Path("/tools"), work, work / "evidence")
-        from dango.transformation.executor_prepare import committed_project, stage_project
+        installed_runtime(work / "site", Path("/tools"), work, evidence)
+        version = run_command(
+            ("/usr/bin/git", "--version"), evidence, "host-git-version", dict(os.environ)
+        )
+        require_success(version)
+        (evidence / "git-provenance.json").write_text(
+            json.dumps(
+                {
+                    "executable": "/usr/bin/git",
+                    "sha256": hashlib.sha256(Path("/usr/bin/git").read_bytes()).hexdigest(),
+                    "image": "sha256:7f1df9258f51f0379175ec1c069f66b5b93b4b86c8a2e796a084cfc689262160",
+                }
+            )
+        )
+        fixture = work / "fixture"
+        fixture.mkdir(mode=0o700)
+        (work / "fixture-commit").write_text(create_fixture(fixture, evidence))
+        (work / "import-ok").touch(mode=0o600)
+    else:
+        assert phase == "smoke"
+        (work / "client-stage.json").write_text(
+            json.dumps({"phase": phase, "stage": "real_captured350_executor"})
+        )
+        value = smoke(work, commit)
+        (evidence / "smoke-result.json").write_text(json.dumps(value))
+        (evidence / "expansion-gate.json").write_text(json.dumps(expansion_gate(work, commit)))
 
-        fixture_commit = create_fixture(Path("/fixture"), work / "evidence")
-        inventories = {}
-        for revision, amount in (("A", 200), ("B", 210)):
-            files = committed_project(Path("/fixture"), fixture_plan(fixture_commit, revision))
-            assert files["models/base.sql"] == f"select {amount}::INTEGER amount\n".encode()
-            assert set(files) == {
-                "dbt_project.yml",
-                "profiles.yml",
-                "models/base.sql",
-                "models/child.sql",
-            }
-            destination = Path("/staged") / revision
-            destination.mkdir(mode=0o700)
-            inventories[revision] = stage_project(destination, files)
-        (work / "evidence/fixture-staging.json").write_text(
-            json.dumps({"commit": fixture_commit, "inventories": inventories})
-        )
-        for path in (work / "site/.t06b-readonly", work / "adbc/.t06b-readonly"):
-            path.write_text("owned read-only boundary probe")
-        return
-    from dango.transformation.artifacts import ArtifactEvidence, inspect_project_inventory
-    from dango.transformation.executor_prepare import committed_project, verify_stage
-    from dango.transformation.executor_records import InstalledRuntime
 
-    runtime = InstalledRuntime.model_validate_json(
-        (work / "evidence/installed-runtime.json").read_text()
-    )
-    runtime.verify()
-    original = json.loads((work / "evidence/fixture-staging.json").read_text())
-    observed = {}
-    for revision, amount in (("A", 200), ("B", 210)):
-        files = committed_project(Path("/fixture"), fixture_plan(original["commit"], revision))
-        inventory = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
-        assert inventory == original["inventories"][revision]
-        assert files["models/base.sql"] == f"select {amount}::INTEGER amount\n".encode()
-        project = Path("/staged") / revision
-        verify_stage(project, inventory)
-        target = work / ("parse-" + revision)
-        target.mkdir(mode=0o700)
-        argv = (
-            runtime.launcher.path,
-            "parse",
-            "--project-dir",
-            str(project),
-            "--profiles-dir",
-            str(project),
-            "--target-path",
-            str(target),
-            "--log-path",
-            str(work / ("logs-" + revision)),
-            "--log-level-file",
-            "off",
-            "--packages-install-path",
-            str(work / "packages"),
-            "--write-json",
-            "--no-manage-state",
-            "--no-version-check",
-            "--no-send-anonymous-usage-stats",
-        )
-        record = run_command(argv, work / "evidence", "parse-" + revision.lower(), dict(os.environ))
-        require_success(record)
-        raw = (target / "manifest.json").read_bytes()
-        evidence = ArtifactEvidence(
-            evidence_ref="private:manifest.json",
-            byte_length=len(raw),
-            sha256=hashlib.sha256(raw).hexdigest(),
-        )
-        features = inspect_project_inventory(raw, evidence, inventory)
-        manifest = json.loads(raw)
-        assert len(manifest["macros"]) == 523 and all(
-            f.disposition == "observed_admitted" for f in features
-        )
-        assert set(manifest["nodes"]) == {"model.t06b_probe.base", "model.t06b_probe.child"}
-        assert (
-            manifest["nodes"]["model.t06b_probe.base"]["raw_code"]
-            == f"select {amount}::INTEGER amount"
-        )
-        assert manifest["parent_map"]["model.t06b_probe.child"] == ["model.t06b_probe.base"]
-        verify_stage(project, inventory)
-        runtime.verify()
-        observed[revision] = {
-            "manifest": evidence.model_dump(),
-            "support": [f.model_dump() for f in features],
-            "invocation_id": manifest["metadata"]["invocation_id"],
-            "inventory": inventory,
-        }
-    check_placement(work, phase)
-    (work / "evidence/host-result.json").write_text(
-        json.dumps(
-            {
-                "status": "PASS_HOST_PLACEMENT_PREPARATION",
-                "commit": commit,
-                "fixture_commit": original["commit"],
-                "preparation": observed,
-                "warehouse_connections": False,
-                "native_services_started": False,
-                "warehouse_rows": dict.fromkeys(("1", "2", "3", "4"), "UNRUN"),
-                "claims": "manifest/DAG preparation only; no native selection/build/run_candidate acceptance",
-            }
-        )
-    )
+def collect_diagnostics(work: Path) -> None:
+    """Retain four bounded redacted task logs; never export secret-bearing profiles or pending state."""
+    import stat
+
+    secrets = []
+    credential = Path("/secrets/catalog.json")
+    if credential.exists():
+        secrets.append(json.loads(credential.read_bytes())["password"].encode())
+    roots = list((work / "fixture/.dango/state/executions").glob("*/*"))
+    assert len(roots) <= 2
+    rows = []
+    for root in roots:
+        assert root.resolve(strict=True) == root
+        for phase in ("parse", "build"):
+            for stream in ("stdout", "stderr"):
+                path = root / (phase + "-process") / (stream + ".log")
+                if not path.exists():
+                    continue
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as source:
+                    info = os.fstat(source.fileno())
+                    assert stat.S_ISREG(info.st_mode) and info.st_uid == 501 and info.st_nlink == 1
+                    raw = source.read(1048576)
+                for value in secrets:
+                    raw = raw.replace(value, b"[REDACTED]")
+                name = "native-" + phase + "-" + stream + ".log"
+                (work / "evidence" / name).write_bytes(raw)
+                rows.append(
+                    {
+                        "name": name,
+                        "source_bytes": info.st_size,
+                        "truncated": info.st_size > 1048576,
+                        "persisted_bytes": len(raw),
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                    }
+                )
+    (work / "evidence/native-diagnostics.json").write_text(json.dumps(rows))
 
 
 def main() -> None:
-    """Expose only bounded acquisition, guarded import or installed inspection; never default native IO."""
+    """Explicit acquisition/export or ordinary client action only; collection is inert."""
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--acquire", type=Path)
-    group.add_argument("--check-imports", type=Path)
-    group.add_argument("--host-bootstrap", type=Path)
-    group.add_argument("--host-prepare", type=Path)
-    group.add_argument("--host-bindings", type=Path)
-    parser.add_argument("--unit-prefix")
-    group.add_argument("--install-site", type=Path)
     group.add_argument("--export", type=Path, nargs=2)
+    group.add_argument("--bootstrap", type=Path)
+    group.add_argument("--smoke", type=Path)
     parser.add_argument("--commit")
     args = parser.parse_args()
-    if args.export:
-        export_evidence(*args.export)
-    elif args.acquire:
+    if args.acquire:
         acquire(args.acquire)
-    elif args.install_site:
-        install_site(args.install_site)
-    elif args.host_bindings:
-        from executor_host import host_bindings
-
-        host_bindings(args.host_bindings, args.unit_prefix)
-    elif args.check_imports:
-        guarded_imports(args.check_imports)
+    elif args.export:
+        export_evidence(*args.export)
     else:
         assert args.commit
-        work = args.host_bootstrap or args.host_prepare
+        work = args.bootstrap or args.smoke
         try:
-            run_host(work, args.commit, "bootstrap" if args.host_bootstrap else "prepare")
-        except Exception as error:
-            (work / "component-error.json").write_text(
+            client(work, args.commit, "bootstrap" if args.bootstrap else "smoke")
+        except BaseException as error:
+            import traceback
+
+            frames = [
+                {"file": Path(f.filename).name, "function": f.name, "line": f.lineno}
+                for f in traceback.extract_tb(error.__traceback__)[-16:]
+            ]
+            (work / "client-error.json").write_text(
                 json.dumps(
                     {
-                        "status": "FAILED_HOST_COMPONENT",
-                        "error_type": type(error).__name__,
-                        "warehouse_rows": dict.fromkeys(("1", "2", "3", "4"), "UNRUN"),
+                        "status": "FAIL",
+                        "type": type(error).__name__,
+                        "frames": frames,
+                        "safe_code": getattr(error, "code", None),
+                        "warehouse_rows": {str(n): "UNRUN" for n in range(1, 5)},
                     }
                 )
             )
-            raise
+            raise SystemExit("Native executor failed; private bounded evidence retained") from None
+        finally:
+            if args.smoke:
+                collect_diagnostics(work)
 
 
 if __name__ == "__main__":

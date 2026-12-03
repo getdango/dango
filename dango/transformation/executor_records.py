@@ -5,11 +5,13 @@ Bind installed development runtime bytes and private pending execution facts wit
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -18,13 +20,18 @@ from typing import Literal
 from pydantic import Field, field_serializer, field_validator, model_validator
 from typing_extensions import Self
 
-from dango.operations.contracts import OperationContext, OperationRequest, request_digest
+from dango.operations.contracts import (
+    OperationContext,
+    OperationRequest,
+    OutcomeReceipt,
+    request_digest,
+)
 from dango.storage.catalogs import CatalogAllocator
 from dango.storage.inputs import InputCaptureService, InputSet
 from dango.storage.workspace_records import Workspace
 from dango.storage.workspaces import WorkspaceService
 from dango.transformation.artifact_records import Digest, LogicalPath, Record, Text
-from dango.transformation.artifacts import ArtifactError, BuildPlan, _json
+from dango.transformation.artifacts import ArtifactError, BuildPlan, BuildReceipt, _json
 
 PROFILE = "t44a-python314-duckdb2-linux-amd64-development"
 FIXTURE_HASH = "b6879d50f7220b8afa1a1b6b6266e27db6c3492a8fa2bc71747656c6411af449"
@@ -267,10 +274,14 @@ class PendingExecution(Record):
         if self.request_digest != expected:
             raise ValueError("artifact_binding_mismatch")
         if (
-            (self.owner.project_id, self.owner.actor_id)
-            != (self.workspace.project_id, self.workspace.actor_id)
-            or (self.owner.project_id, self.owner.actor_id)
-            != (self.inputs.project_id, self.inputs.actor_id)
+            len(
+                {
+                    (owner.project_id, owner.actor_id),
+                    (workspace.project_id, workspace.actor_id),
+                    (inputs.project_id, inputs.actor_id),
+                }
+            )
+            != 1
             or (self.plan.workspace_id, self.plan.input_set_id, self.plan.code_commit)
             != (self.workspace.workspace_id, self.inputs.input_set_id, self.workspace.code_commit)
             or len({p.workspace_id for p in self.pins}) != len(self.pins)
@@ -285,3 +296,200 @@ class PendingExecution(Record):
         ):
             raise ValueError("artifact_binding_mismatch")
         return self
+
+
+class PendingLog:
+    """Read and publish only one original operation's retained private intent."""
+
+    def __init__(self, directory: Path, owner: OperationContext):
+        self.directory, self.owner = directory, owner
+
+    def read(self) -> PendingExecution | None:
+        """Treat absence as absence, but corrupt/mismatched state as explicit recovery."""
+        from dango.transformation.artifacts import _json, _read
+
+        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                raw = _read(fd, "pending.json")
+            except FileNotFoundError:
+                return None
+            _json(raw)
+            value = PendingExecution.model_validate_json(raw)
+            if (value.owner.operation_id, value.owner.project_id, value.owner.actor_id) != (
+                self.owner.operation_id,
+                self.owner.project_id,
+                self.owner.actor_id,
+            ):
+                raise ArtifactError("artifact_binding_mismatch")
+            return value
+        except (ValueError, TypeError, OSError):
+            raise ArtifactError("build_recovery_required") from None
+        finally:
+            os.close(fd)
+
+    def save(self, value: PendingExecution) -> None:
+        """Revalidate phase/owner/nested snapshots before atomic durable publication."""
+        checked = PendingExecution.model_validate_json(value.model_dump_json())
+        if checked.owner != self.owner:
+            raise ArtifactError("artifact_binding_mismatch")
+        from dango.transformation.executor_prepare import atomic_json
+
+        atomic_json(self.directory, "pending.json", checked.model_dump_json().encode())
+
+
+@contextmanager
+def pending_log(
+    root: Path, workspace: Workspace, context: OperationContext
+) -> Iterator[PendingLog]:
+    """Hold the persistent operation lock before workspace/allocator locks, without SQL transactions."""
+    from dango.transformation.executor_prepare import private_directory
+
+    key = hashlib.sha256(context.operation_id.encode()).hexdigest()
+    directory = private_directory(
+        root, (".dango", "state", "executions", workspace.workspace_id, key)
+    )
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lock = os.open("operation.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        before = os.fstat(lock)
+        if (
+            before.st_uid != os.getuid()
+            or not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or stat.S_IMODE(before.st_mode) != 0o600
+        ):
+            raise ArtifactError("artifact_binding_mismatch")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        after = os.stat("operation.lock", dir_fd=fd, follow_symlinks=False)
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise ArtifactError("build_recovery_required")
+        yield PendingLog(directory, context)
+    finally:
+        os.close(lock)
+        os.close(fd)
+
+
+def release_after_exit(services: ExecutorServices, value: PendingExecution) -> None:
+    """Refuse cleanup of unknown/running effects; preserve all original capture pins."""
+    if value.phase not in {"exited", "finalized"} or value.exit_code is None:
+        raise ArtifactError("build_recovery_required")
+    from dango.transformation.executor_prepare import release_pins
+
+    release_pins(services, value.owner, value.pins)
+
+
+def finalize_artifacts(
+    target: Path,
+    plan: BuildPlan,
+    bundle_id: str,
+    exit_code: int,
+    required: tuple[str, ...],
+    source_files: Mapping[str, str],
+) -> BuildReceipt:
+    """Publish final binding only from current native bytes and an actual known wait exit.
+
+    Caller must have confirmed owned group exit and created a fresh target for this
+    invocation. Opaque diagnostics remain private; they never override node outcomes.
+    """
+    from uuid import UUID
+
+    from dango.transformation.artifacts import (
+        ArtifactEvidence,
+        InvocationBinding,
+        _json,
+        _read,
+        parse_artifacts,
+    )
+    from dango.transformation.executor_prepare import atomic_json
+
+    if type(exit_code) is not int:
+        raise ArtifactError("build_recovery_required")
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        entries = {}
+        for name in ("manifest.json", "run_results.json", "catalog.json"):
+            try:
+                raw = _read(fd, name)
+            except FileNotFoundError:
+                if name == "catalog.json":
+                    continue
+                raise ArtifactError("artifact_missing") from None
+            entries[name] = (
+                raw,
+                ArtifactEvidence(
+                    sha256=hashlib.sha256(raw).hexdigest(),
+                    byte_length=len(raw),
+                    evidence_ref="private:sha256:" + hashlib.sha256(raw).hexdigest(),
+                ),
+            )
+        native = _json(entries["manifest.json"][0])["metadata"]["invocation_id"]
+        if type(native) is not str or str(UUID(native)) != native:
+            raise ArtifactError("artifact_binding_mismatch")
+        binding = InvocationBinding(
+            schema_version=1,
+            plan=plan,
+            invocation_id=native,
+            bundle_id=bundle_id,
+            exit_code=exit_code,
+            warn_policy="error",
+            required_node_ids=required,
+            native_profile="t44a-dbt-oss-2.0.8-manifest12-results6",
+            artifacts={name: data[1] for name, data in entries.items()},
+            supplied_project_files=source_files,
+            diagnostics={},
+        )
+        try:
+            os.stat("invocation.json", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ArtifactError("artifact_binding_mismatch")
+        atomic_json(target, "invocation.json", binding.model_dump_json().encode())
+    except (ValueError, TypeError, KeyError):
+        raise ArtifactError("artifact_binding_mismatch") from None
+    finally:
+        os.close(fd)
+    artifacts = parse_artifacts(target, plan.code_commit, plan.input_set_id, plan.command)
+    successful = exit_code == 0 and all(n.status == "success" for n in artifacts.node_outcomes)
+    successful = successful and all(
+        f.disposition == "observed_admitted" for f in artifacts.support_inventory
+    )
+    return BuildReceipt(
+        plan_hash=plan.plan_hash,
+        workspace_id=plan.workspace_id,
+        input_set_id=plan.input_set_id,
+        code_commit=plan.code_commit,
+        bundle_id=bundle_id,
+        invocation_id=native,
+        exit_code=exit_code,
+        status="success" if successful else "failed",
+        artifacts=artifacts,
+        error_code=None if successful else "build_failed",
+        action=None if successful else "inspect_private_build_evidence",
+    )
+
+
+def final_outcome(value: PendingExecution, receipt: BuildReceipt) -> OutcomeReceipt:
+    """Anchor the complete original finalized snapshot in the immutable canonical outcome."""
+    binding = receipt.artifacts.binding if receipt.artifacts is not None else None
+    if (
+        binding is None
+        or value.phase != "finalized"
+        or binding.plan != value.plan
+        or receipt.bundle_id != value.runtime.bundle_id
+        or receipt.exit_code != value.exit_code
+        or receipt.invocation_id != value.native_invocation_id
+        or dict(binding.supplied_project_files) != dict(value.source_files)
+    ):
+        raise ArtifactError("artifact_binding_mismatch")
+    raw = value.model_dump_json().encode() + b"\n" + receipt.model_dump_json().encode()
+    evidence = "private:execution-sha256:" + hashlib.sha256(raw).hexdigest()
+    return OutcomeReceipt(
+        operation_id=value.owner.operation_id,
+        status=receipt.status,
+        result_ref=receipt.invocation_id,
+        error_code=receipt.error_code,
+        action=receipt.action,
+        evidence_refs=(evidence,),
+    )

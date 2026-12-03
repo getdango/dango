@@ -326,7 +326,7 @@ def test_port_reaper_cannot_run_between_identity_and_signal(tmp_path, monkeypatc
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("free,expected", [(1, "REFUSED"), (4 * 1024**3, "ACCEPTED")])
+@pytest.mark.parametrize("free,expected", [(1, "REFUSED"), (16 * 1024**3, "ACCEPTED")])
 def test_resource_gate_propagates_in_conditional(tmp_path, free, expected):
     import yaml
 
@@ -338,7 +338,7 @@ def test_resource_gate_propagates_in_conditional(tmp_path, free, expected):
     (tmp_path / "evidence").mkdir()
     script = (
         f"set -euo pipefail\nTASK_ROOT='{tmp_path}'\nDOCKER_ROOT='{tmp_path}'\nSOURCE='{tmp_path}'\n"
-        "HEADROOM=2147483648\nMIN_FREE=9223372036854775807\nRESOURCE_FAILURE=0\n"
+        "HEADROOM=2147483648\nMIN_FREE=9223372036854775807\nTOTAL_BOUND=12000000000\nOWNED_MAX=0\nowned_bytes() { echo 1000; }\n"
         f"free_bytes() {{ echo {free}; }}\n"
         + function
         + "\nif outside_gate 285212672; then echo ACCEPTED; else echo REFUSED; fi\n"
@@ -455,25 +455,29 @@ def test_bootstrap_payload_and_actual_timeout_are_distinct(tmp_path, monkeypatch
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("change", ["none", "content", "mode", "symlink"])
-def test_host_prerequisite_refuses_changed_identity(tmp_path, monkeypatch, change):
-    monkeypatch.syspath_prepend(str(Path(__file__).parent))
-    from executor_host import file_identity, verify_file
+def test_catalog_writer_preserves_exact_namespaces_and_read_only(tmp_path):
+    from dango.transformation.executor_prepare import (
+        bindings,
+        catalog_launch_scope,
+        native_catalog_recipe,
+    )
+    from tests.unit.input_support import InputRig
+    from tests.unit.test_dbt2_executor import admitted_build
 
-    path = tmp_path / "library"
-    path.write_bytes(b"independent known library bytes")
-    path.chmod(0o644)
-    expected = file_identity(path, os.getuid())
-    if change == "content":
-        path.write_bytes(b"different library bytes")
-    elif change == "mode":
-        path.chmod(0o666)
-    elif change == "symlink":
-        other = tmp_path / "substitute"
-        path.rename(other)
-        path.symlink_to(other)
-    if change == "none":
-        verify_file(path, expected)
-    else:
-        with pytest.raises(AssertionError):
-            verify_file(path, expected)
+    rig = InputRig(tmp_path)
+    try:
+        services, context, _, output, inputs = admitted_build(rig)
+        target, capture = bindings(services, context, output, inputs)
+        with catalog_launch_scope(
+            services, context, ((target, "write"), (capture, "read"))
+        ) as credentials:
+            native_catalog_recipe(tmp_path, target, capture, credentials)
+        rows = json.loads((tmp_path / "catalogs.yml").read_bytes())["catalogs"]
+        assert [r["name"] for r in rows] == ["candidate", "captured"]
+        assert [r["config"]["duckdb"]["read_only"] for r in rows] == [False, True]
+        assert [r["config"]["duckdb"]["metadata_schema"] for r in rows] == [
+            target.metadata_schema,
+            capture.metadata_schema,
+        ]
+    finally:
+        rig.close()

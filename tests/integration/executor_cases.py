@@ -408,20 +408,29 @@ def install_adbc(tools: Path, work: Path, evidence: Path) -> None:
 
 
 def create_fixture(repo: Path, evidence: Path) -> str:
-    """Commit finite A/B once, then exercise actual product committed-source staging."""
+    """Commit both finite definitions once; exact capture identities are immutable model metadata."""
     assert not (repo / ".git").exists()
     for revision, amount in (("A", 200), ("B", 210)):
         project = repo / "dbt" / revision
         (project / "models").mkdir(parents=True)
         (project / "dbt_project.yml").write_text(
             "name: t06b_probe\nversion: '1.0'\nconfig-version: 2\nprofile: probe\n"
+            "models:\n  t06b_probe:\n    +materialized: table\n    +catalog_name: candidate\n    +database: candidate\n"
         )
-        (project / "profiles.yml").write_text(
-            "probe:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
-            "      path: ':memory:'\n      database: memory\n      schema: sales\n      threads: 2\n"
+        for name, relation, sql in (
+            ("upstream", "sales", f"select {amount}::INTEGER amount"),
+            ("finance", "finance", "select 7::BIGINT amount"),
+        ):
+            (project / "models" / (name + ".sql")).write_text(
+                "{{ config(meta={'captured_relation_id': '" + relation + "'}) }}\n" + sql + "\n"
+            )
+        (project / "models/middle.sql").write_text(
+            "select sum(amount)::BIGINT total, (select sum(amount) from {{ ref('finance') }})::BIGINT finance from {{ ref('upstream') }}\n"
         )
-        (project / "models/base.sql").write_text(f"select {amount}::INTEGER amount\n")
-        (project / "models/child.sql").write_text("select * from {{ ref('base') }}\n")
+        (project / "models/last.sql").write_text(
+            "select total, finance, total+finance combined from {{ ref('middle') }}\n"
+        )
+        (project / "models/unrelated.sql").write_text("select 999::INTEGER untouched\n")
     for handle, args in (
         ("init", ("init", "--template=")),
         ("add", ("add", "dbt")),
@@ -450,36 +459,4 @@ def create_fixture(repo: Path, evidence: Path) -> str:
             dict(os.environ),
         )
         require_success(record)
-    commit = (evidence / "fixture-git-head/stdout.log").read_text().strip()
-    return commit
-
-
-def fixture_plan(commit: str, revision: str):
-    """Describe source staging only, never fabricate a workspace/input capture or execution receipt."""
-    from dango.transformation.artifacts import BuildPlan
-
-    value = {
-        "command": "build",
-        "plan_id": "preparation-only",
-        "workspace_id": "UNRUN",
-        "input_set_id": "UNRUN",
-        "code_commit": commit,
-        "definition_revision": revision,
-    }
-    for key in (
-        "selectors",
-        "start_nodes",
-        "included_descendants",
-        "deferred_upstreams",
-        "expected_outputs",
-        "destructive_changes",
-        "required_capabilities",
-        "known_impacts",
-        "possible_impacts",
-        "unknown_impacts",
-    ):
-        value[key] = ()
-    value["plan_hash"] = hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return BuildPlan(**value)
+    return (evidence / "fixture-git-head/stdout.log").read_text().strip()

@@ -407,3 +407,53 @@ def parse_artifacts(
     finally:
         if descriptor >= 0:
             os.close(descriptor)
+
+
+def selected_nodes(manifest: Mapping[str, object], plan: BuildPlan) -> tuple[str, ...]:
+    """Validate the finite closure using native manifest edges, not a second SQL/DAG parser."""
+    nodes, children, parents = (manifest[key] for key in ("nodes", "child_map", "parent_map"))
+    if not all(type(v) is dict for v in (nodes, children, parents)):
+        raise ArtifactError()
+    assert isinstance(nodes, dict) and isinstance(children, dict) and isinstance(parents, dict)
+    if plan.command == "docs_generate":
+        if plan.start_nodes or plan.included_descendants or plan.expected_outputs:
+            raise ArtifactError("artifact_binding_mismatch")
+        return ()
+    for values in (
+        plan.start_nodes,
+        plan.included_descendants,
+        plan.deferred_upstreams,
+        plan.expected_outputs,
+        plan.selectors,
+    ):
+        if len(set(values)) != len(values):
+            raise ArtifactError("artifact_binding_mismatch")
+    starts = set(plan.start_nodes)
+    if not starts or len(starts) != len(plan.start_nodes) or not starts <= nodes.keys():
+        raise ArtifactError("artifact_binding_mismatch")
+    closure, todo = set(starts), list(starts)
+    while todo:
+        identity = todo.pop()
+        edges = children.get(identity, [])
+        if type(edges) is not list or any(type(v) is not str for v in edges):
+            raise ArtifactError()
+        for child in edges:
+            if child not in nodes:
+                raise ArtifactError()
+            if child not in closure:
+                closure.add(child)
+                todo.append(child)
+    if (
+        closure - starts != set(plan.included_descendants)
+        or not set(plan.expected_outputs) <= closure
+    ):
+        raise ArtifactError("artifact_binding_mismatch")
+    deferred: set[str] = set()
+    for identity in closure:
+        edges = parents.get(identity, [])
+        if type(edges) is not list or any(type(v) is not str for v in edges):
+            raise ArtifactError()
+        deferred.update(parent for parent in edges if parent not in closure)
+    if deferred != set(plan.deferred_upstreams):
+        raise ArtifactError("artifact_binding_mismatch")
+    return tuple(sorted(closure))

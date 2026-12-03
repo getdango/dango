@@ -5,15 +5,13 @@ Own POSIX process groups and correlate private launch handles without inferring 
 
 from __future__ import annotations
 
-import fcntl
+import hashlib
 import os
 import signal
-import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -29,19 +27,32 @@ from dango.platform.bundle import BundleProfile
 from dango.storage.inputs import InputSet
 from dango.storage.workspace_records import Workspace
 from dango.transformation.artifact_records import Record, Text
-from dango.transformation.artifacts import ArtifactError, BuildPlan, BuildReceipt
+from dango.transformation.artifacts import ArtifactError, BuildPlan, BuildReceipt, parse_artifacts
 from dango.transformation.executor_prepare import (
+    acquire_pins,
     admitted,
     atomic_json,
+    bindings,
+    catalog_launch_scope,
     committed_project,
+    execution_identity,
+    finalize_artifacts,
     native_catalog_recipe,
+    prepare_invocation,
     private_directory,
-    release_pins,
+    verify_stage,
 )
 from dango.transformation.executor_records import (
     ExecutorServices,
     InstalledRuntime,
     PendingExecution,
+    final_outcome,
+)
+from dango.transformation.executor_records import (
+    pending_log as _pending_log,
+)
+from dango.transformation.executor_records import (
+    release_after_exit as _release_after_exit,
 )
 
 _P = ParamSpec("_P")
@@ -49,6 +60,8 @@ _R = TypeVar("_R")
 
 
 def _safe(method: Callable[_P, _R]) -> Callable[_P, _R]:
+    """Keep private native/validation failures behind the fixed executor error vocabulary."""
+
     @wraps(method)
     def call(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         """Retain fixed errors while confining private validation/native/filesystem diagnostics."""
@@ -287,83 +300,6 @@ class ProcessPort:
         return "stopped" if self._group_finished(child) else "unknown"
 
 
-class _PendingLog:
-    """Read and publish only one original operation's retained private intent."""
-
-    def __init__(self, directory: Path, owner: OperationContext):
-        self.directory, self.owner = directory, owner
-
-    def read(self) -> PendingExecution | None:
-        """Treat absence as absence, but corrupt/mismatched state as explicit recovery."""
-        from dango.transformation.artifacts import _json, _read
-
-        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            try:
-                raw = _read(fd, "pending.json")
-            except FileNotFoundError:
-                return None
-            _json(raw)
-            value = PendingExecution.model_validate_json(raw)
-            if (value.owner.operation_id, value.owner.project_id, value.owner.actor_id) != (
-                self.owner.operation_id,
-                self.owner.project_id,
-                self.owner.actor_id,
-            ):
-                raise ArtifactError("artifact_binding_mismatch")
-            return value
-        except (ValueError, TypeError, OSError):
-            raise ArtifactError("build_recovery_required") from None
-        finally:
-            os.close(fd)
-
-    def save(self, value: PendingExecution) -> None:
-        """Revalidate phase/owner/nested snapshots before atomic durable publication."""
-        checked = PendingExecution.model_validate_json(value.model_dump_json())
-        if checked.owner != self.owner:
-            raise ArtifactError("artifact_binding_mismatch")
-        atomic_json(self.directory, "pending.json", checked.model_dump_json().encode())
-
-
-@contextmanager
-def _pending_log(
-    root: Path, workspace: Workspace, context: OperationContext
-) -> Iterator[_PendingLog]:
-    """Hold the persistent operation lock before workspace/allocator locks, without SQL transactions."""
-    import hashlib
-
-    key = hashlib.sha256(context.operation_id.encode()).hexdigest()
-    directory = private_directory(
-        root, (".dango", "state", "executions", workspace.workspace_id, key)
-    )
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    lock = os.open("operation.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-    try:
-        before = os.fstat(lock)
-        if (
-            before.st_uid != os.getuid()
-            or not stat.S_ISREG(before.st_mode)
-            or before.st_nlink != 1
-            or stat.S_IMODE(before.st_mode) != 0o600
-        ):
-            raise ArtifactError("artifact_binding_mismatch")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        after = os.stat("operation.lock", dir_fd=fd, follow_symlinks=False)
-        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-            raise ArtifactError("build_recovery_required")
-        yield _PendingLog(directory, context)
-    finally:
-        os.close(lock)
-        os.close(fd)
-
-
-def _release_after_exit(services: ExecutorServices, value: PendingExecution) -> None:
-    """Refuse cleanup of unknown/running effects; preserve all original capture pins."""
-    if value.phase not in {"exited", "finalized"} or value.exit_code is None:
-        raise ArtifactError("build_recovery_required")
-    release_pins(services, value.owner, value.pins)
-
-
 class CandidateExecutor:
     """Require existing trusted service owners; missing native preparation refuses safely."""
 
@@ -388,32 +324,145 @@ class CandidateExecutor:
         workspace: Workspace,
         inputs: InputSet,
     ) -> BuildReceipt:
-        """Reject unbound authority before any process or private mutation.
+        """Run one original admitted build; unknown launch/exit retains pins and recovery intent."""
+        from uuid import uuid4
 
-        Actor-namespace/read-only/defer preparation is still a named qualification
-        gate. The source-local draft deliberately does not invent driver options.
-        """
+        from dango.operations.store import EffectRecord
+        from dango.transformation import _dbt_telemetry_env
+
         if self.services is None or self.runtime_resolver is None:
             raise ArtifactError("artifact_unsupported")
-        admitted(self.services, context, plan, workspace, inputs)
-        runtime = InstalledRuntime.model_validate_json(
-            self.runtime_resolver(self.services.allocator.bundle).model_dump_json()
-        )
-        profile = self.bundle_resolver(runtime.bundle_id)
-        profile = BundleProfile.model_validate(profile.model_dump())
-        if profile.profile_id != runtime.profile_id or (
-            profile.status != "qualified"
-            and not (
-                self.services.development_fixture
-                and runtime.mode == "development_fixture"
-                and profile.status == "candidate"
+        services = self.services
+        services.validate()
+        context = OperationContext.model_validate(context.model_dump())
+        plan = BuildPlan.model_validate(plan.model_dump())
+        workspace = Workspace.model_validate(workspace.model_dump())
+        inputs = InputSet.model_validate_json(inputs.model_dump_json())
+        state = execution_identity(services, context, plan, workspace, inputs)
+        if state.state != "finalized":
+            admitted(services, context, plan, workspace, inputs)
+        with _pending_log(self.root, workspace, context) as journal:
+            prior = journal.read()
+            inspection = services.workspaces.store.inspect_effect(
+                context, context.operation_id, "build"
             )
-        ):
-            raise ArtifactError("artifact_unsupported")
-        runtime.verify()
-        committed_project(self.root, plan)
-        native_catalog_recipe()
-        raise ArtifactError("build_recovery_required")
+            if prior is not None:
+                if prior.request_digest != state.request_digest:
+                    raise ArtifactError("artifact_binding_mismatch")
+                if prior.phase == "finalized" and inspection.state == "finalized":
+                    receipt = BuildReceipt.model_validate_json(
+                        (journal.directory / "receipt.json").read_bytes()
+                    )
+                    if (
+                        inspection.effect is None
+                        or inspection.effect.state != "applied"
+                        or inspection.effect.native_ref != prior.handle
+                        or inspection.receipt != final_outcome(prior, receipt)
+                        or receipt.artifacts
+                        != parse_artifacts(
+                            journal.directory / "target",
+                            prior.plan.code_commit,
+                            prior.inputs.input_set_id,
+                            prior.plan.command,
+                        )
+                    ):
+                        raise ArtifactError("artifact_binding_mismatch")
+                    _release_after_exit(services, prior)
+                    return receipt
+                raise ArtifactError("build_recovery_required")
+            digest = admitted(services, context, plan, workspace, inputs)
+            runtime = InstalledRuntime.model_validate_json(
+                self.runtime_resolver(services.allocator.bundle).model_dump_json()
+            )
+            profile = BundleProfile.model_validate(
+                self.bundle_resolver(runtime.bundle_id).model_dump()
+            )
+            if profile.profile_id != runtime.profile_id or (
+                profile.status != "qualified"
+                and not (
+                    services.development_fixture
+                    and runtime.mode == "development_fixture"
+                    and profile.status == "candidate"
+                )
+            ):
+                raise ArtifactError("artifact_unsupported")
+            runtime.verify()
+            files = committed_project(self.root, plan)
+            if inspection.effect is not None:
+                raise ArtifactError("build_recovery_required")
+            handle = uuid4().hex
+            effect = EffectRecord(
+                effect_id="build", sequence=0, name="build", state="prepared", native_ref=handle
+            )
+            services.workspaces.store.record_effect(context, context.operation_id, effect)
+            pins = acquire_pins(services, context, workspace, inputs, handle)
+            value = PendingExecution(
+                schema_version=1,
+                handle=handle,
+                owner=context,
+                request_digest=digest,
+                plan=plan,
+                runtime=runtime,
+                workspace=workspace,
+                inputs_json=inputs.model_dump_json(),
+                source_files={name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()},
+                pins=pins,
+                phase="prepared",
+                exit_code=None,
+                native_invocation_id=None,
+            )
+            journal.save(value)
+            self._owners[handle] = context
+            environment = {**_dbt_telemetry_env(), **runtime.environment}
+            try:
+                stage, inventory, target, required, argv = prepare_invocation(
+                    journal.directory, files, plan, runtime, inputs, self.port, environment
+                )
+                admitted(services, context, plan, workspace, inputs)
+                output, captured = bindings(services, context, workspace, inputs)
+                with catalog_launch_scope(
+                    services, context, ((output, "write"), (captured, "read"))
+                ) as credentials:
+                    native_catalog_recipe(stage, output, captured, credentials)
+                    inventory["catalogs.yml"] = hashlib.sha256(
+                        (stage / "catalogs.yml").read_bytes()
+                    ).hexdigest()
+                    verify_stage(stage, inventory)
+                    runtime.verify()
+                    value = value.model_copy(update={"phase": "running"})
+                    journal.save(value)
+                    services.workspaces.store.mark_running(context, context.operation_id)
+                    result = self.port.run(
+                        argv,
+                        cwd=private_directory(journal.directory, ("build-process",)),
+                        env=environment,
+                        timeout_seconds=300,
+                        invocation_id=handle,
+                    )
+                verify_stage(stage, inventory)
+                runtime.verify()
+                value = value.model_copy(update={"phase": "exited", "exit_code": result.exit_code})
+                journal.save(value)
+                if result.invocation_id != handle or result.timed_out:
+                    raise ArtifactError("build_failed")
+                receipt = finalize_artifacts(
+                    target, plan, runtime.bundle_id, result.exit_code, required, value.source_files
+                )
+                atomic_json(journal.directory, "receipt.json", receipt.model_dump_json().encode())
+                value = value.model_copy(
+                    update={"phase": "finalized", "native_invocation_id": receipt.invocation_id}
+                )
+                journal.save(value)
+                services.workspaces.store.record_effect(
+                    context, context.operation_id, effect.model_copy(update={"state": "applied"})
+                )
+                services.workspaces.store.finalize_operation(context, final_outcome(value, receipt))
+                _release_after_exit(services, value)
+                return receipt
+            except BaseException:
+                if value.phase not in {"exited", "finalized"}:
+                    journal.save(value.model_copy(update={"phase": "recovery_required"}))
+                raise
 
     @_safe
     def cancel(self, context: OperationContext, invocation_id: str) -> OutcomeReceipt:
@@ -436,15 +485,7 @@ class CandidateExecutor:
             )
         ):
             raise ArtifactError("artifact_binding_mismatch")
-        if owner is None:
-            return OutcomeReceipt(
-                operation_id=context.operation_id,
-                status="recovery_required",
-                result_ref=invocation_id,
-                error_code="build_recovery_required",
-                action="recover_build",
-            )
-        outcome = self.port.cancel(invocation_id)
+        outcome = "unknown" if owner is None else self.port.cancel(invocation_id)
         if outcome == "already_finished":
             return OutcomeReceipt(
                 operation_id=context.operation_id, status="success", result_ref=invocation_id

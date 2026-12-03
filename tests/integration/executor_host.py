@@ -1,6 +1,6 @@
 """tests/integration/executor_host.py
 
-Observe finite host prerequisites and ordinary namespace isolation; import starts no activity.
+Prove the conventional ordinary client boundary and the first real captured-input executor build.
 """
 
 from __future__ import annotations
@@ -10,470 +10,470 @@ import json
 import os
 import re
 import socket
-import stat
-import struct
-import zipfile
 from pathlib import Path
 
 
-def file_identity(path: Path, uid: int = 0) -> dict:
-    """Snapshot a canonical non-writable host prerequisite without copying its payload."""
-    assert path.is_absolute() and path.resolve(strict=True) == path
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        assert stat.S_ISREG(before.st_mode) and before.st_uid == uid
-        assert not before.st_mode & 0o6022
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: stream.read(1048576), b""):
-            digest.update(chunk)
-        after = os.fstat(stream.fileno())
-    keys = (
-        "st_dev",
-        "st_ino",
-        "st_uid",
-        "st_gid",
-        "st_mode",
-        "st_size",
-        "st_mtime_ns",
-        "st_ctime_ns",
+def check_client(work: Path) -> dict:
+    """Observe ordinary identity and denied mounts/network; a container label grants no authority."""
+    assert os.getuid() == 501 and os.getgid() == 20
+    status = dict(
+        line.split(":", 1)
+        for line in Path("/proc/self/status").read_text().splitlines()
+        if ":" in line
     )
-    assert all(getattr(before, key) == getattr(after, key) for key in keys)
+    assert int(status["CapEff"].strip(), 16) == 0 and status["NoNewPrivs"].strip() == "1"
+    assert not Path("/var/run/docker.sock").exists()
+    denied = []
+    for name in ("/root/.ssh", "/home/runner/.ssh", "/var/run/docker.sock"):
+        assert not Path(name).exists()
+        denied.append(name)
+    for name in ("/source/.t06b-denied", "/tools/.t06b-denied", "/.t06b-denied"):
+        try:
+            Path(name).write_bytes(b"forbidden")
+        except OSError:
+            denied.append(name)
+        else:
+            raise AssertionError("Forbidden filesystem write")
+    for host in ("169.254.169.254", "1.1.1.1"):
+        with socket.socket() as connection:
+            connection.settimeout(1)
+            assert connection.connect_ex((host, 80)) != 0, "Unexpected egress"
+    marker = work / "private-write"
+    marker.write_bytes(b"owned")
+    marker.unlink()
     return {
-        "path": str(path),
-        "sha256": digest.hexdigest(),
-        **{key: getattr(after, key) for key in keys},
-    }
-
-
-def verify_file(path: Path, expected: dict) -> None:
-    """Refuse a substituted or changed prerequisite using its exact recorded identity/content."""
-    assert not path.is_symlink()
-    actual = file_identity(path.resolve(strict=True), expected["st_uid"])
-    assert {k: v for k, v in actual.items() if k != "path"} == {
-        k: v for k, v in expected.items() if k != "path"
-    }
-
-
-EXACT_PYTHON_REFERENCE = "$ORIGIN/../lib/libpython3.14.so.1.0"
-EXACT_PYTHON_MEMBERS = (
-    ("lib/libpython3.so", 8608, "cbddfb799dcb3b732aa88f7ec4fd16f1f7f58ec1308f067b46013ba7e01c572c"),
-    (
-        "lib/libpython3.14.so.1.0",
-        137486728,
-        "ee2cd49a8f87f47b1d7682cfd13db1ae43e0c92c69ee34b7e0fd2b5049314572",
-    ),
-)
-
-
-def exact_python_reference(raw: bytes, object_key: object, name: str, root: Path) -> dict | None:
-    """Admit only the observed pinned Python pair, never search or relax generic path policy."""
-    if name != EXACT_PYTHON_REFERENCE or object_key != str(root / EXACT_PYTHON_MEMBERS[0][0]):
-        return None
-    try:
-        assert root.is_absolute() and root.is_dir() and root.resolve(strict=True) == root
-        source, target = (root / row[0] for row in EXACT_PYTHON_MEMBERS)
-        assert len(raw) == EXACT_PYTHON_MEMBERS[0][1]
-        assert hashlib.sha256(raw).hexdigest() == EXACT_PYTHON_MEMBERS[0][2]
-        records = []
-        for path, (_, size, expected) in zip((source, target), EXACT_PYTHON_MEMBERS, strict=True):
-            assert path.is_relative_to(root) and path.resolve(strict=True) == path
-            record = file_identity(path)
-            assert record["st_size"] == size and record["sha256"] == expected
-            records.append(record)
-        resolved = (source.parent / "../lib/libpython3.14.so.1.0").resolve(strict=True)
-        assert resolved == target and resolved.is_relative_to(root)
-        return {"reference": name, "source": records[0], "target": records[1]}
-    except (AssertionError, OSError, RuntimeError):
-        return None
-
-
-# Frozen adapter libduckdb.so needs7,830,397B; finite next-power-of-two metadata allowance.
-ELF_STRING_TABLE_LIMIT = 8388608
-
-
-def elf_refusal(raw, object_key, diagnostic, condition, facts, name_bytes=None) -> None:
-    """Persist bounded object/condition facts before refusing malformed or unadmitted metadata."""
-    if diagnostic is None:
-        return
-    key = json.dumps(object_key, ensure_ascii=True).encode("ascii")
-    record = {
-        "phase": "invalid_dt_needed_basename"
-        if condition == "needed_basename"
-        else "elf_metadata_refusal",
-        "condition": condition,
-        "facts": facts,
-        "object_key_json_ascii_prefix_hex": key[:512].hex(),
-        "object_key_bytes": len(key),
-        "object_key_sha256": hashlib.sha256(key).hexdigest(),
-        "object_key_truncated": len(key) > 512,
-        "object_sha256": hashlib.sha256(raw).hexdigest(),
-        "object_bytes": len(raw),
-    }
-    if name_bytes is not None:
-        record.update(
-            needed_name_ascii_prefix_hex=name_bytes[:256].hex(),
-            needed_name_bytes=len(name_bytes),
-            needed_name_sha256=hashlib.sha256(name_bytes).hexdigest(),
-            needed_name_truncated=len(name_bytes) > 256,
-        )
-    encoded = json.dumps(record, sort_keys=True).encode("ascii")
-    assert len(encoded) <= 4096
-    with diagnostic.open("wb") as stream:
-        stream.write(encoded)
-        stream.flush()
-        os.fsync(stream.fileno())
-    descriptor = os.open(diagnostic.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def needed_libraries(
-    raw: bytes,
-    *,
-    object_key: object = None,
-    diagnostic: Path | None = None,
-    python_root: Path | None = None,
-    reference_audit: list[dict] | None = None,
-) -> tuple[str, ...]:
-    """Read finite ELF64 metadata with condition-specific durable refusal, never execute it."""
-
-    def require(ok, condition, name_bytes=None, **facts):
-        if not ok:
-            elf_refusal(raw, object_key, diagnostic, condition, facts, name_bytes)
-            raise AssertionError(condition)
-
-    require(len(raw) >= 64, "header_size", actual=len(raw), minimum=64)
-    require(
-        raw[:6] == b"\x7fELF\x02\x01",
-        "elf_ident",
-        magic=int.from_bytes(raw[:4], "little"),
-        elf_class=raw[4],
-        endian=raw[5],
-    )
-    machine = struct.unpack_from("<H", raw, 18)[0]
-    require(machine == 62, "elf_machine", actual=machine, expected=62)
-    offset = struct.unpack_from("<Q", raw, 32)[0]
-    size, count = struct.unpack_from("<HH", raw, 54)
-    require(size == 56, "program_header_size", actual=size, expected=56)
-    require(count <= 128, "program_header_count", actual=count, maximum=128)
-    require(
-        offset + size * count <= len(raw),
-        "program_header_bounds",
-        offset=offset,
-        count=count,
-        file_bytes=len(raw),
-    )
-    segments = [struct.unpack_from("<IIQQQQQQ", raw, offset + i * size) for i in range(count)]
-    dynamic = [row for row in segments if row[0] == 2]
-    if not dynamic:
-        return ()
-    require(len(dynamic) == 1, "dynamic_segment_count", actual=len(dynamic), expected=1)
-    start, length = dynamic[0][2], dynamic[0][5]
-    require(length <= 65536, "dynamic_segment_size", actual=length, maximum=65536)
-    require(length % 16 == 0, "dynamic_entry_alignment", actual=length, alignment=16)
-    require(
-        start + length <= len(raw),
-        "dynamic_segment_bounds",
-        offset=start,
-        length=length,
-        file_bytes=len(raw),
-    )
-    entries = []
-    terminated = False
-    for pos in range(start, start + length, 16):
-        tag, value = struct.unpack_from("<qQ", raw, pos)
-        if tag == 0:
-            terminated = True
-            break
-        entries.append((tag, value))
-    require(terminated, "dynamic_termination", entries=len(entries))
-    address = [value for tag, value in entries if tag == 5]
-    lengths = [value for tag, value in entries if tag == 10]
-    require(len(address) == 1, "string_table_address_count", actual=len(address), expected=1)
-    require(len(lengths) == 1, "string_table_size_count", actual=len(lengths), expected=1)
-    require(
-        lengths[0] <= ELF_STRING_TABLE_LIMIT,
-        "string_table_size_limit",
-        actual=lengths[0],
-        maximum=ELF_STRING_TABLE_LIMIT,
-    )
-    loads = [row for row in segments if row[0] == 1 and row[3] <= address[0] < row[3] + row[5]]
-    require(len(loads) == 1, "string_table_mapping", address=address[0], matches=len(loads))
-    start = loads[0][2] + address[0] - loads[0][3]
-    require(
-        start + lengths[0] <= len(raw),
-        "string_table_bounds",
-        offset=start,
-        length=lengths[0],
-        file_bytes=len(raw),
-    )
-    strings = raw[start : start + lengths[0]]
-    required = [value for tag, value in entries if tag == 1]
-    require(len(required) <= 128, "needed_count", actual=len(required), maximum=128)
-    names = []
-    for value in required:
-        require(value < len(strings), "needed_index", actual=value, table_bytes=len(strings))
-        end = strings.find(b"\0", value)
-        require(end >= value, "needed_termination", index=value, table_bytes=len(strings))
-        name_bytes = strings[value:end]
-        require(
-            name_bytes.isascii(), "needed_ascii", name_bytes=name_bytes, byte_length=len(name_bytes)
-        )
-        name = name_bytes.decode("ascii")
-        allowed = re.fullmatch(r"[A-Za-z0-9_.+-]{1,255}", name)
-        if not allowed and python_root is not None:
-            reference = exact_python_reference(raw, object_key, name, python_root)
-            if reference is not None:
-                if reference_audit is not None:
-                    reference_audit.append(reference)
-                continue  # Already in the Python tree/ELF scan, never a host-cache lookup.
-        require(allowed, "needed_basename", name_bytes=name_bytes, byte_length=len(name_bytes))
-        names.append(name)
-    return tuple(names)
-
-
-def host_bindings(payload: Path, unit_prefix: str) -> dict:
-    """Bind verified existing Git/helper/loader/library files RO in an owned private view."""
-    from executor_cases import frozen_components, require_success, run_command
-
-    assert os.getuid() == 0 and payload.resolve(strict=True) == payload
-    assert re.fullmatch(r"t06b-[0-9]+", unit_prefix)
-    evidence = payload / "work/evidence"
-    evidence.mkdir(mode=0o700, exist_ok=True)
-    environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
-    for handle, argv in (
-        ("host-git-version", ("/usr/bin/git", "--version")),
-        ("host-git-exec", ("/usr/bin/git", "--exec-path")),
-        ("host-ld-cache", ("/sbin/ldconfig", "-p")),
-    ):
-        file_identity(Path(argv[0]).resolve(strict=True))
-        require_success(run_command(argv, evidence, handle, environment))
-    execute = Path((evidence / "host-git-exec/stdout.log").read_text().strip()).resolve(strict=True)
-    assert execute.is_dir() and str(execute).startswith("/usr/lib/")
-    assert execute.stat().st_uid == 0 and not execute.stat().st_mode & 0o022
-    helper_files = []
-    native = {}
-    for path in sorted(execute.rglob("*")):
-        if path.is_dir():
-            assert (
-                not path.is_symlink()
-                and path.stat().st_uid == 0
-                and not path.stat().st_mode & 0o022
-            )
-            continue
-        resolved = path.resolve(strict=True)
-        assert resolved.is_relative_to(execute) or resolved == Path("/usr/bin/git")
-        value = file_identity(resolved)
-        helper_files.append({"name": str(path.relative_to(execute)), "identity": value})
-        raw = resolved.read_bytes()
-        if raw.startswith(b"\x7fELF"):
-            native.setdefault((value["st_dev"], value["st_ino"]), raw)
-    assert len(helper_files) <= 512
-    bindings = {str(execute): str(execute)}
-    for name in ("/usr/bin/git", "/bin/sh", "/etc/ld.so.cache"):
-        resolved = Path(name).resolve(strict=True)
-        file_identity(resolved)
-        bindings[name] = str(resolved)
-        bindings[str(resolved)] = str(resolved)
-        raw = resolved.read_bytes()
-        if raw.startswith(b"\x7fELF"):
-            native[str(resolved)] = raw
-    tools = payload / "tools"
-    for name in ("python/bin/python3.14", "dbc-tool/dbc"):
-        native[str(tools / name)] = (tools / name).read_bytes()
-    # Archives were hash/member-verified by acquire(); inspect bytes only, never extract a second site.
-    vendored = set()
-    for path in sorted((tools / "python").rglob("*.so*")):
-        if path.is_file():
-            resolved = path.resolve(strict=True)
-            assert resolved.is_relative_to(tools / "python")
-            raw = resolved.read_bytes()
-            if raw.startswith(b"\x7fELF"):
-                vendored.add(path.name)
-                native[str(resolved)] = raw
-    for path in sorted((tools / "artifacts").glob("*.whl")):
-        with zipfile.ZipFile(path) as archive:
-            for item in archive.infolist():
-                if item.filename.endswith(".so") or ".so." in item.filename:
-                    assert item.file_size <= 218804224
-                    raw = archive.read(item)
-                    if raw.startswith(b"\x7fELF"):
-                        vendored.add(Path(item.filename).name)
-                        native[path.name + ":" + item.filename] = raw
-    assert sum(map(len, native.values())) <= 1073741824
-    cache = {}
-    for line in (evidence / "host-ld-cache/stdout.log").read_text().splitlines():
-        match = re.fullmatch(r"\s*(\S+) \(([^)]+)\) => (/\S+)", line)
-        if match and "x86-64" in match[2]:
-            cache.setdefault(match[1], []).append(match[3])
-    diagnostic = payload / "work/host-dependency-stage.json"
-    pending = []
-    references = []
-    for object_key, raw in native.items():
-        pending.extend(
-            needed_libraries(
-                raw,
-                object_key=object_key,
-                diagnostic=diagnostic,
-                python_root=tools / "python",
-                reference_audit=references,
-            )
-        )
-    assert len(references) == 1
-    seen = set()
-    while pending:
-        name = pending.pop()
-        if name in seen or (name in vendored and name not in cache):
-            continue
-        seen.add(name)
-        candidates = cache.get(name, [])
-        stage = json.dumps(
-            {"phase": "resolve_existing_library", "name": name, "candidates": candidates}
-        )
-        assert len(stage.encode()) <= 65536
-        (payload / "work/host-dependency-stage.json").write_text(stage)
-        assert candidates and len(seen) <= 128
-        canonical = {str(Path(value).resolve(strict=True)) for value in candidates}
-        assert len(canonical) == 1  # No guessed alternative ABI/search-order fallback.
-        source = canonical.pop()
-        assert source.startswith(("/usr/lib/", "/lib/", "/lib64/"))
-        file_identity(Path(source))
-        for target in (*candidates, source):
-            bindings[target] = source
-        pending.extend(
-            needed_libraries(Path(source).read_bytes(), object_key=source, diagnostic=diagnostic)
-        )
-    # Kernel ELF interpreter is not DT_NEEDED. Admit the existing x86_64 loader explicitly.
-    loader = Path("/lib64/ld-linux-x86-64.so.2").resolve(strict=True)
-    file_identity(loader)
-    bindings["/lib64/ld-linux-x86-64.so.2"] = str(loader)
-    bindings[str(loader)] = str(loader)
-    rows = []
-    for target, source in sorted(bindings.items()):
-        assert not re.search(r"[\s:]", target + source)
-        rows.append(
-            {
-                "target": target,
-                "source": source,
-                "identity": None if Path(source).is_dir() else file_identity(Path(source)),
-            }
-        )
-    value = {
-        "bindings": rows,
-        "verified_python_reference": references[0],
-        "git_helpers": helper_files,
-        "unit_prefix": unit_prefix,
-        "controller_namespaces": {
-            name: os.readlink("/proc/self/ns/" + name) for name in ("mnt", "net")
-        },
-        "host_tools": {
-            name: file_identity(Path(name).resolve(strict=True))
-            for name in ("/usr/bin/git", "/sbin/ldconfig")
-        },
-        "artifacts": "same30; no host prerequisite copied",
-        "warehouse_rows": dict.fromkeys(("1", "2", "3", "4"), "UNRUN"),
-    }
-    raw = json.dumps(value, sort_keys=True).encode()
-    assert len(raw) <= 2097152 and frozen_components()
-    (payload / "gate/host-bindings.json").write_bytes(raw)
-    (payload / "gate/host-bindings.json").chmod(0o644)
-    (payload / "work/host-bindings.json").write_bytes(raw)
-    return value
-
-
-def check_placement(work: Path, phase: str) -> dict:
-    """Observe actual ordinary filesystem/network/process isolation, without reading credential values."""
-    assert phase in {"bootstrap", "prepare"} and os.getuid() == os.getgid() == 501
-    assert set(os.getgroups()) <= {501}
-    binding = json.loads(Path("/gate/host-bindings.json").read_text())
-    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
-    for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
-        assert int(status[name].strip(), 16) == 0
-    assert status["NoNewPrivs"].strip() == "1"
-    unit = binding["unit_prefix"] + "-" + phase + ".service"
-    assert Path("/proc/self/cgroup").read_text().strip() == "0::/t06b.slice/" + unit
-    for name, before in binding["controller_namespaces"].items():
-        assert os.readlink("/proc/self/ns/" + name) != before
-    blocked = (
-        "/usr/bin/sudo",
-        "/usr/bin/docker",
-        "/run/docker.sock",
-        "/var/run/docker.sock",
-        "/run/containerd/containerd.sock",
-        "/home/runner/.ssh",
-        "/root/.ssh",
-        "/proc/1/root",
-    )
-    for name in blocked:
-        try:
-            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK)
-        except OSError:
-            continue
-        else:
-            os.close(fd)
-            raise AssertionError("host boundary visible")
-    assert not set(os.environ) & {
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "SSH_AUTH_SOCK",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "DOCKER_HOST",
-    }
-    for family in (socket.AF_INET, socket.AF_INET6):
-        try:
-            candidate = socket.socket(family, socket.SOCK_STREAM)
-        except OSError:
-            continue
-        else:
-            candidate.close()
-            raise AssertionError("internet socket allowed")
-    mounts = {}
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
-        fields = line.split()
-        mounts[fields[4]] = set(fields[5].split(","))
-    readonly = ["/", "/source", "/tools"]
-    readonly += ["/fixture", "/staged", "/work/site", "/work/adbc"] if phase == "prepare" else []
-    assert all("ro" in mounts.get(path, set()) for path in readonly)
-    assert "rw" in mounts.get("/work", set())
-    if phase == "prepare":
-        for path in (
-            "/fixture/.git/HEAD",
-            "/staged/A/models/base.sql",
-            "/work/site/.t06b-readonly",
-            "/work/adbc/.t06b-readonly",
-        ):
-            try:
-                fd = os.open(path, os.O_WRONLY)
-            except OSError as error:
-                assert error.errno == 30  # EROFS, not merely ordinary file-mode denial.
-            else:
-                os.close(fd)
-                raise AssertionError("protected mount writable")
-    for row in binding["bindings"]:
-        if row["identity"] is not None:
-            expected = row["identity"]
-            assert expected["st_uid"] == 0
-            verify_file(Path(row["target"]), expected)
-    for row in binding["git_helpers"]:
-        actual = file_identity(Path(row["identity"]["path"]))
-        assert actual == row["identity"]
-    value = {
-        "phase": phase,
         "uid": os.getuid(),
         "gid": os.getgid(),
-        "unit": unit,
-        "caps_zero": True,
+        "cap_eff": status["CapEff"].strip(),
         "no_new_privileges": True,
-        "private_namespaces": True,
-        "host_access_denied": True,
-        "internet_sockets_denied": True,
-        "readonly_mounts": readonly,
-        "host_prerequisites_unchanged": True,
+        "denied": denied,
+        "egress_denied": True,
+        "private_write": True,
     }
-    (work / "evidence" / ("host-isolation-" + phase + ".json")).write_text(json.dumps(value))
+
+
+def plan_for(commit, workspace, inputs):
+    """Bind an independently specified two-model closure and two captured frontier relations."""
+    from dango.transformation.artifacts import BuildPlan
+
+    prefix = "model.t06b_probe."
+    value = {
+        "command": "build",
+        "plan_id": "captured350",
+        "workspace_id": workspace.workspace_id,
+        "input_set_id": inputs.input_set_id,
+        "code_commit": commit,
+        "definition_revision": "A",
+        "selectors": ("middle+",),
+        "start_nodes": (prefix + "middle",),
+        "included_descendants": (prefix + "last",),
+        "deferred_upstreams": (prefix + "upstream", prefix + "finance"),
+        "expected_outputs": (prefix + "middle", prefix + "last"),
+        "destructive_changes": (),
+        "required_capabilities": (),
+        "known_impacts": (),
+        "possible_impacts": (),
+        "unknown_impacts": (),
+    }
+    value["plan_hash"] = hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return BuildPlan(**value)
+
+
+def smoke(work: Path, commit: str) -> dict:
+    """Use the real services/executor on captured350 after live360; literal row oracles gate expansion."""
+    from native_inputs import InputRig
+
+    from dango.platform.bundle import BundleProfile
+    from dango.storage.catalogs import CatalogError
+    from dango.transformation.executor import CandidateExecutor, ProcessPort
+    from dango.transformation.executor_records import ExecutorServices, InstalledRuntime
+
+    root = work / "task"
+    fixture_commit = (work / "fixture-commit").read_text().strip()
+    rig = InputRig(root)
+
+    # This finite fixture allocates every workspace at the SAME immutable A/B source commit.
+    def allocate():
+        ctx = rig.admit(
+            "workspace.allocate",
+            {"branch_ref": "feature/same", "code_commit": fixture_commit, "location": "remote"},
+        )
+        return ctx, rig.service.allocate(ctx, "feature/same", fixture_commit, "remote")
+
+    rig.allocate = allocate
+    rig.install()
+    _, inputs = rig.capture(relations=("sales", "finance"))
+    _, workspace = rig.allocate()
+    runtime = InstalledRuntime.model_validate_json(
+        (work / "evidence/installed-runtime.json").read_bytes()
+    )
+    import json as json_module
+
+    from executor_cases import frozen_components
+
+    profile = BundleProfile.model_validate_json(
+        json_module.dumps(
+            json.loads((Path("/source/tests/fixtures/runtime_profiles.json")).read_bytes())[
+                "profile"
+            ]
+        )
+    )
+    assert frozen_components() and profile.status == "candidate"
+
+    class ObservedPort(ProcessPort):
+        """Observe real product wait results without replacing its process/group implementation."""
+
+        def run(self, argv, **kwargs):
+            row = {"argv": list(argv), "handle": kwargs["invocation_id"], "cwd": str(kwargs["cwd"])}
+            if argv[1] == "build":
+                project = Path(argv[argv.index("--project-dir") + 1])
+                row["catalog_profile_sha256"] = hashlib.sha256(
+                    (project / "catalogs.yml").read_bytes()
+                ).hexdigest()
+            try:
+                result = super().run(argv, **kwargs)
+                row["result"] = result.model_dump(mode="json")
+                return result
+            except BaseException as error:
+                row["safe_code"] = getattr(error, "code", None)
+                raise
+            finally:
+                path = work / "evidence/native-commands.json"
+                rows = json.loads(path.read_bytes()) if path.exists() else []
+                path.write_text(json.dumps([*rows, row]))
+
+    executor = CandidateExecutor(
+        work / "fixture",
+        lambda _: profile,
+        ObservedPort(),
+        execution_services=ExecutorServices(rig.service, rig.inputs, rig.allocator, True),
+        runtime_resolver=lambda _: runtime,
+    )
+    plan = plan_for(fixture_commit, workspace, inputs)
+    context = rig.admit(
+        "transformation.run_candidate",
+        {
+            "plan": plan.model_dump(mode="json"),
+            "workspace": workspace.model_dump(mode="json"),
+            "inputs": inputs.model_dump(mode="json"),
+        },
+    )
+    capture = rig.native.current(inputs.workspace_id)
+    with rig.allocator.attach(context, rig.accepted.binding, read_only=True) as connection:
+        assert connection.execute("SELECT sum(amount) FROM catalog.sales.orders").fetchone() == (
+            360,
+        )
+    with rig.allocator.attach(context, capture, read_only=True) as connection:
+        assert connection.execute("SELECT sum(amount) FROM catalog.sales.orders").fetchone() == (
+            350,
+        )
+        assert connection.execute("SELECT sum(amount) FROM catalog.finance.orders").fetchone() == (
+            7,
+        )
+        try:
+            connection.execute("UPDATE catalog.sales.orders SET amount=999")
+        except Exception as error:
+            assert "read" in str(error).lower()
+        else:
+            raise AssertionError("Captured write admitted")
+    before = rig.native.metadata(capture)
+    peer = rig.peer()
+    peer_ctx = peer.admit(
+        "workspace.allocate",
+        {"branch_ref": "feature/peer", "code_commit": fixture_commit, "location": "remote"},
+    )
+    peer_workspace = peer.service.allocate(peer_ctx, "feature/peer", fixture_commit, "remote")
+    foreign = peer.native.current(peer_workspace.workspace_id)
+    try:
+        with rig.allocator.attach(context, foreign, read_only=False):
+            raise AssertionError("Another actor admitted")
+    except CatalogError:
+        pass
+    # Remove the peer's synthetic credential from the client's filesystem before dbt launch.
+    (work / "peer-ready").touch(mode=0o600)
+    import time
+
+    deadline = time.monotonic() + 60
+    while not Path("/gate/peer-secret-removed").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    assert not Path("/secrets/catalog-b.json").exists()
+    receipt = executor.run_candidate(context, plan, workspace, inputs)
+    assert receipt.status == "success" and receipt.exit_code == 0
+    assert executor.run_candidate(context, plan, workspace, inputs) == receipt
+    with rig.allocator.attach(
+        context, rig.native.current(workspace.workspace_id), read_only=True
+    ) as connection:
+        assert connection.execute("SELECT * FROM catalog.sales.middle").fetchall() == [(350, 7)]
+        assert connection.execute("SELECT * FROM catalog.sales.last").fetchall() == [(350, 7, 357)]
+        tables = connection.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_catalog='catalog' ORDER BY table_name"
+        ).fetchall()
+        assert tables == [("last",), ("middle",)]
+    assert rig.native.metadata(capture) == before
+    target = next(
+        (work / "fixture/.dango/state/executions" / workspace.workspace_id).glob("*/target")
+    )
+    denial = captured_profile_denial(rig, work, runtime, workspace, inputs, target.parent)
+    # Export only artifact bytes, never generated secret-bearing catalogs/profile or raw pending state.
+    target = next(
+        (work / "fixture/.dango/state/executions" / workspace.workspace_id).glob("*/target")
+    )
+    evidence = work / "evidence/native-build"
+    evidence.mkdir(mode=0o700)
+    for name in ("manifest.json", "run_results.json", "invocation.json"):
+        raw = (target / name).read_bytes()
+        for credential in (rig.native.credential, peer.native.credential):
+            assert credential["password"].encode() not in raw
+        (evidence / name).write_bytes(raw)
+    (work / "evidence/build-receipt.json").write_text(receipt.model_dump_json())
+    peer.dispose(peer_workspace)
+    rig.dispose(workspace)
+    rig.release()
+    return {
+        "status": "PASS_CAPTURED350_EXECUTOR_SMOKE",
+        "commit": commit,
+        "fixture_commit": fixture_commit,
+        "plan_hash": plan.plan_hash,
+        "invocation_id": receipt.invocation_id,
+        "artifacts": dict(receipt.artifacts.artifact_hashes),
+        "exit_code": 0,
+        "live": 360,
+        "captured": 350,
+        "finance": 7,
+        "middle": [350, 7],
+        "last": [350, 7, 357],
+        "unrelated_unbuilt": True,
+        "captured_write_denied": denial["status"] == "PASS_PINNED_DBT_CAPTURED_READ_ONLY",
+        "other_actor_denied": True,
+        "captured_metadata_unchanged": True,
+        "service_cleanup": True,
+        "lifetime_released": True,
+        "warehouse_rows": {str(n): "UNRUN" for n in range(1, 5)},
+    }
+
+
+def expansion_gate(work: Path, commit: str) -> dict:
+    """Derive readiness from the actual parsed native binding/result and independent output receipt."""
+    from dango.transformation.artifacts import parse_artifacts
+
+    value = json.loads((work / "evidence/smoke-result.json").read_bytes())
+    artifacts = parse_artifacts(
+        work / "evidence/native-build",
+        value["fixture_commit"],
+        json.loads((work / "evidence/native-build/invocation.json").read_bytes())["plan"][
+            "input_set_id"
+        ],
+        "build",
+    )
+    assert value["status"] == "PASS_CAPTURED350_EXECUTOR_SMOKE" and value["commit"] == commit
+    assert value["live"] == 360 and value["captured"] == 350 and value["finance"] == 7
+    assert value["middle"] == [350, 7] and value["last"] == [350, 7, 357]
+    assert value["service_cleanup"] and value["lifetime_released"] and value["unrelated_unbuilt"]
+    assert (
+        value["captured_write_denied"]
+        and value["other_actor_denied"]
+        and value["captured_metadata_unchanged"]
+    )
+    denial = json.loads((work / "evidence/captured-profile-denial.json").read_bytes())
+    assert denial["status"] == "PASS_PINNED_DBT_CAPTURED_READ_ONLY"
+    assert (
+        denial["captured_total"] == 350
+        and denial["finance_total"] == 7
+        and denial["metadata_unchanged"]
+    )
+    commands = json.loads((work / "evidence/native-commands.json").read_bytes())
+    actual = next(row for row in commands if row["argv"][1] == "build")
+    assert denial["profile_sha256"] == actual["catalog_profile_sha256"]
+    for name, expected in denial["artifacts"].items():
+        assert (
+            hashlib.sha256(
+                (work / "evidence/captured-profile-denial" / name).read_bytes()
+            ).hexdigest()
+            == expected
+        )
+    error = validate_profile_denial(
+        denial["command"],
+        json.loads((work / "evidence/captured-profile-denial/manifest.json").read_bytes()),
+        json.loads((work / "evidence/captured-profile-denial/run_results.json").read_bytes()),
+        denial["diagnostic"],
+    )
+    assert denial["model_error"] == error
+    assert value["fixture_commit"] == (work / "fixture-commit").read_text().strip()
+    assert artifacts.binding.plan.plan_hash == value["plan_hash"]
+    assert artifacts.invocation_id == value["invocation_id"] and artifacts.binding.exit_code == 0
+    assert dict(artifacts.artifact_hashes) == value["artifacts"]
+    assert {n.node_id for n in artifacts.node_outcomes} == {
+        "model.t06b_probe.middle",
+        "model.t06b_probe.last",
+    }
+    assert all(n.status == "success" for n in artifacts.node_outcomes)
+    return {
+        "status": "VERIFIED_NATIVE_SMOKE",
+        "commit": commit,
+        "invocation_id": artifacts.invocation_id,
+        "manifest_sha256": artifacts.artifact_hashes["manifest.json"],
+        "plan_hash": artifacts.binding.plan.plan_hash,
+    }
+
+
+def validate_profile_denial(command, manifest, results, diagnostic):
+    """Require an actual model engine read-only error, never a generic CLI/setup failure."""
+    from uuid import UUID
+
+    wait = command["wait"]
+    assert type(wait["exit_code"]) is int and wait["exit_code"] > 0
+    assert wait["known_exit"] and wait["group_exited"] and not wait["timed_out"]
+    assert not wait["recovery_required"] and not command["overflow"]
+    identity = "model.t06b_ro_probe.write_attempt"
+    node = manifest["nodes"][identity]
+    assert (
+        node["database"] == "captured" and node["schema"] == "sales" and node["alias"] == "orders"
+    )
+    assert (
+        node["config"]["materialized"] == "table" and node["config"]["catalog_name"] == "captured"
+    )
+    assert manifest["metadata"]["dbt_version"] == results["metadata"]["dbt_version"] == "2.0.8"
+    assert manifest["metadata"]["invocation_id"] == results["metadata"]["invocation_id"]
+    assert str(UUID(manifest["metadata"]["invocation_id"])) == manifest["metadata"]["invocation_id"]
+    assert len(results["results"]) == 1
+    assert (
+        results["results"][0]["unique_id"] == identity
+        and results["results"][0]["status"] == "error"
+    )
+    # Global diagnostics may contain warnings, echoed settings or documentation, never the cause.
+    message = results["results"][0]["message"]
+    assert type(message) is str and len(message) <= 16384
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    if len(lines) == 2:
+        assert re.fullmatch(
+            r"(?:Runtime|Database) Error in model write_attempt \(models/write_attempt\.sql\)",
+            lines.pop(0),
+        )
+    assert len(lines) == 1
+    error = lines[0]
+    # Exact formats occur in the frozen ADBC2 libduckdb.so; actual dbt rendering remains a gate.
+    statement = (
+        r'(?:Invalid Input Error: )?Cannot execute statement of type "(?:CREATE|DROP|ALTER|INSERT|UPDATE|DELETE)" '
+        r'on database (?:"captured"|captured) which is attached in read-only mode!'
+    )
+    transaction = (
+        r'(?:TransactionContext Error: )?Cannot write to database "captured" '
+        r"- transaction is launched in read-only mode"
+    )
+    assert re.fullmatch(statement, error) or re.fullmatch(transaction, error)
+    return error
+
+
+def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
+    """Attempt table replacement via pinned dbt and the exact executor-produced v2 profile bytes."""
+    from executor_cases import run_command
+
+    from dango.transformation import _dbt_telemetry_env
+    from dango.transformation.executor_prepare import (
+        acquire_pins,
+        bindings,
+        catalog_launch_scope,
+        release_pins,
+    )
+    from dango.transformation.executor_records import ExecutorServices
+
+    raw = (execution / "project/catalogs.yml").read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    commands = json.loads((work / "evidence/native-commands.json").read_bytes())
+    actual = next(row for row in commands if row["argv"][1] == "build")
+    assert actual["catalog_profile_sha256"] == digest
+    captured = next(row for row in json.loads(raw)["catalogs"] if row["name"] == "captured")
+    assert captured["config"]["duckdb"]["read_only"] is True
+    project = work / "captured-write-probe"
+    (project / "models").mkdir(mode=0o700, parents=True)
+    (project / "catalogs.yml").write_bytes(raw)
+    assert hashlib.sha256((project / "catalogs.yml").read_bytes()).hexdigest() == digest
+    (project / "dbt_project.yml").write_text(
+        "name: t06b_ro_probe\nversion: '1.0'\nconfig-version: 2\nprofile: probe\n"
+        "models:\n  t06b_ro_probe:\n    +materialized: table\n    +catalog_name: captured\n    +database: captured\n"
+    )
+    (project / "models/write_attempt.sql").write_text(
+        "{{ config(alias='orders') }}\nselect 999::INTEGER id, 999::INTEGER amount\n"
+    )
+    context = rig.admit(
+        "fixture.dbt_read_only_probe",
+        {"input_set_id": inputs.input_set_id, "profile_sha256": digest},
+    )
+    services = ExecutorServices(rig.service, rig.inputs, rig.allocator, True)
+    assert services.inputs.inspect_capture(context, inputs.input_set_id) == inputs
+    output, binding = bindings(services, context, workspace, inputs)
+    before = rig.native.metadata(binding)
+    pins = acquire_pins(services, context, workspace, inputs, "captured-profile-write-denial")
+    target = work / "captured-write-target"
+    target.mkdir(mode=0o700)
+    runtime.verify()
+    with catalog_launch_scope(services, context, ((output, "write"), (binding, "read"))):
+        command = run_command(
+            (
+                runtime.launcher.path,
+                "build",
+                "--project-dir",
+                str(project),
+                "--profiles-dir",
+                str(execution / "profiles"),
+                "--target-path",
+                str(target),
+                "--log-path",
+                str(work / "captured-write-logs"),
+                "--select",
+                "write_attempt",
+                "--no-manage-state",
+            ),
+            work / "evidence",
+            "captured-write-probe",
+            {**_dbt_telemetry_env(), **runtime.environment},
+        )
+    runtime.verify()
+    diagnostic = "\n".join(
+        (work / "evidence/captured-write-probe" / name).read_text()
+        for name in ("stdout.log", "stderr.log")
+    )
+    diagnostic = diagnostic.replace(rig.native.credential["password"], "[REDACTED]")
+    position = max(diagnostic.lower().find("read-only"), diagnostic.lower().find("read only"), 0)
+    diagnostic = diagnostic[max(0, position - 1024) : position + 3072]
+    (work / "evidence/captured-profile-diagnostic.txt").write_text(diagnostic[:16384])
+    manifest = json.loads((target / "manifest.json").read_bytes())
+    results = json.loads((target / "run_results.json").read_bytes())
+    # Retain bounded native failure artifacts before classifying an as-yet unobserved rendering.
+    assert command["wait"]["known_exit"] and command["wait"]["group_exited"]
+    evidence = work / "evidence/captured-profile-denial"
+    evidence.mkdir(mode=0o700)
+    hashes = {}
+    for name in ("manifest.json", "run_results.json"):
+        content = (target / name).read_bytes()
+        assert rig.native.credential["password"].encode() not in content
+        (evidence / name).write_bytes(content)
+        hashes[name] = hashlib.sha256(content).hexdigest()
+    model_error = validate_profile_denial(command, manifest, results, diagnostic)
+    assert rig.native.metadata(binding) == before
+    with rig.allocator.attach(context, binding, read_only=True) as connection:
+        assert connection.execute("SELECT sum(amount) FROM catalog.sales.orders").fetchone() == (
+            350,
+        )
+        assert connection.execute("SELECT sum(amount) FROM catalog.finance.orders").fetchone() == (
+            7,
+        )
+    value = {
+        "status": "PASS_PINNED_DBT_CAPTURED_READ_ONLY",
+        "profile_sha256": digest,
+        "command": command,
+        "diagnostic": diagnostic[:16384],
+        "model_error": model_error,
+        "artifacts": hashes,
+        "native_invocation_id": manifest["metadata"]["invocation_id"],
+        "captured_total": 350,
+        "finance_total": 7,
+        "metadata_unchanged": True,
+    }
+    (work / "evidence/captured-profile-denial.json").write_text(json.dumps(value))
+    release_pins(services, context, pins)
+    rig.finish(context)
     return value

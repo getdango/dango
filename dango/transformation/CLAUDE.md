@@ -15,9 +15,9 @@ Integrates with dbt for data transformation, including auto-generation of stagin
 | `model_sql.py` | `ref()`/`source()` extraction, lineage validation, SQL file rendering | `extract_refs`, `validate_model_sql`, `render_model_sql` |
 | `model_docs.py` | schema.yml helpers that preserve every other key (tests, config, other models, top-level keys) | `locate_model_docs`, `upsert_model_docs`, `remove_model_docs`, `resolve_docs_path` |
 | `artifacts.py` | Pure pinned dbt JSON parser; contained `invocation.json` byte bindings, opaque diagnostic preservation and supplied support inventory | `parse_artifacts`, public build record exports |
-| `executor.py` | Managed executor dependency boundary and real owned POSIX process port; native namespace/read-only/defer preparation is pending qualification | `CandidateExecutor`, `ProcessPort`, `ProcessResult` |
-| `executor_records.py` | Strict installed-runtime and private pending execution snapshots | `ExecutorServices`, `InstalledRuntime`, `PendingExecution` |
-| `executor_prepare.py` | Canonical admission, own pins, checked catalog launch scope, committed source/selection and post-exit artifact helpers | Internal executor preparation |
+| `executor.py` | Managed captured-input build slice and owned POSIX process port; native smoke qualifies the recipe | `CandidateExecutor`, `ProcessPort`, `ProcessResult` |
+| `executor_records.py` | Strict runtime/pending snapshots, operation locks and post-exit binding | `ExecutorServices`, `InstalledRuntime`, `PendingExecution` |
+| `executor_prepare.py` | Canonical admission, pins, committed source, private profiles/catalogs and captured native state | Internal executor preparation |
 | `artifact_records.py` | Strict immutable build plan/invocation/artifact/outcome records; internal definitions re-exported by artifacts.py | `BuildPlan`, `ArtifactEvidence`, `InvocationBinding`, `NodeOutcome`, `SupportFeature`, `ArtifactSet`, `BuildReceipt`, `ArtifactError` |
 | `build_finalize.py` | Shared post-`dbt build` steps and run_results summary; used by `dango run` and MCP `run_transform`. Model status always; schema.yml sync (nested models) + Metabase refresh only on success. Never raises | `finalize_dbt_build`, `summarize_run_results` |
 
@@ -65,11 +65,12 @@ Integrates with dbt for data transformation, including auto-generation of stagin
 
 ## Managed executor binding and next join
 
-The managed source-local foundation is partial: it refuses the unqualified native catalog
-preparation boundary. Local process tests establish POSIX child ownership, not dbt/native
-warehouse acceptance. The task-specific Linux installed-runtime/help/config gate must prove
-actor metadata namespace, separate read-only captured input, native selection/state/defer and
-safe preflight preparation before completing the writer and populated executor smoke.
+The first managed slice implements build only. Native parse creates an authentic manifest
+without warehouse credentials; exact builtin macros, supplied support inventory and native DAG
+closure must pass before the checked allocator scope exposes private output/captured profiles.
+Explicit captured state and favor-state prevent implicit live upstream selection. The native
+350-after-live360 smoke remains the behavior gate; source/local checks cannot accept it.
+Snapshot/docs and remaining lifecycle/mode qualification follow that verified smoke.
 
 `CandidateExecutor(project_root,bundle_resolver,process_port,*,execution_services=None,
 runtime_resolver=None)` requires trusted existing WorkspaceService/InputCaptureService and
@@ -112,48 +113,33 @@ lock as TERM/KILL eligibility and identity/signalling. Sleeping waits occur outs
 Reaped/lost/uncertain ownership never authorizes escalation; known exit still requires group
 absence before cleanup. Port-owned children must not be reaped by external waiters.
 
-## Installed component discriminator
+## Captured-input executor smoke
 
-`tests/integration/native_executor.py` and `executor_cases.py` are explicit Linuxamd64
-component CLIs/helpers. Import/collection starts no network/native/service activity. The
-scoped `.github/workflows/t06b-native-executor.yml` reuses T05 controls/acquisition, one
-ordinary network-none client, one installed site and the exact30-artifact whitelist. It
-starts no PostgreSQL service, creates no warehouse credentials and runs no builds/matrix.
-Only verified installed entrypoint/payload/interpreter/ADBC/extensions, actual Git facts,
-guarded source import/SQLite bootstrap, version/help and bundled public docs are observed.
-Missing Git/config stays UNRESOLVED; no installer/dependency/default fallback is provided.
-Every warehouse row remains UNRUN. Root's independent source/exact-head gate precedes push;
-the workflow checks out only its task-branch push SHA and does not authenticate review.
-Actual native profile settings and the full managed executor still require later completion.
+The same twelve task paths now use the pinned conventional Linux SCM client rather than
+custom host RootDirectory/Git/ELF harvesting. `executor_host.py` is the task-private ordinary
+client/350 fixture oracle (its historical name is retained); dependency direction remains
+entrypoint → helper/cases. Collection is inert. Historical host/component failures remain
+head-bound and are never relabelled as build acceptance.
 
-The component bootstrap uses one private stdlib child capture before offline pip. Active
-per-stream and aggregate pipe limits bound diagnostics without restricting legitimate
-payload-file writes. Command records exist before launch and retain actual wait, timeout,
-overflow/truncation and uncertain-group status. One lock serializes its only reaper and
-signal eligibility; reaped/lost identities never authorize signals. Every required command
-uses the same known-zero, no-timeout/no-overflow, confirmed-group-exit success policy.
-Resource gates return failure explicitly even in shell conditionals. Failed export or
-headroom/owned-child checks retain backing and unexported evidence, with cleanup unconfirmed;
-later resource cleanup cannot turn an earlier component failure into a successful result.
-Evidence export synchronizes each retained file's content/mode and then containing directory
-entries through the retained root/necessary parent, including equal-existing retries. A
-write/flush/sync failure propagates before cleanup may destroy the sole raw backing.
+`native_executor.py` retains exact30-artifact acquisition, active bounded bootstrap command
+capture, strict installed-byte binding, guarded current-source import/SQLite bootstrap and
+durable allowlisted export. One installed site is populated in an ordinary network-none
+bootstrap client. The smoke client reuses that site, ADBC and committed A/B source RO; tools
+and repository source are RO, only private task work is RW. It joins only the owned PG
+loopback namespace, with UID501:20, no caps/new privileges, no host credentials/daemon mount.
+Actual Git/ABI, mount/resource/denied-write/egress behavior must be observed on Linux.
 
+The workflow binds the exact SCM amd64 digest and config identity and measures image-store
+representation, cold owned peak and remaining-reservation headroom before/during acquisition.
+It retains the approved aggregate cgroup, owned lifetime lock and cleanup boundaries. Failed
+export or unknown cleanup retains the sole backing; file/directory sync precedes destruction.
+The plain image label is not actor authorization or a hostile-same-UID sandbox.
 
-## Ordinary host preparation qualification
-
-The next task-private stage uses executor_host.py for existing-host Git/ELF prerequisite
-identity and private namespace observations; native_executor.py is the explicit entrypoint,
-and executor_cases.py retains bounded capture, installed binding and the finite A/B fixture.
-Dependency direction is entrypoint → host helper → cases; cases has no reverse import.
-The existing workflow remains the sole root controller, using the same backing and aggregate
-slice with two sequential ordinary services. Host Git/helpers/libraries are RO binds, never
-copied or acquired. Preparation sees tools/source, fixture/staged projects, the same site and
-ADBC root RO; only private work/target is RW. No host home/credential/daemon or internet
-access is admitted; actual identity/caps/NNP/namespaces/cgroup/mount/write-denial gates apply.
-Bootstrap calls real committed_project/stage_project for A/B in one owned fixture commit;
-preparation rechecks that exact commit/inventory before plain credential-free memory parse.
-Native manifest/DAG and the unchanged523-macro admission are required. This does not prove
-native selection/defer/warehouse execution or run_candidate completion. All four warehouse
-rows remain UNRUN until later reviewed writer/smoke work. Run46237775704 at5af1de66 retains
-its installed-only evidence; help replay is retired here, never relabelled as host acceptance.
+The tiny fixture commits A/B together and uses model metadata naming the captured relation
+IDs. The executor derives the state manifest from its own native parse and joins those IDs
+to the current InputSet's original schema/table bindings; callers supply no production profile
+or unchecked state. The smoke requires exact middle350/finance7 and last357 rows, live360,
+unrelated unbuilt, actual native UUID/exit/byte bindings and service/lifetime cleanup.
+`expansion_gate` reparses those actual bound artifacts and literal smoke outputs before any
+remaining matrix route can run. No caller-ready flag or narrative enables expansion. This
+phase defines no broader matrix runner and makes no native pass until observed.
