@@ -61,6 +61,7 @@ from dango.platform.cloud.compose_helper import (
     VERB_BUDGET,
     server_compose_cmd,
 )
+from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
 from dango.platform.compose_exec import EXIT_BUSY
 from dango.platform.docker import _legacy_path_hash
@@ -1240,16 +1241,30 @@ def make_private_dir(
 def _remove_leftovers(ssh: SSHManager, paths: list[str]) -> None:
     """Best-effort ``rm -rf`` of temporary directories; a failure is logged, never raised.
 
+    A path with something mounted at or below it, or that cannot be checked, is left in place.
     The directories may hold copies of project data (and secrets), so a leftover is named.
     """
-    command = "rm -rf " + " ".join(shlex.quote(p) for p in paths)
-    try:
-        result = ssh.exec_command(command)
-        failed = not result.success
-    except Exception:  # cleanup must never mask the operation's own outcome
-        failed = True
-    if failed:
-        _logger.warning("temporary_directory_not_removed", paths=paths)
+    removable: list[str] = []
+    reasons: list[str] = []
+    for path in paths:
+        try:
+            checked = ssh.exec_command(leftover_check_cmd(shlex.quote(path)))
+            if checked.success:
+                removable.append(path)
+            else:
+                reasons.append(checked.stderr.strip())
+        except Exception as exc:  # cleanup must never mask the operation's own outcome
+            reasons.append(f"{path}: not checked for mounts ({type(exc).__name__})")
+    failed = False
+    if removable:
+        try:
+            command = "rm -rf " + " ".join(shlex.quote(p) for p in removable)
+            failed = not ssh.exec_command(command).success
+        except Exception:  # as above
+            failed = True
+    not_removed = [p for p in paths if failed or p not in removable]
+    if not_removed:
+        _logger.warning("temporary_directory_not_removed", paths=not_removed, reasons=reasons)
 
 
 def _auth_config_refusal(ssh: SSHManager, staging: str) -> str | None:
@@ -1287,7 +1302,8 @@ def _sweep_stale_leftovers(ssh: SSHManager) -> None:
     """Remove what a backup or restore whose client died could not clean up.
 
     ``find`` never follows links; only root-owned entries directly in ``/tmp``, the private restore directory and the
-    backup directory are touched.
+    backup directory are touched.  A directory with something mounted at or below it, or that cannot be checked
+    for that, is left in place.
     """
     names = " -o ".join(
         f"-name {shlex.quote(n)}"
@@ -1310,10 +1326,13 @@ def _sweep_stale_leftovers(ssh: SSHManager) -> None:
         f" -mmin +{_STALE_FILE_MINUTES} -exec sh -c {shlex.quote(orphan_manifests)} sh {{}} +",
         f"find /tmp {shlex.quote(RESTORE_STAGING_ROOT)} -maxdepth 1 -type d -user root"
         f" \\( {names} \\)"
-        f" -mmin +{_STALE_STAGING_MINUTES} -exec rm -rf {{}} +",
+        f" -mmin +{_STALE_STAGING_MINUTES}"
+        f" -exec {leftover_check_cmd('{}')} \\; -exec rm -rf {{}} +",
     ):
         try:
-            ssh.exec_command(command)
+            for line in ssh.exec_command(command).stderr.splitlines():
+                if line.startswith(KEPT_MARKER):
+                    _logger.warning("leftover_directory_kept", detail=line[len(KEPT_MARKER) :])
         except Exception:
             _logger.warning("stale_leftover_sweep_failed", exc_info=True)
 

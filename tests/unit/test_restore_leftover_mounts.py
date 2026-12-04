@@ -5,16 +5,18 @@ Cleanup of restore leftovers never deletes a directory that has anything mounted
 
 from __future__ import annotations
 
+import ast
 import getpass
 import os
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,8 +27,8 @@ from dango.exceptions import CloudProvisioningError
 from dango.platform.cloud import backup, restore_rename
 from dango.platform.cloud import backup_restore as br
 from dango.platform.cloud import scheduled_backup as sb
-from dango.platform.cloud.ssh import CommandResult
-from tests.factories.backup_shell import run_spaces_restore
+from dango.platform.cloud.ssh import CommandResult, SSHManager
+from tests.factories.backup_shell import ShellSSH, run_spaces_restore
 
 pytestmark = pytest.mark.unit
 
@@ -89,7 +91,7 @@ def _sweep(tmp_path: Path, root: Path, table: Path) -> tuple[_LocalSSH, MagicMoc
         patch.object(backup, "BACKUP_DIR", str(tmp_path / "backups")),
         patch.object(backup, "_logger") as logger,
     ):
-        backup._sweep_stale_leftovers(ssh)  # type: ignore[arg-type]
+        backup._sweep_stale_leftovers(cast(SSHManager, ssh))
     return ssh, logger
 
 
@@ -372,3 +374,70 @@ def test_the_upload_directory_is_not_removed_when_it_has_a_mount(tmp_path: Path)
         )
     assert any("dango-restore-upload-" in c for c in commands)
     assert not [c for c in commands if c.startswith("rm -rf")]
+
+
+@pytest.mark.parametrize(("platform", "kept"), [("linux", True), ("darwin", False)])
+def test_a_missing_mount_table_keeps_the_leftover_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, kept: bool
+) -> None:
+    """Servers are Linux and always have the table; other test hosts have none at all."""
+    monkeypatch.setattr(sys, "platform", platform)
+    reason = restore_rename.kept_reason(str(tmp_path / "x"), str(tmp_path / "no-such-table"))
+    assert bool(reason) is kept
+
+
+def test_a_failed_rm_after_a_clear_check_is_still_reported() -> None:
+    ssh = MagicMock()
+    ssh.exec_command.side_effect = lambda c, **_k: CommandResult("", "", int(c.startswith("rm ")))
+    with patch.object(backup, "_logger") as logger:
+        backup._remove_leftovers(ssh, ["/s/dango-restore-meta-a", "/s/dango-restore-kept-a"])
+    assert ssh.exec_command.call_args_list[-1].args[0] == (
+        "rm -rf /s/dango-restore-meta-a /s/dango-restore-kept-a"
+    )
+    (call,) = logger.warning.call_args_list
+    assert call.args[0] == "temporary_directory_not_removed"
+    assert call.kwargs["paths"] == ["/s/dango-restore-meta-a", "/s/dango-restore-kept-a"]
+
+
+def test_server_restore_with_a_mounted_leftover_still_succeeds(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    top = tmp_path / "backup-1"
+    (top / "data").mkdir(parents=True)
+    (top / "data" / "warehouse.duckdb").write_bytes(b"db")
+    (top / "manifest.json").write_text("{}")
+    archive = tmp_path / "a.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        tf.add(str(top), arcname="backup-1")
+    root = tmp_path / "private"
+    table = _write_table(tmp_path / "mountinfo")
+    real_make = backup.make_private_dir
+
+    def make(ssh: Any, prefix: str, **kwargs: Any) -> str:
+        path = real_make(ssh, prefix, **kwargs)
+        if prefix == "dango-restore-kept":
+            _write_table(table, f"{os.path.realpath(path)}/ext")
+        return path
+
+    with (
+        patch.object(restore_rename, "MOUNT_TABLE", str(table)),
+        patch.object(backup, "make_private_dir", make),
+        patch.object(backup, "PROJECT_DIR", str(project)),
+        patch.object(backup, "RESTORE_STAGING_ROOT", str(root)),
+        patch.object(backup, "create_backup", return_value=MagicMock(archive_path="s")),
+        patch.object(backup, "stop_services"),
+        patch.object(backup, "start_services"),
+        patch.object(backup, "verify_health", return_value=True),
+        patch.object(backup, "_get_metabase_volume_path", return_value=None),
+    ):
+        result = backup.restore_from_archive(ShellSSH(tmp_path / "shim"), str(archive))
+    assert result.services_restarted and result.health_check_passed
+    assert (project / "data" / "warehouse.duckdb").read_bytes() == b"db"
+    assert [p.name.startswith("dango-restore-kept-") for p in root.iterdir()] == [True]
+
+
+def test_the_server_programs_parse_on_python_3_10_and_survive_find() -> None:
+    for program in (restore_rename._PROGRAM, restore_rename._CHECK_PROGRAM):
+        ast.parse(program, feature_version=(3, 10))
+    # ``find -exec`` substitutes the path for this anywhere in an argument
+    assert "{}" not in restore_rename._CHECK_PROGRAM
