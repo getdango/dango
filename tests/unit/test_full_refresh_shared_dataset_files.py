@@ -183,10 +183,9 @@ class TestValidate:
         ok(sync_tables(root, sources, {"a": {"events": [1]}, "b": {"events": [2]}}))
 
         assert shared_warnings(root) == [
-            "Sources 'a' and 'b' share the dataset shared and both write the table(s) events, so "
-            "`dango sync --full-refresh` of either can be refused, and a plain sync of one can "
-            "change the other's rows. Give each source its own dataset (dataset_name on a "
-            "dlt_native source)."
+            "Sources 'a' and 'b' share the dataset shared and both write the table(s) events. "
+            "`dango sync --full-refresh` of either can be refused. Give each source its own "
+            "dataset (dataset_name on a dlt_native source)."
         ]
 
     def test_it_warns_when_a_sources_tables_are_unknown(self, tmp_path: Path) -> None:

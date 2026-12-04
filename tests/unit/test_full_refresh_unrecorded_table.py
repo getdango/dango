@@ -16,6 +16,7 @@ import duckdb
 import pytest
 
 from dango.config.models import DataSource
+from dango.ingestion.shared_dataset import shared_dataset_refusal
 from tests.factories.custom_dataset_projects import ids_in
 from tests.factories.dlt_state_projects import isolate_home, pipelines_dir, project
 from tests.factories.full_refresh_runs import METHODS, entry_of, error_of, last_history, source_of
@@ -159,6 +160,38 @@ def test_a_recorded_table_in_another_case_is_recognised(
     ok(refresh(root, a, {"Events": FRESH}))
 
     assert ids_in(root, "shared", "Events") == FRESH
+
+
+def test_an_unrecorded_table_in_another_case_is_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCHEMA__NAMING", "direct")
+    root, a, b = pair(tmp_path)
+    load(root, a, {"mine": MINE})
+    load(root, b, {"orders": THEIRS})
+    ok(refresh(root, b, {"orders": THEIRS, "Events": ADDED}))
+
+    summary = refresh(root, a, {"Events": FRESH})
+
+    assert error_of(summary, "a") == unrecorded("shared", "Events")
+    assert ids_in(root, "shared", "Events") == ADDED
+
+
+def test_a_dataset_stored_in_another_case_is_read(tmp_path: Path) -> None:
+    # `a` never synced, so it has no record of its own either
+    root, a, b = pair(tmp_path)
+    load(root, b, {"orders": THEIRS})
+    warehouse = tmp_path / "other.duckdb"
+    con = duckdb.connect(str(warehouse))
+    con.execute('CREATE SCHEMA "Shared"')
+    con.execute('CREATE TABLE "Shared".events (id INTEGER)')
+    con.close()
+
+    refusal = shared_dataset_refusal(root, "a", "shared", {"events"}, [a], warehouse)
+
+    assert refusal == unrecorded("shared")
+    missing = tmp_path / "missing.duckdb"
+    assert shared_dataset_refusal(root, "a", "shared", {"events"}, [a], missing) is None
 
 
 def test_a_warehouse_that_cannot_be_read_stops_the_refresh(tmp_path: Path) -> None:

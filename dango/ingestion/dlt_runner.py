@@ -513,7 +513,12 @@ class DltPipelineRunner:
     ) -> dict[str, Any] | None:
         """Failed result when a full refresh must not drop or empty *tables* of *dataset*, or None."""
         refusal = shared_dataset_refusal(
-            self.project_root, source_name, dataset, tables, self.sources_of_this_sync
+            self.project_root,
+            source_name,
+            dataset,
+            tables,
+            self.sources_of_this_sync,
+            self.duckdb_path,
         )
         if refusal is None:
             return None
