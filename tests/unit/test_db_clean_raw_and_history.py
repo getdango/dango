@@ -95,22 +95,26 @@ def test_a_table_in_raw_named_like_a_file_source_leaves_that_sources_history(
     assert ids_in(root, "raw_events") == [1, 2]
 
 
-@pytest.mark.parametrize("configured", ["a", "A", "disabled"])
+@pytest.mark.parametrize(
+    "leftover,enabled",
+    [("a", True), ("A", True), ("a", False)],
+    ids=["enabled", "another-letter-case", "disabled"],
+)
 def test_history_of_a_configured_source_is_never_deleted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leftover: str, enabled: bool
 ) -> None:
-    """`raw_a.a` is a leftover (the source now loads elsewhere), but `a` is still configured."""
-    source = entry("a" if configured == "disabled" else configured, dataset_name="raw_new")
-    if configured == "disabled":
-        source["enabled"] = False
-    root = project(tmp_path, "p1", source)
-    plant(root, "raw_a", ["a"], proven=True)
-    plant_history(root, "a")
+    """`raw_a.a` is a leftover (`a` now loads elsewhere), but `a` is still configured.
+
+    Source names load in lower case; older loads can have recorded another spelling.
+    """
+    root = project(tmp_path, "p1", entry("a", dataset_name="raw_new") | {"enabled": enabled})
+    plant(root, f"raw_{leftover}", [leftover], proven=True)
+    plant_history(root, leftover)
 
     cleaned(root, monkeypatch)
 
     assert raw_tables(root) == {}
-    assert history(root) == {"a": 1}
+    assert history(root) == {leftover: 1}
 
 
 def test_history_stays_when_the_sources_own_file_table_was_not_dropped(
@@ -118,11 +122,13 @@ def test_history_stays_when_the_sources_own_file_table_was_not_dropped(
 ) -> None:
     root = project(tmp_path, "p1")
     plant(root, "raw_files", ["other"], proven=True)
+    plant(root, "raw_elsewhere", ["files"], proven=True)  # same table name, not its file table
     plant_history(root, "files")
 
     output = cleaned(root, monkeypatch)
 
     assert "Dropped raw_files.other" in output
+    assert "Dropped raw_elsewhere.files" in output
     assert history(root) == {"files": 1}
 
 
@@ -229,7 +235,7 @@ def test_status_says_a_raw_table_with_a_record_will_not_be_dropped(
     result = db_status(root, monkeypatch)
 
     assert result.exit_code == 0, result.output
-    assert "does not remove it. 'dango db clean' will not drop it." in result.output
+    assert "so 'dango db clean' does not remove it." in result.output
     assert "Orphaned Tables" not in result.output
 
 
@@ -241,7 +247,7 @@ def test_a_kept_line_does_not_assume_a_sql_tool(
 
     output = cleaned(root, monkeypatch)
 
-    assert "no Dango command removes it" in output
+    assert "'dango db clean' leaves it" in output
     assert "the duckdb Python package installed with Dango" in output
     assert 'DROP TABLE "raw_mine"."t"' in output
 
@@ -272,6 +278,7 @@ def test_a_record_that_cannot_prove_itself_is_not_given_an_end_date(
     output = cleaned(root, monkeypatch)
 
     assert "Kept raw_ev.events: " in output
+    assert "cannot show later that it created it, so 'dango db clean' leaves it." in output
     assert "until" not in output
 
 
