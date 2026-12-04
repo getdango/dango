@@ -287,7 +287,8 @@ class TestWhatCountsAsUsingTheStagingSchema:
         assert len(older) == 1
         plant(runner.project_root, "raw_ev_staging", ["mine"])
 
-        result = two_resources(runner, method, table("log", "append", 3))
+        # The newer package's schema says append; only the older one says merge.
+        result = two_resources(runner, method, table("keyed", "append", 3))
 
         assert result["status"] == "failed"
         assert pending("ev") == older
