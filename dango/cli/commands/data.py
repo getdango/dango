@@ -131,7 +131,10 @@ def db_status(ctx: click.Context) -> None:
                 orphaned_tables.append((schema, table, size))
 
         for line in scan.kept:
-            note = f"{line} 'dango db clean' will not drop it."
+            # a line that already says what `db clean` will do later gets no second verdict
+            note = (
+                line if "'dango db clean'" in line else f"{line} 'dango db clean' will not drop it."
+            )
             console.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
         if scan.kept:
             console.print()

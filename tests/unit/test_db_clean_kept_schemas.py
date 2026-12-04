@@ -129,12 +129,15 @@ def test_the_raw_schema_with_a_record_is_kept_as_a_whole_too(
     assert "until raw.loose is removed" in output
 
 
+@pytest.mark.parametrize(
+    "stored", ["not json", '{"tables": {"events": {}}}'], ids=["unreadable", "does-not-list-itself"]
+)
 def test_a_lost_record_is_not_promised_a_later_clean(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stored: str
 ) -> None:
     root = project(tmp_path, "p1")
     removed_with_a_hand_made_table(root, "merge", "raw_b")
-    sql(root, "UPDATE raw_b._dlt_version SET schema = 'not json'")
+    sql(root, f"UPDATE raw_b._dlt_version SET schema = '{stored}'")
     before = raw_tables(root)["raw_b"]
 
     output = cleaned(root, monkeypatch)

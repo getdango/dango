@@ -133,7 +133,7 @@ def test_the_users_own_schema_and_raw_table_are_kept_without_a_prompt(
     assert "Dropped" not in output
 
 
-def test_a_hand_made_table_in_a_dlt_schema_is_kept_with_the_dlt_tables(
+def test_a_hand_made_table_in_a_dlt_schema_keeps_the_whole_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1")
@@ -142,31 +142,14 @@ def test_a_hand_made_table_in_a_dlt_schema_is_kept_with_the_dlt_tables(
 
     output = cleaned(root, monkeypatch)
 
-    assert raw_tables(root) == {"raw_ev": [*DLT_TABLES, "my_own"]}
-    assert "Dropped raw_ev.events" in output
-    assert "Dropped raw_ev._dlt" not in output
+    assert raw_tables(root) == {"raw_ev": [*DLT_TABLES, "events", "events__kids", "my_own"]}
+    assert "Dropped" not in output
     assert "Kept raw_ev.my_own: Dango has no record that it created it" in output
-    assert "stay while other tables in raw_ev are kept" in output
-    assert "--full-refresh" in output
 
     sql(root, "DROP TABLE raw_ev.my_own")
     cleaned(root, monkeypatch)
 
     assert raw_tables(root) == {}
-
-
-def test_the_advice_for_a_source_added_again_works_and_leaves_the_kept_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = project(tmp_path, "p1")
-    load_then_remove(root, "ev")
-    sql(root, "CREATE TABLE raw_ev.my_own AS SELECT 1 AS id")
-    cleaned(root, monkeypatch)
-    write_sources(root, entry("ev"))
-
-    load(root, "ev", full_refresh=True)
-
-    assert {"events", "my_own"} <= set(raw_tables(root)["raw_ev"])
 
 
 def test_a_view_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,7 +159,7 @@ def test_a_view_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
     output = cleaned(root, monkeypatch)
 
-    assert raw_tables(root)["raw_ev"] == [*DLT_TABLES, "my_view"]
+    assert raw_tables(root)["raw_ev"] == [*DLT_TABLES, "events", "events__kids", "my_view"]
     assert 'DROP VIEW "raw_ev"."my_view"' in output
     assert "Failed to drop" not in output
 
@@ -190,7 +173,7 @@ def test_a_view_that_took_a_recorded_name_is_kept(
 
     output = cleaned(root, monkeypatch)
 
-    assert raw_tables(root)["raw_ev"] == [*DLT_TABLES, "events"]
+    assert raw_tables(root)["raw_ev"] == [*DLT_TABLES, "events", "events__kids"]
     assert 'DROP VIEW "raw_ev"."events"' in output
 
 
@@ -213,7 +196,7 @@ def test_a_record_proves_only_tables_of_its_own_schema_spelled_the_same(
     assert "Events" in raw_tables(root)["raw_ev"]
 
 
-def test_a_hand_made_table_in_a_staging_schema_keeps_its_record(
+def test_a_hand_made_table_in_a_staging_schema_keeps_that_schema_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1")
@@ -222,7 +205,8 @@ def test_a_hand_made_table_in_a_staging_schema_keeps_its_record(
 
     cleaned(root, monkeypatch)
 
-    assert raw_tables(root) == {"raw_mrg_staging": ["_dlt_version", "my_own"]}
+    staging = ["_dlt_version", "my_own", "orders", "orders__kids"]
+    assert raw_tables(root) == {"raw_mrg_staging": staging}
 
 
 @pytest.mark.parametrize(
@@ -230,7 +214,9 @@ def test_a_hand_made_table_in_a_staging_schema_keeps_its_record(
     [
         "UPDATE raw_ev._dlt_version SET schema = 'not json'",
         "UPDATE raw_ev._dlt_version SET schema = '[1, 2]'",
-        'UPDATE raw_ev._dlt_version SET schema = \'{"tables": ["events"]}\'',
+        # every name, but as a list: not the map dlt stores
+        "UPDATE raw_ev._dlt_version SET schema = json_object('tables', ['_dlt_loads', "
+        "'_dlt_pipeline_state', '_dlt_version', 'events', 'events__kids'])",
         "UPDATE raw_ev._dlt_version SET schema = ''",
         "ALTER TABLE raw_ev._dlt_version DROP COLUMN schema",
         "DROP TABLE raw_ev._dlt_version",
@@ -353,30 +339,37 @@ def _mcp_orphans(root: Path, monkeypatch: pytest.MonkeyPatch) -> set[tuple[str, 
     return {(item["schema"], item["table"]) for item in report["orphaned_tables"]}
 
 
+def _one_kept_and_one_removable_schema(root: Path) -> None:
+    load_then_remove(root, "ev")
+    load_then_remove(root, "ok")
+    sql(root, "CREATE TABLE raw_ev.my_own AS SELECT 1 AS id")
+
+
 @pytest.mark.parametrize("report", [lambda r, m: set(orphans(r)), _mcp_orphans], ids=["web", "mcp"])
 def test_the_orphan_reports_list_only_what_db_clean_drops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: Callable[..., set[tuple[str, str]]]
 ) -> None:
     root = project(tmp_path, "p1")
-    load_then_remove(root, "ev")
-    sql(root, "CREATE TABLE raw_ev.my_own AS SELECT 1 AS id")
+    _one_kept_and_one_removable_schema(root)
 
-    assert report(root, monkeypatch) == {("raw_ev", "events"), ("raw_ev", "events__kids")}
+    tables = [*DLT_TABLES, "events", "events__kids"]
+    assert report(root, monkeypatch) == {("raw_ok", table) for table in tables}
 
 
 def test_status_reports_a_kept_table_as_kept_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1")
-    load_then_remove(root, "ev")
-    sql(root, "CREATE TABLE raw_ev.my_own AS SELECT 1 AS id")
+    _one_kept_and_one_removable_schema(root)
 
     result = db_status(root, monkeypatch)
 
     assert result.exit_code == 0, result.output
     assert "Kept raw_ev.my_own" in result.output
+    assert "a later 'dango db clean' then removes them." in result.output
+    assert "removes them. 'dango db clean' will not" not in result.output
     assert "Configured Tables" not in result.output
     listed = result.output.split("Orphaned Tables", 1)[1]
-    assert "events" in listed
+    assert "raw_ok" in listed
+    assert "raw_ev" not in listed
     assert "my_own" not in listed
-    assert "_dlt_" not in listed
