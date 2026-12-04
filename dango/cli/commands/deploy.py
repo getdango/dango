@@ -554,8 +554,8 @@ def _stop_for_mounts(reasons: list[str], done: str) -> NoReturn:
         _print_plain(f"  {reason}")
     _print_plain(done)
     _print_plain(
-        "Unmount what is listed above on the server (if it is busy, stop dango-web and the "
-        "Dango containers first). If a mount holds Dango's project files (for example "
+        "Unmount any mount point named above on the server (if it is busy, stop dango-web and "
+        "the Dango containers first). If a mount holds Dango's project files (for example "
         "/srv/dango itself), remove the Dango containers and volumes with Docker first: "
         "destroy cannot find them once those files are unmounted."
     )
