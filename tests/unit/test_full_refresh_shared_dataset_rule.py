@@ -291,5 +291,5 @@ class TestTheCheckItself:
         assert found == refused(
             "raw_b",
             "Only a dlt_native source can set a dataset_name: give these sources names that lead "
-            "to different datasets, and check their rows there before removing anything.",
+            "to different datasets, and check their rows there before any further full refresh.",
         )

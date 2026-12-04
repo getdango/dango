@@ -27,7 +27,7 @@ __all__ = ["shared_dataset_refusal", "shared_dataset_warnings"]
 
 _RENAME = (
     "Only a dlt_native source can set a dataset_name: give these sources names that lead to "
-    "different datasets, and check their rows there before removing anything."
+    "different datasets, and check their rows there before any further full refresh."
 )
 
 
@@ -76,9 +76,10 @@ def _advice(source_name: str, own: DataSource | None, others: dict[str, DataSour
     theirs = " and ".join(f"'{name}'" for name in names)
     each = "a dataset_name of its own" if len(names) == 1 else "each a dataset_name of its own"
     commands = " and ".join(f"`dango sync {name} --full-refresh`" for name in names)
+    whose = "its" if len(names) == 1 else "their"
     return (
-        f"'{source_name}' cannot change its dataset. Give {theirs} {each}, run {commands} so its "
-        "history is loaded there, check its rows are all there, then run this refresh again."
+        f"'{source_name}' cannot change its dataset. Give {theirs} {each}, run {commands} so {whose} "
+        f"history is loaded there, check {whose} rows are all there, then run this refresh again."
     )
 
 

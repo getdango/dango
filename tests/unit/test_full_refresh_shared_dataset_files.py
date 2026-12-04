@@ -96,6 +96,17 @@ class TestAFileSourceSharingADataset:
         assert ids_in(root, "raw_f", "events") == THEIRS
         assert error_of(summary, "f") == refused("raw_f", move_other("f", "a"), "f", "f", "a")
 
+    def test_a_first_full_refresh_whose_table_is_not_there_yet_runs(
+        self, tmp_path: Path, kind: str
+    ) -> None:
+        root = set_up(tmp_path, kind)
+        ok(sync_tables(root, [native()], {"a": {"events": THEIRS}}))
+
+        ok(sync_tables(root, [file_source(kind, "f")], {}, full_refresh=True))
+
+        assert ids_in(root, "raw_f", "f") == FILES
+        assert ids_in(root, "raw_f", "events") == THEIRS
+
     def test_a_plain_sync_is_not_refused(self, tmp_path: Path, kind: str) -> None:
         root = set_up(tmp_path, kind)
         ok(sync_tables(root, [native()], {"a": {"events": THEIRS}}))
@@ -209,5 +220,5 @@ class TestValidate:
         assert name == "x__y"
         assert message.endswith(
             "Only a dlt_native source can set a dataset_name: give these sources names that lead "
-            "to different datasets, and check their rows there before removing anything."
+            "to different datasets, and check their rows there before any further full refresh."
         )
