@@ -194,14 +194,14 @@ def test_the_clean_lists_only_the_corrected_orphans_before_asking(
 ) -> None:
     root = project(tmp_path, "p1", *sources_of(b="raw_custom"))
     plant(root, "raw_custom", ["events"], state="b")
-    plant(root, "raw_ghost", ["t"], state="ghost")
+    plant(root, "raw_ghost", ["t"], state="ghost", proven=True)
 
     result = db_clean(root, monkeypatch, answer="n\n")
 
     assert result.exit_code == 0, result.output
     assert "raw_ghost.t" in result.output
     assert "raw_custom" not in result.output
-    assert "Found 2 orphaned table(s)" in result.output
+    assert "Found 3 orphaned table(s)" in result.output
     assert set(tables_by_schema(root)) == {"raw_custom", "raw_ghost"}
 
 
@@ -263,10 +263,11 @@ def test_a_leftover_table_of_a_configured_source_without_a_sync_state_is_dropped
 ) -> None:
     """Control: no new keep and no new drop where the sync state does not name the source."""
     root = project(tmp_path, "p1", config_entry("stripe", "stripe", endpoints=["customer"]))
-    plant(root, "raw_stripe", ["customer", "customer__sources", "invoice"])
+    plant(root, "raw_stripe", ["customer", "customer__sources", "invoice"], proven=True)
     assert orphans(root) == [("raw_stripe", "invoice")]
     db_clean(root, monkeypatch)
-    assert tables_by_schema(root)["raw_stripe"] == ["customer", "customer__sources"]
+    left = ["_dlt_version", "customer", "customer__sources"]
+    assert tables_by_schema(root)["raw_stripe"] == left
 
 
 def test_an_unclaimed_schema_is_not_described_as_one_the_source_lists(
