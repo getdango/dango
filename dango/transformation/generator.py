@@ -14,8 +14,8 @@ import jinja2
 
 from dango.config.models import DataSource
 from dango.transformation.sources_file import (
+    SchemaFiles,
     apply_registry_descriptions,
-    declared_tables,
     list_new_tables,
 )
 from dango.utils.dbt_escaping import (
@@ -89,6 +89,7 @@ class DbtModelGenerator:
         self.staging_dir = self.dbt_models_dir / "staging"
         self.templates_dir = Path(__file__).parent.parent / "templates" / "dbt"
         self.duckdb_path = project_root / "data" / "warehouse.duckdb"
+        self._schema_files = SchemaFiles(project_root)  # renewed by generate_all_models
 
         # Initialize Jinja2 environment
         self.jinja_env = jinja2.Environment(
@@ -355,7 +356,7 @@ class DbtModelGenerator:
             and "geographic_stats" in self._discover_tables_from_db(f"raw_{source_name}")
             and (
                 not sources_file.exists()
-                or "geographic_stats" in declared_tables(self.project_root, source_name)
+                or "geographic_stats" in self._schema_files.tables(source_name)
             )
         ):
             self.staging_dir.mkdir(parents=True, exist_ok=True)
@@ -556,6 +557,7 @@ class DbtModelGenerator:
             "errors": [],
             "source_notices": [],
         }
+        self._schema_files = SchemaFiles(self.project_root)  # parses each file once per run
 
         for source in sources:
             try:
@@ -643,7 +645,7 @@ class DbtModelGenerator:
 
                 render = partial(self._render_sources_yml, source, schema_name, by_name)
                 listing = list_new_tables(
-                    self.project_root,
+                    self._schema_files,
                     source.name,
                     sources_file,
                     list(by_name),
@@ -651,17 +653,14 @@ class DbtModelGenerator:
                 )
                 # Only write the whole file if it doesn't exist (never overwrite it)
                 if generate_schema_yml and by_name and not sources_file.exists():
-                    elsewhere = declared_tables(self.project_root, source.name)
-                    names = [
-                        name
-                        for name, table in by_name.items()
-                        if not (table["customized"] and name in elsewhere)
-                    ]
+                    elsewhere = self._schema_files.tables(source.name)
+                    names = [name for name in by_name if name not in elsewhere]
                     if names:
                         sources_yml = render(names)
                         with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
                             f.write(sources_yml)
                         record_current(self.project_root, sources_file, ignore_line_endings=True)
+                        self._schema_files.add(source.name, names)
 
                 # Auto-provision geo_targets seed for Google Ads sources
                 if source.type.value == "google_ads":

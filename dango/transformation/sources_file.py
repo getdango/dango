@@ -48,39 +48,80 @@ class Listing:
     reason: str = ""
 
 
-def declared_tables(project_root: Path, source_name: str) -> set[str]:
-    """Table names that any schema file of the dbt project declares for *source_name*."""
-    dbt_dir = project_root / "dbt"
-    try:
-        config = yaml.safe_load((dbt_dir / "dbt_project.yml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError):
-        config = None
-
-    names: set[str] = set()
-    for key, default in _RESOURCE_PATHS.items():
-        configured = config.get(key) if isinstance(config, dict) else None
-        for folder in configured if isinstance(configured, list) else [default]:
-            for path in (dbt_dir / str(folder)).rglob("*"):
-                if path.suffix in (".yml", ".yaml"):
-                    names |= _tables_in(path, source_name)
-    return names
+def load_yaml(text: str | bytes) -> Any:
+    """Parse YAML safely, with libyaml when PyYAML was built with it (much faster)."""
+    if hasattr(yaml, "CSafeLoader"):
+        return yaml.load(text, Loader=yaml.CSafeLoader)
+    return yaml.safe_load(text)
 
 
-def _tables_in(path: Path, source_name: str) -> set[str]:
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        return {
-            str(table["name"])
-            for source in data["sources"]
-            if source["name"] == source_name
-            for table in source.get("tables") or []
-        }
-    except (OSError, ValueError, yaml.YAMLError, KeyError, TypeError, AttributeError):
-        return set()  # not a schema file with sources (or one dbt cannot read either)
+class SchemaFiles:
+    """What the dbt project's schema files declare; each file is parsed once per instance."""
+
+    def __init__(self, project_root: Path) -> None:
+        self.project_root = project_root
+        # path -> (parsed without error, {source name: table names})
+        self._files: dict[Path, tuple[bool, dict[str, set[str]]]] = {}
+        self._declared: dict[str, set[str]] | None = None
+        self._written: dict[str, set[str]] = {}
+
+    def readable(self, path: Path) -> bool:
+        """False when *path* cannot be read as YAML."""
+        return self._read(path)[0]
+
+    def tables(self, source_name: str) -> set[str]:
+        """Table names declared for *source_name*, by a schema file or by this run."""
+        if self._declared is None:
+            self._declared = {}
+            for path in self._paths():
+                for name, tables in self._read(path)[1].items():
+                    self._declared.setdefault(name, set()).update(tables)
+        return self._declared.get(source_name, set()) | self._written.get(source_name, set())
+
+    def add(self, source_name: str, tables: list[str]) -> None:
+        """Note tables this run has just written into a sources file."""
+        self._written.setdefault(source_name, set()).update(tables)
+
+    def _paths(self) -> list[Path]:
+        dbt_dir = self.project_root / "dbt"
+        try:
+            config = load_yaml((dbt_dir / "dbt_project.yml").read_text(encoding="utf-8"))
+        except (OSError, ValueError, yaml.YAMLError):
+            config = None
+        paths: dict[Path, None] = {}  # ordered, and one entry when folders overlap
+        for key, default in _RESOURCE_PATHS.items():
+            configured = config.get(key) if isinstance(config, dict) else None
+            for folder in configured if isinstance(configured, list) else [default]:
+                for path in (dbt_dir / str(folder)).rglob("*"):
+                    if path.suffix in (".yml", ".yaml"):
+                        paths[path] = None
+        return list(paths)
+
+    def _read(self, path: Path) -> tuple[bool, dict[str, set[str]]]:
+        if path not in self._files:
+            try:
+                data = load_yaml(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, yaml.YAMLError):
+                self._files[path] = (False, {})
+            else:
+                self._files[path] = (True, _sources_in(data))
+        return self._files[path]
+
+
+def _sources_in(data: Any) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+    sources = data.get("sources") if isinstance(data, dict) else None
+    for source in sources if isinstance(sources, list) else []:
+        try:
+            names = {str(table["name"]) for table in source.get("tables") or []}
+            found.setdefault(source["name"], set()).update(names)
+        except (KeyError, TypeError, AttributeError):
+            continue  # an entry dbt cannot read either
+    return found
 
 
 def list_new_tables(
-    project_root: Path,
+    schema_files: SchemaFiles,
     source_name: str,
     sources_file: Path,
     tables: list[str],
@@ -89,7 +130,7 @@ def list_new_tables(
     """Append to an existing *sources_file* the *tables* that nothing declares yet.
 
     Args:
-        project_root: Path to the Dango project root.
+        schema_files: The run's view of the project's schema files.
         source_name: Source whose declarations are checked.
         sources_file: ``sources_<name>.yml``; nothing happens when it does not exist.
         tables: Tables that staging models read.
@@ -98,22 +139,22 @@ def list_new_tables(
     """
     if not tables or not sources_file.exists():
         return Listing()
-    declared = declared_tables(project_root, source_name)
+    declared = schema_files.tables(source_name)
     missing = [name for name in dict.fromkeys(tables) if name not in declared]
     if not missing:
         return Listing()
 
-    try:
-        yaml.safe_load(sources_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError):
+    if not schema_files.readable(sources_file):
         return Listing(unlisted=missing, reason="unreadable")
     if render is None:
         return Listing(unlisted=missing, reason="models_only")
+    project_root = schema_files.project_root
     # A checkout that converted the line endings (git on Windows) is not an edit.
     if not is_unmodified(project_root, sources_file, ignore_line_endings=True):
         return Listing(unlisted=missing, reason="edited")
     if not _append(project_root, sources_file, render(missing)):
         return Listing(unlisted=missing, reason="write_failed")
+    schema_files.add(source_name, missing)
     return Listing(added=missing)
 
 
@@ -130,9 +171,9 @@ def _append(project_root: Path, sources_file: Path, rendered: str) -> bool:
         updated = original + block.encode("utf-8").replace(b"\n", newline)
 
         # The result must be the old document plus the new tables, nothing else.
-        expected = yaml.safe_load(original)
-        expected["sources"][0]["tables"].extend(yaml.safe_load("tables:\n" + block)["tables"])
-        if yaml.safe_load(updated) != expected:
+        expected = load_yaml(original)
+        expected["sources"][0]["tables"].extend(load_yaml("tables:\n" + block)["tables"])
+        if load_yaml(updated) != expected:
             return False
 
         with tempfile.NamedTemporaryFile(
@@ -210,6 +251,13 @@ def report_source_notices(
             for table in unlisted:
                 out(f"      - name: {yaml_scalar(table)}")
             out(f"  Then run: dango sync {source}   (or: dango generate)")
+        if notice["reason"] == "edited":
+            out(
+                "  If you never edited that file, you can instead move it out of the dbt folder "
+                "(keep the copy) and run 'dango generate': Dango writes it again with the tables "
+                "now in the warehouse and keeps it up to date. Edits in the old copy are not "
+                "carried over."
+            )
         if notice["missing"]:
             out(f"  No staging model is written until then for: {', '.join(notice['missing'])}")
         if notice["broken"]:
