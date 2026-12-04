@@ -99,6 +99,9 @@ def _kept_by_state(
 def scan_orphans(duckdb_path: Path, config: DangoConfig) -> OrphanScan:
     """Orphaned raw tables of the warehouse, and the schemas kept because their owner is unclear.
 
+    Only the schema `raw` and schemas starting with the literal text `raw_` are candidates (case
+    sensitive: `RAW_x` is not one). Any other schema, such as `rawhistory`, is never listed.
+
     A schema is orphaned only when no configured source (enabled or not) may write to it AND its
     sync state, if it has one, names no configured source's pipeline. A schema that two sources
     share, or whose state cannot be read, is kept and reported.
@@ -108,7 +111,7 @@ def scan_orphans(duckdb_path: Path, config: DangoConfig) -> OrphanScan:
         tables = conn.execute("""
             SELECT table_schema, table_name
             FROM information_schema.tables
-            WHERE table_schema = 'raw' OR table_schema LIKE 'raw_%'
+            WHERE table_schema = 'raw' OR table_schema LIKE 'raw\\_%' ESCAPE '\\'
             ORDER BY table_schema, table_name
         """).fetchall()
 

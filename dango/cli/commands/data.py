@@ -113,6 +113,11 @@ def db_status(ctx: click.Context) -> None:
                 if schema.casefold() in scan.kept_schemas:
                     continue  # reported below: its owner is unclear, `db clean` leaves it alone
                 is_configured = (schema, table) not in orphan_keys
+                # Not `raw`/`raw_*` and no source claims it (say `rawhistory`): not Dango's to list
+                if not (schema == "raw" or schema.startswith("raw_")) and not is_table_configured(
+                    schema, table, schema_to_tables, source_to_schema, actual_raw_tables
+                ):
+                    continue
             else:
                 is_configured = is_table_configured(
                     schema, table, schema_to_tables, source_to_schema, actual_raw_tables
