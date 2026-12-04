@@ -155,6 +155,20 @@ class TestARefreshThatWouldRemoveAnotherSourcesRowsIsRefused:
         assert ids_in(root, shared_by(method), "orders") == THEIRS
         assert_refused(root, summary, unknown_refusal(shared_by(method)))
 
+    def test_a_sharer_only_ever_fully_refreshed_has_no_record(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        # A staged refresh loads through another pipeline: `b`'s own record stays empty
+        root = project(tmp_path, "p", entries(method)[1])
+        ok(refresh(root, [theirs(method)], {"b": {"orders": THEIRS}}))
+        project(tmp_path, "p", *entries(method))
+        ok(sync_tables(root, [mine(method)], {"a": {"events": MINE}}))
+
+        summary = refresh(root, [mine(method)], {"a": {"events": FRESH}})
+
+        assert error_of(summary, "a") == unknown_refusal(shared_by(method))
+        assert ids_in(root, shared_by(method)) == MINE
+
     def test_a_record_made_in_another_project_folder_does_not_count(
         self, tmp_path: Path, method: str
     ) -> None:

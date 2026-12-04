@@ -118,18 +118,21 @@ class TestAFileSourceSharingADataset:
         assert ids_in(root, "raw_f", "f") == FILES
 
 
-def test_a_staged_refresh_does_not_replace_a_file_sources_table(tmp_path: Path) -> None:
-    # The file source is `Sales`: DuckDB reads its table and dlt's `sales` as the same one
-    root = set_up(tmp_path, "local_files", "Sales")
+@pytest.mark.parametrize("table", ["sales", "Sales"])
+def test_a_staged_refresh_does_not_replace_a_file_sources_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: str
+) -> None:
+    # With dlt's `direct` naming a table keeps its case; DuckDB reads `Sales` and `sales` as one
+    monkeypatch.setenv("SCHEMA__NAMING", "direct")
+    root = set_up(tmp_path, "local_files", "sales")
     a = source_of(NATIVE, "a", "raw_sales")
-    ok(sync_tables(root, [file_source("local_files", "Sales")], {}))
+    ok(sync_tables(root, [file_source("local_files", "sales")], {}))
     ok(sync_tables(root, [a], {"a": {"events": THEIRS}}))
-    before = ids_in(root, "raw_sales", "sales")
 
-    summary = sync_tables(root, [a], {"a": {"sales": THEIRS}}, full_refresh=True)
+    summary = sync_tables(root, [a], {"a": {table: THEIRS}}, full_refresh=True)
 
-    assert "source 'Sales', which also writes the table(s) sales" in error_of(summary, "a")
-    assert ids_in(root, "raw_sales", "sales") == before == FILES
+    assert f"source 'sales', which also writes the table(s) {table}." in error_of(summary, "a")
+    assert ids_in(root, "raw_sales", "sales") == FILES
 
 
 HEAVY = (
@@ -179,8 +182,8 @@ class TestValidate:
 
         assert shared_warnings(root) == [
             "Sources 'a' and 'b' share the dataset shared and Dango has no record of the tables "
-            "'b' writes, so `dango sync a --full-refresh` is refused. Give each source its own "
-            "dataset (dataset_name on a dlt_native source)."
+            "'b' writes, so `dango sync a --full-refresh` can be refused. Give each source its "
+            "own dataset (dataset_name on a dlt_native source)."
         ]
 
     def test_it_does_not_warn_about_different_table_names(self, tmp_path: Path) -> None:
