@@ -228,8 +228,26 @@ class TestAMergeSyncIsRefused:
         ):
             summary = merge(root, method)
 
-        assert "could not check" in assert_refused(summary, "staging schema")
+        error = assert_refused(summary, "staging schema")
+        assert "could not check" in error
+        assert "then sync again" in error
         assert "raw_a" not in tables_by_schema(root)
+
+    def test_ctrl_c_during_the_check_stops_the_sync(self, tmp_path: Path, method: str) -> None:
+        root = project(tmp_path, "p", entry_of(method, "a"), entry_of(method, "b"))
+        plant(root, "raw_a_staging", ["_dlt_version"])
+
+        with patch(
+            "dango.ingestion.staging_cleanup._tables_in",
+            side_effect=duckdb.InterruptException("INTERRUPT Error: Interrupted!"),
+        ):
+            summary = merge(root, method, "a", "b")
+
+        assert summary["interrupted"] is True, summary
+        assert summary["interrupted_source"] == "a"
+        assert summary["success_sources"] == []
+        assert last_history(root, "a")["status"] == "interrupted"
+        assert not {"raw_a", "raw_b"} & set(tables_by_schema(root))
 
 
 class TestTheSchemaDltReallyUses:
@@ -373,6 +391,25 @@ class TestANormalProjectIsNeverRefused:
                 full_refresh=full_refresh,
             )
             assert result["status"] == "success", (disposition, full_refresh, result)
+
+    def test_a_merge_table_that_never_had_rows(self, tmp_path: Path, method: str) -> None:
+        """dlt leaves the staging schema alone for a table it has never received data for."""
+        runner = DltPipelineRunner(project(tmp_path, "p", entry_of(method, "ev")))
+        plant(runner.project_root, "raw_ev_staging", ["mine"])
+
+        @dlt.resource(
+            name="keyed",
+            write_disposition="merge",
+            primary_key="id",
+            columns={"id": {"data_type": "bigint"}},
+        )
+        def never() -> Any:
+            yield []  # an empty page puts the table in the schema, a bare return would not
+
+        result = two_resources(runner, method, never, table("log", "append", 3))
+
+        assert result["status"] == "success", result
+        assert tables_by_schema(runner.project_root)["raw_ev_staging"] == ["mine"]
 
     def test_an_empty_staging_schema(self, tmp_path: Path, method: str) -> None:
         root = project(tmp_path, "p", entry_of(method, "a"))

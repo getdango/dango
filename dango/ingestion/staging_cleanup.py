@@ -19,6 +19,7 @@ from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource
 from dango.config.source_checks import staging_collisions
 from dango.config.source_datasets import claimed_schemas, schemas_of
+from dango.ingestion.interrupts import reraise_if_interrupt
 from dango.logging import get_logger
 from dango.validation import quote_identifier
 
@@ -194,10 +195,12 @@ def merge_staging_refusal(
                     f"schema, drop the schema {schema}, then sync again."
                 )
     except Exception as exc:
+        reraise_if_interrupt(exc)
         logger.debug("merge_staging_check_failed", error_type=type(exc).__name__)
         return (
             f"Source '{source_name}' was not synced: Dango could not check the staging schema this "
-            "load would use. Nothing was written to the warehouse."
+            "load would use. Nothing was written to the warehouse. Make sure the warehouse can be "
+            "read and no other program is holding it, then sync again."
         )
     finally:
         connection.close()
