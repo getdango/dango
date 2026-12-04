@@ -10,6 +10,7 @@ Integrates with dbt for data transformation, including auto-generation of stagin
 |------|---------|----------------------|
 | `__init__.py` | dbt CLI execution functions | `run_dbt_models`, `run_dbt_snapshots`, `generate_dbt_docs`, `installed_dbt_version`, `_get_dbt_executable`, `_dbt_telemetry_env` |
 | `generator.py` | Auto-generates dbt staging models from data sources. Quotes DuckDB keywords/digit-leading column names; data-derived text goes through `dango/utils/dbt_escaping.py` filters so dbt never renders it as Jinja | `DbtModelGenerator`, `generate_staging_models`, `_quote_column_name` |
+| `sources_file.py` | Tables that appear after `sources_<source>.yml` was written: appended only while the file still matches its recorded hash (existing bytes kept, atomic replace); otherwise the user is told which tables to add and the generator writes no new model for them. `declared_tables()` reads `sources:` from every dbt resource path, so a table declared elsewhere is never declared twice | `list_new_tables`, `declared_tables`, `report_source_notices`, `apply_registry_descriptions` |
 | `model_service.py` | Non-interactive create/update/remove of dbt models (naming, lineage validation, SQL rendering, `dbt parse` gate with rollback, `DbtLock`-guarded table drop); used by the model wizard, `dango model remove`, and MCP model tools | `create_model`, `update_model`, `remove_model`, `validate_model_sql`, `render_model_sql`, `extract_refs`, `find_model`, `list_models`, `parse_project`, `ModelServiceError` |
 | `model_common.py` | Shared types (`ModelServiceError`, `ModelChangeResult`), naming normalisation and recursive model lookup | `normalize_model_name`, `find_model`, `list_models` |
 | `model_sql.py` | `ref()`/`source()` extraction, lineage validation, SQL file rendering | `extract_refs`, `validate_model_sql`, `render_model_sql` |
@@ -42,6 +43,7 @@ Integrates with dbt for data transformation, including auto-generation of stagin
 - `dango/cli/schema_manager.py`, `dango/visualization/metabase.py` — lazy imports in `build_finalize.py`
 
 **Used by:**
+- `dango/ingestion/dlt_runner.py` (`run_sync`) and `dango/cli/commands/transform.py` (`dango generate`) — `report_source_notices` for the generator's `source_notices`
 - `dango/cli/commands/transform.py` (`dango run`) and `dango/cli/commands/mcp_operations.py` (`run_transform`) — `finalize_dbt_build`, `summarize_run_results`
 - `dango/cli/main.py` — `DbtModelGenerator` for `dango generate` command
 - `dango/cli/commands/snapshot.py` — `run_dbt_snapshots` for `dango snapshot run`
