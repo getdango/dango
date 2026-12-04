@@ -135,6 +135,19 @@ def test_a_staged_refresh_does_not_replace_a_file_sources_table(
     assert ids_in(root, "raw_sales", "sales") == FILES
 
 
+def test_a_file_refresh_finds_a_table_recorded_in_another_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SCHEMA__NAMING", "direct")
+    root = set_up(tmp_path, "local_files", "sales")
+    ok(sync_tables(root, [source_of(NATIVE, "a", "raw_sales")], {"a": {"Sales": THEIRS}}))
+
+    summary = sync_tables(root, [file_source("local_files", "sales")], {}, full_refresh=True)
+
+    assert "which also writes the table(s) sales." in error_of(summary, "sales")
+    assert ids_in(root, "raw_sales", "sales") == THEIRS
+
+
 HEAVY = (
     "_check_scaffold",
     "_check_dbt_setup",
