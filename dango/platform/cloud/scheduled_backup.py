@@ -768,7 +768,7 @@ def _create_local_archive(
             manifest_file.write(manifest_json)
     finally:
         if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
+            _remove_leftover_dir(staging)
         if not nothing_stopped:
             _start_services()
 
@@ -1177,7 +1177,7 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
             if metabase_vol is None:
                 raise CloudProvisioningError(METABASE_VOLUME_MISSING)
     except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_leftover_dir(staging)
         raise
     warnings: list[str] = []
 
@@ -1298,7 +1298,7 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
     finally:
         for leftover in (staging, private_dir, kept_dir):
             if leftover is not None:
-                shutil.rmtree(leftover, ignore_errors=True)
+                _remove_leftover_dir(leftover)
         if not nothing_stopped:
             _start_services()
     return warnings
@@ -1331,9 +1331,20 @@ def _private_restore_dir(prefix: str, *, service_write: bool = False) -> Path:
         _run_local(["chown", f"root:{SERVICE_USER}", str(path)], step="restore_files")
         path.chmod(0o770 if service_write else 0o750)
     except Exception:
-        shutil.rmtree(path, ignore_errors=True)
+        _remove_leftover_dir(path)
         raise
     return path
+
+
+def _remove_leftover_dir(path: Path) -> None:
+    """Best-effort ``rmtree`` of a leftover; kept if something is mounted at or below it."""
+    from dango.platform.cloud import restore_rename
+
+    reason = restore_rename.kept_reason(str(path), restore_rename.MOUNT_TABLE)
+    if reason:
+        _logger.warning("leftover_directory_kept", path=str(path), reason=reason)
+        return
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def enable_scheduled_backup() -> bool:
