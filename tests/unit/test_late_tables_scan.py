@@ -184,6 +184,7 @@ class TestMovingAnOldFileAside:
         assert "move it out of the dbt folder" in output
         assert "keep the copy" in output
         assert "Edits in the old copy are not carried over." in output
+        assert "delete that model too, or dbt stops." in " ".join(output.split())
         assert output.isascii()
 
     @pytest.mark.parametrize("reason", ["unreadable", "models_only"])

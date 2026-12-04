@@ -256,7 +256,9 @@ def report_source_notices(
                 "  If you never edited that file, you can instead move it out of the dbt folder "
                 "(keep the copy) and run 'dango generate': Dango writes it again with the tables "
                 "now in the warehouse and keeps it up to date. Edits in the old copy are not "
-                "carried over."
+                "carried over. A table it lists that is no longer in the warehouse is left out: if "
+                "that table still has a staging model (stg_<source>__<table>.sql), delete that "
+                "model too, or dbt stops."
             )
         if notice["missing"]:
             out(f"  No staging model is written until then for: {', '.join(notice['missing'])}")
