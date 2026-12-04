@@ -314,6 +314,7 @@ def generate(ctx: click.Context, models: bool, generate_all: bool, force: bool) 
 
     from dango.config import get_config
     from dango.transformation.generator import DbtModelGenerator
+    from dango.transformation.sources_file import report_source_notices
 
     from ..utils import require_project_context
 
@@ -385,6 +386,8 @@ def generate(ctx: click.Context, models: bool, generate_all: bool, force: bool) 
             for item in summary["skipped"]:
                 console.print(f"  • {item['source']}: {item['reason']}")
             console.print()
+
+        report_source_notices(console, project_root, summary.get("source_notices", []))
 
         if summary["errors"]:
             console.print("[red]❌ Errors:[/red]\n")

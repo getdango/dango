@@ -5,6 +5,7 @@ Automatically generates dbt staging models from configured data sources.
 
 import re
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,11 @@ import duckdb
 import jinja2
 
 from dango.config.models import DataSource
+from dango.transformation.sources_file import (
+    SchemaFiles,
+    apply_registry_descriptions,
+    list_new_tables,
+)
 from dango.utils.dbt_escaping import (
     comment_text,
     jinja_string_literal,
@@ -83,6 +89,7 @@ class DbtModelGenerator:
         self.staging_dir = self.dbt_models_dir / "staging"
         self.templates_dir = Path(__file__).parent.parent / "templates" / "dbt"
         self.duckdb_path = project_root / "data" / "warehouse.duckdb"
+        self._schema_files = SchemaFiles(project_root)  # renewed by generate_all_models
 
         # Initialize Jinja2 environment
         self.jinja_env = jinja2.Environment(
@@ -318,8 +325,8 @@ class DbtModelGenerator:
         """Provision geo_targets seed CSV and staging join model for Google Ads.
 
         Copies the seed file if it doesn't already exist. The staging join model is written
-        only when ``raw_<name>.geographic_stats`` exists, because the model reads that table
-        and dbt stops every run in the project while a model's source is undefined.
+        only when ``raw_<name>.geographic_stats`` exists and no existing sources file leaves
+        it out, because dbt stops every run in the project while a model's source is undefined.
         This runs on every sync so existing projects get the seed retroactively.
 
         Args:
@@ -343,8 +350,14 @@ class DbtModelGenerator:
 
         # 2. Create staging join model from template (only once its source table exists)
         model_dest = self.staging_dir / f"stg_{source_name}__geo_names.sql"
-        if not model_dest.exists() and "geographic_stats" in self._discover_tables_from_db(
-            f"raw_{source_name}"
+        sources_file = self.staging_dir / f"sources_{source_name}.yml"
+        if (
+            not model_dest.exists()
+            and "geographic_stats" in self._discover_tables_from_db(f"raw_{source_name}")
+            and (
+                not sources_file.exists()
+                or "geographic_stats" in self._schema_files.tables(source_name)
+            )
         ):
             self.staging_dir.mkdir(parents=True, exist_ok=True)
             template = (self.templates_dir / "stg_geo_names.sql").read_text(encoding="utf-8")
@@ -448,6 +461,18 @@ class DbtModelGenerator:
         template = self.jinja_env.get_template("sources.yml.j2")
         return template.render(**context)
 
+    def _render_sources_yml(
+        self,
+        source: DataSource,
+        schema_name: str,
+        tables: dict[str, dict[str, Any]],
+        names: list[str],
+    ) -> str:
+        """A sources file for *names*, with the registry's column descriptions."""
+        entries = [tables[name] for name in names]
+        apply_registry_descriptions(source.name, source.type.value, entries)
+        return self.generate_sources_yml(source, schema_name, entries)
+
     def _enrich_columns_from_profiling(
         self, source_name: str, table_name: str, columns: list[dict[str, Any]]
     ) -> None:
@@ -524,13 +549,15 @@ class DbtModelGenerator:
             skip_customized: If True, skip models that have been customized by user
 
         Returns:
-            Summary of generated models
+            Summary of generated models; ``source_notices`` is for ``report_source_notices``.
         """
         summary = {
             "generated": [],
             "skipped": [],
             "errors": [],
+            "source_notices": [],
         }
+        self._schema_files = SchemaFiles(self.project_root)  # parses each file once per run
 
         for source in sources:
             try:
@@ -540,33 +567,13 @@ class DbtModelGenerator:
                 # Always use raw_{source_name} schema (industry best practice)
                 schema_name = f"raw_{source.name}"
 
-                # Auto-provision geo_targets seed for Google Ads sources
-                if source.type.value == "google_ads":
-                    geo_provisioned = self._provision_geo_targets(source.name)
-                    if geo_provisioned:
-                        import logging
-
-                        logging.getLogger(__name__).info(
-                            "geo_targets_provisioned: %s", ", ".join(geo_provisioned)
-                        )
-
                 # Try to get endpoints from config, fall back to DB discovery
                 endpoints = self._get_source_endpoints(source)
                 if not endpoints:
                     endpoints = self._discover_tables_from_db(schema_name)
 
-                if not endpoints:
-                    summary["skipped"].append(
-                        {
-                            "source": source.name,
-                            "reason": "No tables found in database (run dango sync first)",
-                        }
-                    )
-                    continue
-
-                # Collect tables for sources.yml
-                tables_for_yml = []
-                generated_models = []
+                # Every table with data, collected before any file is written
+                found = []
 
                 for endpoint in endpoints:
                     # Normalize table name the same way dlt does:
@@ -604,7 +611,8 @@ class DbtModelGenerator:
                     # Naming: stg_{source_name}__{table_name}.sql
                     model_file = self.staging_dir / f"stg_{source.name}__{table_name}.sql"
 
-                    if skip_customized and not self.is_auto_generated(model_file):
+                    customized = skip_customized and not self.is_auto_generated(model_file)
+                    if customized:
                         summary["skipped"].append(
                             {
                                 "source": source.name,
@@ -612,7 +620,6 @@ class DbtModelGenerator:
                                 "reason": "User-customized (marker comment removed)",
                             }
                         )
-                        continue
 
                     # Filter internal metadata columns for staging context
                     staging_columns = [
@@ -620,6 +627,98 @@ class DbtModelGenerator:
                         for c in columns
                         if not c["name"].startswith("_dlt_") and not c["name"].startswith("_dango_")
                     ]
+
+                    found.append(
+                        {
+                            "endpoint": endpoint,
+                            "name": table_name,
+                            "columns": columns,
+                            "staging_columns": staging_columns,
+                            "model_file": model_file,
+                            "customized": customized,
+                        }
+                    )
+
+                # sources_<name>.yml comes first: a model must not read an unlisted table.
+                sources_file = self.staging_dir / f"sources_{source.name}.yml"
+                by_name = {table["name"]: table for table in found}
+
+                render = partial(self._render_sources_yml, source, schema_name, by_name)
+                listing = list_new_tables(
+                    self._schema_files,
+                    source.name,
+                    sources_file,
+                    list(by_name),
+                    render if generate_schema_yml else None,
+                )
+                # Only write the whole file if it doesn't exist (never overwrite it)
+                if generate_schema_yml and by_name and not sources_file.exists():
+                    elsewhere = self._schema_files.tables(source.name)
+                    names = [name for name in by_name if name not in elsewhere]
+                    if names:
+                        sources_yml = render(names)
+                        with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
+                            f.write(sources_yml)
+                        record_current(self.project_root, sources_file, ignore_line_endings=True)
+                        self._schema_files.add(source.name, names)
+
+                # Auto-provision geo_targets seed for Google Ads sources
+                if source.type.value == "google_ads":
+                    geo_provisioned = self._provision_geo_targets(source.name)
+                    if geo_provisioned:
+                        import logging
+
+                        logging.getLogger(__name__).info(
+                            "geo_targets_provisioned: %s", ", ".join(geo_provisioned)
+                        )
+
+                if not endpoints:
+                    summary["skipped"].append(
+                        {
+                            "source": source.name,
+                            "reason": "No tables found in database (run dango sync first)",
+                        }
+                    )
+                    continue
+
+                # Unlisted tables: no new model; an existing generated one is kept and reported.
+                missing: list[str] = []
+                broken: list[str] = []
+                for name in listing.unlisted:
+                    model_file = by_name[name]["model_file"]
+                    if model_file.exists() and self.is_auto_generated(model_file):
+                        broken.append(name)
+                    elif not (model_file.exists() and by_name[name]["customized"]):
+                        missing.append(name)
+                if listing.added or missing or broken:
+                    summary["source_notices"].append(
+                        {
+                            "source": source.name,
+                            "file": sources_file.relative_to(self.project_root).as_posix(),
+                            "added": listing.added,
+                            "missing": missing,
+                            "broken": broken,
+                            "reason": listing.reason,
+                        }
+                    )
+
+                tables_for_yml = []
+                generated_models = []
+                for table in found:
+                    endpoint, table_name = table["endpoint"], table["name"]
+                    model_file = table["model_file"]
+                    columns, staging_columns = table["columns"], table["staging_columns"]
+                    if table["customized"]:
+                        continue
+                    if table_name in missing:
+                        summary["skipped"].append(
+                            {
+                                "source": source.name,
+                                "endpoint": endpoint,
+                                "reason": f"Table {table_name} is not listed in {sources_file.name}",
+                            }
+                        )
+                        continue
 
                     # Infer deduplication strategy
                     dedup_strategy, dedup_columns = self.infer_dedup_strategy(
@@ -674,7 +773,6 @@ class DbtModelGenerator:
                         }
                     )
 
-                    # Add to sources.yml tables list (all columns including internal)
                     tables_for_yml.append(
                         {
                             "name": table_name,
@@ -683,49 +781,8 @@ class DbtModelGenerator:
                         }
                     )
 
-                # Generate sources.yml for all tables (documents raw tables)
-                sources_file = None
                 staging_schema_file = None
                 if generate_schema_yml and tables_for_yml:
-                    sources_file = self.staging_dir / f"sources_{source.name}.yml"
-                    # Only write if file doesn't exist (don't overwrite user customizations)
-                    if not sources_file.exists():
-                        # Enrich columns with registry descriptions for sources.yml.
-                        # Registry descriptions take precedence over auto-generated placeholders
-                        # from get_table_schema(). Columns not in registry keep their auto-generated
-                        # description.
-                        # Note: Must use source.type.value (registry key), not source.name.
-                        from dango.ingestion.sources.registry import (
-                            get_source_metadata,  # lazy import
-                        )
-
-                        source_reg = get_source_metadata(source.type.value) or {}
-                        col_descs = source_reg.get("column_descriptions", {})
-                        for table_entry in tables_for_yml:
-                            table_descs = col_descs.get(table_entry["name"], {})
-                            actual_col_names = {col["name"] for col in table_entry["columns"]}
-                            # Warn if registry describes columns that don't exist in schema
-                            unknown_cols = set(table_descs.keys()) - actual_col_names
-                            if unknown_cols:
-                                import warnings
-
-                                warnings.warn(
-                                    f"Source '{source.name}' registry describes columns "
-                                    f"that don't exist in table '{table_entry['name']}': "
-                                    f"{unknown_cols}. These descriptions will be ignored.",
-                                    stacklevel=2,
-                                )
-                            # Enrich actual columns with descriptions from registry.
-                            # Only update if explicitly in registry; preserve auto-generated
-                            # placeholders for columns not listed in registry.
-                            for col in table_entry["columns"]:
-                                if col["name"] in table_descs:
-                                    col["description"] = table_descs[col["name"]]
-
-                        sources_yml = self.generate_sources_yml(source, schema_name, tables_for_yml)
-                        with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
-                            f.write(sources_yml)
-
                     # Generate staging schema.yml (documents staging models)
                     # Uses staging_columns (excludes _dlt_*/_dango_* internal columns)
                     staging_models_for_yml = []
@@ -760,7 +817,9 @@ class DbtModelGenerator:
                             "source": source.name,
                             "schema": schema_name,
                             "models": generated_models,
-                            "sources": str(sources_file) if sources_file else None,
+                            "sources": str(sources_file)
+                            if generate_schema_yml and tables_for_yml
+                            else None,
                         }
                     )
 
