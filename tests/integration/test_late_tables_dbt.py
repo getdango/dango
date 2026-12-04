@@ -107,3 +107,17 @@ def test_edited_sources_file_keeps_dbt_working_until_the_user_adds_the_table(
     sources_file.write_text(edited + "      - name: refunds\n", encoding="utf-8", newline="\n")
     _generate(project)
     assert "PASS=2 " in _dbt_run(project)
+
+
+def test_first_write_beside_a_users_own_declaration_builds(project: Path, tmp_path: Path):
+    """A table another schema file already declares is not declared a second time."""
+    (project / "dbt" / "models" / "mine.yml").write_text(
+        "version: 2\nsources:\n  - name: shop\n    schema: raw_shop\n    tables:\n"
+        "      - name: orders\n",
+        encoding="utf-8",
+    )
+    _load(project, tmp_path, "orders", "refunds")
+
+    _generate(project)
+
+    assert "PASS=2 " in _dbt_run(project)
