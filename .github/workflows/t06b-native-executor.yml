@@ -163,11 +163,17 @@ jobs:
             return 0
           }
           inside_gate() {
-            local free used remaining
-            used=$(du -sx --block-size=1 "$PAYLOAD" | cut -f1) || return 1
+            local free used remaining usage extra observed_mount
+            test -n "$LOOP" || return 1
+            observed_mount=$(findmnt -n -o SOURCE -T "$PAYLOAD") || return 1
+            test "$observed_mount" = "$LOOP" || return 1
+            usage=$(df --output=used,avail -B1 "$PAYLOAD" | tail -1) || return 1
+            read -r used free extra <<< "$usage" || return 1
+            [[ "$used" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] || return 1
+            test -z "$extra" || return 1
+            # Total kernel-allocated filesystem bytes include metadata; keep the same stricter cap.
             test "$used" -le 3388770492 || return 1
             remaining=$((3388770492-used))
-            free=$(free_bytes "$PAYLOAD") || return 1
             test "$free" -ge "$((HEADROOM + remaining))" || return 1
             test "$free" -ge "$MIN_FREE" || MIN_FREE=$free
             test "$used" -le "$LOOP_SAMPLED_MAX" || LOOP_SAMPLED_MAX=$used
@@ -218,7 +224,7 @@ jobs:
               --argjson docker_before "$DOCKER_BEFORE" --argjson docker_after "$(du -sx --block-size=1 "$DOCKER_ROOT" | cut -f1)" \
               --arg memory_peak "$(cat "$SLICE/memory.peak")" --arg memory_events "$(cat "$SLICE/memory.events")" \
               --arg cpu_stat "$(cat "$SLICE/cpu.stat")" \
-              '{cleanup_failure:$cleanup,projected_owned_bound:$task_bound,observed_owned_sampled_peak:$observed_owned,observed_checkout_bytes:$checkout,observed_min_free:$observed_min_free,observed_payload_sampled_max:$observed_payload_max,docker_store_before:$docker_before,docker_store_after:$docker_after,driver:$driver,aggregate_memory_peak:$memory_peak,memory_events:$memory_events,cpu_stat:$cpu_stat,infrastructure:"Existing Docker/containerd/systemd/runner/kernel overhead is outside task slice; separate process RSS samples are not a complete infrastructure memory measurement"}' \
+              '{cleanup_failure:$cleanup,projected_owned_bound:$task_bound,observed_owned_sampled_peak:$observed_owned,observed_checkout_bytes:$checkout,observed_min_free:$observed_min_free,observed_payload_sampled_max:$observed_payload_max,payload_measurement:"kernel df used including filesystem metadata",docker_store_before:$docker_before,docker_store_after:$docker_after,driver:$driver,aggregate_memory_peak:$memory_peak,memory_events:$memory_events,cpu_stat:$cpu_stat,infrastructure:"Existing Docker/containerd/systemd/runner/kernel overhead is outside task slice; separate process RSS samples are not a complete infrastructure memory measurement"}' \
               > "$TASK_ROOT/evidence/resources.json"
             chown -R "$EVIDENCE_UID:$EVIDENCE_GID" "$TASK_ROOT/evidence"
             test "$failure" = 0
