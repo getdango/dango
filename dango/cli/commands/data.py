@@ -13,7 +13,6 @@ from rich.markup import escape
 
 from dango.cli import console
 from dango.utils.error_text import rich_error_text
-from dango.validation import quote_identifier
 
 if TYPE_CHECKING:
     from dango.config import DangoConfig
@@ -246,7 +245,6 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
       dango db clean          Remove orphaned tables (with confirmation)
       dango db clean --yes    Remove without confirmation
     """
-    import duckdb
     from rich.prompt import Confirm
 
     from dango.config import get_config
@@ -314,96 +312,35 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
                 console.print("[yellow]Cancelled[/yellow]")
                 return
 
-        # Open a write connection for the DROP phase
-        conn = duckdb.connect(str(duckdb_path))
+        # One transaction: an interrupted clean changes nothing
+        from dango.ingestion.orphan_drop import drop_orphans
 
-        # Drop orphaned tables
-        dropped_count = 0
-        orphaned_sources = set()  # Track orphaned source names for metadata cleanup
+        names = [source.name for source in config.sources.sources]
+        result = drop_orphans(duckdb_path, orphaned_tables, names)
 
-        state_dropped: set[str] = set()
+        for schema, table, error in result.failed:
+            console.print(f"[red]✗[/red] Failed to drop {schema}.{table}: {escape(str(error))}")
+            console.print(f"  Nothing in {schema} was dropped.")
+            from dango.exceptions import is_debug_mode
 
-        # dlt's tables last: they hold the proof for the rest, should this stop half way
-        for schema, table, _size in sorted(orphaned_tables, key=lambda r: r[1].startswith("_dlt_")):
-            try:
-                conn.execute(
-                    f"DROP TABLE IF EXISTS {quote_identifier(schema)}.{quote_identifier(table)}"
-                )
-                console.print(f"[green]✓[/green] Dropped {schema}.{table}")
-                dropped_count += 1
-                if schema in pipelines_by_schema and table == "_dlt_pipeline_state":
-                    state_dropped.add(schema)
+            if is_debug_mode():
+                import traceback
 
-                # Track orphaned source name
-                if schema == "raw":
-                    # Single-resource source: table name is source name
-                    orphaned_sources.add(table)
-                elif schema.startswith("raw_"):
-                    # Multi-resource source: schema name contains source name (raw_sourcename)
-                    source_name = schema[4:]  # Remove 'raw_' prefix
-                    orphaned_sources.add(source_name)
+                console.print("".join(traceback.format_exception(error)))
+        for schema, table in result.dropped:
+            console.print(f"[green]✓[/green] Dropped {schema}.{table}")
+        if result.history:
+            console.print()
+            console.print("[dim]Cleaning metadata...[/dim]")
+            for name, count in result.history.items():
+                console.print(f"[green]✓[/green] Cleaned metadata for '{name}' ({count} entries)")
 
-            except Exception as e:
-                console.print(f"[red]✗[/red] Failed to drop {schema}.{table}: {escape(str(e))}")
-                from dango.exceptions import is_debug_mode
-
-                if is_debug_mode():
-                    import traceback
-
-                    console.print(traceback.format_exc())
-
-        # Clean up metadata for orphaned sources (only if metadata table exists)
-        if orphaned_sources:
-            # Check if metadata table exists (only created for CSV sources)
-            _row = conn.execute("""
-                    SELECT COUNT(*) FROM information_schema.tables
-                    WHERE table_name = '_dango_file_metadata'
-                """).fetchone()
-            metadata_table_exists = (_row[0] if _row else 0) > 0
-
-            if metadata_table_exists:
-                console.print()
-                console.print("[dim]Cleaning metadata...[/dim]")
-
-                metadata_cleaned = 0
-                for source_name in orphaned_sources:
-                    try:
-                        # Count entries first
-                        _row = conn.execute(
-                            """
-                            SELECT COUNT(*) FROM _dango_file_metadata
-                            WHERE source_name = ?
-                        """,
-                            [source_name],
-                        ).fetchone()
-                        count = _row[0] if _row else 0
-
-                        if count > 0:
-                            # Delete entries
-                            conn.execute(
-                                """
-                                DELETE FROM _dango_file_metadata
-                                WHERE source_name = ?
-                            """,
-                                [source_name],
-                            )
-
-                            console.print(
-                                f"[green]✓[/green] Cleaned metadata for '{source_name}' ({count} entries)"
-                            )
-                            metadata_cleaned += 1
-                    except Exception as e:
-                        console.print(
-                            f"[yellow]⚠[/yellow] Could not clean metadata for '{source_name}': {escape(str(e))}"
-                        )
-                        from dango.exceptions import is_debug_mode
-
-                        if is_debug_mode():
-                            import traceback
-
-                            console.print(traceback.format_exc())
-
-        conn.close()
+        dropped_count = len(result.dropped)
+        state_dropped = {
+            schema
+            for schema, table in result.dropped
+            if schema in pipelines_by_schema and table == "_dlt_pipeline_state"
+        }
 
         _clear_local_pipeline_states(project_root, config, pipelines_by_schema, state_dropped)
 
