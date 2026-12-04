@@ -15,6 +15,7 @@ import pytest
 import yaml
 from rich.console import Console
 
+from dango.transformation.generator import DbtModelGenerator
 from tests.factories.late_table_projects import (
     add_tables,
     declared,
@@ -99,6 +100,17 @@ class TestParsedOncePerRun:
         expected = ["orders", "refunds"] if already_synced else ["orders"]
         assert declared(tmp_path) == expected
         assert len(summary["source_notices"]) == (1 if already_synced else 0)
+
+    def test_a_reused_generator_reads_the_files_again(self, tmp_path: Path):
+        first_sync(tmp_path)
+        generator = DbtModelGenerator(tmp_path)
+        generator.generate_all_models([stripe_source()], skip_customized=True)
+        write(tmp_path / "dbt" / "models" / "mine.yml", _declaration("refunds"))
+        add_tables(tmp_path, "refunds")
+
+        generator.generate_all_models([stripe_source()], skip_customized=True)
+
+        assert declared(tmp_path) == ["orders"]
 
     def test_the_libyaml_loader_is_used_when_pyyaml_has_it(self, tmp_path: Path):
         first_sync(tmp_path)
