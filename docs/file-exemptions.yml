@@ -92,7 +92,7 @@ exemptions:
     review_by: "v1.1"
 
   - file: dango/cli/commands/deploy.py
-    lines: 1028
+    lines: 1087
     category: exempt
     reason: "TASK-029+075e: Deploy group with DO + BYOS routing, destroy command for both providers. Splitting would scatter the provider selection and destroy dispatch logic. R12-N1 threaded non_interactive flag."
     review_by: "v1.1"

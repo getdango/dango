@@ -21,7 +21,10 @@ from dango.platform.cloud.ssh import CommandResult
 
 pytestmark = pytest.mark.unit
 
-_HOME = "/home/dango"
+
+def _home(tmp_path: Path) -> str:
+    """A made-up home with no link above it (macOS links ``/home`` elsewhere)."""
+    return str(tmp_path.resolve() / "home" / "dango")
 
 
 def _line(mount_point: str) -> str:
@@ -35,8 +38,9 @@ class _Server:
     ``userdel``, ``systemctl``, Docker) is recorded and answered, never run.
     """
 
-    def __init__(self, tmp_path: Path, *mounts: str, home: str = _HOME) -> None:
+    def __init__(self, tmp_path: Path, *mounts: str, passwd_home: str = "") -> None:
         self.table = tmp_path / "mountinfo"
+        home = passwd_home or _home(tmp_path)
         self.mount(*mounts)
         self.bin = tmp_path / "bin"
         self.bin.mkdir()
@@ -130,11 +134,12 @@ _DESTRUCTIVE = ("systemctl", "docker compose", "rm -", "userdel")
         "/srv/dango",
         "/srv/dango/project/data",
         "/srv/dango/.restore/dango-restore-kept-1/notebooks/ext",
-        "/home/dango",
-        "/home/dango/shared",
+        "{home}",
+        "{home}/shared",
     ],
 )
 def test_a_mount_refuses_before_anything_is_stopped_or_deleted(tmp_path: Path, mount: str) -> None:
+    mount = mount.format(home=_home(tmp_path))
     server = _Server(tmp_path, mount)
     result, cloud_yml = _destroy(server, tmp_path)
     out = _assert_incomplete(result, cloud_yml)
@@ -145,10 +150,11 @@ def test_a_mount_refuses_before_anything_is_stopped_or_deleted(tmp_path: Path, m
 
 
 def test_every_mount_point_is_named(tmp_path: Path) -> None:
-    server = _Server(tmp_path, "/srv/dango/a", "/srv/dango/with\\040space", "/home/dango/b")
+    home = _home(tmp_path)
+    server = _Server(tmp_path, "/srv/dango/a", "/srv/dango/with\\040space", f"{home}/b")
     result, cloud_yml = _destroy(server, tmp_path)
     out = _assert_incomplete(result, cloud_yml)
-    for name in ("'/srv/dango/a'", "'/srv/dango/with space'", "'/home/dango/b'"):
+    for name in ("'/srv/dango/a'", "'/srv/dango/with space'", f"'{home}/b'"):
         assert name in out
 
 
@@ -169,18 +175,19 @@ def test_a_mount_table_that_cannot_be_used_refuses(tmp_path: Path, table: str) -
 def test_a_check_that_cannot_run_refuses(tmp_path: Path) -> None:
     server = _Server(tmp_path)
     (server.bin / "python3").unlink()
-    server.stub("python3", "echo 'python3: not found' >&2; exit 127")
+    server.stub("python3", "echo 'python3: not found \u00e9' >&2; exit 127")
     result, cloud_yml = _destroy(server, tmp_path)
     out = _assert_incomplete(result, cloud_yml)
     assert not [c for c in server.commands if any(word in c for word in _DESTRUCTIVE)]
-    assert "could not be checked for mounts" in out and "python3: not found" in out
+    assert "could not be checked for mounts" in out and "python3: not found \\xe9" in out
 
 
 def test_the_home_checked_is_the_one_in_passwd(tmp_path: Path) -> None:
-    server = _Server(tmp_path, "/var/lib/dango/ext", home="/var/lib/dango/")
+    other = str(tmp_path.resolve() / "var-lib-dango")
+    server = _Server(tmp_path, f"{other}/ext", passwd_home=f"{other}/")
     result, cloud_yml = _destroy(server, tmp_path)
     out = _assert_incomplete(result, cloud_yml)
-    assert "'/var/lib/dango/ext'" in out
+    assert f"'{other}/ext'" in out
     assert not server.ran("userdel")
 
 
@@ -194,7 +201,7 @@ def test_an_unknown_home_refuses(tmp_path: Path) -> None:
 
 
 def test_no_dango_user_means_no_home_to_check(tmp_path: Path) -> None:
-    server = _Server(tmp_path, "/home/dango/shared")
+    server = _Server(tmp_path, f"{_home(tmp_path)}/shared")
     server.stub("id", "exit 1")
     result, cloud_yml = _destroy(server, tmp_path)
     assert result.exit_code == 0, result.output
@@ -202,7 +209,9 @@ def test_no_dango_user_means_no_home_to_check(tmp_path: Path) -> None:
 
 
 def test_mounts_elsewhere_do_not_stop_destroy(tmp_path: Path) -> None:
-    server = _Server(tmp_path, "/srv", "/srv/dango-other", "/home", "/home/dangox", "/mnt/data")
+    home = _home(tmp_path)
+    elsewhere = ("/srv", "/srv/dango-other", os.path.dirname(home), f"{home}x", "/mnt/data")
+    server = _Server(tmp_path, *elsewhere)
     result, cloud_yml = _destroy(server, tmp_path)
     assert result.exit_code == 0, result.output
     assert "BYOS deployment destroyed" in result.output
@@ -239,11 +248,12 @@ def test_a_mount_appearing_during_the_docker_teardown_keeps_the_files(tmp_path: 
 
 def test_a_mount_appearing_before_userdel_keeps_the_user(tmp_path: Path) -> None:
     server = _Server(tmp_path)
-    server.mount_after = ("rm -rf /srv/dango", "/home/dango/late")
+    home = _home(tmp_path)
+    server.mount_after = ("rm -rf /srv/dango", f"{home}/late")
     result, cloud_yml = _destroy(server, tmp_path)
     out = _assert_incomplete(result, cloud_yml)
     assert not server.ran("userdel") and not server.ran("Caddyfile")
-    assert "'/home/dango/late'" in out
+    assert f"'{home}/late'" in out
     assert "/srv/dango was removed" in out
 
 
