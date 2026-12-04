@@ -1,12 +1,22 @@
 """dango/platform/cloud/restore_pipeline_state.py
 
-Local-restore helpers resetting dlt's local pipeline state for a project's own pipelines.
+What a restore does about dlt's local pipeline state: reset it (local restore) and warn (all restores).
 """
 
 from __future__ import annotations
 
 import time
 from pathlib import Path
+
+#: Shown by every restore that brings back a warehouse (ASCII, one line). The state is moved aside
+#: and Dango does not rebuild it from the warehouse, so incremental loads start over.
+DUPLICATE_ROWS_WARNING = (
+    "The next sync (scheduled syncs included) of an append-type source may load rows that are "
+    "already in the restored warehouse again (duplicates). Dango does not prevent or repair this "
+    "yet. To check after that sync, look for repeated keys, for example: SELECT <key>, COUNT(*) "
+    "FROM raw_<source>.<table> GROUP BY <key> HAVING COUNT(*) > 1. Do not use --full-refresh as "
+    "a fix without checking the source first: history it can no longer return is lost."
+)
 
 
 def pipeline_names(project_root: Path) -> list[str] | None:
@@ -33,8 +43,10 @@ def set_aside_pipeline_state(names: list[str], extra_root: Path | None = None) -
     dlt keeps it in ``<DLT_DATA_DIR or ~>/.dlt/pipelines/<name>``, a directory shared by
     every project on the machine, so only these pipelines are touched (links are renamed,
     never followed).  A restored warehouse older than that state would otherwise never
-    reload the rows loaded in between; without it dlt re-derives the state from the
-    warehouse.  The target is ``<name>.pre-restore-<stamp>`` (numbered if taken).
+    reload the rows loaded in between.  Dango does not rebuild the state from the
+    warehouse, so the next sync starts from the beginning and append-type sources can load
+    duplicate rows (:data:`DUPLICATE_ROWS_WARNING`).  The target is
+    ``<name>.pre-restore-<stamp>`` (numbered if taken).
     *extra_root* is a second pipelines directory handled the same way (the server's web
     service keeps its state in the project's ``.dlt/pipelines``, whatever the caller's
     environment).  Returns the new locations.
