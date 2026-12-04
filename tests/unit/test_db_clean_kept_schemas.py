@@ -126,7 +126,8 @@ def test_the_raw_schema_with_a_record_is_kept_as_a_whole_too(
     output = cleaned(root, monkeypatch)
 
     assert raw_tables(root) == before
-    assert "until raw.loose is removed" in output
+    assert "Kept raw.events: dlt's record in raw stays" in output
+    assert "until raw.loose" not in output
 
 
 @pytest.mark.parametrize(
