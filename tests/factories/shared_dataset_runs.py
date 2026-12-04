@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import importlib as _real_importlib
 import types
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -46,17 +46,26 @@ def sync_tables(
     contents: Mapping[str, Mapping[str, list[int]]],
     *,
     tags: bool = False,
+    replacing: Collection[str] = (),
     **kwargs: Any,
 ) -> dict[str, Any]:
     """`run_sync` of *sources*; dlt source `n` loads the ids `contents[n][table]` into each table.
 
-    With `tags`, every table also gets the nested table `<table>__tags`.
+    With `tags`, every table also gets the nested table `<table>__tags`. The sources named in
+    `replacing` write their tables in replace mode, the others in append mode.
     """
 
     def make(fixture_name: str) -> Any:
         return source(
             *[
-                events(0, table=table, store=ids, incremental=False, tags=tags)
+                events(
+                    0,
+                    table=table,
+                    store=ids,
+                    incremental=False,
+                    tags=tags,
+                    disposition="replace" if fixture_name in replacing else "append",
+                )
                 for table, ids in contents[fixture_name].items()
             ]
         )
