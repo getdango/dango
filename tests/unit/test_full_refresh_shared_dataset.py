@@ -1,17 +1,17 @@
 """tests/unit/test_full_refresh_shared_dataset.py
 
 Two sources can load into one dataset. A staged `--full-refresh` drops or empties tables of that
-dataset, so it is refused when another source may write one of them (or Dango cannot tell which
-tables it writes), and still runs when their tables differ. Real dlt + DuckDB, both sync methods.
+dataset, so it is refused when another source loads into it and one of those tables exists.
+Real dlt + DuckDB, both sync methods.
 """
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pytest
 
 from dango.config.models import DataSource
@@ -24,7 +24,7 @@ from tests.factories.full_refresh_runs import (
     last_history,
     source_of,
 )
-from tests.factories.shared_dataset_runs import sync_tables
+from tests.factories.shared_dataset_runs import move_other, move_own, refused, sync_tables
 
 pytestmark = pytest.mark.unit
 
@@ -74,23 +74,9 @@ def refresh(
     return sync_tables(root, sources, contents, full_refresh=True, **kwargs)
 
 
-def overlap_refusal(dataset: str, tables: str = "events", other: str = "b") -> str:
-    return (
-        f"Source 'a' was not fully refreshed: it shares the dataset {dataset} with source "
-        f"'{other}', which also writes the table(s) {tables}. A full refresh drops or empties "
-        "those tables before reloading them with the rows of 'a' only. No data was dropped or "
-        "loaded. Give each source its own dataset (dataset_name on a dlt_native source), then "
-        "run the refresh again."
-    )
-
-
-def unknown_refusal(dataset: str, other: str = "b") -> str:
-    return (
-        f"Source 'a' was not fully refreshed: it shares the dataset {dataset} with source "
-        f"'{other}', and Dango has no record of the tables '{other}' writes, so a full refresh "
-        "of 'a' could remove its rows. No data was dropped or loaded. Give each source its own "
-        "dataset (dataset_name on a dlt_native source), then run the refresh again."
-    )
+def refusal(method: str, tables: str = "events") -> str:
+    advice = move_own("a", "b") if method == NATIVE else move_other("a", "b")
+    return refused(shared_by(method), advice, tables)
 
 
 def assert_refused(root: Path, summary: dict[str, Any], message: str) -> None:
@@ -119,7 +105,7 @@ class TestARefreshThatWouldRemoveAnotherSourcesRowsIsRefused:
         after = tables_by_schema(root)
         after.pop("raw_c")
         assert after == before  # no staging schema left, nothing dropped
-        assert_refused(root, summary, overlap_refusal(dataset))
+        assert_refused(root, summary, refusal(method))
 
     def test_a_disabled_sharer_still_blocks_it(self, tmp_path: Path, method: str) -> None:
         root = project(tmp_path, "p", *entries(method))
@@ -129,7 +115,7 @@ class TestARefreshThatWouldRemoveAnotherSourcesRowsIsRefused:
         summary = refresh(root, [mine(method)], {"a": {"events": FRESH}})
 
         assert ids_in(root, shared_by(method)) == MINE + THEIRS
-        assert_refused(root, summary, overlap_refusal(shared_by(method)))
+        assert_refused(root, summary, refusal(method))
 
     def test_a_sharer_given_to_the_sync_but_not_in_sources_yml_blocks_it(
         self, tmp_path: Path, method: str
@@ -142,46 +128,7 @@ class TestARefreshThatWouldRemoveAnotherSourcesRowsIsRefused:
         summary = refresh(root, [mine(method), theirs(method)], contents)
 
         assert ids_in(root, shared_by(method)) == MINE + THEIRS
-        assert error_of(summary, "a") == overlap_refusal(shared_by(method))
-
-    def test_a_sharer_with_no_local_record_blocks_it(self, tmp_path: Path, method: str) -> None:
-        root = project(tmp_path, "p", *entries(method))
-        both_synced(root, method, their_table="orders")
-        shutil.rmtree(pipelines_dir() / "b")
-
-        summary = refresh(root, [mine(method)], {"a": {"events": FRESH}})
-
-        assert ids_in(root, shared_by(method)) == MINE
-        assert ids_in(root, shared_by(method), "orders") == THEIRS
-        assert_refused(root, summary, unknown_refusal(shared_by(method)))
-
-    def test_a_sharer_only_ever_fully_refreshed_has_no_record(
-        self, tmp_path: Path, method: str
-    ) -> None:
-        # A staged refresh loads through another pipeline: `b`'s own record stays empty
-        root = project(tmp_path, "p", entries(method)[1])
-        ok(refresh(root, [theirs(method)], {"b": {"orders": THEIRS}}))
-        project(tmp_path, "p", *entries(method))
-        ok(sync_tables(root, [mine(method)], {"a": {"events": MINE}}))
-
-        summary = refresh(root, [mine(method)], {"a": {"events": FRESH}})
-
-        assert error_of(summary, "a") == unknown_refusal(shared_by(method))
-        assert ids_in(root, shared_by(method)) == MINE
-
-    def test_a_record_made_in_another_project_folder_does_not_count(
-        self, tmp_path: Path, method: str
-    ) -> None:
-        root = project(tmp_path, "p", *entries(method))
-        both_synced(root, method, their_table="orders")
-        state = pipelines_dir() / "b" / "state.json"
-        recorded = json.loads(state.read_text(encoding="utf-8"))
-        recorded["_local"]["initial_cwd"] = str(tmp_path)
-        state.write_text(json.dumps(recorded), encoding="utf-8")
-
-        summary = refresh(root, [mine(method)], {"a": {"events": FRESH}})
-
-        assert error_of(summary, "a") == unknown_refusal(shared_by(method))
+        assert error_of(summary, "a") == refusal(method)
 
     def test_a_table_the_refresh_would_only_empty_is_protected(
         self, tmp_path: Path, method: str
@@ -191,12 +138,14 @@ class TestARefreshThatWouldRemoveAnotherSourcesRowsIsRefused:
         root = project(tmp_path, "p", *entries(method))
         both_synced(root, method, their_table="orders")
         shutil.rmtree(pipelines_dir() / "a")
+        con = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
+        con.execute(f'DROP TABLE "{shared_by(method)}".events')
+        con.close()
 
         summary = refresh(root, [mine(method)], {"a": {"events": FRESH}}, allow_empty_replace=True)
 
         assert ids_in(root, shared_by(method), "orders") == THEIRS
-        assert ids_in(root, shared_by(method)) == MINE
-        assert_refused(root, summary, overlap_refusal(shared_by(method), "orders"))
+        assert_refused(root, summary, refusal(method, "orders"))
 
     def test_a_nested_table_both_write_is_named(self, tmp_path: Path, method: str) -> None:
         root = project(tmp_path, "p", *entries(method))
@@ -205,12 +154,12 @@ class TestARefreshThatWouldRemoveAnotherSourcesRowsIsRefused:
 
         summary = refresh(root, [mine(method)], {"a": {"events": FRESH}}, tags=True)
 
-        assert error_of(summary, "a") == overlap_refusal(shared_by(method), "events, events__tags")
+        assert error_of(summary, "a") == refusal(method, "events, events__tags")
 
 
 @pytest.mark.parametrize("method", METHODS)
-class TestRefreshesThatAreSafeStillRun:
-    def test_different_table_names_are_refreshed_and_the_other_rows_survive(
+class TestWhateverTheTableNames:
+    def test_a_table_only_this_source_writes_is_refused_too(
         self, tmp_path: Path, method: str
     ) -> None:
         root = project(tmp_path, "p", *entries(method))
@@ -218,9 +167,9 @@ class TestRefreshesThatAreSafeStillRun:
 
         summary = refresh(root, [mine(method)], {"a": {"events": FRESH}})
 
-        ok(summary)
-        assert ids_in(root, shared_by(method)) == FRESH
+        assert ids_in(root, shared_by(method)) == MINE
         assert ids_in(root, shared_by(method), "orders") == THEIRS
+        assert_refused(root, summary, refusal(method))
 
     def test_a_plain_sync_is_not_refused(self, tmp_path: Path, method: str) -> None:
         root = project(tmp_path, "p", *entries(method))
@@ -247,7 +196,7 @@ class TestRewrittenDatasetNames:
 
         summary = self.run(root, "shared_set", "Shared-Set")
 
-        assert error_of(summary, "a") == overlap_refusal("shared_set")
+        assert error_of(summary, "a") == refused("shared_set", move_own("a", "b"))
         assert ids_in(root, "shared_set") == MINE + THEIRS
 
     def test_it_is_found_with_dataset_name_normalization_off(
@@ -263,5 +212,5 @@ class TestRewrittenDatasetNames:
 
         summary = self.run(root, "Shared-Set", "Shared-Set")
 
-        assert error_of(summary, "a") == overlap_refusal("Shared-Set")
+        assert error_of(summary, "a") == refused("Shared-Set", move_own("a", "b"))
         assert ids_in(root, "Shared-Set") == MINE + THEIRS

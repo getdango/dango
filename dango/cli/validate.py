@@ -264,7 +264,7 @@ class ProjectValidator:
             )
 
     def _check_dataset_collisions(self):
-        """Warn when sources collide in a staging schema, or share a dataset and may share a table."""
+        """Warn when sources collide in a staging schema, or load into one dataset."""
         from dango.config.source_checks import refresh_staging_collisions, staging_collisions
         from dango.ingestion.shared_dataset import shared_dataset_warnings
 
@@ -297,7 +297,7 @@ class ProjectValidator:
                 )
             )
 
-        for name, message in shared_dataset_warnings(self.project_root, sources):
+        for name, message in shared_dataset_warnings(sources):
             self.results.append(
                 ValidationResult(f"Dataset: {escape(name)}", "warn", escape(message))
             )

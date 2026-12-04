@@ -7,7 +7,6 @@ sources that share a dataset. Real dlt + DuckDB.
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -16,13 +15,17 @@ import pytest
 
 from dango.cli.validate import ProjectValidator
 from dango.config.models import DataSource
+from dango.ingestion.shared_dataset import shared_dataset_warnings
 from tests.factories.custom_dataset_projects import ids_in, tables_by_schema
-from tests.factories.dlt_state_projects import isolate_home, pipelines_dir, project
+from tests.factories.dlt_state_projects import isolate_home, project
 from tests.factories.full_refresh_runs import entry_of, error_of, last_history, source_of
 from tests.factories.shared_dataset_runs import (
     FILE_KINDS,
     file_entry_of,
     file_source,
+    move_other,
+    move_own,
+    refused,
     sync_tables,
     write_ids,
 )
@@ -65,26 +68,9 @@ class TestAFileSourceSharingADataset:
 
         assert ids_in(root, "raw_f", "f") == THEIRS
         assert tables_by_schema(root)["raw_f"].count("f") == 1
-        message = (
-            "Source 'f' was not fully refreshed: it shares the dataset raw_f with source 'a', "
-            "which also writes the table(s) f. A full refresh drops or empties those tables "
-            "before reloading them with the rows of 'f' only. No data was dropped or loaded. "
-            "Give each source its own dataset (dataset_name on a dlt_native source), then run "
-            "the refresh again."
-        )
-        assert error_of(summary, "f") == message
+        assert error_of(summary, "f") == refused("raw_f", move_other("f", "a"), "f", "f", "a")
         entry = last_history(root, "f")
         assert entry["status"] == "failed" and entry["full_refresh"] is True
-
-    def test_a_sharer_with_no_local_record_blocks_it(self, tmp_path: Path, kind: str) -> None:
-        root = set_up(tmp_path, kind)
-        ok(sync_tables(root, [native()], {"a": {"events": THEIRS}}))
-        shutil.rmtree(pipelines_dir() / "a")
-
-        summary = sync_tables(root, [file_source(kind, "f")], {}, full_refresh=True)
-
-        assert "no record of the tables 'a' writes" in error_of(summary, "f")
-        assert "f" not in tables_by_schema(root)["raw_f"]
 
     def test_an_unreadable_sources_yml_stops_it(self, tmp_path: Path, kind: str) -> None:
         root = set_up(tmp_path, kind)
@@ -96,7 +82,7 @@ class TestAFileSourceSharingADataset:
         assert ".dango/sources.yml could not be read" in error_of(summary, "f")
         assert ids_in(root, "raw_f", "f") == FILES
 
-    def test_different_table_names_are_refreshed_and_the_other_rows_survive(
+    def test_its_own_table_is_refused_too_beside_other_table_names(
         self, tmp_path: Path, kind: str
     ) -> None:
         root = set_up(tmp_path, kind)
@@ -104,10 +90,11 @@ class TestAFileSourceSharingADataset:
         ok(sync_tables(root, [file_source(kind, "f")], {}))
         write_ids(root, "f", [200])
 
-        ok(sync_tables(root, [file_source(kind, "f")], {}, full_refresh=True))
+        summary = sync_tables(root, [file_source(kind, "f")], {}, full_refresh=True)
 
-        assert ids_in(root, "raw_f", "f") == [200]
+        assert ids_in(root, "raw_f", "f") == FILES
         assert ids_in(root, "raw_f", "events") == THEIRS
+        assert error_of(summary, "f") == refused("raw_f", move_other("f", "a"), "f", "f", "a")
 
     def test_a_plain_sync_is_not_refused(self, tmp_path: Path, kind: str) -> None:
         root = set_up(tmp_path, kind)
@@ -131,11 +118,12 @@ def test_a_staged_refresh_does_not_replace_a_file_sources_table(
 
     summary = sync_tables(root, [a], {"a": {table: THEIRS}}, full_refresh=True)
 
-    assert f"source 'sales', which also writes the table(s) {table}." in error_of(summary, "a")
+    expected = refused("raw_sales", move_own("a", "sales"), table, "a", "sales")
+    assert error_of(summary, "a") == expected
     assert ids_in(root, "raw_sales", "sales") == FILES
 
 
-def test_a_file_refresh_finds_a_table_recorded_in_another_case(
+def test_a_file_refresh_finds_a_table_stored_in_another_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SCHEMA__NAMING", "direct")
@@ -144,7 +132,8 @@ def test_a_file_refresh_finds_a_table_recorded_in_another_case(
 
     summary = sync_tables(root, [file_source("local_files", "sales")], {}, full_refresh=True)
 
-    assert "which also writes the table(s) sales." in error_of(summary, "sales")
+    expected = refused("raw_sales", move_other("sales", "a"), "sales", "sales", "a")
+    assert error_of(summary, "sales") == expected
     assert ids_in(root, "raw_sales", "sales") == THEIRS
 
 
@@ -171,50 +160,54 @@ def shared_warnings(root: Path) -> list[str]:
     ]
 
 
+def warning(first: str, second: str, moved: str, dataset: str = "shared") -> str:
+    other = first if moved == second else second
+    return (
+        f"Sources '{first}' and '{second}' share the dataset {dataset}. A plain sync of one can "
+        "change the other's rows, and `dango sync --full-refresh` of either is refused once the "
+        f"tables it would replace exist there. Give '{moved}' a dataset_name of its own, run "
+        f"`dango sync {moved} --full-refresh` so its history is loaded there, and check its rows "
+        f"there before any full refresh of '{other}'."
+    )
+
+
 class TestValidate:
-    def pair(self, tmp_path: Path) -> tuple[Path, list[DataSource]]:
+    def test_it_warns_about_two_sources_of_one_dataset(self, tmp_path: Path) -> None:
+        # Whatever their tables are, and before anything is loaded
         root = project(
             tmp_path, "p", entry_of(NATIVE, "a", "shared"), entry_of(NATIVE, "b", "shared")
         )
-        return root, [source_of(NATIVE, "a", "shared"), source_of(NATIVE, "b", "shared")]
 
-    def test_it_warns_about_a_table_both_write(self, tmp_path: Path) -> None:
-        root, sources = self.pair(tmp_path)
-        ok(sync_tables(root, sources, {"a": {"events": [1]}, "b": {"events": [2]}}))
-
-        assert shared_warnings(root) == [
-            "Sources 'a' and 'b' share the dataset shared and both write the table(s) events. "
-            "`dango sync --full-refresh` of either can be refused. Give each source its own "
-            "dataset (dataset_name on a dlt_native source)."
-        ]
-
-    def test_it_warns_when_a_sources_tables_are_unknown(self, tmp_path: Path) -> None:
-        root, sources = self.pair(tmp_path)
-        ok(sync_tables(root, sources[:1], {"a": {"events": [1]}}))
-
-        assert shared_warnings(root) == [
-            "Sources 'a' and 'b' share the dataset shared and Dango has no record of the tables "
-            "'b' writes, so `dango sync a --full-refresh` can be refused. Give each source its "
-            "own dataset (dataset_name on a dlt_native source)."
-        ]
-
-    def test_it_does_not_warn_about_different_table_names(self, tmp_path: Path) -> None:
-        root, sources = self.pair(tmp_path)
-        ok(sync_tables(root, sources, {"a": {"events": [1]}, "b": {"orders": [2]}}))
-
-        assert shared_warnings(root) == []
+        assert shared_warnings(root) == [warning("a", "b", "a")]
 
     def test_it_does_not_warn_about_separate_datasets(self, tmp_path: Path) -> None:
         root = project(tmp_path, "p", entry_of(NATIVE, "a"), entry_of(NATIVE, "b"))
 
         assert shared_warnings(root) == []
 
-    def test_it_warns_about_a_file_source_and_a_source_writing_its_table(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("name", ["f", "0f"])
+    def test_it_names_the_source_that_can_change_its_dataset(
+        self, tmp_path: Path, name: str
     ) -> None:
-        root = set_up(tmp_path, "local_files")
-        ok(sync_tables(root, [native()], {"a": {"f": [1]}}))
+        # `0f` sorts before `a`, `f` after it
+        root = project(
+            tmp_path,
+            "p",
+            file_entry_of("local_files", name),
+            entry_of(NATIVE, "a", f"raw_{name}"),
+        )
 
-        warnings = shared_warnings(root)
-        assert len(warnings) == 1
-        assert "share the dataset raw_f and both write the table(s) f" in warnings[0]
+        first, second = sorted(["a", name])
+        assert shared_warnings(root) == [warning(first, second, "a", f"raw_{name}")]
+
+    def test_when_neither_source_can_change_its_dataset(self) -> None:
+        # dlt writes `raw_x__y` and `raw_x_y` as one dataset
+        sources = [source_of("registry", "x__y"), source_of("registry", "x_y")]
+
+        [(name, message)] = shared_dataset_warnings(sources)
+
+        assert name == "x__y"
+        assert message.endswith(
+            "Only a dlt_native source can set a dataset_name: give these sources names that lead "
+            "to different datasets, and check their rows there before removing anything."
+        )

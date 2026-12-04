@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import importlib as _real_importlib
 import types
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -40,32 +40,53 @@ def write_ids(root: Path, name: str, ids: list[int]) -> None:
     (folder / "rows.csv").write_text(text, encoding="utf-8", newline="\n")
 
 
+def move_own(name: str, other: str) -> str:
+    """The advice when the refreshed source can change its dataset."""
+    return (
+        f"Give '{name}' a dataset_name of its own, then run `dango sync {name} --full-refresh` "
+        f"so its history is loaded there. Check its rows there before any full refresh of "
+        f"'{other}'."
+    )
+
+
+def move_other(name: str, other: str) -> str:
+    """The advice when it cannot (a registry or file source)."""
+    return (
+        f"'{name}' cannot change its dataset. Give '{other}' a dataset_name of its own, run "
+        f"`dango sync {other} --full-refresh` so its history is loaded there, check its rows are "
+        "all there, then run this refresh again."
+    )
+
+
+def refused(
+    dataset: str, advice: str, tables: str = "events", name: str = "a", other: str = "b"
+) -> str:
+    """The refusal of `name`'s full refresh because `tables` exist in a dataset it shares."""
+    return (
+        f"Source '{name}' was not fully refreshed: it shares the dataset {dataset} with source "
+        f"'{other}', and the table(s) {tables} already exist there. A full refresh drops or "
+        f"empties them and reloads the rows of '{name}' only. No data was dropped or loaded. "
+        f"{advice}"
+    )
+
+
 def sync_tables(
     root: Path,
     sources: list[DataSource],
     contents: Mapping[str, Mapping[str, list[int]]],
     *,
     tags: bool = False,
-    replacing: Collection[str] = (),
     **kwargs: Any,
 ) -> dict[str, Any]:
     """`run_sync` of *sources*; dlt source `n` loads the ids `contents[n][table]` into each table.
 
-    With `tags`, every table also gets the nested table `<table>__tags`. The sources named in
-    `replacing` write their tables in replace mode, the others in append mode.
+    With `tags`, every table also gets the nested table `<table>__tags`.
     """
 
     def make(fixture_name: str) -> Any:
         return source(
             *[
-                events(
-                    0,
-                    table=table,
-                    store=ids,
-                    incremental=False,
-                    tags=tags,
-                    disposition="replace" if fixture_name in replacing else "append",
-                )
+                events(0, table=table, store=ids, incremental=False, tags=tags)
                 for table, ids in contents[fixture_name].items()
             ]
         )

@@ -32,6 +32,9 @@ from tests.factories.shared_dataset_runs import (
     FILE_KINDS,
     file_entry_of,
     file_source,
+    move_other,
+    move_own,
+    refused,
     sync_tables,
     write_ids,
 )
@@ -83,33 +86,6 @@ def create_table(root: Path, schema: str, table: str, ids: list[int]) -> None:
     con.close()
 
 
-def move_own(name: str, other: str) -> str:
-    return (
-        f"Give '{name}' a dataset_name of its own, then run `dango sync {name} --full-refresh` "
-        f"so its history is loaded there. Check its rows there before any full refresh of "
-        f"'{other}'."
-    )
-
-
-def move_other(name: str, other: str) -> str:
-    return (
-        f"'{name}' cannot change its dataset. Give '{other}' a dataset_name of its own, run "
-        f"`dango sync {other} --full-refresh` so its history is loaded there, check its rows are "
-        "all there, then run this refresh again."
-    )
-
-
-def refused(
-    dataset: str, advice: str, tables: str = "events", name: str = "a", other: str = "b"
-) -> str:
-    return (
-        f"Source '{name}' was not fully refreshed: it shares the dataset {dataset} with source "
-        f"'{other}', and the table(s) {tables} already exist there. A full refresh drops or "
-        f"empties them and reloads the rows of '{name}' only. No data was dropped or loaded. "
-        f"{advice}"
-    )
-
-
 def synced_then_dropped(tmp_path: Path, method: str = NATIVE) -> tuple[Path, DataSource]:
     """`b` holds `orders`; `a` has synced `events`, and that table has since been dropped."""
     root, a, b = pair(tmp_path, method)
@@ -132,7 +108,7 @@ def other_added_events_then_i_wrote_into_it(
     root, a, b = pair(tmp_path, method)
     load(root, a, {"mine": MINE})
     load(root, b, {"orders": THEIRS})
-    ok(refresh(root, b, {"orders": THEIRS, "events": ADDED}))
+    ok(refresh(root, b, {"events": ADDED}))  # allowed: `events` is not there yet
     if load_fails:
         with patch.object(
             DltPipelineRunner, "_load_with_lock", side_effect=RuntimeError("load failed")
@@ -163,6 +139,18 @@ class TestATableThatExistsIsNeverReplaced:
 
         assert ids_in(root, shared_by(method)) == before
         assert summary["failed_count"] == 1
+
+    def test_one_already_there_is_refused_before_anything_is_loaded(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        root, a, b = pair(tmp_path, method)
+        load(root, b, {"events": THEIRS})
+
+        with patch.object(DltPipelineRunner, "_load_with_lock", side_effect=AssertionError):
+            summary = refresh(root, a, {"events": FRESH})
+
+        assert error_of(summary, "a") == refused(shared_by(method), advice_for(method))
+        assert ids_in(root, shared_by(method)) == THEIRS
 
     def test_one_created_while_the_refresh_was_loading(self, tmp_path: Path, method: str) -> None:
         root, a = synced_then_dropped(tmp_path, method)
