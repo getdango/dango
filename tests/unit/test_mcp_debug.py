@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from dango.cli.commands import mcp_debug
+from tests.factories.dlt_state_projects import record_tables
 
 
 @pytest.fixture
@@ -263,6 +264,7 @@ class TestWarehouseHealth:
         conn = duckdb.connect(str(project / "data" / "warehouse.duckdb"))
         conn.execute("CREATE SCHEMA raw_ghost")
         conn.execute("CREATE TABLE raw_ghost.t AS SELECT 1 AS a")
+        record_tables(conn, "raw_ghost")
         conn.close()
         result = mcp_debug.get_warehouse_health()
         assert {"schema": "raw_ghost", "table": "t", "rows": "1 rows"} in result["orphaned_tables"]

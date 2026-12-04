@@ -1,8 +1,8 @@
 """dango/utils/orphan_scan.py
 
-Finds the raw tables no configured source owns, and the raw schemas it leaves alone because their
-owner is unclear. `dango db clean` drops only what this returns as orphaned. Read-only; local code
-that runs on Windows, macOS and Linux.
+Finds the raw tables no configured source owns, and what it leaves alone: schemas whose owner is
+unclear, and tables nothing shows Dango created (`orphan_proof`). `dango db clean` drops only what
+this returns as orphaned. Read-only; local code that runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import duckdb
 
 from dango.utils.db_health import build_schema_table_mapping, is_table_configured
+from dango.utils.orphan_proof import split_by_proof
 from dango.validation import quote_identifier as _quoted
 
 if TYPE_CHECKING:
@@ -24,11 +25,12 @@ _STATE_TABLE = "_dlt_pipeline_state"
 
 
 class OrphanScan(NamedTuple):
-    """`orphans`: (schema, table, size) to drop. `kept`: one line per schema left alone."""
+    """`orphans`: (schema, table, size) to drop. `kept`: one line per schema or table left alone."""
 
     orphans: list[tuple[str, str, str]]
     kept: list[str]
-    kept_schemas: set[str]  # lower-case names of the schemas in `kept`
+    kept_schemas: set[str]  # lower-case names of the schemas kept as a whole
+    kept_tables: set[tuple[str, str]]  # (schema, table) kept for lack of proof
 
 
 def _state_names(conn: Any, schema: str) -> set[str] | None:
@@ -97,14 +99,15 @@ def _kept_by_state(
 
 
 def scan_orphans(duckdb_path: Path, config: DangoConfig) -> OrphanScan:
-    """Orphaned raw tables of the warehouse, and the schemas kept because their owner is unclear.
+    """Orphaned raw tables of the warehouse, and what is kept and why.
 
     Only the schema `raw` and schemas starting with the literal text `raw_` are candidates (case
     sensitive: `RAW_x` is not one). Any other schema, such as `rawhistory`, is never listed.
 
     A schema is orphaned only when no configured source (enabled or not) may write to it AND its
     sync state, if it has one, names no configured source's pipeline. A schema that two sources
-    share, or whose state cannot be read, is kept and reported.
+    share, or whose state cannot be read, is kept and reported. Of the rest, only a table with
+    proof that Dango's loaders created it is orphaned (see `split_by_proof`).
     """
     conn = duckdb.connect(str(duckdb_path), config={"access_mode": "read_only"})
     try:
@@ -154,8 +157,8 @@ def scan_orphans(duckdb_path: Path, config: DangoConfig) -> OrphanScan:
                     f"Kept {present}: more than one source ({', '.join(names)}) writes to it."
                 )
 
-        orphans = [row for row in unowned if row[0].casefold() not in kept]
+        split = split_by_proof(conn, [row for row in unowned if row[0].casefold() not in kept])
         reasons = sorted(set(kept.values()))  # a staging schema repeats its schema's line
-        return OrphanScan(orphans, reasons, set(kept))
+        return OrphanScan(split.proven, reasons + split.kept, set(kept), split.kept_tables)
     finally:
         conn.close()

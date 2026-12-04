@@ -22,6 +22,7 @@ from tests.factories.dlt_state_projects import (
     pipeline_dirs,
     pipelines_dir,
     project,
+    record_tables,
     run_sync,
     write_sources,
 )
@@ -129,6 +130,7 @@ def test_a_name_that_leaves_the_pipelines_dir_is_never_followed(
         con.execute(
             'CREATE TABLE "raw_evil"."_dlt_pipeline_state" AS SELECT \'../outside\' AS pipeline_name'
         )
+        record_tables(con, "raw_evil")
     finally:
         con.close()
 

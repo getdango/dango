@@ -7,6 +7,7 @@ a source or clean the warehouse.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -122,6 +123,19 @@ def drop_schema(root: Path, schema: str) -> None:
         con.close()
 
 
+def record_tables(con: Any, schema: str) -> None:
+    """Add a `_dlt_version` naming every table of `schema`: the proof `db clean` needs to drop them."""
+    names = [
+        row[0]
+        for row in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = ?", [schema]
+        ).fetchall()
+    ]
+    stored = json.dumps({"tables": {name: {} for name in [*names, "_dlt_version"]}})
+    quoted = schema.replace('"', '""')
+    con.execute(f'CREATE OR REPLACE TABLE "{quoted}"._dlt_version AS SELECT ? AS schema', [stored])
+
+
 def plant_orphan_state(root: Path, schema: str, pipeline_name: str) -> None:
     """An orphaned raw schema whose `_dlt_pipeline_state` table names `pipeline_name`."""
     con = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
@@ -132,6 +146,7 @@ def plant_orphan_state(root: Path, schema: str, pipeline_name: str) -> None:
             f'CREATE TABLE "{schema}"."_dlt_pipeline_state" AS SELECT ? AS pipeline_name',
             [pipeline_name],
         )
+        record_tables(con, schema)
     finally:
         con.close()
 

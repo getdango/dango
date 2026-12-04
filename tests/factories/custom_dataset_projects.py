@@ -19,7 +19,7 @@ from click.testing import CliRunner
 from dango.config import get_config
 from dango.utils.db_health import find_orphaned_tables
 from dango.validation import quote_identifier as q
-from tests.factories.dlt_state_projects import entry, run_sync
+from tests.factories.dlt_state_projects import entry, record_tables, run_sync
 
 _SYSTEM = ("information_schema", "pg_catalog")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -73,10 +73,12 @@ def plant(
     *,
     state: str | None = None,
     state_sql: str | None = None,
+    proven: bool = False,
 ) -> None:
     """A schema with one-row tables, and (optionally) a `_dlt_pipeline_state` naming `state`.
 
     `state_sql` plants a state table as given (for a table that cannot be read as a state table).
+    `proven` also records the schema's tables as dlt would, so `db clean` may drop them.
     """
     warehouse(root).parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(warehouse(root)))
@@ -91,6 +93,8 @@ def plant(
             )
         if state_sql is not None:
             con.execute(f"CREATE TABLE {q(schema)}._dlt_pipeline_state AS {state_sql}")
+        if proven:
+            record_tables(con, schema)
     finally:
         con.close()
 

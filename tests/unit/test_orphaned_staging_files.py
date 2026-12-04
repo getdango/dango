@@ -244,6 +244,8 @@ class TestDbClean:
         conn = duckdb.connect(str(db))
         conn.execute("CREATE SCHEMA raw_sales")
         conn.execute("CREATE TABLE raw_sales.sales (id INTEGER)")
+        # file metadata: the proof that the loader of a file source `sales` created the table
+        conn.execute("CREATE TABLE _dango_file_metadata AS SELECT 'sales' AS source_name")
         conn.close()
         monkeypatch.chdir(root)
 
