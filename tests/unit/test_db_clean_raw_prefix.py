@@ -33,8 +33,9 @@ def _throwaway_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def scratch(tmp_path: Path) -> Path:
     """A configured source `kept`, a leftover `raw_orphan`, a table in `raw`, the user's own schemas."""
     root = project(tmp_path, "p1", *sources_of(kept=None))
-    for schema in ["raw_kept", "raw_orphan", "raw", *USER_SCHEMAS]:
+    for schema in ["raw_kept", "raw_orphan", *USER_SCHEMAS]:
         plant(root, schema)
+    plant(root, "raw", ["loose_upload"])
     return root
 
 
@@ -48,7 +49,7 @@ def test_clean_drops_raw_and_raw_underscore_schemas_but_not_the_users_own(
     assert result.exit_code == 0, result.output
     assert set(tables_by_schema(root)) == {"raw_kept", *USER_SCHEMAS}
     assert "Dropped raw_orphan.t" in result.output
-    assert "Dropped raw.t" in result.output
+    assert "Dropped raw.loose_upload" in result.output
     for schema in USER_SCHEMAS:
         assert f"{schema}.t" not in result.output
     assert "Removed 2/2 orphaned table(s)" in result.output
@@ -75,6 +76,7 @@ def test_status_does_not_list_the_users_own_schemas(
     assert result.exit_code == 0, result.output
     assert "raw_orphan" in result.output
     assert "raw_kept" in result.output
+    assert "loose_upload" in result.output
     for schema in USER_SCHEMAS:
         assert schema not in result.output
 
