@@ -7,11 +7,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
-import dlt
-import duckdb
 import pytest
 
 from dango.cli.commands import mcp_debug
@@ -21,75 +18,28 @@ from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.custom_dataset_projects import (
     db_status,
     orphans,
-    tables_by_schema,
-    warehouse,
 )
 from tests.factories.dlt_state_projects import (
-    db_clean,
     entry,
     isolate_home,
     project,
     write_sources,
 )
-from tests.factories.empty_guard_runs import resource, sync
+from tests.factories.ownership_runs import (
+    DLT_TABLES,
+    cleaned,
+    load,
+    load_then_remove,
+    raw_tables,
+    sql,
+)
 
 pytestmark = pytest.mark.unit
-
-DLT_TABLES = ["_dlt_loads", "_dlt_pipeline_state", "_dlt_version"]
-NESTED = [{"id": 1, "kids": [{"k": 1}]}, {"id": 2, "kids": []}]
 
 
 @pytest.fixture(autouse=True)
 def _throwaway_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     isolate_home(monkeypatch, tmp_path / "home")
-
-
-def sql(root: Path, *statements: str) -> None:
-    warehouse(root).parent.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect(str(warehouse(root)))
-    try:
-        for statement in statements:
-            con.execute(statement)
-    finally:
-        con.close()
-
-
-def source_with(name: str, *tables: tuple[str, str]) -> Any:
-    """A dlt source `name` with one resource per (table, write disposition), nested rows."""
-
-    @dlt.source(name=name)
-    def _src() -> Any:
-        return [
-            resource(table, NESTED, mode, **({"primary_key": "id"} if mode == "merge" else {}))
-            for table, mode in tables
-        ]
-
-    return _src()
-
-
-def load(
-    root: Path,
-    name: str,
-    *tables: tuple[str, str],
-    dataset: str | None = None,
-    full_refresh: bool = False,
-) -> None:
-    native = {"dataset_name": dataset} if dataset else None
-    result = sync(
-        DltPipelineRunner(root),
-        "native",
-        name,
-        source_with(name, *(tables or [("events", "append")])),
-        native=native,
-        full_refresh=full_refresh,
-    )
-    assert result["status"] == "success", result
-
-
-def load_then_remove(root: Path, name: str, *tables: tuple[str, str], **kwargs: Any) -> None:
-    write_sources(root, entry(name))
-    load(root, name, *tables, **kwargs)
-    write_sources(root)
 
 
 def csv_source(root: Path, name: str) -> DataSource:
@@ -105,16 +55,6 @@ def csv_load_then_remove(root: Path, name: str = "files") -> None:
     (root / "data").mkdir(exist_ok=True)
     result = DltPipelineRunner(root)._run_csv_source(csv_source(root, name))
     assert result["status"] == "success", result
-
-
-def cleaned(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    result = db_clean(root, monkeypatch)
-    assert result.exit_code == 0, result.output
-    return result.output
-
-
-def raw_tables(root: Path) -> dict[str, list[str]]:
-    return {s: t for s, t in tables_by_schema(root).items() if s.startswith("raw")}
 
 
 # --- real orphans keep being cleaned -------------------------------------------------------------
