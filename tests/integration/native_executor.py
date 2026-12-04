@@ -291,6 +291,8 @@ def export_evidence(work: Path, destination: Path) -> None:
 
 def install_site(work: Path) -> None:
     """Bound diagnostics from the first offline pip command without restricting payload files."""
+    import importlib
+
     from executor_cases import require_success, run_command
 
     evidence = work / "evidence"
@@ -314,6 +316,8 @@ def install_site(work: Path) -> None:
     ):
         record = run_command((sys.executable, "-m", "pip", *args), evidence, name, dict(os.environ))
         require_success(record)
+    # This parent started with a nonexistent --target directory on PYTHONPATH.
+    importlib.invalidate_caches()
 
 
 def guarded_imports(root: Path) -> None:
@@ -460,6 +464,11 @@ def main() -> None:
                     {
                         "status": "FAIL",
                         "type": type(error).__name__,
+                        "missing_module": error.name[:128]
+                        if isinstance(error, ModuleNotFoundError)
+                        and isinstance(error.name, str)
+                        and all(c.isascii() and (c.isalnum() or c in "._") for c in error.name)
+                        else None,
                         "frames": frames,
                         "safe_code": getattr(error, "code", None),
                         "warehouse_rows": {str(n): "UNRUN" for n in range(1, 5)},
