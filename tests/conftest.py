@@ -19,6 +19,13 @@ from tests.factories.config_factories import (
     make_sources_config,
 )
 
+# pytest-xdist workers inherit the COLUMNS/LINES that readline sets in the controller's C
+# environment. A Rich console built with them keeps that width for good, so tests could no longer
+# widen it. Must run before anything imports ``dango.cli``.
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    os.environ.pop("COLUMNS", None)
+    os.environ.pop("LINES", None)
+
 _session_id = f"{Path.cwd().name}:{os.getpid()}"
 
 
@@ -28,6 +35,20 @@ def _blocked_webbrowser_open(url, *args, **kwargs):
         "real browser — patch webbrowser.open (or the module-level `webbrowser` import, "
         "for source modules that import it at module scope) explicitly in the test."
     )
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    """Undo ``os.environ`` changes left by a test or by the code it ran.
+
+    Product code sets ``DIGITALOCEAN_TOKEN``, ``DANGO_PROJECT_ROOT`` and others directly. Without
+    this, a test's result can depend on which tests ran earlier in the same process.
+    """
+    saved = dict(os.environ)
+    yield
+    for name in set(os.environ) - set(saved):
+        del os.environ[name]
+    os.environ.update(saved)
 
 
 @pytest.fixture(autouse=True)
