@@ -127,6 +127,7 @@ def smoke(work: Path, commit: str) -> dict:
 
         def run(self, argv, **kwargs):
             row = {"argv": list(argv), "handle": kwargs["invocation_id"], "cwd": str(kwargs["cwd"])}
+            row["private_home_ref"] = kwargs["env"].get("HOME")
             if argv[1] == "build":
                 project = Path(argv[argv.index("--project-dir") + 1])
                 row["catalog_profile_sha256"] = hashlib.sha256(
@@ -376,6 +377,7 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
         acquire_pins,
         bindings,
         catalog_launch_scope,
+        private_directory,
         release_pins,
     )
     from dango.transformation.executor_records import ExecutorServices
@@ -429,7 +431,11 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
             ),
             work / "evidence",
             "captured-write-probe",
-            {**_dbt_telemetry_env(), **runtime.environment},
+            {
+                **_dbt_telemetry_env(),
+                **runtime.environment,
+                "HOME": str(private_directory(work, ("captured-write-home",))),
+            },
         )
     runtime.verify()
     diagnostic = "\n".join(
