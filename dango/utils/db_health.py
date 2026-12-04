@@ -632,8 +632,9 @@ def is_table_configured(
 def find_orphaned_tables(duckdb_path: Path, config: "DangoConfig") -> list[tuple[str, str, str]]:
     """Find tables in DuckDB with no matching source config.
 
-    Returns list of (schema, table, size_str) for orphaned tables. A schema whose owner is unclear
-    is not listed (``dango.utils.orphan_scan.scan_orphans`` also returns why it was kept).
+    Returns list of (schema, table, size_str) for orphaned tables. A schema whose owner is unclear,
+    or a table nothing shows Dango created, is not listed
+    (``dango.utils.orphan_scan.scan_orphans`` also returns why it was kept).
     """
     from dango.utils.orphan_scan import scan_orphans
 

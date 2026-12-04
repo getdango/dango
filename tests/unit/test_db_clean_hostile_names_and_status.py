@@ -41,8 +41,8 @@ def test_a_crafted_orphan_table_name_never_reaches_a_configured_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     root = project(tmp_path, "p1", entry("keep"))
-    plant(root, "raw_keep", ["events"])
-    plant(root, "raw_gone", [name, "plain"])
+    plant(root, "raw_keep", ["events"], proven=True)
+    plant(root, "raw_gone", [name, "plain"], proven=True)
 
     result = db_clean(root, monkeypatch)
 
@@ -55,8 +55,8 @@ def test_an_orphan_schema_with_a_space_in_its_name_is_dropped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1", entry("keep"))
-    plant(root, "raw_keep", ["events"])
-    plant(root, "raw_my schema", ["t"])
+    plant(root, "raw_keep", ["events"], proven=True)
+    plant(root, "raw_my schema", ["t"], proven=True)
 
     result = db_clean(root, monkeypatch)
 
@@ -69,8 +69,8 @@ def test_a_crafted_orphan_schema_name_never_reaches_a_configured_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1", entry("keep"))
-    plant(root, "raw_keep", ["events"])
-    plant(root, 'raw_x"; DROP TABLE raw_keep.events; --', ["t"])
+    plant(root, "raw_keep", ["events"], proven=True)
+    plant(root, 'raw_x"; DROP TABLE raw_keep.events; --', ["t"], proven=True)
 
     result = db_clean(root, monkeypatch)
 
@@ -82,8 +82,8 @@ def test_status_does_not_call_a_kept_schema_orphaned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1", *sources_of(b="raw_new"))
-    plant(root, "raw_old", ["events"], state="b")
-    plant(root, "raw_odd", ["events"], state_sql="SELECT 1 AS something_else")
+    plant(root, "raw_old", ["events"], state="b", proven=True)
+    plant(root, "raw_odd", ["events"], state_sql="SELECT 1 AS something_else", proven=True)
 
     result = db_status(root, monkeypatch)
 
@@ -99,8 +99,8 @@ def test_status_lists_what_clean_would_drop_and_nothing_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1", *sources_of(b="raw_custom"))
-    plant(root, "raw_custom", ["events"])
-    plant(root, "raw_ghost", ["gone_table"], state="ghost")
+    plant(root, "raw_custom", ["events"], proven=True)
+    plant(root, "raw_ghost", ["gone_table"], state="ghost", proven=True)
 
     result = db_status(root, monkeypatch)
 

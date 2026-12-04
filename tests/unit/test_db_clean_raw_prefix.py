@@ -35,6 +35,8 @@ def scratch(tmp_path: Path) -> Path:
     root = project(tmp_path, "p1", *sources_of(kept=None))
     for schema in ["raw_kept", "raw_orphan", *USER_SCHEMAS]:
         plant(root, schema)
+    for schema in USER_SCHEMAS:  # proven, so the prefix rule alone is what leaves them alone
+        plant(root, schema, [], proven=True)
     plant(root, "raw", ["loose_upload"])
     return root
 
@@ -59,6 +61,8 @@ def test_the_orphan_reports_list_only_raw_and_raw_underscore_schemas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = scratch(tmp_path)
+    for schema in ["raw_orphan", "raw"]:
+        plant(root, schema, [], proven=True)
     monkeypatch.setattr(mcp_debug, "_get_project_root", lambda: root)
 
     assert orphan_schemas(root) == {"raw", "raw_orphan"}
@@ -70,6 +74,8 @@ def test_status_does_not_list_the_users_own_schemas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = scratch(tmp_path)
+    for schema in ["raw_orphan", "raw"]:
+        plant(root, schema, [], proven=True)
 
     result = db_status(root, monkeypatch)
 
@@ -102,7 +108,7 @@ def test_the_prefix_stays_case_sensitive(tmp_path: Path, monkeypatch: pytest.Mon
     """Control: `RAW_x` and `Raw_y` were never candidates and still are not."""
     root = project(tmp_path, "p1", *sources_of(kept=None))
     for schema in ["RAW_UPPER", "Raw_title"]:
-        plant(root, schema)
+        plant(root, schema, proven=True)
 
     result = db_clean(root, monkeypatch)
 

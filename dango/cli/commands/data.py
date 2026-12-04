@@ -112,6 +112,8 @@ def db_status(ctx: click.Context) -> None:
             if schema == "raw" or (schema.startswith("raw") and len(schema) > 3):
                 if schema.casefold() in scan.kept_schemas:
                     continue  # reported below: its owner is unclear, `db clean` leaves it alone
+                if (schema, table) in scan.kept_tables:
+                    continue  # reported below: nothing shows Dango created it
                 is_configured = (schema, table) not in orphan_keys
                 # Not `raw`/`raw_*` and no source claims it (say `rawhistory`): not Dango's to list
                 if not (schema == "raw" or schema.startswith("raw_")) and not is_table_configured(
@@ -265,7 +267,7 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
 
         scan = scan_orphans(duckdb_path, config)
         orphaned_tables = scan.orphans
-        for line in scan.kept:  # schemas whose owner is unclear are never dropped
+        for line in scan.kept:  # unclear owner, or no proof Dango created it: never dropped
             console.print(f"[yellow]{escape(line)} Not dropped.[/yellow]", highlight=False)
 
         if not orphaned_tables:
@@ -318,7 +320,8 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
 
         state_dropped: set[str] = set()
 
-        for schema, table, _size in orphaned_tables:
+        # dlt's tables last: they hold the proof for the rest, should this stop half way
+        for schema, table, _size in sorted(orphaned_tables, key=lambda r: r[1].startswith("_dlt_")):
             try:
                 conn.execute(
                     f"DROP TABLE IF EXISTS {quote_identifier(schema)}.{quote_identifier(table)}"

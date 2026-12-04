@@ -136,6 +136,8 @@ def test_removed_sources_loaded_by_dlt_are_still_dropped_completely(
 
     assert raw_tables(root) == {}
     assert "Kept" not in output
+    # dlt's tables hold the proof, so they go last
+    assert output.index("Dropped raw_x.events") < output.index("Dropped raw_mrg._dlt_version")
 
 
 def test_a_table_only_an_older_schema_version_lists_is_still_dropped(
@@ -204,13 +206,27 @@ def test_a_hand_made_table_in_a_dlt_schema_is_kept_with_the_dlt_tables(
     assert "Dropped raw_ev.events" in output
     assert "Dropped raw_ev._dlt" not in output
     assert "Kept raw_ev.my_own: Dango has no record that it created it" in output
-    assert "they stay while other tables in raw_ev are kept" in output
+    assert "stay while other tables in raw_ev are kept" in output
     assert "--full-refresh" in output
 
     sql(root, "DROP TABLE raw_ev.my_own")
     cleaned(root, monkeypatch)
 
     assert raw_tables(root) == {}
+
+
+def test_the_advice_for_a_source_added_again_works_and_leaves_the_kept_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = project(tmp_path, "p1")
+    load_then_remove(root, "ev")
+    sql(root, "CREATE TABLE raw_ev.my_own AS SELECT 1 AS id")
+    cleaned(root, monkeypatch)
+    write_sources(root, entry("ev"))
+
+    load(root, "ev", full_refresh=True)
+
+    assert {"events", "my_own"} <= set(raw_tables(root)["raw_ev"])
 
 
 def test_a_view_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
