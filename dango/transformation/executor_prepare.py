@@ -309,32 +309,39 @@ def verify_stage(directory: Path, inventory: Mapping[str, str]) -> None:
 
 def native_catalog_recipe(
     directory: Path,
-    output: CatalogBinding,
-    captured: CatalogBinding,
+    output: CatalogBinding | None,
+    captured: CatalogBinding | None,
     credentials: Mapping[str, dict[str, str]],
 ) -> None:
-    """Write only checked v2 DuckLake namespace/RO fields; values remain private, never argv."""
+    """Declare credential-free parse catalogs, or checked physical namespaces for launch."""
     from dango.storage.catalogs import _dsn
 
+    if (output is None) != (captured is None):
+        raise ArtifactError("artifact_binding_mismatch")
     rows = []
     for alias, binding, read_only in (("candidate", output, False), ("captured", captured, True)):
+        options: dict[str, str | bool | int] = {
+            "metadata_path": ":memory:",
+            "read_only": True,
+            "create_if_not_exists": False,
+        }
+        if binding is not None:
+            options = {
+                "metadata_path": "postgres:" + _dsn(credentials[binding.binding_id]),
+                "metadata_schema": binding.metadata_schema,
+                "data_path": binding.data_root_ref,
+                "catalog_database": alias,
+                "automatic_migration": False,
+                "create_if_not_exists": False,
+                "read_only": read_only,
+                "data_inlining_row_limit": 0,
+            }
         rows.append(
             {
                 "name": alias,
                 "type": "ducklake",
                 "table_format": "default",
-                "config": {
-                    "duckdb": {
-                        "metadata_path": "postgres:" + _dsn(credentials[binding.binding_id]),
-                        "metadata_schema": binding.metadata_schema,
-                        "data_path": binding.data_root_ref,
-                        "catalog_database": alias,
-                        "automatic_migration": False,
-                        "create_if_not_exists": False,
-                        "read_only": read_only,
-                        "data_inlining_row_limit": 0,
-                    }
-                },
+                "config": {"duckdb": options},
             }
         )
     atomic_json(directory, "catalogs.yml", json.dumps({"catalogs": rows}).encode())
@@ -362,6 +369,8 @@ def prepare_invocation(
     environment["HOME"] = str(private_directory(directory, ("home",)))
     stage = private_directory(directory, ("project",))
     inventory = stage_project(stage, files)
+    native_catalog_recipe(stage, None, None, {})
+    inventory["catalogs.yml"] = hashlib.sha256((stage / "catalogs.yml").read_bytes()).hexdigest()
     config = private_directory(directory, ("profiles",))
     output_profile = {
         "type": "duckdb",
@@ -380,16 +389,8 @@ def prepare_invocation(
     atomic_json(config, "profiles.yml", json.dumps(profile).encode())
     target = private_directory(directory, ("parse-target",))
     parse_cwd = private_directory(directory, ("parse-process",))
-    common = (
-        "--project-dir",
-        str(stage),
-        "--profiles-dir",
-        str(config),
-        "--log-path",
-        str(directory / "native-logs"),
-        "--log-format",
-        "json",
-    )
+    common: tuple[str, ...] = ("--project-dir", str(stage), "--profiles-dir", str(config))
+    common += ("--log-path", str(directory / "native-logs"), "--log-format", "json")
     result = port.run(
         (runtime.launcher.path, "parse", *common, "--target-path", str(target)),
         cwd=parse_cwd,
