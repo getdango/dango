@@ -373,7 +373,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `config/models.py` | 662 | — (Pydantic config models) |
 | `cli/commands/deploy.py` | 979 | — (deploy group with DO + BYOS routing, destroy command) |
 | `cli/commands/deploy_wizard.py` | 1322 | — (interactive deploy wizard + BYOS) |
-| `transformation/generator.py` | 781 | — |
+| `transformation/generator.py` | 849 | — |
 | `web/routes/catalog.py` | 564 | — (data catalog: columns, profiling, lineage, impact, models, search, raw table discovery, per-source stats) |
 | `web/templates/catalog.html` | 1133 | — (Alpine.js data catalog page) |
 | `cli/commands/deploy_provision.py` | 1295 | — (provisioning orchestration + BYOS) |

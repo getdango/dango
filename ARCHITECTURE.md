@@ -226,6 +226,7 @@ This document describes the **target v1 architecture**. Not-yet-implemented feat
 |------|-------------|
 | `__init__.py` | `run_dbt_models()`, `generate_dbt_docs()` — subprocess calls to dbt CLI with 5-min/60s timeouts |
 | `generator.py` | `DbtModelGenerator` — auto-generates `stg_*.sql` models and `sources.yml` per data source. Supports 4 dedup strategies (none, latest_only, append_only, scd_type2). |
+| `sources_file.py` | Appends tables that appear later to an unedited `sources_<source>.yml`; for an edited one, reports the tables to add and no new staging model is written for them. |
 
 **Public API:** `run_dbt_models(project_root, select)`, `generate_dbt_docs(project_root)`
 

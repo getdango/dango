@@ -52,12 +52,12 @@ def test_clean_drops_raw_and_raw_underscore_schemas_but_not_the_users_own(
 
     assert result.exit_code == 0, result.output
     assert set(tables_by_schema(root)) == {"raw", "raw_kept", *USER_SCHEMAS}
-    assert tables_by_schema(root)["raw"] == ["_dlt_version"]
+    assert tables_by_schema(root)["raw"] == ["_dlt_version", "loose_upload"]
     assert "Dropped raw_orphan.t" in result.output
-    assert "Dropped raw.loose_upload" in result.output
+    assert "Kept raw.loose_upload: dlt's record in raw stays" in result.output
     for schema in USER_SCHEMAS:
         assert f"{schema}.t" not in result.output
-    assert "Removed 3/3 orphaned table(s)" in result.output
+    assert "Removed 2/2 orphaned table(s)" in result.output
 
 
 def test_the_orphan_reports_list_only_raw_and_raw_underscore_schemas(
@@ -68,9 +68,9 @@ def test_the_orphan_reports_list_only_raw_and_raw_underscore_schemas(
         plant(root, schema, [], proven=True)
     monkeypatch.setattr(mcp_debug, "_get_project_root", lambda: root)
 
-    assert orphan_schemas(root) == {"raw", "raw_orphan"}
+    assert orphan_schemas(root) == {"raw_orphan"}  # `raw` has a dlt record: nothing goes
     report = mcp_debug.get_warehouse_health()
-    assert {item["schema"] for item in report["orphaned_tables"]} == {"raw", "raw_orphan"}
+    assert {item["schema"] for item in report["orphaned_tables"]} == {"raw_orphan"}
 
 
 def test_status_does_not_list_the_users_own_schemas(

@@ -42,25 +42,31 @@ def _read_records(project_root: Path) -> dict[str, str]:
         return {}
 
 
-def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _digest(path: Path, ignore_line_endings: bool = False) -> str:
+    data = path.read_bytes()
+    if ignore_line_endings:
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
-def is_unmodified(project_root: Path, path: Path) -> bool:
-    """True when ``path`` exists and its bytes still match what Dango recorded for it."""
+def is_unmodified(project_root: Path, path: Path, *, ignore_line_endings: bool = False) -> bool:
+    """True when ``path`` exists and its bytes still match what Dango recorded for it.
+
+    With ``ignore_line_endings`` CRLF counts as LF; the file must have been recorded the same way.
+    """
     try:
         recorded = _read_records(project_root).get(_key(project_root, path))
-        return recorded is not None and recorded == _digest(path)
+        return recorded is not None and recorded == _digest(path, ignore_line_endings)
     except (OSError, ValueError):
         return False
 
 
-def record_current(project_root: Path, path: Path) -> bool:
+def record_current(project_root: Path, path: Path, *, ignore_line_endings: bool = False) -> bool:
     """Record the hash of the file as it is on disk now. Never raises; False if not recorded."""
     tmp_name = None
     try:
         records = _read_records(project_root)
-        records[_key(project_root, path)] = _digest(path)
+        records[_key(project_root, path)] = _digest(path, ignore_line_endings)
         target = _sidecar(project_root)
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps({"version": 1, "files": records}, indent=2, sort_keys=True) + "\n"
