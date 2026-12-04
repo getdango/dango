@@ -4422,6 +4422,10 @@ def run_sync(
                 for item in not_found:
                     console.print(f"  • {item['source']}: {item['reason']}")
 
+        from dango.transformation.sources_file import report_source_notices
+
+        report_source_notices(console, project_root, gen_summary.get("source_notices", []))
+
         console.print()
 
         # Check for breaking schema drift BEFORE running dbt

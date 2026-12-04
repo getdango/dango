@@ -11,12 +11,15 @@ from pathlib import Path
 
 import pytest
 
+from dango.config import get_config
+from dango.utils.orphan_scan import scan_orphans
 from tests.factories.custom_dataset_projects import (
     orphan_schemas,
     orphans,
     plant,
     sources_of,
     tables_by_schema,
+    warehouse,
 )
 from tests.factories.dlt_state_projects import db_clean, entry, isolate_home, project
 
@@ -143,7 +146,9 @@ def test_the_tables_of_a_configured_endpoint_include_its_child_tables(tmp_path: 
         proven=True,
     )
     plant(root, "raw_stripe", ["charge"], proven=True)
-    assert orphans(root) == [("raw_stripe", "charge")]
+    scan = scan_orphans(warehouse(root), get_config(root))
+    assert scan.orphans == []  # the record stays, so `charge` stays too
+    assert scan.kept_tables == {("raw_stripe", "charge")}
 
 
 def test_a_source_without_a_table_list_owns_its_whole_schema(tmp_path: Path) -> None:
@@ -258,15 +263,15 @@ def test_a_leftover_table_of_a_configured_source_is_kept_with_the_right_reason(
     assert "does not load into" not in line
 
 
-def test_a_leftover_table_of_a_configured_source_without_a_sync_state_is_dropped_as_before(
+def test_a_leftover_table_a_configured_sources_dlt_record_lists_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Control: no new keep and no new drop where the sync state does not name the source."""
+    """No sync state names the source; the record of the schema it loads into still holds."""
     root = project(tmp_path, "p1", config_entry("stripe", "stripe", endpoints=["customer"]))
     plant(root, "raw_stripe", ["customer", "customer__sources", "invoice"], proven=True)
-    assert orphans(root) == [("raw_stripe", "invoice")]
-    db_clean(root, monkeypatch)
-    left = ["_dlt_version", "customer", "customer__sources"]
+    assert orphans(root) == []
+    assert "Kept raw_stripe.invoice" in db_clean(root, monkeypatch).output
+    left = ["_dlt_version", "customer", "customer__sources", "invoice"]
     assert tables_by_schema(root)["raw_stripe"] == left
 
 
