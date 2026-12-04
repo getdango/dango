@@ -17,7 +17,6 @@ Registered as a subgroup of ``remote`` in ``remote.py`` via
 
 from __future__ import annotations
 
-import contextlib
 import json
 import shlex
 import uuid
@@ -667,7 +666,11 @@ def _backup_restore_from_local(ctx: click.Context, source: str, yes: bool) -> No
                 console.print("[yellow]Restore cancelled.[/yellow]")
                 return
 
-        from dango.platform.cloud.backup import make_private_dir, restore_from_archive
+        from dango.platform.cloud.backup import (
+            _remove_leftovers,
+            make_private_dir,
+            restore_from_archive,
+        )
 
         # Root-only directory: the archive holds auth.db (and secrets), so no running
         # restricted user may read it while it waits for the restore.
@@ -707,8 +710,7 @@ def _backup_restore_from_local(ctx: click.Context, source: str, yes: bool) -> No
         # Remove the whole upload directory (best-effort: SSH may already be dead; a
         # directory a dead client leaves behind is swept by the next backup or restore)
         if upload_dir:
-            with contextlib.suppress(Exception):
-                ssh.exec_command(f"rm -rf {shlex.quote(upload_dir)}")
+            _remove_leftovers(ssh, [upload_dir])
         ssh.disconnect()
 
 

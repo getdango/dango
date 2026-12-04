@@ -11,7 +11,6 @@ must clear for a database.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shlex
 import stat
@@ -463,6 +462,7 @@ def extract_checked_archive(
                 "nothing was restored"
             )
     except BaseException:
-        with contextlib.suppress(Exception):  # cleanup: best effort, keep the original error
-            ssh.exec_command(f"rm -rf {q_staging}")
+        from dango.platform.cloud.backup import _remove_leftovers
+
+        _remove_leftovers(ssh, [staging])  # best effort; never replaces the original error
         raise
