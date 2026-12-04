@@ -52,7 +52,7 @@ def _restore_environ():
 
 
 @pytest.fixture(autouse=True)
-def _block_real_webbrowser_open(monkeypatch):
+def _block_real_webbrowser_open(_restore_environ, monkeypatch):
     """Fail loudly if any test path reaches a real, unmocked webbrowser.open() call.
 
     A test in this suite once called a function with url="https://example.com" without
@@ -60,6 +60,9 @@ def _block_real_webbrowser_open(monkeypatch):
     opened a real tab, on every machine, for weeks, undetected by grep because the call site
     and the URL string live in different files. This fixture turns any future instance of
     that bug class into an immediate, loud test failure instead of a silent side effect.
+
+    ``_restore_environ`` is requested first so it is set up before ``monkeypatch`` and torn down
+    after it: ``monkeypatch`` undo can otherwise put a leaked value back.
     """
     monkeypatch.setattr("webbrowser.open", _blocked_webbrowser_open)
 

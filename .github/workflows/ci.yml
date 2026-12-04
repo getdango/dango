@@ -74,8 +74,6 @@ jobs:
         # job already covers it.
         run: |
           echo "MEASURE cpus=$(nproc)"; lscpu | grep -E 'Model name|Thread|Core|^CPU\(s\)'; free -g
-          mkdir -p /tmp/diag && printf 'import os\ndef test_env():\n    print("MEASURE worker", os.environ.get("COLUMNS"), os.environ.get("LINES"))\n' > /tmp/diag/test_diag.py
-          pytest -c /dev/null --rootdir=/tmp/diag /tmp/diag/test_diag.py -n 1 -rP -q -p no:cacheprovider | grep MEASURE || true
           pytest --tb=short -q -m "not egress" -n 4 --dist loadfile -rfEsxXp --durations=0 --durations-min=0.5${{ matrix.python-version == '3.12' && ' --cov=dango --cov-report=term --cov-fail-under=72' || '' }}
           echo "MEASURE tree:"; git status --porcelain --ignored | grep -vE '__pycache__|egg-info' || true
       # Non-blocking on purpose (the one allowed continue-on-error). Trigger to make it
