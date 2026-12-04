@@ -178,8 +178,8 @@ PIPELINE_STATE_DIR = ".dlt/pipelines"
 def set_aside_pipeline_state_cmd(staging: str, project_dir: str, stamp: str) -> str:
     """Shell step moving the live dlt state aside when the archive carries a warehouse.
 
-    Local state newer than the restored warehouse would skip the rows loaded since the
-    backup.  Dango does not rebuild the state from the warehouse, so the next sync starts
+    Local state newer than the restored warehouse would leave out the rows loaded since
+    the backup.  Dango does not rebuild the state from the warehouse, so the next sync starts
     from the beginning and append-type sources can load duplicate rows.  Moved (not
     deleted), and numbered if the target is taken; runs as the service user.  The server
     sets ``DLT_DATA_DIR`` to the project's ``.dlt``, so this is where dlt keeps it.
