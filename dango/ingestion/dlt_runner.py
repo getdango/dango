@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -52,6 +53,7 @@ from dango.ingestion.interrupts import (
     sigterm_as_interrupt,
 )
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
+from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
     drop_merge_staging_schemas,
@@ -506,6 +508,35 @@ class DltPipelineRunner:
         """Failed result for a source that must not sync (nothing is loaded); history and log say why."""
         start_time = datetime.now(tz=timezone.utc)
         return self._env_file_failure(source_name, ValueError(message), full_refresh, start_time)
+
+    def _shared_table_refusal(
+        self,
+        source_name: str,
+        dataset: str,
+        tables: set[str],
+        uses_replace_mode: bool,
+        conn: "duckdb.DuckDBPyConnection | None" = None,
+    ) -> dict[str, Any] | None:
+        """Failed result when a full refresh must not drop or empty *tables* of *dataset*, or None."""
+        refusal = shared_dataset_refusal(
+            self.project_root,
+            source_name,
+            dataset,
+            tables,
+            self.sources_of_this_sync,
+            self.duckdb_path,
+            conn,
+        )
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {
+            "status": "failed",
+            "source": source_name,
+            "error": refusal,
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
 
     def _load_credentials(self):
         """
@@ -1107,7 +1138,8 @@ class DltPipelineRunner:
         loader = CSVLoader(self.project_root, self.duckdb_path)
         try:
             if full_refresh:
-                begin_full_refresh(
+                # Not when the table exists in a dataset another source loads into as well
+                refused = begin_full_refresh(
                     refresh,
                     duckdb_path=self.duckdb_path,
                     source_name=source_config.name,
@@ -1116,7 +1148,16 @@ class DltPipelineRunner:
                     pre_refresh_rows=pre_refresh_rows,
                     allow_empty_replace=allow_empty_replace,
                     rich_err=self._rich_err,
+                    guard=partial(
+                        self._shared_table_refusal,
+                        source_config.name,
+                        target_schema,
+                        {source_config.name},
+                        True,
+                    ),
                 )
+                if refused is not None:
+                    return refused
             result = loader.load(
                 source_name=source_config.name,
                 config=source_config.csv,
@@ -1270,7 +1311,8 @@ class DltPipelineRunner:
         loader = CSVLoader(self.project_root, self.duckdb_path)
         try:
             if full_refresh:
-                begin_full_refresh(
+                # Not when the table exists in a dataset another source loads into as well
+                refused = begin_full_refresh(
                     refresh,
                     duckdb_path=self.duckdb_path,
                     source_name=source_config.name,
@@ -1279,7 +1321,16 @@ class DltPipelineRunner:
                     pre_refresh_rows=pre_refresh_rows,
                     allow_empty_replace=allow_empty_replace,
                     rich_err=self._rich_err,
+                    guard=partial(
+                        self._shared_table_refusal,
+                        source_config.name,
+                        target_schema,
+                        {source_config.name},
+                        True,
+                    ),
                 )
+                if refused is not None:
+                    return refused
             result = loader.load(
                 source_name=source_config.name,
                 config=source_config.local_files,
@@ -3583,6 +3634,17 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 scoped_counts = None
                 scoped_rows = pre_refresh_rows
 
+            # The tables the swap below drops and recreates, or empties. In a dataset another source
+            # loads into, none may exist: checked before anything is loaded, and again in the swap.
+            replaced = set(staged_counts) | set(scoped_counts or {})
+            refused = self._shared_table_refusal(
+                source_name, dataset_name, replaced, uses_replace_mode
+            )
+            if refused is not None:
+                staging_pipeline.drop_pending_packages()
+                _cleanup_staging()
+                return refused
+
             if not allow_empty_replace:
                 if scoped_rows is not None and scoped_rows > 0 and sum(staged_counts.values()) == 0:
                     staging_pipeline.drop_pending_packages()
@@ -3672,9 +3734,12 @@ Need help? Visit: https://github.com/getdango/dango/issues
             try:
                 db.execute("BEGIN TRANSACTION")
                 try:
+                    # One of them may have been written while the staging load ran
+                    refused = self._shared_table_refusal(
+                        source_name, dataset_name, replaced, uses_replace_mode, db
+                    )
                     db.execute(f'CREATE SCHEMA IF NOT EXISTS "{dataset_name}"')
-                    all_table_names = set(staged_counts) | set(scoped_counts or {})
-                    for table_name in all_table_names:
+                    for table_name in replaced if refused is None else ():
                         if table_name in staged_counts:
                             db.execute(f'DROP TABLE IF EXISTS "{dataset_name}"."{table_name}"')
                             db.execute(
@@ -3692,6 +3757,10 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     raise
             finally:
                 db.close()
+
+            if refused is not None:
+                _cleanup_staging()
+                return refused
 
             # The swap is committed: the real pipeline's cursor must now match the refreshed tables,
             # or the next plain sync re-reads every row since the old cursor (duplicates in append

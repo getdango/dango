@@ -148,14 +148,28 @@ def begin_full_refresh(
     pre_refresh_rows: int | None,
     allow_empty_replace: bool,
     rich_err: Callable[[Exception], str],
-) -> None:
+    guard: Callable[..., dict[str, Any] | None] | None = None,
+) -> dict[str, Any] | None:
     """Back up (or drop) the existing table and clear the source's file metadata.
+
+    ``guard(conn=...)`` is asked first, on the connection that would do it, so nothing can change
+    the warehouse in between; the result it returns is handed back and nothing is touched.
 
     Sets ``state.has_backup`` before the rename and ``state.metadata_backup`` before the rows are
     deleted, so :func:`finish_aborted_refresh` can undo whatever was done.
     """
     live = f"{quote_identifier(target_schema)}.{quote_identifier(source_name)}"
     conn = _connect(duckdb_path, source_name, f"{label}-full-refresh-drop")
+    if guard is not None:  # outside the handler below: a failed check must not be passed over
+        blocked: dict[str, Any] | None = None
+        try:
+            blocked = guard(conn=conn)
+        except BaseException:
+            conn.close()
+            raise
+        if blocked is not None:
+            conn.close()
+            return blocked
     try:
         if pre_refresh_rows is not None and pre_refresh_rows > 0 and not allow_empty_replace:
             backup_name = refresh_backup_table_name(source_name)
@@ -191,6 +205,7 @@ def begin_full_refresh(
         console.print(f"  ⚠️  Could not drop table/metadata: {rich_err(exc)}")
     finally:
         conn.close()
+    return None
 
 
 def restore_refresh_backup(
