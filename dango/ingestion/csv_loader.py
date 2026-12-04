@@ -238,16 +238,6 @@ class CSVLoader:
             if blocked:
                 return blocked
 
-        # Clean up legacy "data" table if it exists (from old CSV loader behavior)
-        # This prevents orphaned tables when migrating from old naming scheme
-        if table_name != "data":
-            legacy_table_exists = self._check_table_exists(conn, target_schema, "data")
-            if legacy_table_exists:
-                console.print("  [dim]Cleaning up legacy 'data' table...[/dim]")
-                conn.execute(
-                    f"DROP TABLE IF EXISTS {quote_identifier(target_schema)}.{quote_identifier('data')}"
-                )
-
         # Create table on first run
         table_exists = self._check_table_exists(conn, target_schema, table_name)
 
