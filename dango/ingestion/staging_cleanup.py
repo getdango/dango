@@ -1,17 +1,17 @@
 """dango/ingestion/staging_cleanup.py
 
 Which dlt staging schemas (`<dataset>_staging`) the end of a sync may drop, which sources a sync
-must refuse because of them, and when a staged full refresh must not run because it would drop a
-schema it did not make. At the end of a sync only a schema shaped like dlt's merge staging is
-dropped. A schema a configured source loads into is never dropped: a source
-called `a_staging` writes `raw_a_staging`, the same name dlt uses for the merge-staging tables of
-source `a`, and dlt empties same-named tables there after every sync of `a`, so `a` is not synced
-while that source exists. Local code: runs on Windows, macOS and Linux.
+must refuse because of them, when a load must not run because its staging schema holds other data,
+and when a staged full refresh must not run because it would drop a schema it did not make. At the
+end of a sync only a schema shaped like dlt's merge staging is dropped. A schema a configured
+source loads into is never dropped: a source called `a_staging` writes `raw_a_staging`, the same
+name dlt uses for the merge-staging tables of source `a`, and dlt empties same-named tables there
+after every sync of `a`, so `a` is not synced while that source exists. Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,9 @@ from dango.validation import quote_identifier
 logger = get_logger(__name__)
 
 __all__ = [
+    "MergeStagingRefused",
     "drop_merge_staging_schemas",
+    "merge_staging_refusal",
     "staged_refresh_claim_refusal",
     "staged_refresh_content_refusal",
     "staging_collision_refusals",
@@ -87,6 +89,12 @@ def _tables_in(connection: Any, schema: str) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
+def _is_merge_staging(tables: Iterable[str]) -> bool:
+    """Whether a schema holding *tables* is dlt's merge staging: `_dlt_version`, no `_dlt_loads`."""
+    names = {table.lower() for table in tables}
+    return _DLT_VERSION_TABLE in names and _DLT_LOADS_TABLE not in names
+
+
 def _drop_if_merge_staging(connection: Any, schema: str) -> bool:
     """Drop *schema* if it is empty or holds dlt's `_dlt_version` and no `_dlt_loads`."""
     import duckdb  # lazy, as in the runner
@@ -99,8 +107,7 @@ def _drop_if_merge_staging(connection: Any, schema: str) -> bool:
         return True
     except duckdb.DependencyException:
         pass
-    tables = {table.lower() for table in _tables_in(connection, schema)}
-    if _DLT_VERSION_TABLE not in tables or _DLT_LOADS_TABLE in tables:
+    if not _is_merge_staging(_tables_in(connection, schema)):
         logger.debug("staging_schema_kept_not_merge_staging", schema=schema)
         return False
     connection.execute(f"{drop} CASCADE")
@@ -124,6 +131,77 @@ def drop_merge_staging_schemas(connection: Any, schemas: Iterable[str]) -> list[
         except Exception as exc:
             logger.debug("staging_schema_kept_on_error", schema=schema, error=type(exc).__name__)
     return dropped
+
+
+class MergeStagingRefused(Exception):
+    """A load that must not run; the message is what the user is told."""
+
+
+def _staging_schemas_of_load(pipeline: Any) -> list[str]:
+    """The schemas dlt will create or change tables in as staging when it loads *pipeline*'s packages.
+
+    Asked of dlt itself for every package waiting to be loaded, older ones included: dlt sets the
+    staging schema up for each table it knows that loads through it, with new rows or without.
+    Settings are resolved as `pipeline.load()` resolves them, per-pipeline ones included.
+    """
+    from dlt.common.configuration import inject_section
+    from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
+    from dlt.common.schema.utils import has_table_seen_data
+
+    found: list[str] = []
+    for load_id in pipeline.list_normalized_load_packages():
+        schema = pipeline._get_load_storage().normalized_packages.load_schema(load_id)
+        context = ConfigSectionContext(pipeline_name=pipeline.pipeline_name, sections=("load",))
+        with inject_section(context):
+            client = pipeline._get_destination_clients(schema)[0]
+            if any(
+                has_table_seen_data(schema.tables[table])
+                and client.should_load_data_to_staging_dataset(table)
+                for table in schema.data_table_names()
+            ):
+                found.append(client.config.normalize_staging_dataset_name(schema))
+    return list(dict.fromkeys(found))
+
+
+def merge_staging_refusal(
+    pipeline: Any, source_name: str, warehouse: Callable[[], Path], connect: Callable[[], Any]
+) -> str | None:
+    """Why the pending load of *source_name* must not run (None: it may).
+
+    dlt empties the staging tables it loads into, and the end-of-sync cleanup takes a schema holding
+    `_dlt_version` and no `_dlt_loads` for dlt's own. So a schema the load uses as staging must be
+    absent, empty or already of that shape: anything else (the data kept from a removed source,
+    tables made by hand) is not this load's to change. A schema that cannot be read refuses too.
+    A warehouse that cannot be opened, or a package dlt cannot make sense of (an unsupported load
+    setting, say), raises as the load itself would: the load does not run. Call it under the dbt
+    lock.
+    """
+    schemas = _staging_schemas_of_load(pipeline)
+    if not schemas or not warehouse().exists():
+        return None
+    connection = connect()
+    try:
+        for schema in schemas:
+            tables = _tables_in(connection, schema)
+            if tables and not _is_merge_staging(tables):
+                own = [table for table in tables if not table.startswith("_dlt_")] or tables
+                shown = ", ".join(own[:5]) + (f" and {len(own) - 5} more" if len(own) > 5 else "")
+                return (
+                    f"Source '{source_name}' was not synced: this load uses the schema {schema} "
+                    "for dlt's merge-staging tables, and that schema holds data that is not merge "
+                    f"staging ({shown}), for example the data kept from a removed source. Nothing "
+                    "was written to the warehouse. Copy what you need to keep into another "
+                    f"schema, drop the schema {schema}, then sync again."
+                )
+    except Exception as exc:
+        logger.debug("merge_staging_check_failed", error_type=type(exc).__name__)
+        return (
+            f"Source '{source_name}' was not synced: Dango could not check the staging schema this "
+            "load would use. Nothing was written to the warehouse."
+        )
+    finally:
+        connection.close()
+    return None
 
 
 def _names(claimants: list[str]) -> str:

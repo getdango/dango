@@ -194,6 +194,31 @@ class TestAMergeSyncIsRefused:
 
         assert ids_in(root, "raw_a_staging") == ONE_TO_NINE
 
+    def test_a_setting_for_this_pipeline_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        root = removed_source(tmp_path, method)
+        monkeypatch.setenv("A__DESTINATION__REPLACE_STRATEGY", "insert-from-staging")
+
+        assert_refused(sync_all(root, [source_of(method, "a")], disposition="replace"))
+
+        assert ids_in(root, "raw_a_staging") == ONE_TO_NINE
+
+    def test_a_package_that_cannot_be_checked_is_not_loaded(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        root = project(tmp_path, "p", entry_of(method, "a"))
+
+        with patch(
+            "dango.ingestion.staging_cleanup._staging_schemas_of_load",
+            side_effect=RuntimeError("cannot tell"),
+        ):
+            summary = merge(root, method)
+
+        assert summary["success_sources"] == []
+        assert "cannot tell" in error_of(summary, "a")
+        assert "raw_a" not in tables_by_schema(root)
+
     def test_a_schema_that_cannot_be_read(self, tmp_path: Path, method: str) -> None:
         root = project(tmp_path, "p", entry_of(method, "a"))
         plant(root, "raw_a_staging", ["_dlt_version"])
@@ -269,18 +294,21 @@ class TestWhatCountsAsUsingTheStagingSchema:
         assert tables_by_schema(runner.project_root)["raw_ev_staging"] == ["mine"]
 
 
-def test_the_retry_without_a_failing_resource_is_refused_too(tmp_path: Path) -> None:
+def test_the_retry_without_a_failing_resource_is_refused_too(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     runner = DltPipelineRunner(project(tmp_path, "p", entry_of("registry", "ev")))
     plant(runner.project_root, "raw_ev_staging", ["mine"])
 
     @dlt.resource(name="broken", write_disposition="append")
     def broken() -> Any:
-        raise ValueError("boom")
+        raise ValueError("resource: broken")  # the wording the runner reads the name from
         yield {}
 
     with patch("dango.ingestion.dlt_runner.time.sleep"):
         result = two_resources(runner, "registry", table("keyed", "merge", 3), broken)
 
+    assert "Retrying without failing resource" in capsys.readouterr().out
     assert result["status"] == "failed"
     assert NOTHING_WRITTEN in result["error"]
     assert tables_by_schema(runner.project_root) == {"raw_ev_staging": ["mine"]}
