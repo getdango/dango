@@ -503,7 +503,7 @@ def _validate_script_path_for_schedule(script_path: str, project_root: Path) -> 
     script_full = (scripts_dir / script_path).resolve()
 
     # Prevent path traversal — path must be inside scripts/
-    if not str(script_full).startswith(str(scripts_dir)):
+    if not script_full.is_relative_to(scripts_dir):
         return f"Script path {script_path!r} escapes scripts/ directory"
 
     if not script_full.exists() or not script_full.is_file():

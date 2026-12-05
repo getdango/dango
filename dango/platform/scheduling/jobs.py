@@ -1381,7 +1381,7 @@ def run_scheduled_script(
         script_full = (scripts_dir / script_path).resolve()
 
         # Belt-and-suspenders path traversal check
-        if not str(script_full).startswith(str(scripts_dir)):
+        if not script_full.is_relative_to(scripts_dir):
             elapsed = time.monotonic() - t0
             logger.warning(
                 "script_path_invalid",

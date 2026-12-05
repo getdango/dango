@@ -97,7 +97,7 @@ def auth_enable(ctx: click.Context) -> None:
 @click.pass_context
 def auth_disable(ctx: click.Context) -> None:
     """Disable authentication for this project."""
-    from dango.auth.admin import is_auth_enabled, set_auth_enabled
+    from dango.auth.admin import is_auth_enabled, set_auth_enabled, signin_stays_on
     from dango.cli.utils import (
         confirm,
         print_error,
@@ -112,7 +112,7 @@ def auth_disable(ctx: click.Context) -> None:
             print_error("Authentication cannot be disabled on a cloud server.")
             raise click.Abort()
         project_root = require_project_context(ctx)
-        if not is_auth_enabled(project_root):
+        if not (is_auth_enabled(project_root) or signin_stays_on(project_root)):
             print_info("Authentication is already disabled.")
             return
         if not confirm("Disabling auth removes all access control. Continue?"):
@@ -443,12 +443,12 @@ def auth_status(ctx: click.Context) -> None:
     """Show authentication status."""
     from rich.panel import Panel
 
-    from dango.auth.admin import get_auth_db_path, is_auth_enabled
+    from dango.auth.admin import get_auth_db_path, is_auth_enabled, signin_stays_on
     from dango.cli.utils import require_project_context
 
     try:
         project_root = require_project_context(ctx)
-        enabled = is_auth_enabled(project_root)
+        enabled = is_auth_enabled(project_root) or signin_stays_on(project_root)
         lines: list[str] = []
         if enabled:
             lines.append("[green]Authentication:[/green] Enabled")

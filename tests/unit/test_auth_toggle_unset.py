@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
+import click
 import pytest
 from click.testing import CliRunner
 from fastapi import APIRouter, WebSocket
@@ -46,7 +47,7 @@ def _cli(project: AuthProject, *args: str, answers: str = "") -> str:
     with patch("dango.cli.utils.find_project_root", return_value=project.root):
         result = CliRunner().invoke(cli, ["auth", *args], input=answers)
     assert result.exit_code == 0, result.output
-    return " ".join(result.output.split())
+    return " ".join(click.unstyle(result.output).split())
 
 
 @pytest.mark.unit
@@ -101,7 +102,10 @@ class TestRequests:
     def test_no_value_without_auth_db_is_unchanged(self, project: AuthProject, text: str) -> None:
         project.write_toggle(text)
 
-        assert build_client(project.root).get("/api/probe").status_code == 200
+        resp = build_client(project.root).get("/api/probe")
+
+        assert resp.status_code == 200
+        assert resp.json()["auth_disabled"] is True  # permission-checked routes stay usable
 
     def test_the_log_names_the_recovery_commands_once(self, project: AuthProject) -> None:
         project.create_db()

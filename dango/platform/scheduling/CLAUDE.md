@@ -17,6 +17,7 @@ APScheduler-based job scheduling for Dango data pipelines. Manages scheduled syn
 
 ## Key Conventions
 
+- **Scheduled script containment:** `run_scheduled_script` and `config/schedules.py` accept a script only when its resolved path `is_relative_to()` the resolved `scripts/` directory (a path-component test, never a string prefix).
 - **A scheduled sync subprocess never outlives its job:** `_run_scheduled_sync_impl` calls `sync_stop.stop_sync_process()` in a `finally` for every source sync that did not complete (timeout, cancel, error, failure), before the job records its outcome. `sync_trigger`'s `__main__` turns SIGTERM into `KeyboardInterrupt` so the stopped sync releases the warehouse lock and records itself; it can still be killed (grace expired, or any stop on Windows), so a kill between two dlt commits can duplicate append rows.
 - **Resilience callback kwargs contract:** Retry callbacks receive `job_id, attempt, max_retries, next_retry_delay, error`. Timeout callbacks receive `job_id, timeout_minutes`. Cancel callbacks receive `job_id`. All callers (TASK-039/041) must match these signatures.
 - **CPython-specific timeout kill:** `_raise_in_thread()` uses `PyThreadState_SetAsyncExc` — only works for Python bytecode. Threads blocked in C extensions (DuckDB queries, network I/O) defer the exception until returning to bytecode. Use DuckDB query timeouts and DbtLock timeouts as additional backstops.
