@@ -2,10 +2,11 @@
 
 What happens to a csv / local_files full refresh's backup once the load has returned.
 
-The backup is dropped only when the new table can replace it: a success with rows, a ``partial``
-load that has rows again for every file the backup has rows from, or an empty result that
-``--allow-empty-replace`` asked for and whose files were all read and had no rows. Anything else
-puts the previous data back. Level 1 module; local code, runs on Windows, macOS and Linux.
+The backup is dropped only when the new table can replace it: a success with rows (and, unless
+``--allow-empty-replace`` is set, no file with no rows now that the backup has rows from), a
+``partial`` load that has rows again for every file the backup has rows from, or an empty result
+that ``--allow-empty-replace`` asked for and whose files were all read and had no rows. Anything
+else puts the previous data back. Level 1 module; local code, runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -84,6 +85,16 @@ def _files_not_loaded_again(
     return [str(row[0]) for row in rows]
 
 
+def _listed(names: list[str]) -> str:
+    """Up to five file names for a message."""
+    return ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
+
+
+def _emptied_files(result: dict[str, Any]) -> list[str]:
+    """Files with no rows in a load that otherwise succeeded."""
+    return list(result.get("empty_files") or []) if result.get("status") == "success" else []
+
+
 def _incomplete_refresh_error(
     source_name: str,
     target_schema: str,
@@ -96,16 +107,30 @@ def _incomplete_refresh_error(
 
     The first line stands alone; without per-file failures the loader's own error follows it.
     """
+    again = f"`dango sync {source_name} --full-refresh`"
     failed = result.get("failed_files") or []
     shown = "; ".join(f"{f['file']} ({f['reason']})" for f in failed[:5])
     if len(failed) > 5:
         shown += f"; and {len(failed) - 5} more"
     what = f"{len(failed)} file(s) failed to load: {shown}."
-    cause = ""
-    if not failed:
+    cause, anyway = "", ""
+    emptied = _emptied_files(result)
+    if emptied:
+        names = _listed(missing or emptied)
+        one = len(missing or emptied) == 1
+        what = f"{names} {'has' if one else 'have'} no rows now, " + (
+            f"and the previous table had rows loaded from {'it' if one else 'them'}."
+            if missing
+            else "and the previous table could not be checked for rows loaded from "
+            f"{'it' if one else 'them'}."
+        )
+        anyway = (
+            f" If those rows are meant to go, run `dango sync {source_name} --full-refresh "
+            "--allow-empty-replace`."
+        )
+    elif not failed:
         what = "the files could not be loaded (cause below)."
         cause = f"\n{result.get('error') or 'The load did not finish.'}"
-    again = f"`dango sync {source_name} --full-refresh`"
     if not restored:
         after = f"check that table before you run {again} again."
         if backup_name == refresh_backup_table_name(source_name):
@@ -120,15 +145,16 @@ def _incomplete_refresh_error(
             f"{after}{cause}"
         )
     why = ""
-    if missing:
-        names = ", ".join(missing[:5]) + (", ..." if len(missing) > 5 else "")
-        why = f" The new table had no rows previously loaded from {names}."
+    if emptied:
+        pass  # what happened already names them
+    elif missing:
+        why = f" The new table had no rows previously loaded from {_listed(missing)}."
     elif result.get("status") == "partial":
         why = " The new table could not be shown to cover the previous one."
     return (
         f"Full refresh of '{source_name}' was not applied and the previous data was restored: "
         f"{what}{why} Fix the file(s) and run {again} again. A file you remove from the folder "
-        f"takes its rows with it.{cause}"
+        f"takes its rows with it.{anyway}{cause}"
     )
 
 
@@ -146,21 +172,29 @@ def settle_refresh_backup(
 
     Returns ``None`` when *result* stands, else the result to return instead: ``success`` for an
     empty result that was asked for, ``failed`` when the previous data was not replaced.
+    Without ``allow_empty_replace`` that includes a success in which a file that now has no rows
+    had rows in the previous table.
     """
     if not state.has_backup:
         return None
     status = result.get("status")
     emptied = allow_empty_replace and bool(result.get("files_read_empty"))
     loaded = bool(result.get("rows_loaded")) and status in ("success", "partial")
+    # A file read with no rows takes its previous rows with it only when that was asked for
+    rowless = set() if allow_empty_replace else set(result.get("empty_files") or [])
+    compare = status == "partial" or bool(rowless)
     missing: list[str] | None = None
     if emptied or loaded:
         conn = _connect(duckdb_path, source_name, f"{label}-backup-cleanup")
         try:
-            if status == "partial":
+            if compare:
                 missing = _files_not_loaded_again(
                     conn, target_schema, source_name, state.backup_name
                 )
-            if emptied or status == "success" or missing == []:
+                if status == "success" and missing is not None:
+                    # a deleted or renamed file is no longer there to have lost its rows
+                    missing = [name for name in missing if name in rowless]
+            if emptied or not compare or missing == []:
                 conn.execute(
                     f"DROP TABLE IF EXISTS "
                     f"{quote_identifier(target_schema)}.{quote_identifier(state.backup_name)}"
@@ -181,7 +215,14 @@ def settle_refresh_backup(
         source_name, target_schema, state.backup_name, result, missing, restored
     )
     console.print(f"  [red]{escape(error.splitlines()[0])}[/red]", soft_wrap=True)
+    kind: dict[str, Any] = {}
+    if restored and _emptied_files(result):
+        # as for the other empty-replace refusals: the data is unchanged, not stale
+        from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+
+        kind = {"error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE}
     return {
+        **kind,
         "status": "failed",
         "source": source_name,
         "error": error,
