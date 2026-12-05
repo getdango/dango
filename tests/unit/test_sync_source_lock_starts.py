@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -166,9 +167,14 @@ def test_a_sync_killed_while_loading_does_not_block_the_next_one(
     assert _rows(project) == (ROWS, ROWS)
 
 
+@pytest.mark.parametrize("others", [[], ["other"]], ids=["only_source", "beside_another"])
 def test_a_scheduled_start_records_why_and_leaves_models_alone(
-    project: Path, children: list[subprocess.Popen[Any]]
+    project: Path, children: list[subprocess.Popen[Any]], others: list[str]
 ) -> None:
+    sources_yml = project / ".dango" / "sources.yml"
+    config = yaml.safe_load(sources_yml.read_text(encoding="utf-8"))
+    config["sources"] += [{**config["sources"][0], "name": name} for name in others]
+    sources_yml.write_text(yaml.safe_dump(config), encoding="utf-8")
     records: list[tuple[str, str]] = []
     real_launch = sync_process.launch_sync_subprocess
 
@@ -190,7 +196,11 @@ def test_a_scheduled_start_records_why_and_leaves_models_alone(
             patch("dango.platform.scheduling.jobs._broadcast"),
             patch("dango.utils.dbt_status.mark_source_models_stale") as stale,
         ):
-            jobs.run_scheduled_sync("hourly", ["slow"], project_root=str(project), skip_dbt=True)
+            jobs.run_scheduled_sync(
+                "hourly", ["slow", *others], project_root=str(project), skip_dbt=True
+            )
+            # looked at while the other sync still holds the source
+            opened_warehouse = (project / "data" / "warehouse.duckdb").exists()
     finally:
         jobs._scheduler_service = previous
 
@@ -198,7 +208,16 @@ def test_a_scheduled_start_records_why_and_leaves_models_alone(
     assert action == "record_failure"
     assert "a sync of this source is already running" in error
     assert [c.args[1] for c in stale.call_args_list] == [[]]
-    assert not (project / "data" / "warehouse.duckdb").exists()
+    if others:  # the free source of the same schedule still synced
+        assert "other" not in error
+        conn = duckdb.connect(str(project / "data" / "warehouse.duckdb"), read_only=True)
+        try:
+            query = "select table_schema from information_schema.tables where table_name = 'ticks'"
+            assert conn.execute(query).fetchall() == [("raw_other",)]
+        finally:
+            conn.close()
+    else:
+        assert not opened_warehouse
 
 
 def test_dango_sync_exits_1_and_says_why(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -206,8 +225,9 @@ def test_dango_sync_exits_1_and_says_why(project: Path, monkeypatch: pytest.Monk
     with syncing_elsewhere(project, "slow"), patch("dango.cli.scaffold.enforce_scaffold"):
         result = CliRunner().invoke(sync_command, ["slow", "--yes"], obj={})
     assert result.exit_code == 1, result.output
-    assert "a sync of this source is already running" in " ".join(result.output.split())
-    assert "Sync failed for 1 source(s)" in result.output
+    output = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+    assert "a sync of this source is already running" in output
+    assert "Sync failed for 1 source(s)" in output
 
 
 def test_the_mcp_tool_returns_failed_and_says_why(

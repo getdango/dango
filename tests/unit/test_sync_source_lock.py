@@ -117,6 +117,19 @@ def test_lock_files_are_kept_between_syncs(root: Path) -> None:
     assert lock_file.stat().st_ino == first.st_ino
 
 
+def test_a_lock_file_this_user_cannot_write_still_locks(root: Path) -> None:
+    """A lock file left by a sync run as another user (sudo) is still honoured."""
+    run_here(root, "orders")
+    lock_file = root / ".dango" / "state" / "sync_locks" / "source_orders.lock"
+    lock_file.chmod(0o444)
+    try:
+        with syncing_elsewhere(root, "orders"):
+            assert run_here(root, "orders")[1] == []
+        assert run_here(root, "orders")[1] == ["orders"]
+    finally:
+        lock_file.chmod(0o644)
+
+
 def test_a_lock_that_cannot_be_made_does_not_stop_the_sync(root: Path) -> None:
     (root / ".dango" / "state").mkdir()
     (root / ".dango" / "state" / "sync_locks").write_text("not a directory", encoding="utf-8")
