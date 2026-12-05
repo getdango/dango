@@ -654,7 +654,8 @@ SOURCE_REGISTRY: dict[str, dict[str, Any]] = {
             "4. Get GA4 Property ID from Admin > Property Settings",
             "5. Default queries load 6 tables: traffic, pages, landing_pages, geo, events, conversions",
             "6. Edit .dlt/config.toml to customize dimensions/metrics",
-            "7. WARNING: Changing dimensions after first sync requires 'dango sync --full-refresh'",
+            "7. WARNING: Changing dimensions after first sync requires 'dango sync --full-refresh'. "
+            "Rows the source can no longer return are lost.",
         ],
         "docs_url": "https://dlthub.com/docs/dlt-ecosystem/verified-sources/google_analytics",
         "cost_warning": "Subject to Google API quota limits. Data is aggregated (not event-level).",
