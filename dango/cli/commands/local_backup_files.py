@@ -1,6 +1,6 @@
 """dango/cli/commands/local_backup_files.py
 
-Helpers for the local ``dango backup`` commands: which archive members a restore writes, where they land, and how a safety backup adds a directory tree.
+Helpers for the local ``dango backup`` commands: which archive members a restore writes, where they land, what it does to dlt state, and how a safety backup adds a directory tree.
 """
 
 from __future__ import annotations
@@ -20,6 +20,11 @@ from dango.platform.cloud.backup import (
     wal_sidecar_names,
 )
 from dango.platform.cloud.backup_restore import is_backup_excluded
+from dango.platform.cloud.restore_pipeline_state import (
+    DUPLICATE_ROWS_WARNING,
+    pipeline_names,
+    set_aside_pipeline_state,
+)
 
 SRV_PREFIX = "/srv/dango/project/"
 
@@ -68,6 +73,46 @@ def clear_sidecar(sidecar: Path, keep_suffix: str) -> None:
         kept = sidecar.with_name(sidecar.name + keep_suffix)
         sidecar.replace(kept)
         console.print(f"[yellow]Warning:[/yellow] Live database WAL kept as {kept}")
+
+
+def reset_state_for_restored_warehouse(
+    project_root: Path, live_pipelines: list[str], on_server: bool
+) -> Exception | None:
+    """After the warehouse was replaced: move the dlt state aside and warn about duplicates.
+
+    Also runs while a restore is failing or was interrupted, so it does not raise: each
+    pipeline is moved on its own, every failure is printed, and the first one is returned
+    for the caller to raise when nothing else failed.
+    """
+    try:
+        restored = pipeline_names(project_root)
+    except Exception:  # an unexpected load error must not leave the state in place
+        restored = None
+    if restored is None:
+        console.print(
+            "[yellow]Warning:[/yellow] The restored sources.yml could not be loaded; "
+            "resetting dlt state for the sources the project had before the restore."
+        )
+    extra_root = project_root / ".dlt" / "pipelines" if on_server else None
+    moved: list[Path] = []
+    failed: list[tuple[str, Exception]] = []
+    for name in sorted(set(live_pipelines + (restored or []))):
+        try:
+            moved += set_aside_pipeline_state([name], extra_root)
+        except Exception as exc:
+            failed.append((name, exc))
+    for kept in moved:
+        console.print(
+            f"[yellow]Note:[/yellow] Live dlt pipeline state moved to {escape(str(kept))}"
+        )
+    for name, error in failed:
+        console.print(
+            f"[red]Error:[/red] Could not move the dlt state of pipeline {escape(name)} aside: "
+            f"{escape(str(error))}. Rename its directory under .dlt/pipelines before the next "
+            "sync, or rows loaded since the backup may be missed."
+        )
+    console.print(f"[yellow]Warning:[/yellow] {DUPLICATE_ROWS_WARNING}")
+    return failed[0][1] if failed else None
 
 
 def member_rel_path(name: str) -> str:

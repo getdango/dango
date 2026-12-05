@@ -34,6 +34,8 @@ class _CliSSH(FakeRootSSH):
         result = super().exec_command(command, timeout=timeout, **kw)
         if "MetabaseCredentialStore" in command:
             return CommandResult(_ID + "\n", "", 0)
+        if "docker volume inspect" in command:
+            return CommandResult("", "no such volume", 1)  # the volume check after removal
         return result
 
 
