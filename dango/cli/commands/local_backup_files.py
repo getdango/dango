@@ -1,11 +1,13 @@
 """dango/cli/commands/local_backup_files.py
 
-Helpers for the local ``dango backup`` commands: which archive members a restore writes, where they land, what it does to dlt state, and how a safety backup adds a directory tree.
+Helpers for the local ``dango backup`` commands: which archive members a restore writes, where and how they land, what it does to dlt state, and how a safety backup adds a directory tree.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
+import stat
 import tarfile
 from pathlib import Path, PurePath
 
@@ -27,6 +29,8 @@ from dango.platform.cloud.restore_pipeline_state import (
 )
 
 SRV_PREFIX = "/srv/dango/project/"
+
+_ON_WINDOWS = os.name == "nt"
 
 #: Windows reserves these names for devices, with or without an extension.
 _WINDOWS_DEVICES = frozenset(
@@ -81,6 +85,47 @@ def clear_sidecar(sidecar: Path, keep_suffix: str) -> None:
         kept = sidecar.with_name(sidecar.name + keep_suffix)
         sidecar.replace(kept)
         console.print(f"[yellow]Warning:[/yellow] Live database WAL kept as {kept}")
+
+
+def replace_file(tmp: Path, dest: Path) -> None:
+    """Rename *tmp* over *dest*.  Windows refuses that for a read-only *dest* (git objects).
+
+    There, a refused plain file with no other name is made writable and replaced once, and
+    made read-only again if that fails too.  Nothing else is ever changed: not a link, a
+    directory or a file with a second (hard linked) name, which shares its attributes.
+    """
+    try:
+        os.replace(tmp, dest)
+        return
+    except PermissionError as exc:
+        if not _ON_WINDOWS:
+            raise
+        refused = exc
+    failed = (
+        f"Could not replace {dest}: {refused.strerror}. Close any program that has it open "
+        "and check you may change it, then run the restore again."
+    )
+    try:
+        info = os.lstat(dest)
+    except OSError:
+        raise PermissionError(failed) from refused
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & stat.S_IWRITE:
+        raise PermissionError(failed) from refused
+    if info.st_nlink != 1:
+        raise PermissionError(
+            f"Could not replace {dest}: it is read-only and has another name elsewhere (a hard "
+            "link), which Dango does not change. Delete this file, then run the restore again."
+        ) from refused
+    try:
+        os.chmod(dest, info.st_mode | stat.S_IWRITE)
+        os.replace(tmp, dest)
+    except BaseException as exc:
+        if os.path.lexists(tmp):  # not renamed: dest is still the old file
+            with contextlib.suppress(OSError):
+                os.chmod(dest, info.st_mode)
+        if isinstance(exc, PermissionError):
+            raise PermissionError(failed) from exc
+        raise
 
 
 def reset_state_for_restored_warehouse(

@@ -375,6 +375,7 @@ def run_manual_sync(
 
 
 if __name__ == "__main__":
+    from dango.ingestion.interrupts import sigterm_as_interrupt
     from dango.logging import configure_logging
 
     configure_logging()
@@ -388,19 +389,22 @@ if __name__ == "__main__":
 
     args: dict[str, Any] = json.loads(sys.argv[1])
     project_root = Path(args.get("project_root", "/srv/dango/project"))
-    result = run_manual_sync(
-        project_root=project_root,
-        sources=args["sources"],
-        full_refresh=args.get("full_refresh", False),
-        backfill_days=args.get("backfill_days"),
-        start_date=args.get("start_date"),
-        end_date=args.get("end_date"),
-        write_progress=args.get("write_progress", False),
-        source_label=args.get("source_label", "manual"),
-        skip_dbt=args.get("skip_dbt", False),
-        max_lock_wait=args.get("max_lock_wait", 0),
-        sync_id=args.get("sync_id"),
-        record_id=args.get("record_id"),
-        allow_empty_replace=args.get("allow_empty_replace", None),
-    )
+    # A stop signal (scheduler timeout, ``dango stop``, a service restart) unwinds like Ctrl+C,
+    # so the lock, Metabase and pipeline state are dealt with before the process ends.
+    with sigterm_as_interrupt():
+        result = run_manual_sync(
+            project_root=project_root,
+            sources=args["sources"],
+            full_refresh=args.get("full_refresh", False),
+            backfill_days=args.get("backfill_days"),
+            start_date=args.get("start_date"),
+            end_date=args.get("end_date"),
+            write_progress=args.get("write_progress", False),
+            source_label=args.get("source_label", "manual"),
+            skip_dbt=args.get("skip_dbt", False),
+            max_lock_wait=args.get("max_lock_wait", 0),
+            sync_id=args.get("sync_id"),
+            record_id=args.get("record_id"),
+            allow_empty_replace=args.get("allow_empty_replace", None),
+        )
     print(json.dumps(result))

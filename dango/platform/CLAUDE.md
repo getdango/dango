@@ -30,6 +30,7 @@ platform/
 │   └── watcher_runner.py    # Background watcher process entry point
 │
 ├── sync_process.py      # Subprocess launch + polling for process-isolated syncs (R10-N)
+├── sync_stop.py         # Stop a sync subprocess (and its descendants) the caller has given up on
 ├── scheduling/          # APScheduler-based job scheduling (TASK-036+)
 │   ├── __init__.py      # Re-exports SchedulerService, ResilienceConfig, run_with_resilience, history functions
 │   ├── CLAUDE.md        # Scheduling module navigation doc
@@ -128,6 +129,7 @@ platform/
 | `scheduling/jobs.py` | Module-level job functions (pickle-safe) | `configure_jobs`, `run_scheduled_sync`, `run_scheduled_dbt`, `run_scheduled_script` |
 | `scheduling/sync_trigger.py` | Subprocess entrypoint for sync operations (progress writing, lock, OAuth) | `run_manual_sync()`, `_write_status()` |
 | `sync_process.py` | Subprocess launch + polling for process-isolated syncs | `launch_sync_subprocess`, `poll_sync_status`, `poll_sync_status_blocking`, `read_sync_status`, `cleanup_sync_status`, `start_sync_status_watcher` |
+| `sync_stop.py` | Ends a sync subprocess before the caller moves on: one SIGTERM (`request_stop`, also used by the blocking poller's time cap; a second signal would interrupt dlt while it finishes running load jobs), `SIGKILL` after `STOP_GRACE_SECONDS`, then the descendants seen while it ran. A sync that already reported failure gets `SELF_EXIT_SECONDS` to exit first. Windows `terminate()` ends it at once. Afterwards starts Metabase if that process had stopped it (marker `.dango/state/metabase_stopped_<pid>`, written by `metabase_lifecycle`). `scheduling/jobs.py` calls it for every scheduled source sync that did not complete | `request_stop`, `stop_sync_process` |
 | `notifications/webhook.py` | Event types, config models, event filtering, async sender with retry | `WebhookSender`, `WebhookConfig`, `NotificationConfig`, `EventType`, `EventCategory`, `WebhookPayload` |
 | `notifications/slack.py` | Slack Block Kit formatter for webhook payloads | `format_slack_message` |
 | `cloud/digitalocean.py` | DigitalOcean REST API v2 client | `DigitalOceanClient` |
