@@ -203,15 +203,8 @@ def test_allowed_empty_with_no_files_says_how_to_remove_the_rows(kind, uploads, 
     assert _ids(runner) == []
 
 
-@pytest.mark.parametrize("allow", [False, True])
-@pytest.mark.parametrize("new_empty_file", [False, True])
-def test_files_that_were_not_read_again_are_not_an_empty_result(
-    kind, uploads, runner, monkeypatch, new_empty_file, allow
-):
-    """The file records could not be cleared, so the old files count as already loaded."""
-    src = _seed(kind, uploads, runner)
-    if new_empty_file:
-        write_good(uploads / "c.csv", [])
+def _keep_the_file_records(monkeypatch) -> None:
+    """Make the full refresh fail to clear the source's file records."""
     real_connect = dlt_runner._connect_with_lock_retry
 
     class KeepsRecords:
@@ -232,12 +225,42 @@ def test_files_that_were_not_read_again_are_not_an_empty_result(
 
     monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
 
+
+@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.parametrize("new_empty_file", [False, True])
+def test_files_that_were_not_read_again_are_not_an_empty_result(
+    kind, uploads, runner, monkeypatch, new_empty_file, allow
+):
+    """The file records could not be cleared, so the old files count as already loaded."""
+    src = _seed(kind, uploads, runner)
+    if new_empty_file:
+        write_good(uploads / "c.csv", [])
+    _keep_the_file_records(monkeypatch)
+
     result = _full(runner, src, allow=allow)
 
     assert result["status"] == "failed"
     assert FLAG not in result["error"]
     assert _ids(runner) == ORIGINAL
     assert _tables(runner) == [NAME]
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_a_new_file_does_not_replace_the_files_that_were_not_read_again(
+    kind, uploads, runner, monkeypatch, allow
+):
+    src = _seed(kind, uploads, runner)
+    before = _metadata(runner)
+    write_good(uploads / "c.csv", ["5,c"])
+    _keep_the_file_records(monkeypatch)
+
+    result = _full(runner, src, allow=allow)
+
+    assert result["status"] == "failed", result
+    assert result["rows_loaded"] == 0
+    assert _ids(runner) == ORIGINAL
+    assert _tables(runner) == [NAME]
+    assert _metadata(runner) == before
 
 
 def test_allowed_empty_applies_when_the_files_were_read_and_are_empty(kind, uploads, runner):

@@ -246,10 +246,12 @@ def _rename_blocked_reason(
             "after the refresh if you still need it."
         )
     for (table,) in referring:
+        copy = f"{table}_without_key"
         steps.append(
             f"{target_schema}.{table} has a foreign key to it, which DuckDB cannot remove on its "
-            f"own. To keep its rows, run CREATE TABLE {_named(f'{table}_without_key')} AS FROM "
-            f"{_named(table)}; and only once that copy is made, DROP TABLE {_named(table)}."
+            f"own. To keep its rows, run CREATE TABLE {_named(copy)} AS FROM {_named(table)}; "
+            f"only once that copy is made, DROP TABLE {_named(table)}; then ALTER TABLE "
+            f"{_named(copy)} RENAME TO {quote_identifier(table)}."
         )
     if steps:
         how = (

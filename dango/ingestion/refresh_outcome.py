@@ -180,6 +180,8 @@ def settle_refresh_backup(
     status = result.get("status")
     emptied = allow_empty_replace and bool(result.get("files_read_empty"))
     loaded = bool(result.get("rows_loaded")) and status in ("success", "partial")
+    # a file still recorded from before was not read again, so its rows are only in the backup
+    loaded = loaded and not result.get("skipped")
     # A file read with no rows takes its previous rows with it only when that was asked for
     rowless = set() if allow_empty_replace else set(result.get("empty_files") or [])
     compare = status == "partial" or bool(rowless)

@@ -81,8 +81,14 @@ def _remove(path: Path) -> None:
         path.unlink()
 
 
-def rollback_to_snapshot(project_dir: Path, snapshot: InitSnapshot) -> list[str]:
-    """Remove everything created since `snapshot`; return one line per action or failure."""
+def rollback_to_snapshot(
+    project_dir: Path, snapshot: InitSnapshot, *, existing_project: bool = False
+) -> list[str]:
+    """Remove everything created since `snapshot`; return one line per action or failure.
+
+    In an `existing_project` (`init --force`) others may be writing during the run, so no folder
+    is removed and nothing inside one is deleted: only new top-level files init writes.
+    """
     lines: list[str] = []
 
     def drop(path: Path, rel: str) -> None:
@@ -94,10 +100,11 @@ def rollback_to_snapshot(project_dir: Path, snapshot: InitSnapshot) -> list[str]
             lines.append(f"Could not remove {rel}: {exc}")
 
     for entry in sorted(project_dir.iterdir(), key=lambda p: p.name):
-        if entry.name in INIT_TOP_LEVEL and entry.name not in snapshot.top_level:
+        removable = INIT_FILES if existing_project else INIT_TOP_LEVEL
+        if entry.name in removable and entry.name not in snapshot.top_level:
             drop(entry, entry.name)
 
-    for name in WRITE_DIRS:
+    for name in () if existing_project else WRITE_DIRS:
         base = project_dir / name
         if name not in snapshot.top_level or not base.is_dir() or base.is_symlink():
             continue

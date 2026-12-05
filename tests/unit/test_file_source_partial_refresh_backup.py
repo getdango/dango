@@ -293,7 +293,7 @@ def test_a_count_that_cannot_be_made_at_all_touches_nothing(kind, uploads, runne
     assert _tables(runner) == [NAME]
 
 
-def test_control_a_refresh_whose_rename_failed_reports_what_it_loaded(kind, uploads, runner):
+def test_a_refresh_whose_rename_failed_changes_nothing(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
     # an index blocks the rename: no backup can be made, so nothing is loaded
     _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")
