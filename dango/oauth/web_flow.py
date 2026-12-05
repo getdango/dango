@@ -305,4 +305,9 @@ def exchange_facebook_code(
         )
 
     result: dict[str, Any] = resp2.json()
+    if not result.get("access_token"):
+        raise OAuthFlowError(
+            "Facebook did not return a long-lived access token.",
+            provider="facebook",
+        )
     return result

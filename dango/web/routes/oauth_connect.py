@@ -13,7 +13,7 @@ All endpoints require ``config.manage`` permission (admin-only).
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -289,6 +289,11 @@ async def oauth_callback(
         )
         return RedirectResponse(url=f"{secrets_url}?error=token_exchange_failed")
 
+    # Google connections are used through the refresh token; without one there is nothing to save
+    if provider == "google" and not token_data.get("refresh_token"):
+        logger.warning("oauth_no_refresh_token", source_type=source_type)
+        return RedirectResponse(url=f"{secrets_url}?error=no_refresh_token")
+
     # Fetch user info (Google only) for account identification
     identifier = ""
     account_info = ""
@@ -312,15 +317,17 @@ async def oauth_callback(
             "client_secret": client_secret,
         }
         if provider == "google":
-            credential_data["refresh_token"] = token_data.get("refresh_token", "")
+            credential_data["refresh_token"] = token_data["refresh_token"]
             credential_data["project_id"] = "dango-oauth"
         elif provider == "facebook":
             credential_data["access_token"] = token_data.get("access_token", "")
 
         expires_at = None
         expires_in = token_data.get("expires_in")
-        if expires_in and isinstance(expires_in, int):
-            expires_at = datetime.now() + timedelta(seconds=expires_in)
+        # Facebook: lifetime of the stored token. Google: lifetime of the short-lived access
+        # token only, which says nothing about the stored refresh token.
+        if provider == "facebook" and expires_in and isinstance(expires_in, int):
+            expires_at = datetime.now(tz=timezone.utc) + timedelta(seconds=expires_in)
 
         oauth_cred = OAuthCredential(
             source_type=source_type,
@@ -331,7 +338,10 @@ async def oauth_callback(
             created_at=datetime.now(),
             expires_at=expires_at,
         )
-        storage.save(oauth_cred)
+        # save() reports its own failures by returning False rather than raising
+        if not storage.save(oauth_cred):
+            logger.error("oauth_credential_save_failed", source_type=source_type)
+            return RedirectResponse(url=f"{secrets_url}?error=save_failed")
     except Exception:
         logger.error("oauth_credential_save_failed", source_type=source_type, exc_info=True)
         return RedirectResponse(url=f"{secrets_url}?error=save_failed")
