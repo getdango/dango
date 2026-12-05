@@ -16,7 +16,11 @@ from tests.factories.failure_injection import KILL, kill_points
 
 pytestmark = pytest.mark.unit
 
-CASES = [("csv-plain-sync", KILL), ("csv-plain-sync-no-removal", KILL)]
+CASES = [
+    ("csv-plain-sync", KILL),
+    ("csv-plain-sync-no-removal", KILL),
+    ("local_files-plain-sync", KILL),
+]
 
 
 @pytest.fixture(scope="module")

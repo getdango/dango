@@ -1,7 +1,7 @@
 """tests/unit/test_failure_injection_coverage.py
 
-Every function that writes during a sync, full refresh or restore is reached by a failure-injection
-scenario, or is listed below with the reason it is not. A new write site fails this test.
+Every function with a write in the sync, full refresh and restore modules is run by a scenario, or
+is listed below with the reason it is not. A new such function fails this test; see the notes below.
 """
 
 from __future__ import annotations
@@ -18,14 +18,22 @@ from tests.factories.failure_injection import EXCEPTION, INTERRUPT, Injector, ru
 from tests.unit import (
     test_failure_injection_dlt_refresh,
     test_failure_injection_dlt_refresh_kills,
+    test_failure_injection_dlt_refresh_persistent,
     test_failure_injection_dlt_sync,
     test_failure_injection_dlt_sync_kills,
+    test_failure_injection_dlt_sync_persistent,
     test_failure_injection_file_kills,
     test_failure_injection_files,
     test_failure_injection_restore,
 )
 
 pytestmark = pytest.mark.unit
+
+# What this checks, and what it does not:
+# - per function: a new write inside a function that already counts as reached is not noticed;
+# - only the modules in failure_coverage.MODULES are scanned;
+# - "reached" means a scenario's run without failures (or one of FAILURE_PROBES) ran the function,
+#   not that a failure was injected there in every mode.
 
 SUITES = (
     test_failure_injection_files,
@@ -34,6 +42,8 @@ SUITES = (
     test_failure_injection_dlt_sync_kills,
     test_failure_injection_dlt_refresh,
     test_failure_injection_dlt_refresh_kills,
+    test_failure_injection_dlt_sync_persistent,
+    test_failure_injection_dlt_refresh_persistent,
     test_failure_injection_restore,
 )
 
@@ -58,8 +68,8 @@ NOT_REACHED = {
         "runs only when a full refresh finds a package an earlier failed load left behind"
     ),
     "dango.ingestion.dlt_runner._restore_dlt_state": (
-        "not reached by these cases: a run that fails here keeps the dlt state that matches "
-        "the package it made"
+        "runs only after a failure, and the failure probes below do not reach it; the scan "
+        "sees runs without failures"
     ),
     "dango.ingestion.dlt_runner.run_sync": "copies dbt's run results file, which holds no rows",
     "dango.ingestion.staging_cleanup._drop_if_merge_staging": (

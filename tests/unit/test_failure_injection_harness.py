@@ -14,13 +14,23 @@ import pytest
 
 from tests.factories import failure_file_scenarios as files
 from tests.factories.failure_cases import (
+    Outcome,
     References,
     Scenario,
     check_after_run,
+    read_live,
     references,
     run_case,
 )
-from tests.factories.failure_injection import EXCEPTION, INTERRUPT, KILL
+from tests.factories.failure_injection import (
+    EXCEPTION,
+    INTERRUPT,
+    KILL,
+    PERSISTENT,
+    InjectedFailure,
+    Injector,
+    Point,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -111,3 +121,26 @@ def test_the_check_names_lost_doubled_and_backup_only_rows() -> None:
     assert check_after_run(scenario, refs, before, False, Counter()) == []
     assert check_after_run(scenario, refs, target, False, Counter()) == []
     assert check_after_run(scenario, refs, before, True, Counter()) != []  # success must be new
+
+
+@pytest.mark.parametrize(("mode", "second_fails"), [(EXCEPTION, False), (PERSISTENT, True)])
+def test_a_persistent_failure_comes_back_on_a_retry(mode: str, second_fails: bool) -> None:
+    injector = Injector(mode=mode, target=("k", 1))
+    with pytest.raises(InjectedFailure):
+        injector.reach("k", "sql", False, "first try", InjectedFailure)
+    injector.reach("other", "sql", False, "another write", InjectedFailure)  # never fails
+    if second_fails:
+        with pytest.raises(InjectedFailure):
+            injector.reach("k", "sql", False, "retry", InjectedFailure)
+    else:
+        injector.reach("k", "sql", False, "retry", InjectedFailure)
+
+
+def test_a_warehouse_that_cannot_be_read_counts_as_every_row_lost(tmp_path: Path) -> None:
+    def gone(project: Path) -> dict[str, Counter]:
+        raise duckdb.IOException("the warehouse file is missing")
+
+    scenario = Scenario(name="gone", prepare=print, run=print, read=gone)
+    outcome = Outcome(Point("k", 1, "sql", False, "a write"), EXCEPTION, True, "raised")
+    assert read_live(scenario, tmp_path, outcome) is None
+    assert any("live table unreadable" in p and "every row lost" in p for p in outcome.problems)

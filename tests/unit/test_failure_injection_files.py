@@ -1,7 +1,7 @@
 """tests/unit/test_failure_injection_files.py
 
-A file-source sync or full refresh (csv and local_files) that fails at any write, by an
-exception or an interrupt, loses no row; the next sync ends as it would without the failure.
+A file-source sync or full refresh (csv and local_files) that fails at any write (an exception,
+one that repeats, or Ctrl+C) loses no row; the next sync ends as it would without the failure.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import pytest
 
 from tests.factories import failure_file_scenarios as scenarios
 from tests.factories.failure_cases import References, scenario_failures
-from tests.factories.failure_injection import EXCEPTION, INTERRUPT, edge_occurrences
+from tests.factories.failure_injection import EXCEPTION, INTERRUPT, PERSISTENT, edge_occurrences
 
 pytestmark = pytest.mark.unit
 
@@ -28,6 +28,10 @@ CASES = [
         ("full-refresh-allow-empty", EXCEPTION),
         ("full-refresh-allow-empty", INTERRUPT),
     )
+] + [
+    (f"{kind}-{name}", PERSISTENT)
+    for kind in ("csv", "local_files")
+    for name in ("plain-sync-no-removal", "full-refresh")
 ]
 
 

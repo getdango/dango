@@ -8,7 +8,8 @@ restore, renames, deletes) and every dlt pipeline step Dango calls becomes a ``P
 key (the Dango function it came from, plus what it does). Then the run is repeated on a fresh copy for
 each point and each failure: an exception, an interrupt (Ctrl+C arrives on the main thread) or a hard
 kill (``os._exit``: no ``finally``, no ``except``, as with SIGKILL). The failure happens just before
-the point runs.
+the point runs. In "persistent" mode the exception comes back at every later occurrence of that key,
+so a retry cannot get past it.
 """
 
 from __future__ import annotations
@@ -34,6 +35,9 @@ from unittest.mock import patch
 import duckdb
 
 EXCEPTION, INTERRUPT, KILL = "exception", "interrupt", "kill"
+#: The exception again at every later occurrence of the same key: an error that does not go away on
+#: a retry (a full disk, a read-only file, a row the table refuses), not a one-time glitch.
+PERSISTENT = "persistent"
 MODES = (EXCEPTION, INTERRUPT)
 KILL_EXIT_CODE = 137
 
@@ -99,9 +103,10 @@ class Injector:
             self._seen[key] += 1
             point = Point(key, self._seen[key], kind, in_transaction, detail)
             self.points.append(point)
-            if self.fired is not None or self.target != (key, point.occurrence):
+            if self.fired is None and self.target == (key, point.occurrence):
+                self.fired = point
+            elif not (self.mode == PERSISTENT and self.fired and self.fired.key == key):
                 return
-            self.fired = point
         if self.mode == KILL:
             sys.stdout.flush()
             os._exit(KILL_EXIT_CODE)
