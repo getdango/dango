@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import click
 import pytest
 from click.testing import CliRunner, Result
 
@@ -90,7 +91,7 @@ class _Server:
         self.inspected.append(name)
         if self.drop == "inspect":
             raise CloudSSHError("SSH connection failed: timed out")
-        if self.inspect_error:
+        if self.inspect_error is not None:
             return CommandResult("", self.inspect_error, 1)
         if name in self.volumes:
             return CommandResult(f"/var/lib/docker/volumes/{name}/_data\n", "", 0)
@@ -122,8 +123,8 @@ def _assert_stopped_safely(server: _Server, result: Result) -> str:
     """Non-zero exit, nothing deleted, and the user is told what is left and how to retry."""
     assert result.exit_code != 0, result.output
     assert server.deletions() == []
-    assert "reset complete" not in result.output
-    flat = " ".join(result.output.split())
+    assert "reset complete" not in click.unstyle(result.output)
+    flat = " ".join(click.unstyle(result.output).split())  # Rich styles wrapped words
     assert _VOLUME in flat
     assert "were not deleted" in flat
     assert "dango remote reset-metabase" in flat
