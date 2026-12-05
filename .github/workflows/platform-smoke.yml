@@ -158,6 +158,9 @@ jobs:
             tests/unit/test_config_credentials.py \
             tests/unit/test_scripts_config_env.py \
             tests/unit/test_schedules_config.py \
+            tests/unit/test_start_busy_port_without_lsof.py \
+            tests/unit/test_watcher_orphan_match.py \
+            tests/unit/test_web_pid_record_early.py \
             tests/unit/test_local_backup_cli.py \
             tests/unit/test_local_restore_safety.py \
             tests/unit/test_local_restore_guards.py \

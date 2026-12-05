@@ -4,7 +4,7 @@ Platform lifecycle commands (start, stop, status) and port helpers.
 """
 
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
 from rich.markup import escape
@@ -142,6 +142,40 @@ def _check_docker_ports(platform_config: object) -> None:
         console.print()
 
         raise click.Abort()
+
+
+def _abort_port_in_use_without_lookup(project_root: Path, port: int) -> NoReturn:
+    """Abort `start` on a busy port when `lsof`/`ps` cannot run (Windows); stop nothing.
+
+    Only ``web.pid`` with a matching process start time counts as this project's own server.
+    """
+    from dango.cli.helpers.process_manager import read_pid_record_for_project
+    from dango.utils.process import is_process_running
+
+    record = read_pid_record_for_project(project_root)
+    if (
+        record is not None
+        and record.start_time is not None
+        and is_process_running(record.pid, expected_start_time=record.start_time)
+    ):
+        console.print(
+            f"[red]Error:[/red] This project's web server is already running (PID {record.pid})."
+        )
+        console.print(
+            "Nothing was stopped. To restart it, run [cyan]dango stop[/cyan], "
+            "then [cyan]dango start[/cyan]."
+        )
+    else:
+        console.print(
+            f"[red]Error:[/red] Port {port} is in use, "
+            "and Dango could not identify the program using it."
+        )
+        console.print(
+            "Nothing was stopped. Close that program (it may be another project's Dango), "
+            "or set a different [cyan]platform.port[/cyan] in .dango/project.yml."
+        )
+    console.print()
+    raise click.Abort()
 
 
 def print_collection_repair(console_out: Any, import_result: dict[str, Any] | None) -> None:
@@ -350,14 +384,17 @@ def start(ctx: click.Context, yes: bool) -> None:
 
             # Try to find and kill zombie processes
             try:
-                result = subprocess.run(
-                    ["lsof", "-ti", f":{port}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    encoding="utf-8",
-                    errors="replace",
-                )
+                try:
+                    result = subprocess.run(
+                        ["lsof", "-ti", f":{port}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                except OSError:
+                    _abort_port_in_use_without_lookup(project_root, port)
 
                 if result.returncode == 0 and result.stdout.strip():
                     pids = result.stdout.strip().split("\n")
@@ -409,6 +446,8 @@ def start(ctx: click.Context, yes: bool) -> None:
                                         foreign_dango_pids.append((proc_pid, cmd_line))
                                 else:
                                     other_pids.append((proc_pid, cmd_line))
+                        except OSError:  # `ps` cannot run
+                            _abort_port_in_use_without_lookup(project_root, port)
                         except (ValueError, Exception):
                             continue
 
