@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Connecting a data source no longer breaks the OAuth list, health checks and syncs.** A connection with a stored expiry (web sign-in for Google or Facebook, or `dango oauth facebook_ads`) raised an error when it was read back: the Secrets page list came back short or empty and a sync of that source stopped. Expiry times are now stored and compared in UTC, and connections saved by 1.0.14 or earlier work without signing in again. A Google connection has no expiry date (the value saved before was the lifetime of a short-lived access token), so none is shown for it. Expiry dates are shown as UTC dates.
+
+- **Disconnecting a data source on the Secrets page no longer reports success when the credentials were not removed.** It now shows an error and records no "source disconnected" audit event.
+
+- **A Google web sign-in that returns no refresh token is no longer saved or reported as connected.** Any connection already stored is left as it was, and the Secrets page asks you to connect again. Other web sign-in errors now show a sentence instead of a code.
+
+- **Errors about an unreadable `.dlt/secrets.toml` or `config.toml` no longer include the parser's message,** which can quote lines of the file. They give the line and column for a file that is not valid TOML, and the Secrets page's connection routes log only the type of an error.
+
+- **A Facebook web sign-in that returns no access token is no longer saved or reported as connected.** Any connection already stored is left as it was.
+
+
 - **The web sign-in for a data source no longer says it connected when the credentials were not saved.** If `.dlt/secrets.toml` could not be read or written, the Secrets page reported success although nothing had been stored. It now says the credentials could not be saved and what to check, and no "source connected" audit event is recorded.
 
 - **`dango db clean` no longer drops a table you made under a name a removed source once used.** A recorded name was enough, so if you had put your own table in the place of a removed source's table, `db clean` dropped yours. A table is now dropped only if its columns are also the ones its loader creates: for dlt, `_dlt_id` with `_dlt_load_id` (nested tables: `_dlt_parent_id` and `_dlt_list_idx`) and no column dlt did not record for that name; for a file source, the `_dango_*` columns. Otherwise it is listed as "Kept" with the statement to remove it yourself, and the rest of its dlt schema is kept with it until you do. A copy of loaded data that still has all of these columns cannot be told apart and is still dropped (for a file source, even with columns of its own added). Some real leftovers are now kept too: tables loaded from Arrow or pandas data (dlt adds no columns to them), and a table with a column that only a `--full-refresh` brought and no later sync recorded.
