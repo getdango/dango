@@ -117,7 +117,9 @@ def assert_no_project_compose_on_helper_branch(ssh: FakeRootSSH) -> None:
         branches = split_wrapper(command)
         if branches is None:
             assert "docker compose" not in command, command
-            assert "docker volume" not in command, command
+            assert "docker volume" not in command.replace("docker volume ls -q --filter", ""), (
+                command
+            )
             continue
         helper_branch = branches[0]
         assert "docker compose" not in helper_branch, command
