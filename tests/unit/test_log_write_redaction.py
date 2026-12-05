@@ -87,7 +87,9 @@ _SHIM = textwrap.dedent(
 
 def _run_child(root: Path, mode: str) -> subprocess.CompletedProcess[str]:
     payload = json.dumps({"project_root": str(root), "sources": ["s1"], "sync_id": "abc"})
-    env = {k: v for k, v in os.environ.items() if k != "DANGO_PROJECT_ROOT"}
+    # CI sets DANGO_LOG_LEVEL=ERROR; these tests are about the records written below that level
+    dropped = ("DANGO_PROJECT_ROOT", "DANGO_LOG_LEVEL")
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
     log_path = root / "child.log"
     # stdout and stderr share one file, as in launch_sync_subprocess
@@ -140,7 +142,8 @@ class TestSyncChildOutput:
 
 
 @pytest.fixture
-def log_project(tmp_path: Path) -> Iterator[Path]:
+def log_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    monkeypatch.delenv("DANGO_LOG_LEVEL", raising=False)
     root_logger = logging.getLogger()
     handlers, level = list(root_logger.handlers), root_logger.level
     saved = structlog.get_config()
@@ -210,7 +213,10 @@ class TestDangoLog:
         assert later not in text
         assert records[-1]["error"] == "refused [REDACTED]"
 
-    def test_patterns_apply_without_a_project_folder(self, tmp_path: Path) -> None:
+    def test_patterns_apply_without_a_project_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("DANGO_LOG_LEVEL", raising=False)
         root_logger = logging.getLogger()
         handlers, level = list(root_logger.handlers), root_logger.level
         saved = structlog.get_config()
