@@ -155,6 +155,19 @@ def pytest_sessionstart(session):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    if os.name == "nt" and os.environ.get("PYTEST_XDIST_WORKER"):  # TEMPORARY diagnostic
+        import faulthandler
+        import sys
+        import threading
+
+        import psutil
+
+        kids = [(k.pid, k.cmdline()[:6]) for k in psutil.Process().children(recursive=True)]
+        left = [(t.name, t.daemon) for t in threading.enumerate()]
+        print(
+            f"\nDIAG {_session_id} threads={left} children={kids}", file=sys.__stderr__, flush=True
+        )
+        faulthandler.dump_traceback_later(180, exit=True, file=sys.__stderr__)
     logger = logging.getLogger("pytest.session")
     logger.info(f"SESSION END [{_session_id}] exit={exitstatus}")
 

@@ -158,11 +158,12 @@ class TestDbtDoesNotEvaluateGeneratedText:
         staging = dbt_dir / "models" / "staging"
         staging.mkdir(parents=True)
         (dbt_dir / "dbt_project.yml").write_text(
-            "name: t\nversion: '1.0.0'\nprofile: t\nmodel-paths: [models]\n"
+            "name: t\nversion: '1.0.0'\nprofile: t\nmodel-paths: [models]\n", encoding="utf-8"
         )
         (dbt_dir / "profiles.yml").write_text(
             "t:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
-            f"      path: {tmp_path / 'w.duckdb'}\n"
+            f"      path: {tmp_path / 'w.duckdb'}\n",
+            encoding="utf-8",
         )
         hostile = "{{ env_var('CANARY') }}"
         gen = DbtModelGenerator(tmp_path)
@@ -180,7 +181,8 @@ class TestDbtDoesNotEvaluateGeneratedText:
                         ],
                     }
                 ],
-            )
+            ),
+            encoding="utf-8",
         )
         (staging / "stg_payments.yml").write_text(
             gen.generate_staging_schema_yml(
@@ -192,7 +194,8 @@ class TestDbtDoesNotEvaluateGeneratedText:
                         "columns": [{"name": hostile, "tests": []}],
                     }
                 ],
-            )
+            ),
+            encoding="utf-8",
         )
         (staging / "stg_payments__t.sql").write_text(
             gen.generate_staging_model(
@@ -200,7 +203,8 @@ class TestDbtDoesNotEvaluateGeneratedText:
                 hostile,
                 schema_name="raw_payments",
                 staging_columns=[{"name": hostile, "type": "VARCHAR"}],
-            )
+            ),
+            encoding="utf-8",
         )
 
         env = dict(os.environ)
@@ -219,7 +223,7 @@ class TestDbtDoesNotEvaluateGeneratedText:
             stdin=subprocess.DEVNULL,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        manifest_text = (dbt_dir / "target" / "manifest.json").read_text()
+        manifest_text = (dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8")
         assert CANARY_VALUE not in manifest_text
         manifest = json.loads(manifest_text)
         source_names = {s["name"] for s in manifest["sources"].values()}
