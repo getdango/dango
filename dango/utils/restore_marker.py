@@ -70,5 +70,9 @@ def unfinished_restore_refusal(project_root: Path) -> str | None:
         "A `dango backup restore` of this project did not finish, so the warehouse and the "
         "saved sync position may not match and a sync could skip or duplicate rows. Run "
         f"`dango stop`, then `dango backup restore {target} --yes` (or restore another backup "
-        "that includes the warehouse). Syncs are refused until a restore completes."
+        "that includes the warehouse). Syncs are refused until a restore completes. "
+        "`dango backup` lists the backups in .dango/backups, including the safety backup taken "
+        "before the unfinished restore. If no backup is left, delete "
+        f"{MARKER} to sync anyway; rows loaded since the backup may then be missing or loaded "
+        "twice."
     )

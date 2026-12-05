@@ -262,6 +262,8 @@ def test_a_marked_project_is_not_synced_and_the_message_says_what_to_do(
     assert "did not finish" in result["error"] and "dango backup restore" in result["error"]
     if content is None:
         assert "older.tar.gz" in result["error"]
+    assert "`dango backup` lists the backups in .dango/backups" in result["error"]
+    assert f"delete {MARKER} to sync anyway" in result["error"]
     assert rows(project) == list(range(1, NEWER + 1))
     assert "did not finish" in load_sync_history(project, NAME)[0]["error_message"]
 
@@ -282,3 +284,19 @@ def test_an_interrupt_right_after_the_early_state_rename_puts_the_state_back(
     assert result.exit_code == 1 and "Aborted!" in result.output, result.output
     assert (pipelines / "mine" / "state.json").is_file() and not _kept(pipelines)
     assert not (project / MARKER).exists()
+
+
+def test_a_warehouse_that_will_not_be_written_writes_no_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A warehouse linked to outside the project is skipped, so a killed restore must not mark it."""
+    project, pipelines = _project(tmp_path, monkeypatch)
+    outside = tmp_path / "external" / "warehouse.duckdb"
+    outside.parent.mkdir()
+    os.replace(project / _WAREHOUSE, outside)
+    os.symlink(outside, project / _WAREHOUSE)
+    seen: list[bool] = []
+    _on_rename(monkeypatch, _LATER, lambda: seen.append((project / MARKER).exists()))
+    result = _restore(tmp_path, project, [_LATER, _WAREHOUSE])
+    assert "Restore incomplete" in _plain(result.output), result.output
+    assert seen == [False] and (pipelines / "mine").exists()

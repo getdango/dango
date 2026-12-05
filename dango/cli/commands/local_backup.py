@@ -226,7 +226,9 @@ def _extract_archive(
                 for rel in (member_rel_path(m.name) for m in members)
                 if is_backup_member(rel) and is_safe_member_path(rel)
             }
-            if any(member_rel_path(m.name) == WAREHOUSE_FILE for m in members):
+            if any(member_rel_path(m.name) == WAREHOUSE_FILE for m in members) and is_inside(
+                (project_root / WAREHOUSE_FILE).resolve(), resolved_root
+            ):  # a warehouse linked to outside the project is skipped below: nothing to mark
                 state.begin()
             for member in members:
                 rel_path = member_rel_path(member.name)
