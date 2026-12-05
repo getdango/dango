@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A restore that brings back the warehouse now warns that the next sync can load duplicate rows. This is a known limitation made visible, not a fix.** Dango does not rebuild dlt's local pipeline state from the warehouse. Without that state an incremental source starts from the beginning, so an append-type table can get rows it already holds; sources that merge on a key or replace their tables are not duplicated. `dango backup restore`, `dango remote rollback` and `dango remote backup restore` (from Spaces, this needs the server to run this version) move the state aside and now say so. The same applies, with no warning, when a project is copied or moved to another computer, or its dlt pipelines directory is deleted or moved. After the next sync, check the affected tables for repeated keys. `--full-refresh` is not a general remedy: history the source can no longer return is lost.
 
+- **Development only: CI now runs the unit tests on Windows.** The job is not a required check, and it fails while tests that do not yet pass on Windows remain. Several tests were made portable. Nothing in the installed package changes.
+
 ### Fixed
 
 - **A schedule's `script_path` is now checked as a real path inside `scripts/`.** It is resolved, including `..` and symlinks, and must lie within the project's `scripts/` directory, matching the check the Scripts page already uses. A schedule whose script resolves anywhere else is not activated or run; move the script into `scripts/`.

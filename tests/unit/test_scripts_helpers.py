@@ -57,7 +57,7 @@ def _write_script(scripts_dir: Path, name: str, content: str = "print('hello')")
     scripts_dir.mkdir(parents=True, exist_ok=True)
     file_path = scripts_dir / name
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(content)
+    file_path.write_text(content, encoding="utf-8")
     return file_path
 
 
@@ -148,7 +148,7 @@ class TestDiscoverScriptsTimeout:
         dango_dir = tmp_path / ".dango"
         dango_dir.mkdir()
         (dango_dir / "scripts.yml").write_text(
-            "scripts:\n  - path: orchestrator_v2.py\n    timeout_seconds: 1800\n"
+            "scripts:\n  - path: orchestrator_v2.py\n    timeout_seconds: 1800\n", encoding="utf-8"
         )
 
         result = _discover_scripts(tmp_path)
@@ -307,8 +307,8 @@ class TestScriptLogPage:
 
         log_dir = helpers._get_log_dir(tmp_path) / "test-run-id"
         log_dir.mkdir(parents=True, exist_ok=True)
-        (log_dir / "stdout.txt").write_text("hello world\n")
-        (log_dir / "stderr.txt").write_text("warning: something\n")
+        (log_dir / "stdout.txt").write_text("hello world\n", encoding="utf-8")
+        (log_dir / "stderr.txt").write_text("warning: something\n", encoding="utf-8")
         (log_dir / "meta.json").write_text(
             json.dumps(
                 {
@@ -321,7 +321,8 @@ class TestScriptLogPage:
                     "exit_code": 0,
                     "error": None,
                 }
-            )
+            ),
+            encoding="utf-8",
         )
 
         app = _make_app(tmp_path)
@@ -396,6 +397,6 @@ class TestNavBar:
         base_path = (
             Path(__file__).parent.parent.parent / "dango" / "web" / "templates" / "base.html"
         )
-        content = base_path.read_text()
+        content = base_path.read_text(encoding="utf-8")
         assert 'href="/scripts"' in content
         assert "Scripts" in content

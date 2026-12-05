@@ -776,6 +776,7 @@ These run in CI but don't block merging (tracked for future enforcement):
 - CLAUDE.md structure validation
 - Orphan file detection
 - Pinned dependency check
+- `Test (Windows, Python 3.12)`: the whole of `tests/unit` on `windows-latest` (the other test jobs run on Linux)
 
 ### New file requirements
 

@@ -10,7 +10,7 @@ import json
 import os
 import re
 import subprocess
-import sys
+import sysconfig
 from pathlib import Path
 
 import duckdb
@@ -213,7 +213,7 @@ class TestDbtDoesNotEvaluateGeneratedText:
             HOME=str(tmp_path / "home"),
             DBT_SEND_ANONYMOUS_USAGE_STATS="False",
         )
-        dbt = Path(sys.executable).parent / "dbt"
+        dbt = Path(sysconfig.get_path("scripts")) / "dbt"
         result = subprocess.run(
             [str(dbt), "parse", "--project-dir", str(dbt_dir), "--profiles-dir", str(dbt_dir)],
             capture_output=True,
