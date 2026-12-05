@@ -1140,6 +1140,7 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
         SANITIZED_METABASE_NAME,
         SERVICE_USER,
         UNSAFE_ARCHIVE_MESSAGE,
+        WAREHOUSE_FILE,
         clear_metabase_lock_state_cmd,
         hand_staging_to_service_user_cmd,
         restore_backup_dir_cmd,
@@ -1153,6 +1154,7 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
         METABASE_VOLUME_MISSING,
         has_local_h2,
     )
+    from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
 
     # Refuse links and special files before touching anything (root reads staged files).
     unsafe = unsafe_tar_members(local_path)
@@ -1247,6 +1249,8 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
                     restore_file_cmd(str(src), str(PROJECT_DIR / fpath)),
                     step="restore_files",
                 )
+        if (staging / WAREHOUSE_FILE).is_file():
+            warnings.append(DUPLICATE_ROWS_WARNING)
         if sanitized is not None:
             _run_builder_script(
                 restore_file_cmd(str(sanitized), str(PROJECT_DIR / METABASE_CONFIG_FILE)),

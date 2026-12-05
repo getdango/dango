@@ -49,7 +49,11 @@ from dango.platform.cloud.backup_restore import (
     auth_config_keeps_auth_on,
     unsafe_tar_members,
 )
-from dango.platform.cloud.restore_pipeline_state import pipeline_names, set_aside_pipeline_state
+from dango.platform.cloud.restore_pipeline_state import (
+    DUPLICATE_ROWS_WARNING,
+    pipeline_names,
+    set_aside_pipeline_state,
+)
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -258,6 +262,7 @@ def _extract_archive(
             project_root / ".dlt" / "pipelines" if on_server else None,
         ):
             console.print(f"[yellow]Note:[/yellow] Live dlt pipeline state moved to {kept}")
+        console.print(f"[yellow]Warning:[/yellow] {DUPLICATE_ROWS_WARNING}")
     if rejected:
         console.print(
             "[yellow]Warning:[/yellow] Skipped archive entries that are not part of a Dango "
