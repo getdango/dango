@@ -17,10 +17,18 @@ def find_legacy_backup_artifacts(project_root: Path) -> list[Path]:
     root = Path(project_root)
     candidates: list[Path] = []
     local_backup_dir = root / ".dango" / "backups"
-    if local_backup_dir.exists():
+    if local_backup_dir.exists() and not _holds_only_comment_copies(local_backup_dir):
         candidates.append(local_backup_dir)
     candidates.extend(sorted(root.glob("dango-backup-*")))
     return candidates
+
+
+def _holds_only_comment_copies(backup_dir: Path) -> bool:
+    """True for a folder that only ``config.comment_backup`` has written to."""
+    try:
+        return [entry.name for entry in backup_dir.iterdir()] == ["comments"]
+    except OSError:
+        return False
 
 
 def legacy_backup_artifact_warning(project_root: Path) -> str | None:

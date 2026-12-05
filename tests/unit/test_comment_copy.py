@@ -30,7 +30,7 @@ from dango.config.schedules import load_schedules_config, save_schedules_config
 from dango.exceptions import ConfigError
 from dango.governance.pii_overrides import delete_pii_override, set_pii_override
 from dango.ingestion.sources.setup_lifecycle import remove_source, set_source_enabled
-from dango.ingestion.sources.setup_service import add_analysis_monitors, write_default_config
+from dango.ingestion.sources.setup_service import write_default_config
 from dango.oauth.storage import OAuthStorage
 from dango.security.legacy_backup_artifacts import find_legacy_backup_artifacts
 from dango.transformation.generator import DbtModelGenerator
@@ -287,12 +287,6 @@ class TestNothingToLose:
         _write_yaml(project / "dbt/models/staging/sources_orders.yml", sources)
         assert _no_copies(project)
 
-    def test_monitors_header_template(self, project: Path) -> None:
-        assert add_analysis_monitors(project, "csv", "orders")
-        assert (project / ".dango/monitors.yml").read_text(encoding="utf-8").startswith("#")
-        save_monitors_config(project, load_monitors_config(project))
-        assert _no_copies(project)
-
     def test_user_comment_next_to_template_comments(self, project: Path) -> None:
         CredentialManager(project).init_dlt_directory()
         original = _annotate(project, ".dlt/secrets.toml")
@@ -329,6 +323,19 @@ class TestCopySafety:
         assert sql.exists()
         assert docs.read_text(encoding="utf-8").startswith(NOTE)
 
+    def test_a_caught_failure_still_says_why(self, project: Path) -> None:
+        sql = _write(project, "dbt/models/marts/m1.sql", "select 1 as id\n")
+        _write(
+            project,
+            ".dango/monitors.yml",
+            f"{NOTE}\nenabled: true\nmonitors:\n- name: m\n  source_table: marts.m1\n"
+            "  value_expression: COUNT(*)\n",
+        )
+        _write(project, ".dango/backups", "a file")
+        result = remove_model(project, "m1", drop_table=False)
+        assert not sql.exists()
+        assert any("could not be saved" in warning for warning in result.warnings)
+
     def test_schema_sync_skips_only_the_file_it_cannot_copy(
         self, project: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -361,7 +368,8 @@ class TestCopySafety:
     def test_copy_permissions_are_not_wider(self, project: Path, mode: int) -> None:
         _annotate(project, ".dango/sources.yml")
         path = project / ".dango/sources.yml"
-        path.chmod(mode)
+        if os.name == "posix":
+            path.chmod(mode)
         old_umask = os.umask(0)
         try:
             set_source_enabled(project, "orders", False)

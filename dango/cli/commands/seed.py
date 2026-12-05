@@ -15,6 +15,7 @@ import yaml
 from rich.markup import escape
 
 from dango.cli import console
+from dango.config.comment_backup import CommentCopyError, keep_comment_copy
 
 # dbt identifier rules: start with a letter/underscore, then letters/digits/underscores.
 _VALID_DBT_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -103,13 +104,20 @@ def seed_add(ctx: click.Context, path: str) -> None:
                         proj_seeds = seeds_cfg.setdefault(project_name, {})
                         if proj_seeds.get("+schema") != "seeds":
                             proj_seeds["+schema"] = "seeds"
+                            text = yaml.safe_dump(
+                                dbt_data, default_flow_style=False, allow_unicode=True
+                            )
+                            keep_comment_copy(dbt_project_path, text)
                             with open(dbt_project_path, "w", encoding="utf-8", newline="\n") as f:
-                                yaml.safe_dump(
-                                    dbt_data, f, default_flow_style=False, allow_unicode=True
-                                )
+                                f.write(text)
                             schema_configured = True
                         else:
                             schema_configured = True
+            except CommentCopyError as e:
+                console.print(
+                    f"[yellow]⚠[/yellow] {escape(str(e))} "
+                    "Seed will be added, but schema config skipped."
+                )
             except yaml.YAMLError as e:
                 console.print(
                     f"[yellow]⚠[/yellow] Failed to parse dbt_project.yml: {escape(str(e))}. "

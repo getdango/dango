@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from dango.config.comment_backup import CommentCopyError
 from dango.transformation.model_common import (
     CUSTOM_MODEL_LAYERS,
     MODEL_LAYERS,
@@ -417,8 +418,9 @@ def remove_model(
                 [f"Could not acquire the dbt lock; nothing removed: {e}"]
             ) from e
     try:
-        sql_path.unlink()
+        # Docs first: if their comments cannot be copied, nothing has been removed yet
         remove_model_docs(project_root, layer, model_name)
+        sql_path.unlink()
         if monitors:
             try:
                 from dango.analysis.config import load_monitors_config, save_monitors_config
@@ -428,6 +430,8 @@ def remove_model(
                 kept = [m for m in cfg.monitors if m.name not in monitors]
                 # MonitorsConfig is frozen — create a new instance
                 save_monitors_config(project_root, MonitorsConfig(monitors=kept))
+            except CommentCopyError as exc:
+                result.warnings.append(f"Could not update monitors.yml: {exc}")
             except Exception:  # noqa: BLE001
                 result.warnings.append("Could not update monitors.yml")
         if lock is not None:

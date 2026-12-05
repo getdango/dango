@@ -9,6 +9,7 @@ from typing import Any
 import toml
 from rich.console import Console
 
+from dango.config.comment_backup import keep_comment_copy
 from dango.error_format import format_structured_error
 from dango.exceptions import ConfigError
 from dango.utils.private_files import write_private_text
@@ -259,8 +260,10 @@ truncate_staging_dataset = true
             merged = secrets
 
         # Write to file
+        text = toml.dumps(merged)
+        keep_comment_copy(self.secrets_file, text)
         with open(self.secrets_file, "w", encoding="utf-8", newline="\n") as f:
-            toml.dump(merged, f)
+            f.write(text)
 
         console.print("[green]✓[/green] Saved credentials to .dlt/secrets.toml")
 
@@ -284,8 +287,10 @@ truncate_staging_dataset = true
             merged = config
 
         # Write to file
+        text = toml.dumps(merged)
+        keep_comment_copy(self.config_file, text)
         with open(self.config_file, "w", encoding="utf-8", newline="\n") as f:
-            toml.dump(merged, f)
+            f.write(text)
 
         console.print("[green]✓[/green] Saved config to .dlt/config.toml")
 
