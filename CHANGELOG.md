@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The web sign-in for a data source no longer says it connected when the credentials were not saved.** If `.dlt/secrets.toml` could not be read or written, the Secrets page reported success although nothing had been stored. It now says the credentials could not be saved and what to check, and no "source connected" audit event is recorded.
+
 - **A schedule's `script_path` is now checked as a real path inside `scripts/`.** It is resolved, including `..` and symlinks, and must lie within the project's `scripts/` directory, matching the check the Scripts page already uses. A schedule whose script resolves anywhere else is not activated or run; move the script into `scripts/`.
 
 - **The Windows installer's global option now finds the folder `dango.exe` is installed in.** It looked for `Scripts` directly under Python's user folder, but pip installs it one level deeper (for example `Python312\Scripts`). When that folder was not already on PATH, the installer offered to add the wrong folder, printed a `dango.exe` path that did not exist, and with a new project did not initialise it. If you ran it before, add to your user PATH the folder printed by `python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))"` (use the Python you installed with), or run the installer again. The folder is also read correctly when its path has non-ASCII characters, such as an accented or Cyrillic user name, which could be garbled before. The option's description also no longer says it checks for package conflicts: the Windows installer has no such check.
