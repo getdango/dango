@@ -61,10 +61,14 @@ def kept_reason(path: str, table: str) -> "str | None":
     points = mount_points(table)
     if points is None:
         return f"the mount table {table} cannot be read"
+    path = path.rstrip("/") or "/"
     # Links in the parent are resolved as in the mount table; deleting a link removes only it.
     top = os.fsencode(os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)))
-    if any(point == top or point.startswith(top + b"/") for point in points):
-        return "something is mounted at or inside it"
+    inside = {point for point in points if point == top or point.startswith(top + b"/")}
+    if inside:
+        # ascii(): one line, safe on any console, whatever bytes the names hold.
+        names = ", ".join(sorted(ascii(os.fsdecode(point)) for point in inside))
+        return f"something is mounted at or inside it: {names}"
     return None
 
 
