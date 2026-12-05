@@ -209,6 +209,62 @@ def _refused(source_name: str, reason: str) -> dict[str, Any]:
     }
 
 
+def _rename_blocked_reason(
+    conn: duckdb.DuckDBPyConnection, source_name: str, target_schema: str, exc: Exception
+) -> str:
+    """Why the table could not be renamed to a backup, and how to clear what blocks it.
+
+    An index on the table, or another table's foreign key to it, blocks a DuckDB rename. If
+    neither is found (or they cannot be listed), DuckDB's own reason is given.
+    """
+    names = [target_schema, source_name]
+    try:
+        indexes = conn.execute(
+            "SELECT index_name FROM duckdb_indexes() WHERE lower(schema_name) = lower(?) "
+            "AND lower(table_name) = lower(?) ORDER BY 1",
+            names,
+        ).fetchall()
+        referring = conn.execute(
+            "SELECT DISTINCT table_name FROM duckdb_constraints() "
+            "WHERE constraint_type = 'FOREIGN KEY' AND lower(schema_name) = lower(?) "
+            "AND lower(referenced_table) = lower(?) AND lower(table_name) <> lower(?) ORDER BY 1",
+            [*names, source_name],  # a key onto itself does not block, and must not be dropped
+        ).fetchall()
+    except Exception as lookup_error:
+        reraise_if_interrupt(lookup_error)
+        indexes, referring = [], []
+
+    def _named(name: str) -> str:
+        return f"{quote_identifier(target_schema)}.{quote_identifier(name)}"
+
+    steps = []
+    if indexes:
+        drops = "; ".join(f"DROP INDEX {_named(i)}" for (i,) in indexes)
+        listed = ", ".join(str(i) for (i,) in indexes)
+        steps.append(
+            f"Index(es) on it block this ({listed}): run {drops}; and create the index again "
+            "after the refresh if you still need it."
+        )
+    for (table,) in referring:
+        steps.append(
+            f"{target_schema}.{table} has a foreign key to it, which DuckDB cannot remove on its "
+            f"own. To keep its rows, run CREATE TABLE {_named(f'{table}_without_key')} AS FROM "
+            f"{_named(table)}; and only once that copy is made, DROP TABLE {_named(table)}."
+        )
+    if steps:
+        how = (
+            "Use a DuckDB client, or the duckdb Python package installed with Dango, on "
+            "data/warehouse.duckdb. " + " ".join(steps) + " Then run the refresh again."
+        )
+    else:
+        how = f"DuckDB: {str(exc).splitlines()[0]}"
+    return (
+        f"Source '{source_name}' was not fully refreshed: the existing table "
+        f"{target_schema}.{source_name} could not be renamed to a backup, so nothing was dropped "
+        f"or loaded. {how}"
+    )
+
+
 def _live_row_count(
     conn: duckdb.DuckDBPyConnection, source_name: str, target_schema: str
 ) -> int | None:
@@ -241,8 +297,7 @@ def begin_full_refresh(
     ``guard(conn=...)`` is asked first, on the connection that would do it, so nothing can change
     the warehouse in between; the result it returns is handed back and nothing is touched. A failed
     result also comes back, with nothing touched, when the table needs a backup and something
-    already has the backup name, or when ``allow_empty_replace`` is set and the table cannot be
-    renamed to it.
+    already has the backup name, or the table cannot be renamed to it.
 
     ``pre_refresh_rows=None`` means the earlier read found no table or could not be made, so the
     table is looked at again here; a failure of that look raises with nothing touched.
@@ -288,16 +343,9 @@ def begin_full_refresh(
                 console.print("  🔄 Full refresh: no existing table")
             except duckdb.Error as exc:
                 reraise_if_interrupt(exc)
-                if not allow_empty_replace:
-                    raise
                 state.has_backup = False
-                return _refused(
-                    source_name,
-                    f"Source '{source_name}' was not fully refreshed: the existing table could "
-                    "not be moved aside as a backup, so nothing was dropped or loaded. Drop what "
-                    "depends on it (an index, for example) and run the refresh again. DuckDB: "
-                    f"{str(exc).splitlines()[0]}",
-                )
+                reason = _rename_blocked_reason(conn, source_name, target_schema, exc)
+                return _refused(source_name, reason)
         else:
             # No data to protect — drop normally
             conn.execute(f"DROP TABLE IF EXISTS {live}")

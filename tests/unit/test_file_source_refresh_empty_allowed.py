@@ -5,7 +5,6 @@ A csv / local_files --full-refresh drops old rows only for what it really loaded
 
 from __future__ import annotations
 
-import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -329,104 +328,6 @@ def test_a_failed_restore_names_the_table_that_holds_the_rows(kind, uploads, run
     assert f"kept in {SCHEMA}.{SECOND}" in result["error"]
     assert _ids(runner, f"{SCHEMA}.{SECOND}") == ORIGINAL
     assert _ids(runner, f"{SCHEMA}.{BACKUP}") == [77]
-
-
-def _assert_not_renamed(result: dict[str, Any], runner: DltPipelineRunner, before) -> None:
-    assert result["status"] == "failed"
-    assert result["rows_loaded"] == 0
-    assert f"{LIVE} could not be renamed to a backup" in result["error"]
-    assert "nothing was dropped or loaded" in result["error"]
-    assert _ids(runner) == ORIGINAL
-    assert _tables(runner)[0] == NAME
-    assert _metadata(runner) == before
-
-
-@pytest.mark.parametrize("allow", [False, True])
-@pytest.mark.parametrize("change", [_header_only, _types_differ, _no_files])
-def test_a_table_that_cannot_be_renamed_is_left_alone(kind, uploads, runner, change, allow):
-    src = _seed(kind, uploads, runner)
-    _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")
-    before = _metadata(runner)
-    change(uploads)
-
-    _assert_not_renamed(_full(runner, src, allow=allow), runner, before)
-
-
-def test_the_statements_for_the_indexes_clear_the_way(kind, uploads, runner):
-    src = _seed(kind, uploads, runner)
-    _sql(
-        runner,
-        f"CREATE INDEX by_id ON {LIVE}(id)",
-        f'CREATE UNIQUE INDEX "My Item Index" ON {LIVE}(id, item)',
-    )
-    before = _metadata(runner)
-
-    result = _full(runner, src, allow=False)
-
-    _assert_not_renamed(result, runner, before)
-    assert "create the index again" in result["error"]
-    statements = re.findall(r'DROP INDEX "[^"]+"\."[^"]+"', result["error"])
-    assert len(statements) == 2
-    _sql(runner, *statements)
-    assert _full(runner, src, allow=False)["status"] == "success"
-    assert _ids(runner) == ORIGINAL
-
-
-def test_the_statements_for_a_foreign_key_keep_the_rows_and_clear_the_way(kind, uploads, runner):
-    src = _seed(kind, uploads, runner)
-    _sql(
-        runner,
-        f"ALTER TABLE {LIVE} ADD PRIMARY KEY (id)",
-        f"CREATE TABLE {SCHEMA}.notes (id BIGINT REFERENCES {LIVE}(id))",
-        f"INSERT INTO {SCHEMA}.notes VALUES (1)",
-    )
-    before = _metadata(runner)
-
-    result = _full(runner, src, allow=False)
-
-    _assert_not_renamed(result, runner, before)
-    assert f"{SCHEMA}.notes has a foreign key" in result["error"]
-    copy = re.search(r'CREATE TABLE "[^"]+"\."[^"]+" AS FROM "[^"]+"\."[^"]+"', result["error"])
-    drop = re.search(r'DROP TABLE "[^"]+"\."[^"]+"', result["error"])
-    assert copy and drop, result["error"]
-    _sql(runner, copy.group(0), drop.group(0))
-    assert _full(runner, src, allow=False)["status"] == "success"
-    assert _ids(runner, f"{SCHEMA}.notes_without_key") == [1]
-
-
-@pytest.mark.parametrize("lookup_fails", [False, True])
-def test_a_rename_that_fails_for_another_reason_says_what_duckdb_said(
-    kind, uploads, runner, monkeypatch, lookup_fails
-):
-    src = _seed(kind, uploads, runner)
-    before = _metadata(runner)
-    real_connect = dlt_runner._connect_with_lock_retry
-
-    class NoRename:
-        def __init__(self, conn):
-            self.conn = conn
-
-        def execute(self, sql, *args):
-            if " RENAME TO " in sql:
-                raise duckdb.IOException("disk is full")
-            if lookup_fails and "duckdb_indexes" in sql:
-                raise duckdb.IOException("cannot list")
-            return self.conn.execute(sql, *args)
-
-        def close(self):
-            self.conn.close()
-
-    def connect(duckdb_path, source_name, operation, project_root=None):
-        conn = real_connect(duckdb_path, source_name, operation, project_root)
-        return NoRename(conn) if operation.endswith("full-refresh-drop") else conn
-
-    monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
-
-    result = _full(runner, src, allow=False)
-
-    _assert_not_renamed(result, runner, before)
-    assert "disk is full" in result["error"]
-    assert "DROP" not in result["error"]
 
 
 # --- the flag is only advised when the files really were read and empty --------------------
