@@ -11,11 +11,13 @@ from pathlib import Path
 #: Shown by every restore that brings back a warehouse (ASCII, one line). The state is moved aside
 #: and Dango does not rebuild it from the warehouse, so incremental loads start over.
 DUPLICATE_ROWS_WARNING = (
-    "The next sync (scheduled syncs included) of an append-type source may load rows that are "
-    "already in the restored warehouse again (duplicates). Dango does not prevent or repair this "
-    "yet. To check after that sync, look for repeated keys, for example: SELECT <key>, COUNT(*) "
-    "FROM raw_<source>.<table> GROUP BY <key> HAVING COUNT(*) > 1. Do not use --full-refresh as "
-    "a fix without checking the source first: history it can no longer return is lost."
+    "The next sync (scheduled syncs included) of an append-type source (or merge without a key) "
+    "may load rows that are already in the restored warehouse again (duplicates). Dango does not "
+    "prevent or repair this yet. To check after that sync, look for repeated keys, for example: "
+    "SELECT <key>, COUNT(*) FROM <schema>.<table> GROUP BY <key> HAVING COUNT(*) > 1 (the schema "
+    "is raw_<source> unless the source sets dataset_name; nested <table>__<child> tables are "
+    "duplicated along with their parent). Do not use --full-refresh as a fix without checking "
+    "the source first: history it can no longer return is lost."
 )
 
 
