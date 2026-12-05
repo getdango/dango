@@ -323,6 +323,26 @@ class TestCopySafety:
         assert sql.exists()
         assert docs.read_text(encoding="utf-8").startswith(NOTE)
 
+    @pytest.mark.parametrize("others", ["", "  - name: m2\n    description: kept\n"])
+    def test_remove_model_keeps_docs_when_the_sql_cannot_be_deleted(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch, others: str
+    ) -> None:
+        sql = _write(project, "dbt/models/marts/m1.sql", "select 1 as id\n")
+        text = f"version: 2\nmodels:\n  - name: m1\n    description: by hand\n{others}"
+        docs = _write(project, "dbt/models/marts/schema.yml", text)
+        unlink = Path.unlink
+
+        def held_open(path: Path, missing_ok: bool = False) -> None:
+            if path.name == sql.name:
+                raise PermissionError("held open by another program")
+            unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", held_open)
+        with pytest.raises(PermissionError, match="held open"):
+            remove_model(project, "m1", drop_table=False)
+        assert sql.exists()
+        assert docs.read_bytes() == text.encode("utf-8")
+
     def test_a_caught_failure_still_says_why(self, project: Path) -> None:
         sql = _write(project, "dbt/models/marts/m1.sql", "select 1 as id\n")
         _write(
