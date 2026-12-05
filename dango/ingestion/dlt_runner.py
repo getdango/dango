@@ -31,6 +31,7 @@ from dango.config.models import (
 )
 from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schemas
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError, SyncTimeoutError
+from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.empty_guard import (
     disposition_name,
@@ -46,6 +47,7 @@ from dango.ingestion.file_refresh import (
     finish_aborted_refresh,
     restore_refresh_backup,
     run_in_write_window,
+    settle_refresh_backup,
 )
 from dango.ingestion.interrupts import (
     find_sync_timeout,
@@ -70,7 +72,6 @@ from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_ski
 from dango.utils.duckdb_lock_text import is_lock_error_text, rewrite_lock_text
 from dango.utils.error_text import redacted_error_text, rich_error_text
 from dango.utils.redact import redact_project_text
-from dango.utils.refresh_backup import refresh_backup_table_name
 from dango.utils.tls_errors import print_guidance_for_install_failure
 
 if TYPE_CHECKING:
@@ -1210,7 +1211,7 @@ class DltPipelineRunner:
                 "csv-empty-replace-restore",
             )
             error_msg = (
-                f"Sync returned 0 rows — existing {pre_refresh_rows:,} rows "
+                f"Sync returned 0 rows — existing {refresh.previous_rows:,} rows "
                 f"preserved. To force sync with empty data, use: "
                 f"dango sync {source_config.name} --allow-empty-replace"
             )
@@ -1224,18 +1225,17 @@ class DltPipelineRunner:
                 "uses_replace_mode": True,
             }
 
-        # Clean up backup table on success
-        if refresh.has_backup:
-            conn = _connect_with_lock_retry(
-                self.duckdb_path, source_config.name, "csv-backup-cleanup"
-            )
-            try:
-                conn.execute(
-                    f"DROP TABLE IF EXISTS "
-                    f'"{target_schema}"."{refresh_backup_table_name(source_config.name)}"'
-                )
-            finally:
-                conn.close()
+        # Drop the backup, or put it back when failed files leave the new table short of it
+        kept = settle_refresh_backup(
+            refresh,
+            merged,
+            duckdb_path=self.duckdb_path,
+            source_name=source_config.name,
+            target_schema=target_schema,
+            label="csv",
+        )
+        if kept is not None:
+            return kept
 
         # No files found, no data loaded, no deletions → error
         if (
@@ -1383,7 +1383,7 @@ class DltPipelineRunner:
                 "local-files-empty-replace-restore",
             )
             error_msg = (
-                f"Sync returned 0 rows — existing {pre_refresh_rows:,} rows "
+                f"Sync returned 0 rows — existing {refresh.previous_rows:,} rows "
                 f"preserved. To force sync with empty data, use: "
                 f"dango sync {source_config.name} --allow-empty-replace"
             )
@@ -1397,18 +1397,17 @@ class DltPipelineRunner:
                 "uses_replace_mode": True,
             }
 
-        # Clean up backup table on success
-        if refresh.has_backup:
-            conn = _connect_with_lock_retry(
-                self.duckdb_path, source_config.name, "local-files-backup-cleanup"
-            )
-            try:
-                conn.execute(
-                    f"DROP TABLE IF EXISTS "
-                    f'"{target_schema}"."{refresh_backup_table_name(source_config.name)}"'
-                )
-            finally:
-                conn.close()
+        # Drop the backup, or put it back when failed files leave the new table short of it
+        kept = settle_refresh_backup(
+            refresh,
+            merged,
+            duckdb_path=self.duckdb_path,
+            source_name=source_config.name,
+            target_schema=target_schema,
+            label="local-files",
+        )
+        if kept is not None:
+            return kept
 
         # No files found, no data loaded, no deletions → error
         if (
@@ -1639,6 +1638,8 @@ class DltPipelineRunner:
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
+        # User code: always restore as before. Also drops an earlier source's RunLoad.
+        self._run_load = None
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
@@ -2169,6 +2170,9 @@ class DltPipelineRunner:
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
+        # rest_api tables are written the way the user's endpoint settings say
+        shipped = source_type != SourceType.REST_API
+        self._run_load = RunLoad(source, packages_before, pipeline, shipped=shipped)
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
@@ -2178,6 +2182,7 @@ class DltPipelineRunner:
             console.print("  ⏳ Normalizing data...")
             with interrupts_stay_interrupts():
                 norm_info = pipeline.normalize()
+            self._run_load.normalized(_pending_package_ids(pipeline))
 
             # Pre-load empty-replace protection (1.0.10-S13): abort BEFORE any DuckDB
             # write if a replace-mode table with existing data is about to be emptied.
@@ -2244,8 +2249,10 @@ class DltPipelineRunner:
                 and (full_refresh or uses_replace_mode)
                 and not allow_empty_replace
             ):
-                # Restore pipeline state so next sync retries correctly
-                self._restore_dlt_state(state_backup)
+                # Restore the state so the next sync retries, unless the load is committed:
+                # re-reading committed rows would append them a second time.
+                if not self._keep_state_for_new_package(pipeline, state_backup, packages_before):
+                    self._restore_dlt_state(state_backup)
                 error_msg = redacted_error_text(
                     self.project_root,
                     zero_rows_message(
@@ -2285,7 +2292,10 @@ class DltPipelineRunner:
                             if post_count == 0:
                                 truncated_tables.append((table_name, pre_count))
                     if truncated_tables:
-                        self._restore_dlt_state(state_backup)
+                        if not self._keep_state_for_new_package(
+                            pipeline, state_backup, packages_before
+                        ):
+                            self._restore_dlt_state(state_backup)
                         error_msg = redacted_error_text(
                             self.project_root, truncate_message(source_name, truncated_tables)
                         )
@@ -2422,6 +2432,7 @@ class DltPipelineRunner:
                         with interrupts_stay_interrupts():
                             pipeline.extract(partial_source)
                             pipeline.normalize()
+                        self._run_load.normalized(_pending_package_ids(pipeline))
                         load_info = self._load_with_lock(pipeline, source_name, max_lock_wait)
                         stats = self._extract_load_stats(load_info)
                         self._cleanup_state_backup(state_backup)
@@ -3225,16 +3236,23 @@ Possible causes:
   • Staging model out of sync
 
 How to fix:
-  1. Run full refresh to reload schema
+  1. See the error details for what changed
   2. Check if staging model needs update
   3. Review API documentation for changes
 
 Fix commands:
-  # Reload all data with latest schema
-  dango sync {source_name} --full-refresh
+  # Sync again once the cause is fixed
+  dango sync {source_name}
 
   # Re-run dbt to update models
   dango run
+
+As a last resort: dango sync {source_name} --full-refresh
+It replaces this source's loaded tables with what the source returns now.
+Rows the source can no longer return are lost (short history, or rows loaded
+with --since or --backfill from before the start date). To keep a copy, run
+'dango stop' and copy data/warehouse.duckdb (and
+data/warehouse.duckdb.wal, if it is there) first.
 
 Error details: {shown}
 """
@@ -3296,8 +3314,7 @@ Troubleshooting steps:
   1. Check logs: dango start → Activity Logs
   2. Verify configuration: .dango/sources.yml
   3. Test with smaller date range
-  4. Try full refresh: dango sync {source_name} --full-refresh
-  5. Check API documentation for breaking changes
+  4. Check API documentation for breaking changes
 
 Need help? Visit: https://github.com/getdango/dango/issues
 """
@@ -3349,6 +3366,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     try:
                         with interrupts_stay_interrupts():
                             load_info = pipeline.load()
+                        if (run_load := getattr(self, "_run_load", None)) is not None:
+                            run_load.loaded(load_info)
                         _prune_loaded_packages(pipeline)
                         return load_info
                     except PipelineStepFailed as _exc:
@@ -4020,6 +4039,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
         outcome = getattr(self, "_state_outcome", None)
         if outcome == "kept":
             return "Pipeline state was kept with the extracted data, which the next run loads"
+        if outcome == "committed":
+            return "Pipeline state was kept: the data was already loaded into the warehouse"
         if outcome == "restored":
             return "Pipeline state has been restored to prevent corruption"
         return "Pipeline state was not changed"
@@ -4027,24 +4048,29 @@ Need help? Visit: https://github.com/getdango/dango/issues
     def _keep_state_for_new_package(
         self, pipeline: Any, backup_dir: Path | None, packages_before: frozenset[str] | None
     ) -> bool:
-        """After a failed run: keep the pipeline state when this run left a package behind.
+        """After a failed run: keep the pipeline state when it matches data that is kept or loaded.
 
         dlt advances the state (an incremental cursor) while it extracts and stores the same state in
-        the package. The package is kept for the next run to load, so the matching state must be kept
-        too: restoring the old state would make the next run extract the same rows again on top of
-        the package. The backup is not needed then and is removed. Returns False, with nothing
-        changed, when this run left no package (the failure came before extraction finished), or
-        when dlt cannot tell: the caller then restores the backup as before.
+        the package. Restoring the old state is wrong in two cases, because the next run would extract
+        the same rows again: the run left a package behind, which the next run loads, or everything it
+        normalized is already committed (``RunLoad.committed``, built-in connectors only) and the
+        failure came afterwards. The backup is not needed then and is removed. Returns False, with
+        nothing changed, otherwise (the failure came before extraction finished, a load job failed
+        terminally, or dlt cannot tell): the caller then restores the backup.
         """
         after = _pending_package_ids(pipeline)
-        if packages_before is None or after is None or not (after - packages_before):
+        run_load = getattr(self, "_run_load", None)
+        if packages_before is not None and after is not None and after - packages_before:
+            outcome = "kept"
+            reason = "it matches the extracted data, which is kept for the next run"
+        elif run_load is not None and run_load.committed(pipeline):
+            outcome = "committed"
+            reason = "the data was already loaded into the warehouse"
+        else:
             return False
-        console.print(
-            "  [dim]Keeping pipeline state: it matches the extracted data, which is kept "
-            "for the next run[/dim]"
-        )
+        console.print(f"  [dim]Keeping pipeline state: {reason}[/dim]")
         self._cleanup_state_backup(backup_dir)
-        self._state_outcome = "kept"
+        self._state_outcome = outcome
         return True
 
     def _restore_dlt_state(self, backup_dir: Path | None):

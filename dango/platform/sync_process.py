@@ -323,7 +323,10 @@ def poll_sync_status_blocking(
         # Check timeout
         elapsed = time.time() - start_time
         if elapsed >= max_poll_time:
-            process.terminate()
+            from dango.platform.sync_stop import request_stop
+
+            # the caller waits for the process to end (stop_sync_process)
+            request_stop(process)
             error_msg = f"Sync timed out after {int(elapsed)}s"
 
             from dango.utils.sync_history import save_sync_history_entry

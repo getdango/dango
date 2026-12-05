@@ -6,8 +6,9 @@ backup of the table and file metadata that is put back when the refresh does not
 ``dlt_runner`` runs one window per ``--full-refresh``. The live table is renamed to
 ``<name>_pre_refresh_backup`` and the source's ``_dango_file_metadata`` rows are cleared, so the
 files load as new. A successful load drops the backup; an exception, an interrupt (Ctrl+C or
-SIGTERM) or an empty result restores it. Level 1 module; local code, runs on Windows, macOS and
-Linux.
+SIGTERM), an empty result, or failed files whose absence leaves the new table without a file the
+previous one had, restores it. A backup this run did not make is never dropped: the refresh is
+refused while one has the name. Level 1 module; local code, runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from rich.markup import escape
 from dango.exceptions import DbtLockError
 from dango.ingestion.interrupts import is_interrupt, reraise_if_interrupt
 from dango.utils.dbt_lock import DbtLock
-from dango.utils.refresh_backup import refresh_backup_table_name
+from dango.utils.refresh_backup import REFRESH_BACKUP_SUFFIX, refresh_backup_table_name
 from dango.validation import quote_identifier
 
 console = Console()
@@ -51,6 +52,7 @@ class RefreshState:
 
     has_backup: bool = False
     metadata_backup: list[tuple] | None = None
+    previous_rows: int | None = None
 
 
 def _describe_holder(lock_info: dict[str, Any] | None) -> str:
@@ -138,6 +140,54 @@ def _connect(duckdb_path: Path, source_name: str, operation: str) -> duckdb.Duck
     return _connect_with_lock_retry(duckdb_path, source_name, operation)
 
 
+def _existing_backup_reason(
+    conn: duckdb.DuckDBPyConnection, source_name: str, target_schema: str
+) -> str | None:
+    """Why a full refresh must not use the backup name (None: nothing has it).
+
+    Whatever has the name was not made by this run. It may be the only copy of the data an earlier
+    refresh moved there, or a table of the user's own, so it is neither dropped nor renamed here.
+    """
+    backup_name = refresh_backup_table_name(source_name)
+    matches = conn.execute(
+        "SELECT table_type FROM information_schema.tables "
+        "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?)",
+        [target_schema, backup_name],
+    ).fetchall()
+    # DuckDB names are not case-sensitive, so there is at most one match
+    for (table_type,) in matches:
+        kind = "VIEW" if table_type == "VIEW" else "TABLE"
+        backup = f"{quote_identifier(target_schema)}.{quote_identifier(backup_name)}"
+        # Keeps the suffix, so the saved copy stays out of models, monitors and the catalog
+        saved = quote_identifier(f"{source_name}_saved{REFRESH_BACKUP_SUFFIX}")
+        return (
+            f"Source '{source_name}' was not fully refreshed: {target_schema}.{backup_name} "
+            "already exists. A full refresh that was stopped, or could not restore, leaves the "
+            "previous data there, so it may be the only copy and is not replaced. No data was "
+            "dropped or loaded. Check what it holds, then with a DuckDB client, or the duckdb "
+            "Python package installed with Dango, run one statement on data/warehouse.duckdb: "
+            f"to keep it, ALTER {kind} {backup} RENAME TO {saved} (use another name ending in "
+            f"{REFRESH_BACKUP_SUFFIX} if that one is taken); to delete it, DROP {kind} {backup}; "
+            "then run the refresh again."
+        )
+    return None
+
+
+def _live_row_count(
+    conn: duckdb.DuckDBPyConnection, source_name: str, target_schema: str
+) -> int | None:
+    """Rows in the live table, counted on the connection that would drop it (None: no table)."""
+    matches = conn.execute(
+        "SELECT 1 FROM information_schema.tables WHERE lower(table_schema) = lower(?) "
+        "AND lower(table_name) = lower(?) AND table_type = 'BASE TABLE'",
+        [target_schema, source_name],
+    ).fetchall()
+    for _ in matches:
+        live = f"{quote_identifier(target_schema)}.{quote_identifier(source_name)}"
+        return int(conn.execute("SELECT COUNT(*) FROM query_table(?)", [live]).fetchall()[0][0])
+    return None
+
+
 def begin_full_refresh(
     state: RefreshState,
     *,
@@ -153,30 +203,51 @@ def begin_full_refresh(
     """Back up (or drop) the existing table and clear the source's file metadata.
 
     ``guard(conn=...)`` is asked first, on the connection that would do it, so nothing can change
-    the warehouse in between; the result it returns is handed back and nothing is touched.
+    the warehouse in between; the result it returns is handed back and nothing is touched. A failed
+    result also comes back, with nothing touched, when the table needs a backup and something
+    already has the backup name.
+
+    ``pre_refresh_rows=None`` means the earlier read found no table or could not be made, so the
+    table is looked at again here; a failure of that look raises with nothing touched.
 
     Sets ``state.has_backup`` before the rename and ``state.metadata_backup`` before the rows are
     deleted, so :func:`finish_aborted_refresh` can undo whatever was done.
     """
     live = f"{quote_identifier(target_schema)}.{quote_identifier(source_name)}"
     conn = _connect(duckdb_path, source_name, f"{label}-full-refresh-drop")
-    if guard is not None:  # outside the handler below: a failed check must not be passed over
-        blocked: dict[str, Any] | None = None
-        try:
-            blocked = guard(conn=conn)
-        except BaseException:
-            conn.close()
-            raise
-        if blocked is not None:
-            conn.close()
-            return blocked
+    # The checks stay outside the handler below: a failed check must not be passed over
+    blocked: dict[str, Any] | None = None
     try:
-        if pre_refresh_rows is not None and pre_refresh_rows > 0 and not allow_empty_replace:
+        if guard is not None:
+            blocked = guard(conn=conn)
+        if blocked is None and pre_refresh_rows is None and not allow_empty_replace:
+            pre_refresh_rows = _live_row_count(conn, source_name, target_schema)
+        state.previous_rows = pre_refresh_rows
+        keeps_backup = (
+            pre_refresh_rows is not None and pre_refresh_rows > 0 and not allow_empty_replace
+        )
+        if blocked is None and keeps_backup:
+            reason = _existing_backup_reason(conn, source_name, target_schema)
+            if reason is not None:
+                console.print(f"  [red]{escape(reason)}[/red]", soft_wrap=True)
+                blocked = {
+                    "status": "failed",
+                    "source": source_name,
+                    "error": reason,
+                    "rows_loaded": 0,
+                    "uses_replace_mode": True,
+                }
+    except BaseException:
+        conn.close()
+        raise
+    if blocked is not None:
+        conn.close()
+        return blocked
+    try:
+        if keeps_backup:
             backup_name = refresh_backup_table_name(source_name)
-            backup = f"{quote_identifier(target_schema)}.{quote_identifier(backup_name)}"
-            # Drop stale backup if one exists from a previous crash
-            conn.execute(f"DROP TABLE IF EXISTS {backup}")
-            # Rename to backup instead of dropping; restored if the load does not finish
+            # Rename to backup instead of dropping; restored if the load does not finish.
+            # Nothing else has the name (checked above), so a restore only puts back this table
             state.has_backup = True
             try:
                 conn.execute(f"ALTER TABLE {live} RENAME TO {quote_identifier(backup_name)}")
@@ -285,6 +356,111 @@ def _restore_quietly(
             f"it is kept in {target_schema}.{refresh_backup_table_name(source_name)}"
         )
         return False
+
+
+def _files_not_loaded_again(
+    conn: duckdb.DuckDBPyConnection, source_name: str, target_schema: str
+) -> list[str] | None:
+    """Files with rows in the backup and none in the new table (None: cannot be told)."""
+    backup_name = refresh_backup_table_name(source_name)
+    try:
+        backup_found = conn.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+            [target_schema, backup_name],
+        ).fetchall()
+        if not backup_found:
+            return []
+        schema = quote_identifier(target_schema)
+        rows = conn.execute(
+            "SELECT _dango_filename FROM query_table(?) "
+            "EXCEPT SELECT _dango_filename FROM query_table(?) ORDER BY 1",
+            [f"{schema}.{quote_identifier(n)}" for n in (backup_name, source_name)],
+        ).fetchall()
+    except Exception as exc:
+        reraise_if_interrupt(exc)
+        return None
+    return [str(row[0]) for row in rows]
+
+
+def _incomplete_refresh_error(
+    source_name: str,
+    target_schema: str,
+    failed: list[dict[str, str]],
+    missing: list[str] | None,
+    restored: bool,
+) -> str:
+    """What happened to a refresh that was not applied, and how to go on."""
+    shown = "; ".join(f"{f['file']} ({f['reason']})" for f in failed[:5])
+    if len(failed) > 5:
+        shown += f"; and {len(failed) - 5} more"
+    what = f"{len(failed)} file(s) failed to load: {shown}."
+    again = f"`dango sync {source_name} --full-refresh`"
+    if not restored:
+        return (
+            f"Full refresh of '{source_name}' did not finish: {what} The previous data could not "
+            f"be put back. It is kept in {target_schema}.{refresh_backup_table_name(source_name)} "
+            f"and was not deleted; {target_schema}.{source_name} holds only what loaded now. Fix "
+            f"the file(s), then run {again}: it is refused while that table exists and says how "
+            "to keep or delete it."
+        )
+    if missing:
+        names = ", ".join(missing[:5]) + (", ..." if len(missing) > 5 else "")
+        why = f"The new table had no rows previously loaded from {names}."
+    else:
+        why = "The new table could not be shown to cover the previous one."
+    return (
+        f"Full refresh of '{source_name}' was not applied and the previous data was restored: "
+        f"{what} {why} Fix the file(s) and run {again} again. A file you remove from the folder "
+        "takes its rows with it."
+    )
+
+
+def settle_refresh_backup(
+    state: RefreshState,
+    result: dict[str, Any],
+    *,
+    duckdb_path: Path,
+    source_name: str,
+    target_schema: str,
+    label: str,
+) -> dict[str, Any] | None:
+    """Drop the backup of a refresh whose new table replaces it; otherwise put it back.
+
+    It does after a success, or a ``partial`` load in which every file with rows in the backup has
+    rows again. Returns ``None`` when *result* stands, else the failed result to return instead.
+    """
+    if not state.has_backup:
+        return None
+    status = result.get("status")
+    missing: list[str] | None = None
+    conn = _connect(duckdb_path, source_name, f"{label}-backup-cleanup")
+    try:
+        if status == "partial":
+            missing = _files_not_loaded_again(conn, source_name, target_schema)
+        if status == "success" or missing == []:
+            backup_name = refresh_backup_table_name(source_name)
+            conn.execute(
+                f"DROP TABLE IF EXISTS "
+                f"{quote_identifier(target_schema)}.{quote_identifier(backup_name)}"
+            )
+            return None
+    finally:
+        conn.close()
+
+    restored = _restore_quietly(
+        duckdb_path, source_name, target_schema, state, f"{label}-partial-refresh-restore"
+    )
+    failed = result.get("failed_files") or []
+    error = _incomplete_refresh_error(source_name, target_schema, failed, missing, restored)
+    console.print(f"  [red]{escape(error)}[/red]", soft_wrap=True)
+    return {
+        "status": "failed",
+        "source": source_name,
+        "error": error,
+        "failed_files": failed,
+        "rows_loaded": 0,
+        "uses_replace_mode": True,
+    }
 
 
 def finish_aborted_refresh(
