@@ -1,0 +1,124 @@
+"""tests/unit/test_failure_injection_coverage.py
+
+Every function that writes during a sync, full refresh or restore is reached by a failure-injection
+scenario, or is listed below with the reason it is not. A new write site fails this test.
+"""
+
+from __future__ import annotations
+
+from functools import partial
+from pathlib import Path
+
+import pytest
+
+from tests.factories import failure_dlt_scenarios, failure_file_scenarios
+from tests.factories.failure_cases import in_project, references, reset
+from tests.factories.failure_coverage import reached_site, write_sites
+from tests.factories.failure_injection import EXCEPTION, INTERRUPT, Injector, run_injected
+from tests.unit import (
+    test_failure_injection_dlt_refresh,
+    test_failure_injection_dlt_refresh_kills,
+    test_failure_injection_dlt_sync,
+    test_failure_injection_dlt_sync_kills,
+    test_failure_injection_file_kills,
+    test_failure_injection_files,
+    test_failure_injection_restore,
+)
+
+pytestmark = pytest.mark.unit
+
+SUITES = (
+    test_failure_injection_files,
+    test_failure_injection_file_kills,
+    test_failure_injection_dlt_sync,
+    test_failure_injection_dlt_sync_kills,
+    test_failure_injection_dlt_refresh,
+    test_failure_injection_dlt_refresh_kills,
+    test_failure_injection_restore,
+)
+
+#: Write sites the scenarios above do not reach, and why.
+NOT_REACHED = {
+    "dango.cli.commands.local_backup._checkpoint_database": (
+        "runs only when the warehouse has a live WAL file; the scenarios close DuckDB cleanly"
+    ),
+    "dango.cli.commands.local_backup._create_safety_backup": (
+        "its only delete removes the safety archive it was writing when that write failed"
+    ),
+    "dango.ingestion.csv_loader._empty_replace_block": (
+        "undoes this run's added columns when every file is gone and the schema had changed"
+    ),
+    "dango.ingestion.csv_loader._evolve_table_schema": (
+        "runs only with allow_schema_changes; it adds columns and removes no row"
+    ),
+    "dango.ingestion.dlt_runner._drop_packages_of_this_run": (
+        "runs only when the empty-replace guard refuses a load, before anything is written"
+    ),
+    "dango.ingestion.dlt_runner._drop_stale_pending_packages": (
+        "runs only when a full refresh finds a package an earlier failed load left behind"
+    ),
+    "dango.ingestion.dlt_runner._restore_dlt_state": (
+        "not reached by these cases: a run that fails here keeps the dlt state that matches "
+        "the package it made"
+    ),
+    "dango.ingestion.dlt_runner.run_sync": "copies dbt's run results file, which holds no rows",
+    "dango.ingestion.staging_cleanup._drop_if_merge_staging": (
+        "end of run_sync; drops only empty schemas or dlt's own merge staging"
+    ),
+    "dango.platform.cloud.restore_pipeline_state.set_aside_pipeline_state": (
+        "reached only by restoring a project that has dlt pipeline state; not in this suite"
+    ),
+}
+
+#: Code that only a failure reaches: (scenario module, scenario, point key part, failure).
+FAILURE_PROBES = (
+    (failure_file_scenarios, "csv-full-refresh", "_load_new_file|sql:INSERT INTO", INTERRUPT),
+    (failure_dlt_scenarios, "dlt-incremental-plain-sync", "_load_with_lock|step:load", EXCEPTION),
+)
+
+
+def _reached(tmp_path: Path) -> set[str]:
+    reached: set[str] = set()
+    done: set[tuple[str, str]] = set()
+    for suite in SUITES:
+        for name, _mode in suite.CASES:
+            if (suite.scenarios.__name__, name) in done:
+                continue
+            done.add((suite.scenarios.__name__, name))
+            refs = references(suite.scenarios.SCENARIOS[name], tmp_path / f"{len(done)}")
+            reached |= {reached_site(p.site) for p in refs.points}
+    for module, name, part, mode in FAILURE_PROBES:
+        scenario = module.SCENARIOS[name]
+        refs = references(scenario, tmp_path / f"probe-{name}")
+        point = next(p for p in refs.points if part in p.key)
+        project = reset(refs)
+        injector = Injector(mode=mode, target=(point.key, point.occurrence))
+        with in_project(project):
+            run_injected(injector, partial(scenario.run, project))
+        assert injector.fired is not None, f"probe {name}/{part} did not fire"
+        reached |= {reached_site(p.site) for p in injector.points}
+    return {site for site in reached if site.startswith("dango.")}
+
+
+def test_every_write_site_is_reached_or_explained(tmp_path: Path) -> None:
+    static = set(write_sites())
+    reached = _reached(tmp_path)
+
+    new_sites = sorted(static - reached - set(NOT_REACHED))
+    assert not new_sites, (
+        "write sites no failure-injection scenario reaches (add a scenario, or list the site in "
+        f"NOT_REACHED with the reason): {new_sites}"
+    )
+    stale = sorted(set(NOT_REACHED) - static)
+    assert not stale, f"NOT_REACHED lists sites that no longer write: {stale}"
+    now_reached = sorted(set(NOT_REACHED) & reached)
+    assert not now_reached, f"NOT_REACHED lists sites a scenario now reaches: {now_reached}"
+
+
+def test_the_site_scan_finds_known_writes() -> None:
+    """Positive control: the scan sees writes of each kind it looks for."""
+    sites = write_sites()
+    assert "sql:ALTER" in sites["dango.ingestion.file_refresh.begin_full_refresh"]
+    assert "file:rmtree" in sites["dango.ingestion.dlt_runner._cleanup_state_backup"]
+    assert "step:load" in sites["dango.ingestion.dlt_runner._load_with_lock"]
+    assert "file:replace" in sites["dango.cli.commands.local_backup_files.replace_file"]
