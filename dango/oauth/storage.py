@@ -11,6 +11,7 @@ from typing import Any
 import toml
 from rich.console import Console
 
+from dango.config.comment_backup import keep_comment_copy
 from dango.utils.private_files import write_private_text
 
 console = Console()
@@ -119,7 +120,9 @@ class OAuthStorage:
 
     def _save_secrets(self, secrets: dict[str, Any]) -> None:
         """Save secrets.toml (owner-only, replaced atomically)."""
-        write_private_text(self.secrets_file, toml.dumps(secrets))
+        text = toml.dumps(secrets)
+        keep_comment_copy(self.secrets_file, text)
+        write_private_text(self.secrets_file, text)
 
     def save(self, oauth_cred: OAuthCredential) -> bool:
         """
