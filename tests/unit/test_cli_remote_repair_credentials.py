@@ -104,6 +104,7 @@ class TestRemoteResetMetabaseCredentials:
             self._result(),  # stop dango-web (only after the id validated)
             self._result(success=False),  # compose-helper marker probe (legacy server)
             self._result(),  # compose down
+            CommandResult("", "no such volume", 1),  # volume check: gone
             self._result(),  # remove metabase.yml
             self._result(success=delete_success),  # remove protected credential
             self._result(),  # restart dango-web
