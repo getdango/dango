@@ -53,6 +53,7 @@ from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
     sigterm_as_interrupt,
 )
+from dango.ingestion.pending_refresh import unreloaded_rows_refusal
 from dango.ingestion.refresh_outcome import (
     empty_result_error,
     is_unwanted_empty_result,
@@ -545,6 +546,16 @@ class DltPipelineRunner:
             "rows_loaded": 0,
             "uses_replace_mode": uses_replace_mode,
         }
+
+    def _unreloaded_refusal(
+        self, pipeline: Any, source: Any, source_name: str
+    ) -> dict[str, Any] | None:
+        """Failed result when a full refresh would discard rows it does not reload, or None."""
+        refusal = unreloaded_rows_refusal(pipeline, source, source_name)
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
 
     def _load_credentials(self):
         """
@@ -1571,6 +1582,10 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
+        # A full refresh discards waiting rows, so not while some are of a resource it skips
+        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+            return {**refused, "uses_replace_mode": uses_replace_mode}
+
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
 
@@ -2099,6 +2114,10 @@ class DltPipelineRunner:
         finally:
             # Always restore original working directory
             os.chdir(original_cwd)
+
+        # A full refresh discards waiting rows, so not while some are of a resource it skips
+        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+            return {**refused, "uses_replace_mode": uses_replace_mode}
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)

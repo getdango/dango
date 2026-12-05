@@ -109,7 +109,7 @@ def test_a_narrowed_refresh_does_not_discard_waiting_rows_of_another_resource(
     # The way out the message names: a plain sync loads the waiting rows, then the refresh runs
     assert sync(runner, method, NAME, source(5, a=a, b=b, only="a"))["status"] == "success"
     assert ids(runner, NAME, "b") == [1, 2, 3, 4, 5]
-    assert ids(runner, NAME, "b__kids") != []
+    assert len(snapshot(runner, NAME)["b__kids"]) == 5  # the nested table too
     again = sync(runner, method, NAME, source(5, a=a, b=b, only="a"), full_refresh=True)
     assert again["status"] == "success", again.get("error")
     assert ids(runner, NAME, "a") == [1, 2, 3, 4, 5]
