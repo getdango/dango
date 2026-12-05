@@ -413,6 +413,7 @@ This document describes the **target v1 architecture**. Not-yet-implemented feat
 | `utils.py` | CLI display helpers (`print_error`, `print_success`, `require_project_context`) |
 | `helpers/port_manager.py` | Port checking utilities |
 | `helpers/process_manager.py` | FastAPI server process management + PID file helpers |
+| `helpers/start_guard.py` | What a failed `dango start` says, and stopping only what it started |
 | `db_helpers.py` | Database inspection helpers |
 | `env_helpers.py` | Environment setup helpers |
 | `schema_manager.py` | Schema management |

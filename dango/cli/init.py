@@ -14,6 +14,12 @@ from rich.panel import Panel
 from dango.config import ConfigLoader, DangoConfig, ProjectContext, SourcesConfig
 from dango.config.credentials import ensure_sensitive_artifact_gitignores
 
+from .init_guard import (
+    PRE_COMMIT_CONFIG,
+    SCHEMA_MACRO,
+    files_init_would_replace,
+    packaged_template,
+)
 from .init_rollback import InitSnapshot, rollback_to_snapshot, take_snapshot
 from .utils import print_error, print_success
 from .wizard import ProjectWizard
@@ -38,7 +44,8 @@ class ProjectInitializer:
             force: Force initialization even if project already exists
 
         Raises:
-            SystemExit: If project already exists and not force
+            SystemExit: If project already exists and not force, or if a directory that is not
+                a Dango project holds files init would replace (`force` does not override)
         """
         # Track initialization status
         warnings = []
@@ -49,6 +56,10 @@ class ProjectInitializer:
                 f"Dango project already exists at {self.project_dir}\nUse --force to reinitialize."
             )
             raise SystemExit(1)
+
+        # Outside a Dango project nothing of the user's is replaced: stop before any write
+        if not self.loader.is_dango_project():
+            self._refuse_to_replace_files()
 
         # Create project directory if it doesn't exist
         if not self.project_dir.exists():
@@ -164,6 +175,23 @@ class ProjectInitializer:
         # CI environments, and any prior opt-out or stored answer.
         if not skip_wizard:
             self._prompt_telemetry_consent(config)
+
+    def _refuse_to_replace_files(self) -> None:
+        """Exit with the list of existing files init would replace, if there are any."""
+        existing = files_init_would_replace(self.project_dir)
+        if not existing:
+            return
+        print_error(
+            f"'dango init' would replace files that already exist in "
+            f"{escape(str(self.project_dir))}:"
+        )
+        for rel in existing:
+            console.print(f"  - {rel}", markup=False, highlight=False, soft_wrap=True)
+        console.print(
+            "Nothing was changed. Move or rename these files, or run 'dango init' "
+            "in a new, empty folder."
+        )
+        raise SystemExit(1)
 
     def _create_blank_config(self) -> DangoConfig:
         """Create blank configuration"""
@@ -403,34 +431,9 @@ echo ""
 
     def _create_pre_commit_config(self):
         """Create .pre-commit-config.yaml with ruff and dango validation hooks."""
-        pre_commit_content = """\
-repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.11.0
-    hooks:
-      - id: ruff
-        args: [--fix]
-      - id: ruff-format
-  - repo: local
-    hooks:
-      - id: dango-validate
-        name: dango config validate
-        entry: dango config validate
-        language: system
-        pass_filenames: false
-        files: '(\\.dango/|dbt/)'
-      - id: no-secrets
-        name: check for secrets
-        entry: >-
-          bash -c 'git diff --cached --name-only |
-          grep -qE "\\.dlt/secrets\\.toml|\\.env$|\\.env\\.local|cloud_key|\\.key$"
-          && echo "ERROR: Sensitive files staged" && exit 1 || exit 0'
-        language: system
-        pass_filenames: false
-"""
         config_path = self.project_dir / ".pre-commit-config.yaml"
         with open(config_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(pre_commit_content)
+            f.write(PRE_COMMIT_CONFIG)
 
         print_success("Created .pre-commit-config.yaml")
 
@@ -1003,28 +1006,19 @@ custom_sources/
         Returns:
             True if successful, False if driver download failed
         """
-        from jinja2 import Environment, PackageLoader
-
         console.print("Setting up Metabase with DuckDB support...")
 
         # Copy Dockerfile.metabase from templates
-        env = Environment(loader=PackageLoader("dango", "templates"))
-        dockerfile_template = env.get_template("Dockerfile.metabase")
-        dockerfile_content = dockerfile_template.render()
-
         dockerfile_path = self.project_dir / "Dockerfile.metabase"
         with open(dockerfile_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(dockerfile_content)
+            f.write(packaged_template("Dockerfile.metabase"))
 
         console.print("[green]✓[/green] Created Dockerfile.metabase")
 
         # Copy entrypoint.sh from templates (required by Dockerfile.metabase)
-        entrypoint_template = env.get_template("entrypoint.sh")
-        entrypoint_content = entrypoint_template.render()
-
         entrypoint_path = self.project_dir / "entrypoint.sh"
         with open(entrypoint_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(entrypoint_content)
+            f.write(packaged_template("entrypoint.sh"))
         entrypoint_path.chmod(0o755)
 
         console.print("[green]✓[/green] Created entrypoint.sh")
@@ -1196,26 +1190,9 @@ on-run-end:
             f.write(profiles_content)
 
         # Create dbt macro for clean schema naming (removes main_ prefix)
-        macro_content = """{#
-    Override dbt's default schema naming to use clean schema names
-
-    Default behavior: custom_schema_name="staging" → "main_staging"
-    Our behavior: custom_schema_name="staging" → "staging"
-
-    This gives us clean schemas: raw, staging, marts (not main_staging, main_marts)
-#}
-
-{% macro generate_schema_name(custom_schema_name, node) -%}
-    {%- if custom_schema_name is none -%}
-        {{ target.schema }}
-    {%- else -%}
-        {{ custom_schema_name | trim }}
-    {%- endif -%}
-{%- endmacro %}
-"""
         macro_path = self.project_dir / "dbt" / "macros" / "get_custom_schema.sql"
         with open(macro_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(macro_content)
+            f.write(SCHEMA_MACRO)
 
         print_success("Created dbt project files (dbt_project.yml, profiles.yml, macros)")
 

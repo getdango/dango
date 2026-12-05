@@ -10,6 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from dango.ingestion.sources.kept_data import kept_data_warnings, owned_staging
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
 from dango.ingestion.sources.setup_hosts import HOST_BEARING_PARAMS, destination_host
 from dango.ingestion.sources.setup_schema import (
@@ -315,13 +316,6 @@ def set_source_enabled(project_root: Path, source_name: str, enabled: bool) -> b
     return True
 
 
-def _owned_staging(stem: str, name: str, other_names: list[str]) -> bool:
-    """True if staging model/table `stem` belongs to source `name` (not a `name__x` source)."""
-    if not stem.startswith(f"stg_{name}__"):
-        return False
-    return not any(stem.startswith(f"stg_{o}__") for o in other_names if o.startswith(f"{name}__"))
-
-
 def _env_vars_matching(project_root: Path, name: str, other_names: list[str]) -> list[str]:
     """Names (never values) of .env vars for this source, minus longer-named sources' vars."""
     env_file = project_root / ".env"
@@ -358,7 +352,7 @@ def _downstream_models(project_root: Path, name: str, other_names: list[str]) ->
             refs, sources = extract_refs(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError):
             continue  # unreadable model file: cannot be shown to depend on the source
-        if any(_owned_staging(r, name, other_names) for r in refs) or any(
+        if any(owned_staging(r, name, other_names) for r in refs) or any(
             s.split(".")[0] == name for s in sources
         ):
             found.append(f"{layer}.{path.stem}")
@@ -373,7 +367,7 @@ def _source_monitors(project_root: Path, name: str, other_names: list[str]) -> l
     for m in load_monitors_config(project_root).monitors:
         schema, _, table = m.source_table.partition(".")
         if schema == f"raw_{name}" or (
-            schema == "staging" and _owned_staging(table, name, other_names)
+            schema == "staging" and owned_staging(table, name, other_names)
         ):
             out.append(m.name)
     return out
@@ -446,7 +440,7 @@ def remove_source(
         staging_files = [
             p
             for p in sorted(staging_dir.glob(f"stg_{source_name}__*.sql"))
-            if _owned_staging(p.stem, source_name, other_names)
+            if owned_staging(p.stem, source_name, other_names)
         ]
         staging_files += [
             p
@@ -495,5 +489,5 @@ def remove_source(
             except Exception as exc:
                 result.monitors_removed = []
                 result.warnings.append(f"Could not update monitors.yml: {exc}")
-    result.warnings.append("Warehouse data is not deleted — run `dango db clean` to remove it")
+    result.warnings += kept_data_warnings(project_root, config, source, others)
     return result

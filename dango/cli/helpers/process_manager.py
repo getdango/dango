@@ -112,6 +112,17 @@ def remove_pid_file(project_root: Path) -> None:
         pass
 
 
+class ServerAlreadyRunningError(RuntimeError):
+    """``web.pid`` names a live server, so ``start_fastapi_server`` started nothing."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(
+            f"FastAPI server is already running (PID {pid}).\n"
+            "Stop it with 'dango stop' or check status with 'dango status'"
+        )
+        self.pid = pid
+
+
 def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 8080) -> int | None:
     """
     Start FastAPI server in background.
@@ -125,6 +136,7 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
         PID of started process, or None if failed
 
     Raises:
+        ServerAlreadyRunningError: ``web.pid`` names a live server
         RuntimeError: If port is already in use or server fails to start
     """
     import sys
@@ -134,10 +146,7 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
     if existing_record and is_process_running(
         existing_record.pid, expected_start_time=existing_record.start_time
     ):
-        raise RuntimeError(
-            f"FastAPI server is already running (PID {existing_record.pid}).\n"
-            f"Stop it with 'dango stop' or check status with 'dango status'"
-        )
+        raise ServerAlreadyRunningError(existing_record.pid)
 
     # Clean up stale PID file if exists
     if existing_record:
