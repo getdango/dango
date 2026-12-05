@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 import psutil
 import pytest
 
-from dango.platform.local.watcher_lifecycle import kill_orphan_watchers
+from dango.platform.local.watcher_lifecycle import kill_orphan_watchers, start_file_watcher
 
 pytestmark = pytest.mark.unit
 
@@ -81,6 +81,21 @@ def _matches(project_root: Path, pid: int, cmdline: list[str]) -> bool:
 def _matches_child(project_root: Path, child: subprocess.Popen[str]) -> bool:
     """The same, with the command line the operating system reports for a real child."""
     return _matches(project_root, child.pid, psutil.Process(child.pid).cmdline())
+
+
+def test_the_command_line_start_file_watcher_uses_is_matched(projects: Path) -> None:
+    """The matcher and the spawn must agree, or `dango stop` would miss its own orphans."""
+    proc = MagicMock()
+    proc.pid = os.getpid()
+    proc.poll.return_value = None
+    lifecycle = "dango.platform.local.watcher_lifecycle"
+    with (
+        patch(f"{lifecycle}.subprocess.Popen", return_value=proc) as popen,
+        patch(f"{lifecycle}.time"),
+    ):
+        start_file_watcher(projects / "shop")
+
+    assert _matches(projects / "shop", 4242, popen.call_args.args[0])
 
 
 def test_own_watcher_in_a_path_with_spaces(projects: Path, start_stand_in) -> None:
