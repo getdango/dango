@@ -720,6 +720,8 @@ def _run_analysis(project_root: Path, sources: list[str]) -> None:
 
 def _ensure_default_metrics(project_root: Path, sources: list[str]) -> None:
     """Generate metric templates for synced sources if not already present.  Never raises."""
+    from dango.config.comment_backup import CommentCopyError
+
     try:
         from dango.analysis.config import add_monitors_to_config, load_monitors_config
         from dango.analysis.templates import generate_metrics_for_source
@@ -741,6 +743,8 @@ def _ensure_default_metrics(project_root: Path, sources: list[str]) -> None:
                 add_monitors_to_config(project_root, new)
                 existing_names.update(m.name for m in new)
                 logger.info("metrics_auto_generated", source=source.name, count=len(new))
+    except CommentCopyError as exc:
+        logger.warning("metrics_auto_generate_skipped", reason=str(exc))
     except Exception:
         logger.debug("metrics_auto_generate_skipped", exc_info=True)
 
