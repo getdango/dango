@@ -101,6 +101,7 @@ def test_a_narrowed_refresh_does_not_discard_waiting_rows_of_another_resource(
 
     assert refused["status"] == "failed"
     assert REFUSAL in refused["error"] and "for b," in refused["error"]
+    assert "pipeline_name" not in refused["error"]
     assert f"dango sync {NAME}" in refused["error"]
     assert snapshot(runner, NAME) == before
     assert cursors(("b",)) == position
@@ -171,6 +172,39 @@ def test_a_waiting_package_that_cannot_be_read_does_not_block_the_refresh(
     refreshed = sync(runner, method, NAME, source(5, only="a"), full_refresh=True)
 
     assert refreshed["status"] == "success", refreshed.get("error")
+
+
+def test_rows_of_another_source_on_the_same_pipeline_name_name_that_source(tmp_path: Any) -> None:
+    """A sync of this source would load them into its own schema, so the message says which to run."""
+    runner = DltPipelineRunner(tmp_path)
+    shared = {"pipeline_name": "shared"}
+
+    def other(count: int) -> Any:
+        @dlt.resource(name="theirs", write_disposition="append")
+        def theirs() -> Any:
+            yield from [{"id": i} for i in range(1, count + 1)]
+
+        @dlt.source(name="other_source")
+        def _src() -> Any:
+            return theirs
+
+        return _src()
+
+    assert sync(runner, "native", NAME, source(3), native=shared)["status"] == "success"
+    assert sync(runner, "native", "second", other(3), native=shared)["status"] == "success"
+    with (
+        patch.object(DltPipelineRunner, "_load_with_lock", side_effect=RuntimeError("broke")),
+        pytest.raises(RuntimeError, match="broke"),
+    ):
+        sync(runner, "native", "second", other(5), native=shared)
+
+    refused = sync(runner, "native", NAME, source(5), native=shared, full_refresh=True)
+
+    assert refused["status"] == "failed" and "for theirs," in refused["error"]
+    assert "extracted by the dlt source other_source" in refused["error"]
+    assert sync(runner, "native", "second", other(5), native=shared)["status"] == "success"
+    again = sync(runner, "native", NAME, source(5), native=shared, full_refresh=True)
+    assert again["status"] == "success", again.get("error")
 
 
 @pytest.mark.parametrize("method", METHODS)

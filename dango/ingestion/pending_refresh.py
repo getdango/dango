@@ -19,13 +19,13 @@ logger = get_logger(__name__)
 __all__ = ["unreloaded_rows_refusal"]
 
 
-def _waiting_resources(pipeline: Any) -> set[str]:
-    """Resources with rows in a package that was extracted or normalized but not loaded.
+def _waiting_resources(pipeline: Any) -> set[tuple[str, str]]:
+    """(dlt source, resource) with rows in a package that was extracted or normalized, not loaded.
 
     Rows of a nested table come with rows of its root table, which records the resource. A package
     that cannot be read is left out: a full refresh is also how a broken pipeline folder is repaired.
     """
-    waiting: set[str] = set()
+    waiting: set[tuple[str, str]] = set()
     stores = (
         (
             pipeline.list_extracted_load_packages,
@@ -39,13 +39,13 @@ def _waiting_resources(pipeline: Any) -> set[str]:
     for list_packages, storage in stores:
         for load_id in list_packages():
             try:
-                tables = storage().load_schema(load_id).tables
+                schema = storage().load_schema(load_id)
                 for jobs in pipeline.get_load_package_info(load_id).jobs.values():
                     for job in jobs:
                         table = job.job_file_info.table_name
-                        name = tables.get(table, {}).get("resource")
+                        name = schema.tables.get(table, {}).get("resource")
                         if name and not table.startswith("_dlt"):
-                            waiting.add(name)
+                            waiting.add((schema.name, name))
             except Exception as exc:
                 logger.debug("pending_package_unreadable", error_type=type(exc).__name__)
     return waiting
@@ -57,16 +57,29 @@ def unreloaded_rows_refusal(pipeline: Any, source: Any, source_name: str) -> str
     Refuses only on what can be read: if dlt cannot say what is waiting, the refresh runs as before.
     """
     try:
-        lost = sorted(_waiting_resources(pipeline) - set(source.selected_resources))
+        selected = set(source.selected_resources)
+        waiting = [
+            (origin, name) for origin, name in _waiting_resources(pipeline) if name not in selected
+        ]
+        others = sorted({origin for origin, _name in waiting if origin != source.schema.name})
     except Exception as exc:
         logger.debug("pending_packages_unreadable", error_type=type(exc).__name__)
         return None
-    if not lost:
+    if not waiting:
         return None
-    return (
+    lost = sorted({name for _origin, name in waiting})
+    message = (
         f"Source '{source_name}' was not fully refreshed: rows from an earlier failed sync are "
         f"still waiting to load for {', '.join(lost)}, which this full refresh does not reload and "
         f"would discard. Nothing was changed. Run `dango sync {source_name}` without "
         "--full-refresh so they load, then run the full refresh again. A full refresh that "
         f"includes {', '.join(lost)} also works."
     )
+    if others:
+        # a shared pipeline_name: a sync of this source would load them into this source's schema
+        message += (
+            f" These rows were extracted by the dlt source {', '.join(others)}: if another source in "
+            "sources.yml uses the same pipeline_name, sync that source instead, so they load into "
+            "its own schema."
+        )
+    return message
