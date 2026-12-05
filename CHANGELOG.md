@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`dango remote reset-metabase` no longer deletes saved Metabase files when the old Metabase volume is still there.** It could report success after a removal that failed, or one that left the volume in place because another container was using it, and then delete `metabase.yml` and the saved admin credential. It now checks that the volume is gone first. If it is still there, or the check cannot be made, the command exits with an error, keeps both files, tries to start `dango-web` again and asks you to re-run it.
+
 - **`dango start` with the web port busy no longer stops a running server on a system without `lsof` or `ps` (Windows).** It used to fail with `Unexpected error` and then roll back, stopping this project's web server and its containers. It now stops nothing: it says that this project's server is already running (run `dango stop`, then `dango start`), or that the port is in use and to close that program or change `platform.port`.
 
 - **`dango start` and `dango stop` no longer stop another project's file watcher.** The cleanup of leftover watchers matched any project whose path began with this project's path (for example `shop` also matched `shop-dev`). It now matches only the exact project directory, with symlinks resolved.
