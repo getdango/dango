@@ -133,7 +133,11 @@ def _check_docker_ports(platform_config: object) -> None:
         )
         console.print("[bold]Other options:[/bold]\n")
         console.print("[bold]Option 1:[/bold] Stop the conflicting process(es)")
-        console.print(f"  [cyan]lsof -ti :{conflicts[0][0]} | xargs kill -9[/cyan]\n")
+        from dango.cli.helpers.start_guard import port_cleanup_lines
+
+        for line in port_cleanup_lines([conflicts[0][0]]):
+            console.print(f"  [cyan]{line}[/cyan]")
+        console.print()
 
         console.print("[bold]Option 2:[/bold] Change ports in [cyan].dango/project.yml[/cyan]")
         console.print("  [dim]platform:[/dim]")
@@ -150,6 +154,7 @@ def _abort_port_in_use_without_lookup(project_root: Path, port: int) -> NoReturn
     Only ``web.pid`` with a matching process start time counts as this project's own server.
     """
     from dango.cli.helpers.process_manager import read_pid_record_for_project
+    from dango.cli.helpers.start_guard import print_server_already_running
     from dango.utils.process import is_process_running
 
     record = read_pid_record_for_project(project_root)
@@ -158,13 +163,7 @@ def _abort_port_in_use_without_lookup(project_root: Path, port: int) -> NoReturn
         and record.start_time is not None
         and is_process_running(record.pid, expected_start_time=record.start_time)
     ):
-        console.print(
-            f"[red]Error:[/red] This project's web server is already running (PID {record.pid})."
-        )
-        console.print(
-            "Nothing was stopped. To restart it, run [cyan]dango stop[/cyan], "
-            "then [cyan]dango start[/cyan]."
-        )
+        print_server_already_running(record.pid)
     else:
         console.print(
             f"[red]Error:[/red] Port {port} is in use, "
@@ -276,7 +275,15 @@ def start(ctx: click.Context, yes: bool) -> None:
         start_docker_services,
     )
 
-    from ..helpers.process_manager import start_fastapi_server
+    from ..helpers.process_manager import ServerAlreadyRunningError, start_fastapi_server
+    from ..helpers.start_guard import (
+        StartedServices,
+        abort_if_server_running,
+        abort_if_warehouse_locked,
+        port_cleanup_lines,
+        print_server_already_running,
+        roll_back_started,
+    )
     from ..scaffold import enforce_scaffold
     from ..utils import check_v01x_project, require_project_context
 
@@ -285,6 +292,8 @@ def start(ctx: click.Context, yes: bool) -> None:
     console.print("🍡 [bold]Starting Dango Platform...[/bold]")
     console.print()
 
+    started = StartedServices()  # what a failure below may stop again
+    project_root = Path()  # replaced below, before anything can be started
     try:
         project_root = require_project_context(ctx)
 
@@ -363,7 +372,11 @@ def start(ctx: click.Context, yes: bool) -> None:
             console.print("[yellow]⚠[/yellow] Removed stale dbt lock from crashed process")
 
         # Ensure all dbt schemas exist (for Metabase visibility)
-        ensure_dbt_schemas(project_root)
+        try:
+            ensure_dbt_schemas(project_root)
+        except Exception as schema_exc:
+            abort_if_warehouse_locked(schema_exc, project_root)
+            raise
 
         # Get port from config
         port = platform_config.port
@@ -376,6 +389,10 @@ def start(ctx: click.Context, yes: bool) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         port_available = sock.connect_ex(("127.0.0.1", port)) != 0
         sock.close()
+
+        if port_available:
+            # The server may be running on another port (platform.port was changed).
+            abort_if_server_running(project_root)
 
         if not port_available:
             # Port is in use - check if it's a zombie Dango process
@@ -686,6 +703,7 @@ def start(ctx: click.Context, yes: bool) -> None:
         # Start Docker services (Metabase, dbt-docs) — includes daemon check + port check
         console.print("[cyan]Starting Docker services...[/cyan]")
         try:
+            started.containers = True  # set first: a failure part-way leaves containers
             start_docker_services(project_root)
             console.print("[green]✓[/green] Docker services started")
         except RuntimeError as e:
@@ -709,8 +727,9 @@ def start(ctx: click.Context, yes: bool) -> None:
                 console.print("[red]❌ Error: Required ports are still in use[/red]")
                 console.print()
                 console.print("[bold]Manual cleanup required:[/bold]")
-                console.print(f"  lsof -ti:{platform_config.metabase_port} | xargs kill -9")
-                console.print(f"  lsof -ti:{platform_config.dbt_docs_port} | xargs kill -9")
+                docker_ports = [platform_config.metabase_port, platform_config.dbt_docs_port]
+                for line in port_cleanup_lines(docker_ports):
+                    console.print(f"  {line}")
             else:
                 console.print("[red]❌ Docker services failed to start[/red]")
                 console.print()
@@ -896,8 +915,14 @@ def start(ctx: click.Context, yes: bool) -> None:
         fastapi_pid = None
         try:
             fastapi_pid = start_fastapi_server(project_root, host="127.0.0.1", port=port)
+            started.web = True
             console.print(f"[green]✓[/green] Web UI started (PID {fastapi_pid})")
             console.print()
+        except ServerAlreadyRunningError as e:
+            # Recorded by another start while this one ran: it is using the containers.
+            print_server_already_running(e.pid)
+            console.print()
+            raise click.Abort() from e
         except RuntimeError as e:
             # FastAPI failed - roll back Docker services
             from dango.platform import DockerManager
@@ -934,6 +959,7 @@ def start(ctx: click.Context, yes: bool) -> None:
 
                 stop_file_watcher(project_root)  # Clean up any orphaned watcher
                 watcher_pid = start_file_watcher(project_root)
+                started.watcher = True
                 console.print(f"[green]✓[/green] File watcher started (PID {watcher_pid})")
 
                 # Show what's being watched
@@ -1082,31 +1108,11 @@ def start(ctx: click.Context, yes: bool) -> None:
         console.print()
         raise click.Abort() from e
     except Exception as e:
-        # Unexpected error - roll back everything
+        # Unexpected error - undo what this run started
         console.print()
         console.print(f"[red]❌ Unexpected error:[/red] {escape(str(e))}")
         console.print()
-        console.print("[yellow]Rolling back: Stopping all services...[/yellow]")
-
-        # Try to clean up what we can
-        try:
-            # Stop FastAPI if it was started
-            from dango.platform.watcher_lifecycle import stop_file_watcher
-
-            from ..helpers.process_manager import stop_fastapi_server
-
-            stop_fastapi_server(project_root, verbose=False)
-            stop_file_watcher(project_root)
-
-            # Stop Docker services
-            from dango.platform import DockerManager
-
-            DockerManager(project_root).stop_services()
-        except Exception:
-            logger.debug("rollback_cleanup_failed", exc_info=True)
-
-        console.print()
-        console.print("[bold]All services have been stopped.[/bold]")
+        roll_back_started(project_root, started)
         console.print()
         from dango.exceptions import is_debug_mode
 
