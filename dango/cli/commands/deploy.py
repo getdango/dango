@@ -501,9 +501,10 @@ def deploy_destroy(
 
     For BYOS: stops and removes the Dango services and files on the server, then
     removes the local cloud.yml.  Nothing is deleted while something is mounted
-    under /srv/dango or the dango user's home, and cloud.yml is kept whenever the
-    server cleanup did not finish.  Local SSH keys and project files are never
-    deleted.
+    under /srv/dango or the dango user's home.  If the Docker teardown fails, or
+    containers or volumes of this project are still there afterwards, the server
+    files are kept.  cloud.yml is kept whenever the server cleanup did not finish.
+    Local SSH keys and project files are never deleted.
 
     Use --force to skip confirmation prompts.
 
@@ -557,7 +558,7 @@ def _stop_for_mounts(reasons: list[str], done: str) -> NoReturn:
         "Unmount any mount point named above on the server (if it is busy, stop dango-web and "
         "the Dango containers first). If a mount holds Dango's project files (for example "
         "/srv/dango itself), remove the Dango containers and volumes with Docker first: "
-        "destroy cannot find them once those files are unmounted."
+        "destroy cannot remove them once those files are unmounted."
     )
     _stop_incomplete()
 
@@ -613,7 +614,7 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             raise SystemExit(1)
 
     # --- Clean up remote server ---
-    from dango.platform.cloud import destroy_guard
+    from dango.platform.cloud import destroy_guard, destroy_teardown
     from dango.platform.cloud.ssh import SSHManager
 
     key_path = _resolve_key_path(cloud_cfg, project_root)
@@ -631,41 +632,23 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             console.print("Stopping dango-web service...")
             ssh.exec_command("systemctl stop dango-web 2>/dev/null || true", timeout=15)
 
-            # 2. Stop and remove Docker containers, volumes, images
-            _server_project_dir = "/srv/dango/project"
-            from dango.platform.cloud.backup import (
-                DOCKER_BUSY_MESSAGE,
-                get_remote_compose_project_name,
-                helper_branch_active,
-                root_helper_timeout,
-            )
-            from dango.platform.cloud.compose_helper import server_compose_cmd
-            from dango.platform.compose_exec import EXIT_BUSY
-
-            _proj_name = get_remote_compose_project_name(ssh, _server_project_dir)
+            # 2. Stop and remove Docker containers, volumes, images; check nothing is left
             console.print("Stopping Docker services...")
-            down = ssh.exec_command(
-                server_compose_cmd(
-                    "destroy",
-                    legacy=(
-                        f"cd {_server_project_dir} && "
-                        f"COMPOSE_PROJECT_NAME={_proj_name} docker compose down --volumes "
-                        "--rmi local 2>/dev/null || true"
-                    ),
-                ),
-                timeout=root_helper_timeout("destroy") if helper_branch_active(ssh) else 120,
-            )
-            if down.exit_code != 0:
-                # Compose did not finish: leave the server files and the local config for a
-                # retry, and start dango-web again (its unit is still installed).
+            teardown = destroy_teardown.run_teardown(ssh, project_root)
+            if teardown.unfinished:
+                # Leave the server files and the local config for a retry, and start
+                # dango-web again (its unit is still installed).
                 ssh.exec_command("systemctl start dango-web 2>/dev/null || true", timeout=15)
-                detail = (
-                    DOCKER_BUSY_MESSAGE
-                    if down.exit_code == EXIT_BUSY
-                    else f"The Docker teardown failed (exit {down.exit_code}); retry later."
+                console.print("[red]Error:[/red] The Docker teardown is not finished.")
+                for line in teardown.unfinished:
+                    _print_plain(line)
+                _print_plain("dango-web was started again.")
+                _stop_incomplete()
+            if not teardown.ran:
+                console.print(
+                    "No Docker teardown to run (Docker or Dango's compose files are not on "
+                    "the server)."
                 )
-                console.print(f"[red]Error:[/red] {detail} dango-web was started again.")
-                raise click.Abort()
 
             # 2b. Remove the dango-web unit
             ssh.exec_command("systemctl disable dango-web 2>/dev/null || true", timeout=10)
@@ -675,7 +658,8 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             )
 
             # 3. Remove all Dango files (checked again: the teardown above can take minutes)
-            done = "dango-web was stopped and removed, and the Docker teardown ran."
+            ran = "the Docker teardown ran" if teardown.ran else "no Docker teardown was needed"
+            done = f"dango-web was stopped and removed, and {ran}."
             if reason := destroy_guard.server_root_refusal(ssh):
                 _stop_for_mounts([reason], f"{done} Nothing under /srv/dango was deleted.")
             console.print("Removing server files...")
