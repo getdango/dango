@@ -5,6 +5,7 @@ A scheduled sync that ends as timed out, cancelled or failed leaves no sync proc
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import os
 import signal
@@ -52,6 +53,17 @@ CHILD = textwrap.dedent(
     if mode == "grandchild":
         grand = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         (root / "grandchild.pid").write_text(str(grand.pid), encoding="utf-8")
+    if mode == "stubborn_grandchild":
+        code = (
+            "import signal, sys, time; from pathlib import Path;"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+            "Path(sys.argv[1]).write_text('yes', encoding='utf-8'); time.sleep(60)"
+        )
+        ignoring = root / "grandchild.ignoring"
+        grand = subprocess.Popen([sys.executable, "-c", code, str(ignoring)])
+        (root / "grandchild.pid").write_text(str(grand.pid), encoding="utf-8")
+        while not ignoring.exists():
+            time.sleep(0.05)
     if mode == "lock":
         from dango.utils.dbt_lock import DbtLock
 
@@ -76,7 +88,7 @@ CHILD = textwrap.dedent(
         status("completed")
     (root / "ready").write_text("ready", encoding="utf-8")
     if mode.endswith("_then_exit"):
-        time.sleep(1.5)
+        time.sleep(4)  # still running when the poller first reads the status (2 s)
         (root / "ended_by_itself").write_text("yes", encoding="utf-8")
         sys.exit(0)
     end = time.time() + 60
@@ -205,6 +217,7 @@ def short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
         return
     monkeypatch.setattr(module, "STOP_GRACE_SECONDS", 4.0)
     monkeypatch.setattr(module, "SELF_EXIT_SECONDS", 4.0)
+    monkeypatch.setattr(module, "_DESCENDANT_WAIT_SECONDS", 1.0)
 
 
 def _raising(exc: BaseException) -> Any:
@@ -221,6 +234,11 @@ class TestStoppedBeforeTheJobIsRecorded:
         assert job.records == [("record_timeout", False, False)]
         # ended by the graceful signal, not by a forced kill
         assert job.children[0].returncode == -signal.SIGTERM
+
+    def test_a_grandchild_that_ignores_the_signal_is_killed(self, job: Job) -> None:
+        job.inject = JobTimeoutError
+        job.run("stubborn_grandchild")
+        assert job.records == [("record_timeout", False, False)]
 
     @pytest.mark.parametrize(
         ("error", "action"),
@@ -271,7 +289,13 @@ class TestSyncsThatEndByThemselvesAreLeftAlone:
         assert job.children[0].wait(10) == 0
         assert (job.root / "ended_by_itself").exists()
 
-    def test_a_completed_sync_is_not_signalled(self, job: Job) -> None:
+    def test_a_completed_sync_is_not_signalled(
+        self, job: Job, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # with no wait at all, any attempt to stop it would signal it at once
+        with contextlib.suppress(ModuleNotFoundError):
+            module = importlib.import_module("dango.platform.sync_stop")
+            monkeypatch.setattr(module, "SELF_EXIT_SECONDS", 0.0)
         job.run("completed_then_exit")
         assert [record[0] for record in job.records] == ["record_completion"]
         assert job.children[0].wait(10) == 0
