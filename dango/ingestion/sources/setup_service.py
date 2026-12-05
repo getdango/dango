@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from dango.config.comment_backup import CommentCopyError, keep_comment_copy
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
 from dango.ingestion.sources.setup_hosts import destination_host
 from dango.ingestion.sources.setup_schema import (
@@ -154,7 +155,9 @@ def write_default_config(
                     source_table.add(tomlkit.comment(note))
             source_table.add(key, value)
 
-        config_path.write_text(tomlkit.dumps(doc), encoding="utf-8", newline="\n")
+        text = tomlkit.dumps(doc)
+        keep_comment_copy(config_path, text)
+        config_path.write_text(text, encoding="utf-8", newline="\n")
         return True
     except Exception as exc:
         logger.warning("default_config_write_failed", source_type=source_type, error=str(exc))
@@ -484,5 +487,8 @@ def add_analysis_monitors(project_root: Path, source_type: str, source_name: str
             )
         add_monitors_to_config(project_root, templates, header_comment=header)
         return len(templates)
+    except CommentCopyError as exc:
+        logger.warning("analysis_monitors_not_added", reason=str(exc))
+        return 0
     except Exception:
         return 0

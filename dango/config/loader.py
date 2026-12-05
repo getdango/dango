@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from dango.exceptions import format_structured_error
 
+from .comment_backup import CommentCopyError, keep_comment_copy
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
 from .models import (
     CloudConfig,
@@ -139,7 +140,8 @@ class ConfigLoader:
         """
         Save dict as YAML file atomically.
 
-        Uses temp file + atomic rename to prevent data loss if write fails.
+        Uses temp file + atomic rename to prevent data loss if write fails. A file whose
+        comments the rewrite would drop is copied first (see ``comment_backup``).
 
         Args:
             data: Data to save
@@ -152,12 +154,16 @@ class ConfigLoader:
         temp_path = file_path.with_suffix(file_path.suffix + ".tmp")
 
         try:
+            text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
+            keep_comment_copy(file_path, text)
             with open(temp_path, "w", encoding="utf-8", newline="\n") as f:
-                yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, indent=2)
+                f.write(text)
 
             # Atomic rename (overwrites destination on POSIX systems)
             temp_path.replace(file_path)
 
+        except CommentCopyError:
+            raise
         except Exception as e:
             # Clean up temp file if it exists
             try:
