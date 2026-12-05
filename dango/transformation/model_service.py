@@ -418,9 +418,17 @@ def remove_model(
                 [f"Could not acquire the dbt lock; nothing removed: {e}"]
             ) from e
     try:
-        # Docs first: if their comments cannot be copied, nothing has been removed yet
+        # Docs first: if their comments cannot be copied, nothing has been removed yet.
+        # If the SQL file then cannot be deleted, the docs file is put back.
+        snap = _Snapshot()
+        if docs_path:
+            snap.take(docs_path)
         remove_model_docs(project_root, layer, model_name)
-        sql_path.unlink()
+        try:
+            sql_path.unlink()
+        except OSError:
+            snap.restore()
+            raise
         if monitors:
             try:
                 from dango.analysis.config import load_monitors_config, save_monitors_config
