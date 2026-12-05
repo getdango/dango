@@ -16,6 +16,7 @@ from dango.config import ConfigLoader, DangoConfig, ProjectContext, SourcesConfi
 from dango.config.credentials import ensure_sensitive_artifact_gitignores
 
 from .init_force import (
+    finish_force_rollback,
     load_kept_config,
     refuse_existing_project,
     save_copies,
@@ -41,6 +42,7 @@ class ProjectInitializer:
         self.project_dir = project_dir.resolve()
         self.loader = ConfigLoader(self.project_dir)
         self._snapshot: InitSnapshot | None = None
+        self._copies: str | None = None  # set when reinitializing an existing project
 
     def initialize(self, skip_wizard: bool = False, force: bool = False):
         """
@@ -83,7 +85,7 @@ class ProjectInitializer:
             config = wizard.run()
 
         # Copies are saved before the snapshot, so a rollback never removes them
-        copies = save_copies(self.project_dir) if existing else None
+        self._copies = save_copies(self.project_dir) if existing else None
 
         # Remember what exists so a rollback removes only what this run creates
         self._snapshot = take_snapshot(self.project_dir)
@@ -141,7 +143,7 @@ class ProjectInitializer:
                 console.print("\n[yellow]To fix:[/yellow]")
                 console.print("  1. Install dbt-duckdb: pip install dbt-duckdb")
                 console.print("  2. Verify dbt works: dbt --version")
-                console.print("  3. Retry: dango init")
+                console.print(f"  3. Retry: dango init{' --force' if existing else ''}")
                 raise SystemExit(1)
 
             # Setup authentication (admin user + auth.yml)
@@ -179,8 +181,10 @@ class ProjectInitializer:
 
         # Print success message
         self._print_success_message(warnings=warnings, auth_success=auth_success)
-        if copies:
-            console.print(f"Copies of the previous files: {copies}", markup=False, soft_wrap=True)
+        if self._copies:
+            console.print(
+                f"Copies of the previous files: {self._copies}", markup=False, soft_wrap=True
+            )
 
         # First-run anonymous telemetry consent (install ping now, plus a
         # periodic heartbeat while the project exists — one consent answer
@@ -1452,6 +1456,8 @@ on-run-end:
         Removes only paths created since init started (compared with a snapshot taken
         before the first write); files and directories that existed before are kept, and a
         pre-existing top-level file init changed (such as `.gitignore`) is put back.
+        In an existing project nothing inside a folder is deleted, and the saved copies are put
+        back instead.
         """
         from dango.logging import close_file_handlers
 
@@ -1464,8 +1470,13 @@ on-run-end:
             console.print("[dim]  Nothing recorded to roll back; no files were removed.[/dim]")
             return
 
-        for line in rollback_to_snapshot(self.project_dir, self._snapshot):
+        existing = self._copies is not None
+        for line in rollback_to_snapshot(
+            self.project_dir, self._snapshot, existing_project=existing
+        ):
             console.print(f"[dim]  {escape(line)}[/dim]")
+        if self._copies:
+            finish_force_rollback(self.project_dir, self._copies)
 
         console.print("[green]✓[/green] Cleanup complete")
 

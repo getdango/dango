@@ -94,6 +94,24 @@ def save_copies(project_dir: Path) -> str | None:
     return folder
 
 
+def finish_force_rollback(project_dir: Path, copies: str) -> None:
+    """After a failed run, put the saved files back and say where they are and how to retry."""
+    source = project_dir / copies
+    for saved in sorted(path for path in source.rglob("*") if path.is_file()):
+        rel = saved.relative_to(source).as_posix()
+        target = project_dir / rel
+        try:
+            if target.is_file() and target.read_bytes() == saved.read_bytes():
+                continue
+            shutil.copy2(saved, target)
+            line = f"  Restored {rel}"
+        except OSError as exc:
+            line = f"  Could not restore {rel}: {exc}"
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
+    console.print(f"Copies of the previous files: {copies}", markup=False, soft_wrap=True)
+    console.print("Retry with: dango init --force", markup=False)
+
+
 def save_project_config(loader: ConfigLoader, config: DangoConfig, *, existing: bool) -> None:
     """Write project.yml and sources.yml; in an existing project only a missing sources.yml."""
     if not existing:
