@@ -371,7 +371,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `platform/cloud/deployer.py` | 761 | — (push deploy workflow + deploy lock + journal) |
 | `cli/validate.py` | 1182 | — |
 | `config/models.py` | 662 | — (Pydantic config models) |
-| `cli/commands/deploy.py` | 1087 | — (deploy group with DO + BYOS routing, destroy command) |
+| `cli/commands/deploy.py` | 1071 | — (deploy group with DO + BYOS routing, destroy command) |
 | `cli/commands/deploy_wizard.py` | 1322 | — (interactive deploy wizard + BYOS) |
 | `transformation/generator.py` | 849 | — |
 | `web/routes/catalog.py` | 564 | — (data catalog: columns, profiling, lineage, impact, models, search, raw table discovery, per-source stats) |
