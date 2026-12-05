@@ -107,9 +107,11 @@ def test_a_read_only_file_is_replaced(tmp_path: Path, name: str) -> None:
 
 def _git(repo: Path, *args: str) -> None:
     env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1"}
-    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    config = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    # No background maintenance: it creates and removes files under .git while the test reads it.
+    config += ["-c", "maintenance.auto=false", "-c", "gc.auto=0"]
     subprocess.run(
-        ["git", *identity, *args], cwd=repo, env=env, check=True, capture_output=True, timeout=60
+        ["git", *config, *args], cwd=repo, env=env, check=True, capture_output=True, timeout=60
     )
 
 
