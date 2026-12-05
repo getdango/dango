@@ -1,8 +1,8 @@
 """tests/unit/test_dlt_committed_load_user_sources.py
 
 Sources whose tables are defined by the user (`dlt_native` code and `rest_api` settings): after a
-failure past a committed load they restore the old state, as before, unless everything they load is
-appended. Real dlt + DuckDB.
+failure past a committed load they always restore the old state, as before. Only built-in connectors
+keep the new one. Real dlt + DuckDB.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import dlt
 import duckdb
 import pytest
 
+import dango.ingestion.dlt_runner as runner_module
 from dango.config.models import DataSource, SourceType
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.connector_contract import FakeHttp
@@ -51,6 +52,7 @@ def windowed(count: int, shape: str) -> Any:
         "scd2": {"write_disposition": {"disposition": "merge", "strategy": "scd2"}},
         "replace set per item": {"write_disposition": "append"},
         "replace table variant": {"write_disposition": "append"},
+        "appends now, replaces later": {"write_disposition": "append"},
     }.get(shape, {"write_disposition": "replace"})
 
     @dlt.resource(name="batch", **hints)
@@ -63,6 +65,8 @@ def windowed(count: int, shape: str) -> Any:
         if rows:
             state["last"] = count
         if shape == "replace set per item":
+            yield dlt.mark.with_hints(rows, dlt.mark.make_hints(write_disposition="replace"))
+        elif shape == "appends now, replaces later" and count >= 7:
             yield dlt.mark.with_hints(rows, dlt.mark.make_hints(write_disposition="replace"))
         elif shape == "replace table variant":  # the resource itself stays "append"
             variant = dlt.mark.make_hints(table_name="variant", write_disposition="replace")
@@ -97,6 +101,7 @@ def current(runner: DltPipelineRunner, shape: str) -> list[int]:
         "scd2",
         "replace set per item",
         "replace table variant",
+        "appends now, replaces later",
     ],
 )
 def test_native_source_that_can_remove_rows_restores(tmp_path: Path, shape: str) -> None:
@@ -140,33 +145,30 @@ def test_only_user_defined_sources_restore_beside_a_plain_replace_table(
     assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, 6, *again])
 
 
-@pytest.mark.parametrize("disposition", ["replace", "merge", "append"])
-def test_declared_disposition_counts_without_a_table(tmp_path: Path, disposition: str) -> None:
-    """A resource that has not yielded yet has no table in the schema."""
+def appending(count: int) -> Any:
+    @dlt.resource(name="events", write_disposition="append")
+    def events(id: Any = dlt.sources.incremental("id", initial_value=0)) -> Any:
+        yield from [{"id": i} for i in range(1, count + 1)]
 
-    def quiet(count: int) -> Any:
-        @dlt.resource(name="events", write_disposition="append")
-        def events(id: Any = dlt.sources.incremental("id", initial_value=0)) -> Any:
-            yield from [{"id": i} for i in range(1, count + 1)]
+    @dlt.source(name=NAME)
+    def _src() -> Any:
+        return [events]
 
-        @dlt.resource(name="later", write_disposition=disposition)
-        def later() -> Any:
-            yield from []
+    return _src()
 
-        @dlt.source(name=NAME)
-        def _src() -> Any:
-            return [events, later]
 
-        return _src()
-
+@pytest.mark.parametrize("earlier", [None, "built-in"], ids=["alone", "after a built-in source"])
+def test_native_source_that_only_appends_restores(tmp_path: Path, earlier: str | None) -> None:
+    """One runner syncs every source of a `dango sync`: nothing of an earlier one may carry over."""
     runner = DltPipelineRunner(tmp_path)
-    assert sync(runner, "native", NAME, quiet(3))["status"] == "success"
+    assert sync(runner, "native", NAME, appending(3))["status"] == "success"
+    if earlier:
+        assert sync(runner, "dlt", "other", appending(2))["status"] == "success"
     with failing_after_the_load(), pytest.raises(RuntimeError, match="post"):
-        sync(runner, "native", NAME, quiet(5))
-    assert sync(runner, "native", NAME, quiet(6))["status"] == "success"
+        sync(runner, "native", NAME, appending(5))
 
-    again = [] if disposition == "append" else [4, 5]
-    assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, 6, *again])
+    assert sync(runner, "native", NAME, appending(6))["status"] == "success"
+    assert ids(runner, NAME, "events") == [1, 2, 3, 4, 4, 5, 5, 6]
 
 
 @pytest.mark.parametrize("disposition", ["merge", "append"])
@@ -209,9 +211,57 @@ def test_rest_api_settings_are_user_defined(tmp_path: Path, disposition: str) ->
         upstream["rows"] = 7
         assert run()["status"] == "success"
 
-    # appended rows are never removed, so they keep the new position
-    expected = [4, 5, 6, 7] if disposition == "merge" else [1, 2, 3, 4, 5, 6, 7]
+    # as before: the old position is restored, so an appending endpoint reads rows 4 and 5 again
+    expected = [4, 5, 6, 7] if disposition == "merge" else [1, 2, 3, 4, 4, 5, 5, 6, 7]
     assert ids(runner, NAME, "events") == expected
+
+
+def test_rest_api_restores_when_the_check_after_the_load_fails(tmp_path: Path) -> None:
+    """The empty-table check after the load shares its code with built-in connectors."""
+    upstream = {"rows": 3}
+
+    def events(request: Any) -> Any:
+        since = int(request.url.split("since=")[1].split("&")[0])
+        return [{"id": i} for i in range(since + 1, upstream["rows"] + 1)]
+
+    incremental = {"cursor_path": "id", "start_param": "since", "initial_value": 0}
+    appended = {"path": "events", "paginator": "single_page", "incremental": incremental}
+    endpoints = [
+        {"name": "events", "endpoint": appended, "write_disposition": "append", "primary_key": []},
+        {
+            "name": "lookup",
+            "endpoint": {"path": "lookup", "paginator": "single_page"},
+            "write_disposition": "replace",
+        },
+    ]
+    runner = DltPipelineRunner(tmp_path)
+
+    def run() -> dict[str, Any]:
+        config = DataSource(name=NAME, type=SourceType.REST_API)
+        settings = {"base_url": "https://api.invalid/", "endpoints": [dict(e) for e in endpoints]}
+        with (
+            patch.object(runner, "_build_source_config", return_value=settings),
+            patch.object(runner, "_check_oauth_token_expiry", return_value=None),
+        ):
+            return runner._run_dlt_source(config)
+
+    real = runner_module._connect_with_lock_retry
+
+    def connect(path: Any, name: str, operation: str, **kwargs: Any) -> Any:
+        if operation == "load-stats-query":
+            raise duckdb.IOException("could not set lock")
+        return real(path, name, operation, **kwargs)
+
+    http = FakeHttp().route(r"api\.invalid/events", events)
+    with http.route(r"api\.invalid/lookup", lambda _request: [{"id": 1}]).active():
+        assert run()["status"] == "success"
+        upstream["rows"] = 5
+        with patch.object(runner_module, "_connect_with_lock_retry", connect):
+            assert run()["status"] == "failed"
+        upstream["rows"] = 6
+        assert run()["status"] == "success"
+
+    assert ids(runner, NAME, "events") == [1, 2, 3, 4, 4, 5, 5, 6]
 
 
 def test_a_custom_module_cannot_stand_in_for_a_shipped_connector(

@@ -72,31 +72,14 @@ def _replace_state_carries_over(source: Any, pipeline: Any, beside_before: Any) 
     )
 
 
-def _only_appends(source: Any, pipeline: Any) -> bool:
-    """True when everything this source declares or has loaded is appended.
-
-    Any other way of writing (replace, merge, scd2) can let a later load remove earlier rows, and
-    where user code keeps the position it loads those from cannot be told.
-    """
-    declared = [resource.write_disposition for resource in source.selected_resources.values()]
-    loaded = [
-        table.get("write_disposition")
-        for schema in pipeline.schemas.values()
-        for name, table in schema.tables.items()
-        if not name.startswith("_dlt")
-    ]
-    return all(disposition in (None, "append") for disposition in declared + loaded)
-
-
 class RunLoad:
     """The load packages one sync run normalized, and which of them dlt committed.
 
     "Committed" is claimed only when it can be shown for every one of them. A package that is
     still pending, was aborted (a job failed terminally, even if other jobs wrote their rows), has
     failed jobs, or cannot be read leaves the answer at no; the caller then does what it did before.
-    So does a source that is not `shipped` (its tables are defined by the user) unless it only
-    appends, and a shipped one with a replace table whose position may carry over. Make it before
-    the run extracts.
+    So does a source that is not `shipped` (its tables are defined by the user), always, and a
+    shipped one with a replace table whose position may carry over. Make it before the run extracts.
     """
 
     def __init__(
@@ -105,7 +88,7 @@ class RunLoad:
         packages_before: frozenset[str] | None,
         pipeline: Any,
         *,
-        shipped: bool = False,
+        shipped: bool,
     ) -> None:
         self._source = source
         self._shipped = shipped
@@ -142,15 +125,13 @@ class RunLoad:
 
         Never raises: it is asked while another error is being handled.
         """
-        if self._unknown or not self._ids:
+        if not self._shipped or self._unknown or not self._ids:
             return False
         try:
             for load_id in self._ids - self._committed:
                 # the error came from inside the load: ask what dlt wrote to disk
                 if not _fully_loaded(pipeline.get_load_package_info(load_id)):
                     return False
-            if not self._shipped:
-                return _only_appends(self._source, pipeline)
             return not _replace_state_carries_over(self._source, pipeline, self._beside_before)
         except Exception as exc:
             _logger.debug("load_package_outcome_unreadable: %s", type(exc).__name__)

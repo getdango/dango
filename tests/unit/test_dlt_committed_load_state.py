@@ -1,7 +1,8 @@
 """tests/unit/test_dlt_committed_load_state.py
 
 Once a load has committed, a later failure must not put the old incremental state back (the next sync
-would append the same rows again). Real dlt pipelines against a local DuckDB file, both sync methods.
+would append the same rows again). That holds for built-in connectors (`dlt`); a `dlt_native` source
+restores the old state as before. Real dlt pipelines against a local DuckDB file, both sync methods.
 """
 
 from __future__ import annotations
@@ -143,22 +144,21 @@ class TestFailureAfterCommit:
         assert run(runner, method, source(6, **kwargs))["status"] == "success"
         assert events(runner) == upto(6)
 
-    def _assert_beside_a_replace_table(
-        self, runner: DltPipelineRunner, method: str, **kwargs: Any
-    ) -> bool:
-        """A shipped source keeps the position; a user's own restores it as before (False)."""
-        if method == "native":
-            assert cursor() == 3
-            return False
-        self._assert_rows_arrive_once(runner, method, **kwargs)
-        return True
+    def _assert_after_failure(self, runner: DltPipelineRunner, method: str, **kwargs: Any) -> None:
+        """A built-in connector keeps the position; a `dlt_native` source restores it as before."""
+        if method == "dlt":
+            self._assert_rows_arrive_once(runner, method, **kwargs)
+            return
+        assert cursor() == 3
+        assert run(runner, method, source(6, **kwargs))["status"] == "success"
+        assert events(runner) == [1, 2, 3, 4, 4, 5, 5, 6]
 
     def test_error_after_the_load(self, tmp_path: Any, method: str) -> None:
         runner = seeded(tmp_path, method)
         # the failure is still reported, not swallowed
         with post_load_error(), pytest.raises(RuntimeError, match="post"):
             run(runner, method, source(5))
-        self._assert_rows_arrive_once(runner, method)
+        self._assert_after_failure(runner, method)
 
     def test_timeout_while_metabase_restarts(self, tmp_path: Any, method: str) -> None:
         runner = seeded(tmp_path, method)
@@ -168,7 +168,7 @@ class TestFailureAfterCommit:
             pytest.raises(SyncTimeoutError),
         ):
             run(runner, method, source(5))
-        self._assert_rows_arrive_once(runner, method)
+        self._assert_after_failure(runner, method)
 
     def test_error_inside_dlt_load_after_the_commit(self, tmp_path: Any, method: str) -> None:
         runner = seeded(tmp_path, method)
@@ -177,13 +177,17 @@ class TestFailureAfterCommit:
             pytest.raises(Exception, match="full"),
         ):
             run(runner, method, source(5))
-        self._assert_rows_arrive_once(runner, method)
+        self._assert_after_failure(runner, method)
 
     def test_first_ever_sync(self, tmp_path: Any, method: str) -> None:
         runner = DltPipelineRunner(tmp_path)
         with post_load_error(), pytest.raises(RuntimeError, match="post"):
             run(runner, method, source(5))
-        self._assert_rows_arrive_once(runner, method)
+        if method == "dlt":
+            self._assert_rows_arrive_once(runner, method)
+            return
+        assert run(runner, method, source(6))["status"] == "success"
+        assert events(runner) == sorted([*upto(5), *upto(6)])
 
     def test_two_packages_in_one_run(self, tmp_path: Any, method: str) -> None:
         """A renamed source puts the state in a second package; loading prunes the first one."""
@@ -195,13 +199,13 @@ class TestFailureAfterCommit:
             pytest.raises(RuntimeError, match="post"),
         ):
             run(runner, method, source(5, name="renamed"))
-        assert cursor(schema="renamed") == 5
+        assert cursor(schema="renamed") == (5 if method == "dlt" else None)
 
     def test_replace_table_next_to_the_append_table(self, tmp_path: Any, method: str) -> None:
         runner = seeded(tmp_path, method, snap="replace")
         with post_load_error(), pytest.raises(RuntimeError, match="post"):
             run(runner, method, source(5, snap="replace"))
-        self._assert_beside_a_replace_table(runner, method, snap="replace")
+        self._assert_after_failure(runner, method, snap="replace")
 
     def test_replace_table_with_a_cursor_next_to_the_append_table(
         self, tmp_path: Any, method: str
@@ -210,8 +214,8 @@ class TestFailureAfterCommit:
         runner = seeded(tmp_path, method, snap="window")
         with post_load_error(), pytest.raises(RuntimeError, match="post"):
             run(runner, method, source(5, snap="window"))
-        if self._assert_beside_a_replace_table(runner, method, snap="window"):
-            assert events(runner, "snap") == upto(6)
+        self._assert_after_failure(runner, method, snap="window")
+        assert events(runner, "snap") == upto(6)
 
     def test_row_count_unreadable_makes_the_empty_check_fail(
         self, tmp_path: Any, method: str
@@ -228,7 +232,7 @@ class TestFailureAfterCommit:
         with patch.object(runner_module, "_connect_with_lock_retry", connect):
             result = run(runner, method, source(5, snap="replace"))
         assert result["status"] == "failed"
-        self._assert_beside_a_replace_table(runner, method, snap="replace")
+        self._assert_after_failure(runner, method, snap="replace")
 
     def test_empty_table_found_after_the_load(self, tmp_path: Any, method: str) -> None:
         """Same for the per-table check (here the replace table is emptied behind the sync)."""
@@ -243,7 +247,7 @@ class TestFailureAfterCommit:
         with patch.object(DltPipelineRunner, "_load_with_lock", load_then_empty):
             result = run(runner, method, source(5, snap="replace"))
         assert result["status"] == "failed"
-        self._assert_beside_a_replace_table(runner, method, snap="replace")
+        self._assert_after_failure(runner, method, snap="replace")
 
     def test_interrupt_after_the_load(self, tmp_path: Any, method: str) -> None:
         runner = seeded(tmp_path, method)
@@ -318,14 +322,14 @@ class TestNotProvablyCommittedStillRestores:
 
 @pytest.mark.parametrize("pending", [None, frozenset()], ids=["dlt cannot say", "no new package"])
 def test_not_committed_without_a_package_to_show(pending: Any) -> None:
-    run_load = RunLoad(source(1), frozenset(), None)
+    run_load = RunLoad(source(1), frozenset(), None, shipped=True)
     run_load.normalized(pending)
     assert run_load.committed(object()) is False
 
 
 def test_one_unreadable_answer_outweighs_a_committed_package() -> None:
     """The retry path normalizes twice: if dlt could not say once, nothing is claimed."""
-    run_load = RunLoad(source(1), frozenset(), None)
+    run_load = RunLoad(source(1), frozenset(), None, shipped=True)
     run_load.normalized(frozenset({"1"}))
     run_load.normalized(None)
     run_load.loaded(SimpleNamespace(load_packages=[_package("1")]))

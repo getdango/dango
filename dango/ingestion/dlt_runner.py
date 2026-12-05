@@ -1640,7 +1640,8 @@ class DltPipelineRunner:
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
-        self._run_load = RunLoad(source, packages_before, pipeline)
+        # User code: always restore as before. Also drops an earlier source's RunLoad.
+        self._run_load = None
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
@@ -1650,7 +1651,6 @@ class DltPipelineRunner:
             console.print("  ⏳ Normalizing data...")
             with interrupts_stay_interrupts():
                 norm_info = pipeline.normalize()
-            self._run_load.normalized(_pending_package_ids(pipeline))
 
             # Pre-load empty-replace protection (1.0.10-S13): abort BEFORE any DuckDB
             # write if a replace-mode table with existing data is about to be emptied.
@@ -1717,10 +1717,8 @@ class DltPipelineRunner:
                 and (full_refresh or uses_replace_mode)
                 and not allow_empty_replace
             ):
-                # Restore the state so the next sync retries, unless the load is committed:
-                # re-reading committed rows would append them a second time.
-                if not self._keep_state_for_new_package(pipeline, state_backup, packages_before):
-                    self._restore_dlt_state(state_backup)
+                # Restore pipeline state so next sync retries correctly
+                self._restore_dlt_state(state_backup)
                 error_msg = redacted_error_text(
                     self.project_root,
                     zero_rows_message(
@@ -1759,10 +1757,7 @@ class DltPipelineRunner:
                             if post_count == 0:
                                 truncated_tables.append((table_name, pre_count))
                     if truncated_tables:
-                        if not self._keep_state_for_new_package(
-                            pipeline, state_backup, packages_before
-                        ):
-                            self._restore_dlt_state(state_backup)
+                        self._restore_dlt_state(state_backup)
                         error_msg = redacted_error_text(
                             self.project_root, truncate_message(source_name, truncated_tables)
                         )
@@ -4054,10 +4049,10 @@ Need help? Visit: https://github.com/getdango/dango/issues
         dlt advances the state (an incremental cursor) while it extracts and stores the same state in
         the package. Restoring the old state is wrong in two cases, because the next run would extract
         the same rows again: the run left a package behind, which the next run loads, or everything it
-        normalized is already committed (``RunLoad.committed``) and the failure came afterwards. The
-        backup is not needed then and is removed. Returns False, with nothing changed, otherwise (the
-        failure came before extraction finished, a load job failed terminally, or dlt cannot tell):
-        the caller then restores the backup.
+        normalized is already committed (``RunLoad.committed``, built-in connectors only) and the
+        failure came afterwards. The backup is not needed then and is removed. Returns False, with
+        nothing changed, otherwise (the failure came before extraction finished, a load job failed
+        terminally, or dlt cannot tell): the caller then restores the backup.
         """
         after = _pending_package_ids(pipeline)
         run_load = getattr(self, "_run_load", None)

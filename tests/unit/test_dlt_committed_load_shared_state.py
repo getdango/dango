@@ -1,10 +1,9 @@
 """tests/unit/test_dlt_committed_load_shared_state.py
 
 A failure after a committed load, for sources that keep state beside their resources' state
-(``dlt.current.source_state()``). For a shipped connector the old state is restored when that state
-changed during a run that loads a replace table; a `dlt_native` source restores beside any table it
-does not append to. Real dlt + DuckDB, both sync methods; zendesk and pipedrive run against canned
-HTTP replies.
+(``dlt.current.source_state()``). For a built-in connector the old state is restored when that state
+changed during a run that loads a replace table; a `dlt_native` source always restores it, as before.
+Real dlt + DuckDB, both sync methods; zendesk and pipedrive run against canned HTTP replies.
 """
 
 from __future__ import annotations
@@ -136,8 +135,9 @@ class TestStateBesideTheResources:
         run_then_fail(runner, method, source(5, table="append"))
 
         assert run(runner, method, source(6, table="append"))["status"] == "success"
-        assert ids(runner, NAME, "events") == [1, 2, 3, 4, 5, 6]
-        assert ids(runner, NAME, "batch") == [1, 2, 3, 4, 5, 6]
+        again = [4, 5] if method == "native" else []  # a user's own source restores as before
+        assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, 6, *again])
+        assert ids(runner, NAME, "batch") == sorted([1, 2, 3, 4, 5, 6, *again])
 
     def test_unchanged_beside_a_replace_table_is_kept(self, tmp_path: Path, method: str) -> None:
         runner = DltPipelineRunner(tmp_path)
@@ -145,7 +145,7 @@ class TestStateBesideTheResources:
         run_then_fail(runner, method, constant_state(5))
 
         assert run(runner, method, constant_state(6))["status"] == "success"
-        again = [4, 5] if method == "native" else []  # a user's own source restores as before
+        again = [4, 5] if method == "native" else []
         assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, 6, *again])
 
     def test_none_at_all_on_a_first_ever_sync_is_kept(self, tmp_path: Path, method: str) -> None:
@@ -254,7 +254,7 @@ def test_bundled_connectors(
 ) -> None:
     """Their field definitions live beside the resources: kept unless a definition changed.
 
-    Run as `dlt_native` they are a user's own source, which restores beside a replace table.
+    Run as `dlt_native` they are a user's own source, which always restores.
     A restore reads rows 4 and 5 again: an append table gets them twice, a merge table does not.
     """
     restored = field_changed or method == "native"
