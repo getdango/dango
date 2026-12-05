@@ -28,6 +28,13 @@ def setup_signal_handlers(watcher: Any) -> None:
     signal.signal(signal.SIGINT, signal_handler)
 
 
+def _stderr_excerpt(project_root: Path, stderr: str) -> str:
+    """The start of a failed command's error output, secrets masked before the cut."""
+    from dango.utils.redact import redact_project_text
+
+    return redact_project_text(project_root, stderr)[:500]
+
+
 def run_sync_command(project_root: Path) -> bool:
     """Execute dango sync command"""
     print(f"[FileWatcher] Triggering sync at {datetime.now().isoformat()}")
@@ -49,7 +56,7 @@ def run_sync_command(project_root: Path) -> bool:
         else:
             print(f"[FileWatcher] Sync failed with code {result.returncode}")
             if result.stderr:
-                print(f"[FileWatcher] Error: {result.stderr[:500]}")
+                print(f"[FileWatcher] Error: {_stderr_excerpt(project_root, result.stderr)}")
             return False
 
     except subprocess.TimeoutExpired:
@@ -136,7 +143,7 @@ def run_dbt_command(project_root: Path, changed_files: list[Any] | None = None) 
         else:
             print(f"[FileWatcher] dbt run failed with code {result.returncode}")
             if result.stderr:
-                print(f"[FileWatcher] Error: {result.stderr[:500]}")
+                print(f"[FileWatcher] Error: {_stderr_excerpt(project_root, result.stderr)}")
             return False
 
     except subprocess.TimeoutExpired:
@@ -183,7 +190,7 @@ def run_validate_command(project_root: Path) -> bool:
         else:
             print(f"[FileWatcher] Validation failed with code {result.returncode}")
             if result.stderr:
-                print(f"[FileWatcher] Error: {result.stderr[:500]}")
+                print(f"[FileWatcher] Error: {_stderr_excerpt(project_root, result.stderr)}")
             return False
 
     except subprocess.TimeoutExpired:
@@ -198,8 +205,7 @@ def main() -> None:
     """Main entry point for watcher runner"""
 
     from dango.logging import configure_logging
-
-    configure_logging()
+    from dango.utils.log_redaction import redact_standard_streams
 
     # Get project root from command line argument
     if len(sys.argv) < 2:
@@ -207,6 +213,10 @@ def main() -> None:
         sys.exit(1)
 
     project_root = Path(sys.argv[1]).resolve()
+    # Our output is .dango/watcher.log: mask secrets as written. Before configure_logging, so
+    # that its console handler writes through the masking stream.
+    redact_standard_streams(project_root)
+    configure_logging()
 
     if not project_root.exists():
         print(f"Error: Project root does not exist: {project_root}")
