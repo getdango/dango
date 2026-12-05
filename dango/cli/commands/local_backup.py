@@ -28,6 +28,7 @@ from dango.cli.commands.local_backup_files import (
     clear_sidecar,
     is_backup_member,
     member_rel_path,
+    reset_state_for_restored_warehouse,
 )
 from dango.cli.utils import require_project_context, safe_confirm
 from dango.platform.cloud.backup import (
@@ -49,11 +50,7 @@ from dango.platform.cloud.backup_restore import (
     auth_config_keeps_auth_on,
     unsafe_tar_members,
 )
-from dango.platform.cloud.restore_pipeline_state import (
-    DUPLICATE_ROWS_WARNING,
-    pipeline_names,
-    set_aside_pipeline_state,
-)
+from dango.platform.cloud.restore_pipeline_state import pipeline_names
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -153,19 +150,28 @@ def _create_safety_backup(project_root: Path) -> Path | None:
         return None
 
 
-def _write_streamed(src_f: Any, dest: Path, before_replace: Any) -> None:
+def _write_streamed(
+    src_f: Any, dest: Path, before_replace: Any, rel_path: str, replaced: list[str]
+) -> None:
     """Stream *src_f* to ``<dest>.restore-tmp`` in chunks, then atomically replace *dest*.
 
     *before_replace* runs after the copy succeeded, just before the rename.  On any
-    failure the temporary file is removed and *dest* is left as it was.
+    failure the temporary file is removed and *dest* is not replaced.  *rel_path* is in
+    *replaced* afterwards exactly when the rename happened, even if an interrupt arrives
+    right after it: it is added before the rename and taken back only if the temporary
+    file is still there.
     """
     tmp = dest.with_name(dest.name + ".restore-tmp")
+    before = len(replaced)
     try:
         with open(tmp, "wb") as out:
             shutil.copyfileobj(src_f, out, 1024 * 1024)
         before_replace()
+        replaced.append(rel_path)
         os.replace(tmp, dest)
     except BaseException:
+        if os.path.lexists(tmp):
+            del replaced[before:]
         tmp.unlink(missing_ok=True)
         raise
 
@@ -183,86 +189,88 @@ def _extract_archive(
     streamed to a temporary file and renamed into place.  Paths that resolve outside
     *project_root* (path traversal, or a symlink pointing elsewhere) are not written;
     their relative paths are returned so the caller can report an incomplete restore.
+    Once the warehouse has been replaced, the dlt state is reset even if a later step
+    fails or is interrupted (that error propagates).
     """
     from dango.config.helpers import is_running_on_cloud
 
     on_server = is_running_on_cloud()
     resolved_root = project_root.resolve()
     live_pipelines = pipeline_names(project_root) or []
-    warehouse_restored = False
+    replaced: list[str] = []
+    state_failure: Exception | None = None
     skipped: list[str] = []
     rejected: list[str] = []
-    with tarfile.open(archive_path, mode="r:gz") as tf:
-        # Skip Metabase H2 files (Docker volume data), whatever the archive's top-level dir.
-        members = [
-            m
-            for m in tf.getmembers()
-            if member_rel_path(m.name).rstrip("/").split("/", 1)[0] != "metabase" and m.isfile()
-        ]
-        # Where each member lands; a WAL carried by the archive (safety backup) is kept.
-        carried = {(project_root / member_rel_path(m.name)).resolve() for m in members}
-        for member in members:
-            rel_path = member_rel_path(member.name)
-            if rel_path == CLOUD_CONFIG_FILE:  # an older archive's copy describes the server
-                console.print(f"[dim]Kept this machine's {CLOUD_CONFIG_FILE} (not restored).[/dim]")
-                continue
-            if not is_backup_member(rel_path):
-                rejected.append(rel_path)
-                continue
-            dest = (project_root / rel_path).resolve()
-            # Defend against path traversal (absolute paths, .. components, outside symlinks)
-            if not str(dest).startswith(str(resolved_root) + "/") and dest != resolved_root:
-                skipped.append(rel_path)
-                continue
-            src_f = tf.extractfile(member)
-            if src_f is None:
-                continue
-            if rel_path == AUTH_CONFIG_FILE and member.size > AUTH_CONFIG_MAX_BYTES:
-                console.print(f"[yellow]Warning:[/yellow] {AUTH_CONFIG_OVERSIZED_WARNING}")
-                continue
-            if rel_path in (METABASE_CONFIG_FILE, AUTH_CONFIG_FILE):
-                text = src_f.read(1024 * 1024).decode(errors="replace")
-                if rel_path == AUTH_CONFIG_FILE and on_server:
-                    if not auth_config_keeps_auth_on(text):
-                        console.print(f"[yellow]Warning:[/yellow] {AUTH_CONFIG_SKIPPED_WARNING}")
-                        continue
-                if rel_path == METABASE_CONFIG_FILE:
-                    try:
-                        text = _sanitized_metabase_yaml_text(text)
-                    except ValueError:
-                        console.print(
-                            "[yellow]Warning:[/yellow] Metabase metadata omitted because its "
-                            "YAML could not be safely sanitized."
-                        )
-                        continue
-                src_f = BytesIO(text.encode())
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tf:
+            # Skip Metabase H2 files (Docker volume data), whatever the archive's top-level dir.
+            members = [
+                m
+                for m in tf.getmembers()
+                if member_rel_path(m.name).rstrip("/").split("/", 1)[0] != "metabase" and m.isfile()
+            ]
+            # Where each member lands; a WAL carried by the archive (safety backup) is kept.
+            carried = {(project_root / member_rel_path(m.name)).resolve() for m in members}
+            for member in members:
+                rel_path = member_rel_path(member.name)
+                if rel_path == CLOUD_CONFIG_FILE:  # an older archive's copy describes the server
+                    console.print(
+                        f"[dim]Kept this machine's {CLOUD_CONFIG_FILE} (not restored).[/dim]"
+                    )
+                    continue
+                if not is_backup_member(rel_path):
+                    rejected.append(rel_path)
+                    continue
+                dest = (project_root / rel_path).resolve()
+                # Defend against path traversal (absolute paths, .. components, outside symlinks)
+                if not str(dest).startswith(str(resolved_root) + "/") and dest != resolved_root:
+                    skipped.append(rel_path)
+                    continue
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    continue
+                if rel_path == AUTH_CONFIG_FILE and member.size > AUTH_CONFIG_MAX_BYTES:
+                    console.print(f"[yellow]Warning:[/yellow] {AUTH_CONFIG_OVERSIZED_WARNING}")
+                    continue
+                if rel_path in (METABASE_CONFIG_FILE, AUTH_CONFIG_FILE):
+                    text = src_f.read(1024 * 1024).decode(errors="replace")
+                    if rel_path == AUTH_CONFIG_FILE and on_server:
+                        if not auth_config_keeps_auth_on(text):
+                            console.print(
+                                f"[yellow]Warning:[/yellow] {AUTH_CONFIG_SKIPPED_WARNING}"
+                            )
+                            continue
+                    if rel_path == METABASE_CONFIG_FILE:
+                        try:
+                            text = _sanitized_metabase_yaml_text(text)
+                        except ValueError:
+                            console.print(
+                                "[yellow]Warning:[/yellow] Metabase metadata omitted because its "
+                                "YAML could not be safely sanitized."
+                            )
+                            continue
+                    src_f = BytesIO(text.encode())
 
-            def clear_sidecars(rel: str = rel_path, target: Path = dest) -> None:
-                """Clear the live WAL sidecars of the database being replaced."""
-                # A leftover live WAL would be replayed into the restored database.
-                # The database type comes from its logical name; the sidecars sit
-                # next to the file actually written (which may be a symlink target).
-                for side_rel in wal_sidecar_names(rel):
-                    side = Path(str(target) + side_rel[len(rel) :])
-                    if side not in carried:
-                        clear_sidecar(side, keep_wal_suffix)
+                def clear_sidecars(rel: str = rel_path, target: Path = dest) -> None:
+                    """Clear the live WAL sidecars of the database being replaced."""
+                    # A leftover live WAL would be replayed into the restored database.
+                    # The database type comes from its logical name; the sidecars sit
+                    # next to the file actually written (which may be a symlink target).
+                    for side_rel in wal_sidecar_names(rel):
+                        side = Path(str(target) + side_rel[len(rel) :])
+                        if side not in carried:
+                            clear_sidecar(side, keep_wal_suffix)
 
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            _write_streamed(src_f, dest, clear_sidecars)
-            warehouse_restored = warehouse_restored or rel_path == WAREHOUSE_FILE
-    if warehouse_restored:
-        restored = pipeline_names(project_root)
-        if restored is None:
-            console.print(
-                "[yellow]Warning:[/yellow] The restored sources.yml could not be loaded; "
-                "resetting dlt state for the sources the project had before the restore."
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                _write_streamed(src_f, dest, clear_sidecars, rel_path, replaced)
+    finally:
+        # Newer dlt state beside the restored warehouse would make later syncs skip rows.
+        if WAREHOUSE_FILE in replaced:
+            state_failure = reset_state_for_restored_warehouse(
+                project_root, live_pipelines, on_server
             )
-        for kept in set_aside_pipeline_state(
-            live_pipelines + (restored or []),
-            project_root / ".dlt" / "pipelines" if on_server else None,
-        ):
-            console.print(f"[yellow]Note:[/yellow] Live dlt pipeline state moved to {kept}")
-        console.print(f"[yellow]Warning:[/yellow] {DUPLICATE_ROWS_WARNING}")
+    if state_failure is not None:
+        raise state_failure
     if rejected:
         console.print(
             "[yellow]Warning:[/yellow] Skipped archive entries that are not part of a Dango "
