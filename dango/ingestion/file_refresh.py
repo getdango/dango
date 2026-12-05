@@ -6,8 +6,9 @@ backup of the table and file metadata that is put back when the refresh does not
 ``dlt_runner`` runs one window per ``--full-refresh``. The live table is renamed to
 ``<name>_pre_refresh_backup`` and the source's ``_dango_file_metadata`` rows are cleared, so the
 files load as new. A successful load drops the backup; an exception, an interrupt (Ctrl+C or
-SIGTERM) or an empty result restores it. Level 1 module; local code, runs on Windows, macOS and
-Linux.
+SIGTERM) or an empty result restores it. A backup this run did not make is never dropped: the
+refresh is refused while one has the name. Level 1 module; local code, runs on Windows, macOS
+and Linux.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from rich.markup import escape
 from dango.exceptions import DbtLockError
 from dango.ingestion.interrupts import is_interrupt, reraise_if_interrupt
 from dango.utils.dbt_lock import DbtLock
-from dango.utils.refresh_backup import refresh_backup_table_name
+from dango.utils.refresh_backup import REFRESH_BACKUP_SUFFIX, refresh_backup_table_name
 from dango.validation import quote_identifier
 
 console = Console()
@@ -138,6 +139,39 @@ def _connect(duckdb_path: Path, source_name: str, operation: str) -> duckdb.Duck
     return _connect_with_lock_retry(duckdb_path, source_name, operation)
 
 
+def _existing_backup_reason(
+    conn: duckdb.DuckDBPyConnection, source_name: str, target_schema: str
+) -> str | None:
+    """Why a full refresh must not use the backup name (None: nothing has it).
+
+    Whatever has the name was not made by this run. It may be the only copy of the data an earlier
+    refresh moved there, or a table of the user's own, so it is neither dropped nor renamed here.
+    """
+    backup_name = refresh_backup_table_name(source_name)
+    matches = conn.execute(
+        "SELECT table_type FROM information_schema.tables "
+        "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?)",
+        [target_schema, backup_name],
+    ).fetchall()
+    # DuckDB names are not case-sensitive, so there is at most one match
+    for (table_type,) in matches:
+        kind = "VIEW" if table_type == "VIEW" else "TABLE"
+        backup = f"{quote_identifier(target_schema)}.{quote_identifier(backup_name)}"
+        # Keeps the suffix, so the saved copy stays out of models, monitors and the catalog
+        saved = quote_identifier(f"{source_name}_saved{REFRESH_BACKUP_SUFFIX}")
+        return (
+            f"Source '{source_name}' was not fully refreshed: {target_schema}.{backup_name} "
+            "already exists. A full refresh that was stopped, or could not restore, leaves the "
+            "previous data there, so it may be the only copy and is not replaced. No data was "
+            "dropped or loaded. Check what it holds, then with a DuckDB client, or the duckdb "
+            "Python package installed with Dango, run one statement on data/warehouse.duckdb: "
+            f"to keep it, ALTER {kind} {backup} RENAME TO {saved} (use another name ending in "
+            f"{REFRESH_BACKUP_SUFFIX} if that one is taken); to delete it, DROP {kind} {backup}; "
+            "then run the refresh again."
+        )
+    return None
+
+
 def begin_full_refresh(
     state: RefreshState,
     *,
@@ -153,30 +187,43 @@ def begin_full_refresh(
     """Back up (or drop) the existing table and clear the source's file metadata.
 
     ``guard(conn=...)`` is asked first, on the connection that would do it, so nothing can change
-    the warehouse in between; the result it returns is handed back and nothing is touched.
+    the warehouse in between; the result it returns is handed back and nothing is touched. A failed
+    result also comes back, with nothing touched, when the table needs a backup and something
+    already has the backup name.
 
     Sets ``state.has_backup`` before the rename and ``state.metadata_backup`` before the rows are
     deleted, so :func:`finish_aborted_refresh` can undo whatever was done.
     """
     live = f"{quote_identifier(target_schema)}.{quote_identifier(source_name)}"
     conn = _connect(duckdb_path, source_name, f"{label}-full-refresh-drop")
-    if guard is not None:  # outside the handler below: a failed check must not be passed over
-        blocked: dict[str, Any] | None = None
-        try:
-            blocked = guard(conn=conn)
-        except BaseException:
-            conn.close()
-            raise
-        if blocked is not None:
-            conn.close()
-            return blocked
+    keeps_backup = pre_refresh_rows is not None and pre_refresh_rows > 0 and not allow_empty_replace
+    # Both checks stay outside the handler below: a failed check must not be passed over
+    blocked: dict[str, Any] | None = None
     try:
-        if pre_refresh_rows is not None and pre_refresh_rows > 0 and not allow_empty_replace:
+        if guard is not None:
+            blocked = guard(conn=conn)
+        if blocked is None and keeps_backup:
+            reason = _existing_backup_reason(conn, source_name, target_schema)
+            if reason is not None:
+                console.print(f"  [red]{escape(reason)}[/red]", soft_wrap=True)
+                blocked = {
+                    "status": "failed",
+                    "source": source_name,
+                    "error": reason,
+                    "rows_loaded": 0,
+                    "uses_replace_mode": True,
+                }
+    except BaseException:
+        conn.close()
+        raise
+    if blocked is not None:
+        conn.close()
+        return blocked
+    try:
+        if keeps_backup:
             backup_name = refresh_backup_table_name(source_name)
-            backup = f"{quote_identifier(target_schema)}.{quote_identifier(backup_name)}"
-            # Drop stale backup if one exists from a previous crash
-            conn.execute(f"DROP TABLE IF EXISTS {backup}")
-            # Rename to backup instead of dropping; restored if the load does not finish
+            # Rename to backup instead of dropping; restored if the load does not finish.
+            # Nothing else has the name (checked above), so a restore only puts back this table
             state.has_backup = True
             try:
                 conn.execute(f"ALTER TABLE {live} RENAME TO {quote_identifier(backup_name)}")
