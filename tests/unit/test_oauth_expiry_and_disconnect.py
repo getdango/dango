@@ -131,8 +131,13 @@ def _assert_sixty_days_in_utc(stored: str) -> None:
 
 
 def _check_expiry(project_root: Path, source_type: str) -> dict[str, Any] | None:
-    runner = SimpleNamespace(project_root=project_root)
-    return DltPipelineRunner._check_oauth_token_expiry(runner, source_type, source_type)  # type: ignore[arg-type]
+    runner: Any = SimpleNamespace(project_root=project_root)
+    return DltPipelineRunner._check_oauth_token_expiry(runner, source_type, source_type)
+
+
+def _facebook_provider(project_root: Path) -> FacebookOAuthProvider:
+    manager: Any = SimpleNamespace(project_root=project_root)
+    return FacebookOAuthProvider(manager)
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +168,7 @@ def test_facebook_sign_in_stores_the_token_expiry_in_utc(tmp_path: Path) -> None
 
 def test_facebook_command_line_sign_in_stores_utc_expiry(tmp_path: Path) -> None:
     answers = ["fake-short-token", "fake-app-id", "fake-app-secret", "123456"]
-    provider = FacebookOAuthProvider(SimpleNamespace(project_root=tmp_path))  # type: ignore[arg-type]
+    provider = _facebook_provider(tmp_path)
     with (
         patch("dango.oauth.providers.Prompt.ask", side_effect=answers),
         patch("dango.oauth.providers.Confirm.ask", return_value=True),
@@ -175,7 +180,7 @@ def test_facebook_command_line_sign_in_stores_utc_expiry(tmp_path: Path) -> None
 
 
 def test_facebook_token_extension_stores_utc_expiry(tmp_path: Path) -> None:
-    provider = FacebookOAuthProvider(SimpleNamespace(project_root=tmp_path))  # type: ignore[arg-type]
+    provider = _facebook_provider(tmp_path)
     existing = make_facebook_credential(
         provider="facebook_ads",
         expires_at=datetime.now(tz=timezone.utc) + timedelta(days=3),

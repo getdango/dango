@@ -313,9 +313,14 @@ async def disconnect_oauth(
                 content={"message": f"No OAuth credentials for '{source_type}'."},
             )
 
-        storage.delete(source_type)
+        # delete() reports its own failures by returning False rather than raising
+        deleted = storage.delete(source_type)
+        if not deleted:
+            logger.warning("secrets_oauth_disconnect_failed", source_type=source_type)
     except Exception:
         logger.warning("secrets_oauth_disconnect_failed", source_type=source_type, exc_info=True)
+        deleted = False
+    if not deleted:
         return JSONResponse(
             status_code=500,
             content={"message": "Failed to disconnect OAuth credentials."},
