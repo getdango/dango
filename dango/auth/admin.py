@@ -61,11 +61,9 @@ def is_auth_enabled(project_root: Path) -> bool:
 def is_auth_explicitly_disabled(project_root: Path) -> bool:
     """True only if ``.dango/auth.yml`` was read successfully and says ``enabled: false``.
 
-    Stricter than ``not is_auth_enabled()`` and stricter than the auth middleware: the middleware
-    treats an empty file or a missing or null ``enabled`` as auth off, but here only an explicit
-    false value counts. A missing file, an empty file, a file without an ``enabled`` key (or with a
-    null one), and a file that cannot be read or parsed all return ``False``, so a hand-edited or
-    truncated file never changes how the server is exposed (the bind stays as it was).
+    Stricter than ``not is_auth_enabled()``: only an explicit boolean false (or ``0``) counts.
+    A missing file, an empty file, a file without an ``enabled`` key, a null, string, list or
+    mapping value, and a file that cannot be read or parsed all return ``False``.
     """
     config_path = get_auth_config_path(project_root)
     try:
@@ -77,7 +75,22 @@ def is_auth_explicitly_disabled(project_root: Path) -> bool:
     if not isinstance(data, dict):
         return False
     value = data.get("enabled")
-    return value is not None and not value
+    return isinstance(value, int) and not value  # bool is a subclass of int
+
+
+def signin_stays_on(project_root: Path) -> bool:
+    """True if ``auth.yml`` exists without turning sign-in off and sign-in has been set up.
+
+    Callers combine it as ``is_auth_enabled(root) or signin_stays_on(root)``, so a file without a
+    usable ``enabled`` value keeps sign-in on once ``auth.db`` exists. A missing file is not
+    covered here: the web app writes ``enabled: true`` for it at startup, and the auth
+    middleware keeps sign-in on if it disappears later.
+    """
+    return (
+        get_auth_config_path(project_root).is_file()
+        and get_auth_db_path(project_root).exists()
+        and not is_auth_explicitly_disabled(project_root)
+    )
 
 
 def set_auth_enabled(project_root: Path, *, enabled: bool) -> None:
