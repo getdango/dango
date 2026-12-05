@@ -171,6 +171,7 @@ jobs:
             tests/unit/test_local_restore_member_paths.py \
             tests/unit/test_init_existing_files.py \
             tests/unit/test_local_restore_read_only.py \
+            tests/unit/test_init_force.py \
             tests/unit/test_sync_source_lock.py \
             tests/unit/test_local_restore_hard_links.py
 
