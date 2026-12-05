@@ -168,7 +168,7 @@ class TestStagingNobodyLoadsIntoIsStillCleanedUp:
 
     def test_a_leftover_staging_schema_of_a_synced_source_is_dropped(self, tmp_path: Path) -> None:
         root = project(tmp_path, "p", entry("a"))
-        plant(root, "raw_a_staging", ("t", "_dlt_version"))
+        plant(root, "raw_a_staging", ("t", "_dlt_version"), proven=True)  # with its record
 
         assert run(root, [source_of("a")])["success_sources"] == ["a"]
 
