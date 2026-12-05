@@ -116,6 +116,8 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 - **Alpine.js object reactivity:** Proxy doesn't track `delete obj[key]` or direct property mutation. Must use object spread reassignment (`this.obj = {...updated}`) for reactive updates. Arrays with `.push()`/`.splice()` work fine; objects do not.
 - **`routes/sync.py` uses subprocess model (R10-N):** Syncs run in a subprocess via `sync_process.py` — the web server process never holds the DuckDB write lock. `run_sync_task()` launches subprocess + polls status file.
 - **Target table cells via `data-column` attributes, not `nth-child()`.** Positional selectors silently break when column order changes. See `renderDbtModelsTable()` / `updateDbtModelStatus()` in app.js. (The Sources table uses the equivalent `data-col` attribute.)
+- **Sync history badges go through `syncStatusBadge()`** in app.js (popup and source detail table): `success`, `partial` and `interrupted` have their own labels; anything else is a failure. Add a new status there.
+- **Sync history error text is stored under `error_message`** (not `error`); `load_sync_history()` returns it already redacted.
 
 ## Sort/Filter Patterns
 

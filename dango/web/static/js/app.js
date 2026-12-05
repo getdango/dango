@@ -2386,6 +2386,14 @@ function closeSourceDetail() {
     document.getElementById('source-detail-modal')?.classList.add('hidden');
 }
 
+// Badge for a sync history entry. A status not listed here is shown as a failure.
+function syncStatusBadge(status) {
+    if (status === 'success') return { short: 'OK', long: 'Success', classes: 'bg-green-100 text-green-800' };
+    if (status === 'partial') return { short: 'Partial', long: 'Partial', classes: 'bg-yellow-100 text-yellow-800' };
+    if (status === 'interrupted') return { short: 'Interrupted', long: 'Interrupted', classes: 'bg-gray-100 text-gray-800' };
+    return { short: 'Fail', long: 'Failed', classes: 'bg-red-100 text-red-800' };
+}
+
 async function openSyncHistory(sourceName) {
     const modal = document.getElementById('sync-history-modal');
     if (!modal) {
@@ -2422,16 +2430,13 @@ async function openSyncHistory(sourceName) {
 
         if (tbody) {
             tbody.innerHTML = history.map(entry => {
-                const statusClass = entry.status === 'success'
-                    ? 'bg-green-100 text-green-800'
-                    : 'bg-red-100 text-red-800';
-                const statusLabel = entry.status === 'success' ? 'OK' : 'Fail';
+                const badge = syncStatusBadge(entry.status);
                 const duration = entry.duration_seconds != null ? entry.duration_seconds.toFixed(1) + 's' : '-';
                 const rows = entry.rows_processed != null ? entry.rows_processed.toLocaleString() : '-';
                 const time = formatRelativeTime(entry.timestamp);
                 return `<tr class="border-t border-gray-100">
                     <td class="px-4 py-2 text-sm text-gray-600">${time}</td>
-                    <td class="px-4 py-2"><span class="px-2 py-0.5 text-xs font-medium rounded-full ${statusClass}">${statusLabel}</span></td>
+                    <td class="px-4 py-2"><span class="px-2 py-0.5 text-xs font-medium rounded-full ${badge.classes}">${badge.short}</span></td>
                     <td class="px-4 py-2 text-sm text-gray-600">${escapeHtml(duration)}</td>
                     <td class="px-4 py-2 text-sm text-gray-600">${escapeHtml(rows)}</td>
                 </tr>`;
@@ -2471,9 +2476,8 @@ function renderSourceHistory(history) {
 
     tbody.innerHTML = history.map(entry => {
         const timestamp = new Date(entry.timestamp).toLocaleString();
-        const statusBadge = entry.status === 'success'
-            ? '<span class="px-2 py-1 text-xs rounded-full bg-green-100 text-green-800">Success</span>'
-            : '<span class="px-2 py-1 text-xs rounded-full bg-red-100 text-red-800">Failed</span>';
+        const badge = syncStatusBadge(entry.status);
+        const statusBadge = `<span class="px-2 py-1 text-xs rounded-full ${badge.classes}">${badge.long}</span>`;
 
         const duration = entry.duration_seconds
             ? `${entry.duration_seconds}s`
