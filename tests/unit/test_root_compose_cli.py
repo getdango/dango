@@ -209,5 +209,5 @@ class TestDestroy:
         assert result.exit_code == 0, result.output
         assert (
             f"legacy:cd /srv/dango/project && COMPOSE_PROJECT_NAME={_PROJECT} docker compose "
-            "down --volumes --rmi local 2>/dev/null || true"
+            "down --volumes --rmi local"
         ) in ssh.events
