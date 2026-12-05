@@ -170,7 +170,8 @@ jobs:
             tests/unit/test_local_restore_pipeline_state.py \
             tests/unit/test_local_restore_member_paths.py \
             tests/unit/test_local_restore_read_only.py \
-            tests/unit/test_local_restore_hard_links.py
+            tests/unit/test_local_restore_hard_links.py \
+            tests/unit/test_init_existing_files.py
 
       # The journey keeps file encodings at the platform default on purpose so encoding defects
       # surface; the dango children's console output is UTF-8 (PYTHONIOENCODING), as in a terminal.

@@ -142,10 +142,14 @@ def test_rollback_restores_file_mode(tmp_path: Path, monkeypatch: pytest.MonkeyP
     import os
     import stat
 
+    from dango.cli.init_guard import packaged_template
+
     project = tmp_path / "proj"
     project.mkdir()
     script = project / "entrypoint.sh"
-    script.write_bytes(b"#!/bin/sh\necho mine\n")
+    # The packaged content: init refuses to start over a file it would replace
+    content = packaged_template("entrypoint.sh").encode("utf-8")
+    script.write_bytes(content)
     os.chmod(script, 0o644)
     mode_before = stat.S_IMODE(script.stat().st_mode)
     _fail_with(monkeypatch, "error")
@@ -153,7 +157,7 @@ def test_rollback_restores_file_mode(tmp_path: Path, monkeypatch: pytest.MonkeyP
     with pytest.raises(RuntimeError):
         ProjectInitializer(project).initialize(skip_wizard=True)
 
-    assert script.read_bytes() == b"#!/bin/sh\necho mine\n"
+    assert script.read_bytes() == content
     assert stat.S_IMODE(script.stat().st_mode) == mode_before
 
 

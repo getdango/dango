@@ -64,7 +64,8 @@ def take_snapshot(project_dir: Path) -> InitSnapshot:
     for name in INIT_FILES:
         path = project_dir / name
         try:
-            if name in top_level and path.is_file() and not path.is_symlink():
+            # Ask the disk, not the listing: one that ignores case opens `.GITIGNORE` here too
+            if path.is_file() and not path.is_symlink():
                 info = path.stat()
                 if info.st_size <= MAX_RESTORE_BYTES:
                     contents[name] = (path.read_bytes(), stat.S_IMODE(info.st_mode))
