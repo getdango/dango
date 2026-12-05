@@ -5,6 +5,7 @@ A csv / local_files --full-refresh builds the new table apart and swaps it in at
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -295,3 +296,17 @@ def test_an_interrupt_at_the_swap_commit_leaves_one_whole_state(
         assert _ids(runner) == [1, 2, 3, 4, 5]
         assert [row[2] for row in _metadata(runner)] == [2, 3]
     _no_leftovers(runner)
+
+
+def test_an_edited_build_record_never_drops_a_table_that_is_not_a_build(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    _sql(runner, f"CREATE TABLE {SCHEMA}.notes AS SELECT 5 AS id")
+    record = runner.project_root / ".dango" / "state" / "refresh_builds" / f"{NAME}.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"builds": ["notes", NAME, "sales_build_xyz"]}), encoding="utf-8")
+    _change_b(uploads)
+
+    assert _full(runner, src)["status"] == "success"
+
+    assert _ids(runner, f"{SCHEMA}.notes") == [5]
+    assert _ids(runner) == [1, 2, 3, 4, 5]
