@@ -6082,7 +6082,7 @@
       "test_name": "subprocess_popen_with_shell_equals_true"
     },
     {
-      "code": "484         try:\n485             stdin, stdout_chan, stderr_chan = self._client.exec_command(\n486                 command, timeout=effective_timeout\n487             )\n488             stdout_data = stdout_chan.read().decode(\"utf-8\", errors=\"replace\")\n",
+      "code": "727         try:\n728             stdin, stdout_chan, stderr_chan = self._client.exec_command(\n729                 command, timeout=effective_timeout\n730             )\n731             stdout_data, stderr_data = read_streams(stdout_chan, stderr_chan, effective_timeout)\n",
       "col_offset": 46,
       "end_col_offset": 13,
       "filename": "dango/platform/cloud/ssh.py",
@@ -6093,11 +6093,11 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible shell injection via Paramiko call, check inputs are properly sanitized.",
-      "line_number": 485,
+      "line_number": 728,
       "line_range": [
-        485,
-        486,
-        487
+        728,
+        729,
+        730
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b601_paramiko_calls.html",
       "test_id": "B601",
