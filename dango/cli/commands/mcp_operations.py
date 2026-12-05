@@ -36,6 +36,7 @@ def run_sync(
         source_name: Source to sync (as defined in sources.yml). Omit to sync all
             enabled sources. A named disabled source is skipped by the sync (a warning says so).
         full_refresh: If True, drop existing data and reload everything (default False).
+            Rows the source can no longer return are lost.
         since: Override start date, YYYY-MM-DD. Conflicts with backfill.
         until: Override end date, YYYY-MM-DD. Conflicts with backfill.
         backfill: Backfill the last N days, e.g. '7d', '2w', '1m' (d=days, w=weeks,
@@ -139,6 +140,7 @@ def run_sync(
             "Full refresh: the tables each source loads will be dropped and reloaded; "
             "tables it does not load stay untouched"
         )
+        warnings.append("Rows the source can no longer return are lost.")
 
     if dry_run:
         return {
