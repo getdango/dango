@@ -70,7 +70,9 @@ class TestSourceEdit:
         sources_file.write_text("sources:\n  - name: test\n")
 
         runner = CliRunner()
-        with patch.dict("os.environ", {"EDITOR": "", "VISUAL": ""}, clear=False):
+        # COLUMNS: keep the path on one line however long the temporary directory is.
+        env = {"EDITOR": "", "VISUAL": "", "COLUMNS": "300"}
+        with patch.dict("os.environ", env, clear=False):
             result = runner.invoke(source_edit, obj={"project_root": str(tmp_path)})
         assert result.exit_code == 0
         assert "sources.yml" in result.output

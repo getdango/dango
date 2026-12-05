@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
 from rich.markup import escape
@@ -499,8 +499,11 @@ def deploy_destroy(
     and optionally the Spaces bucket.  Spaces buckets are preserved by
     default — use ``--delete-spaces`` to remove them.
 
-    For BYOS: optionally stops remote services and removes local cloud.yml.
-    Local SSH keys and project files are never deleted.
+    For BYOS: stops and removes the Dango services and files on the server, then
+    removes the local cloud.yml.  Nothing is deleted while something is mounted
+    under /srv/dango or the dango user's home, and cloud.yml is kept whenever the
+    server cleanup did not finish.  Local SSH keys and project files are never
+    deleted.
 
     Use --force to skip confirmation prompts.
 
@@ -523,6 +526,50 @@ def deploy_destroy(
         _destroy_byos(cloud_cfg, project_root, force)
     else:
         _destroy_do(cloud_cfg, project_root, force, should_delete_spaces, keep_ssh_key)
+
+
+_SERVER_GONE_HINT = "If the server no longer exists, delete .dango/cloud.yml yourself."
+
+
+def _print_plain(text: str) -> None:
+    """Print server-derived text literally and unwrapped, so paths stay whole."""
+    console.print(escape(text), highlight=False, soft_wrap=True)
+
+
+def _stop_incomplete(hint: str = "") -> NoReturn:
+    """End a BYOS destroy that did not finish: say so, keep cloud.yml, exit non-zero."""
+    _print_plain(
+        "The destroy is not complete, so .dango/cloud.yml was kept. "
+        "When the problem is fixed, run `dango deploy destroy` again."
+    )
+    if hint:
+        _print_plain(hint)
+    raise click.Abort()
+
+
+def _stop_for_mounts(reasons: list[str], done: str) -> NoReturn:
+    """Refuse to delete server files that may reach into a mounted filesystem."""
+    console.print("[red]Error:[/red] Server files cannot be removed safely:")
+    for reason in reasons:
+        _print_plain(f"  {reason}")
+    _print_plain(done)
+    _print_plain(
+        "Unmount any mount point named above on the server (if it is busy, stop dango-web and "
+        "the Dango containers first). If a mount holds Dango's project files (for example "
+        "/srv/dango itself), remove the Dango containers and volumes with Docker first: "
+        "destroy cannot find them once those files are unmounted."
+    )
+    _stop_incomplete()
+
+
+def _require_removed(result: Any, what: str, done: str) -> None:
+    """Stop the destroy if deleting *what* on the server failed."""
+    if result.exit_code != 0:
+        console.print("[red]Error:[/red] A server cleanup step failed.")
+        detail = " ".join(result.stderr.split())[:300]
+        _print_plain(f"Could not remove {what} (exit {result.exit_code}) {detail}")
+        _print_plain(done)
+        _stop_incomplete()
 
 
 def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
@@ -566,6 +613,7 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             raise SystemExit(1)
 
     # --- Clean up remote server ---
+    from dango.platform.cloud import destroy_guard
     from dango.platform.cloud.ssh import SSHManager
 
     key_path = _resolve_key_path(cloud_cfg, project_root)
@@ -573,6 +621,10 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
         ssh = SSHManager(key_path=key_path)
         try:
             ssh.connect(cloud_cfg.droplet_ip)
+
+            # 0. Look for mounts before anything is stopped or deleted
+            if refusals := destroy_guard.mount_refusals(ssh):
+                _stop_for_mounts(refusals, "Nothing on the server was stopped or deleted.")
 
             # 1. Stop dango-web (the unit is only removed once the Docker teardown succeeded,
             #    so a failed teardown can be undone by starting it again)
@@ -622,12 +674,20 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
                 timeout=10,
             )
 
-            # 3. Remove all Dango files
+            # 3. Remove all Dango files (checked again: the teardown above can take minutes)
+            done = "dango-web was stopped and removed, and the Docker teardown ran."
+            if reason := destroy_guard.server_root_refusal(ssh):
+                _stop_for_mounts([reason], f"{done} Nothing under /srv/dango was deleted.")
             console.print("Removing server files...")
-            ssh.exec_command("rm -rf /srv/dango", timeout=30)
+            removed = ssh.exec_command(destroy_guard.REMOVE_SERVER_ROOT_CMD, timeout=30)
+            _require_removed(removed, "/srv/dango", done)
 
-            # 4. Remove dango system user
-            ssh.exec_command("userdel -r dango 2>/dev/null || true", timeout=10)
+            # 4. Remove dango system user and its home
+            done = f"{done} /srv/dango was removed."
+            if reason := destroy_guard.home_refusal(ssh):
+                _stop_for_mounts([reason], f"{done} The dango user and its home were kept.")
+            removed = ssh.exec_command(destroy_guard.REMOVE_USER_CMD, timeout=10)
+            _require_removed(removed, "the dango user and its home", done)
 
             # 5. Remove Caddy config
             ssh.exec_command(
@@ -640,15 +700,14 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             raise
         except Exception as exc:
             console.print(
-                f"[yellow]Warning:[/yellow] Could not fully clean up remote server: {escape(str(exc))}"
+                f"[red]Error:[/red] Could not clean up the remote server: {escape(str(exc))}"
             )
-            console.print("[dim]You may need to SSH in and clean up manually.[/dim]")
+            _stop_incomplete(_SERVER_GONE_HINT)
         finally:
             ssh.disconnect()
     else:
-        console.print(
-            "[yellow]Warning:[/yellow] SSH key not found — could not clean up remote server."
-        )
+        console.print("[red]Error:[/red] SSH key not found. Nothing was done on the server.")
+        _stop_incomplete(_SERVER_GONE_HINT)
 
     # Remove local config
     cloud_yml = project_root / ".dango" / "cloud.yml"
