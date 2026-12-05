@@ -362,3 +362,81 @@ def test_a_file_that_cannot_be_put_back_is_named_and_the_rest_are_restored(
 
     assert (project / "dbt" / "profiles.yml").read_bytes() == edited["dbt/profiles.yml"]
     assert "Couldnotrestoredbt/dbt_project.yml" in _unwrapped(capsys)
+
+
+def _fail_after_edits(
+    project: Path, monkeypatch: pytest.MonkeyPatch, rels: tuple[str, ...]
+) -> dict[str, bytes]:
+    """Make the next --force fail after someone else edits `rels`; return what they wrote."""
+    written: dict[str, bytes] = {}
+
+    def docs(self: Any) -> bool:
+        for rel in rels:
+            written[rel] = _append(project, rel, b"# edited during the run\n")
+        return False
+
+    monkeypatch.setattr(ProjectInitializer, "_generate_dbt_docs", docs)
+    return written
+
+
+def test_a_file_edited_during_a_failed_force_is_kept_before_it_is_put_back(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rels = (".dango/project.yml", "dbt/dbt_project.yml")
+    before = {rel: (project / rel).read_bytes() for rel in rels}
+    written = _fail_after_edits(project, monkeypatch, rels)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit):
+        _init(project, force=True)
+
+    [copy] = _copies(project)
+    for rel in rels:
+        assert (project / rel).read_bytes() == before[rel], rel
+        assert (copy / "live-at-failure" / rel).read_bytes() == written[rel], rel
+    # Only files that differed from their copy are set aside
+    assert not (copy / "live-at-failure" / ".dango" / "auth.yml").exists()
+    assert f".dango/backups/{copy.name}/live-at-failure" in _unwrapped(capsys)
+
+
+def test_a_live_file_that_cannot_be_set_aside_is_not_overwritten(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rels = (".dango/project.yml", "dbt/dbt_project.yml")
+    before = (project / "dbt" / "dbt_project.yml").read_bytes()
+    written = _fail_after_edits(project, monkeypatch, rels)
+    real_copy = shutil.copy2
+
+    def no_room(source: Any, target: Any, **kwargs: Any) -> Any:
+        if Path(target).as_posix().endswith("live-at-failure/.dango/project.yml"):
+            raise OSError("no room")
+        return real_copy(source, target, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", no_room)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit):
+        _init(project, force=True)
+
+    assert (project / ".dango" / "project.yml").read_bytes() == written[".dango/project.yml"]
+    assert (project / "dbt" / "dbt_project.yml").read_bytes() == before
+    assert "Couldnotrestore.dango/project.yml" in _unwrapped(capsys)
+
+
+def test_failed_force_deletes_nothing_in_folders_even_without_a_copy_folder(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("dango.cli.init.save_copies", lambda project_dir: None)
+
+    def docs(self: Any) -> bool:
+        _write_others(project)
+        return False
+
+    monkeypatch.setattr(ProjectInitializer, "_generate_dbt_docs", docs)
+    shutil.rmtree(project / "custom_sources")
+
+    with pytest.raises(SystemExit):
+        _init(project, force=True)
+
+    for rel in OTHERS:
+        assert (project / rel).is_file(), rel
