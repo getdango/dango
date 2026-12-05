@@ -202,7 +202,10 @@ def _child_records(root: Path) -> list[tuple[str, str]]:
 def _run_again(root: Path, children: list[subprocess.Popen[Any]]) -> None:
     (root / "slow").unlink()
     (root / "extracting").unlink()
-    assert _run_job(root, children, time_out=False) == [("record_completion", False)]
+    records = _run_job(root, children, time_out=False)
+    assert [action for action, _running in records] == ["record_completion"]
+    # a completed sync is left to exit by itself, which may be after the job is recorded
+    assert children[-1].wait(30) == 0
     assert _rows(root) == (ROWS, ROWS)
 
 

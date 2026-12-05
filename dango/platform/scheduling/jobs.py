@@ -552,6 +552,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
         launch_sync_subprocess,
         poll_sync_status_blocking,
     )
+    from dango.platform.sync_stop import stop_sync_process
     from dango.transformation.failure_report import exception_line
     from dango.utils.activity_log import log_activity
 
@@ -613,15 +614,22 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
                 max_lock_wait=_DBT_LOCK_WAIT_SECONDS,
             )
 
-            success, _result = poll_sync_status_blocking(
-                project_root,
-                process,
-                source_name=src.name,
-                sync_id=sync_id,
-                broadcast_fn=_broadcast,
-                log_path=log_path,
-                sources=[src.name],
-            )
+            success, _result = False, None
+            try:
+                success, _result = poll_sync_status_blocking(
+                    project_root,
+                    process,
+                    source_name=src.name,
+                    sync_id=sync_id,
+                    broadcast_fn=_broadcast,
+                    log_path=log_path,
+                    sources=[src.name],
+                )
+            finally:
+                # A sync that did not complete (timeout, cancel, error, failure) must have
+                # ended before the job goes on or records its own outcome
+                if not success:
+                    stop_sync_process(project_root, process, sync_id, reported=_result is not None)
 
             if not success:
                 error_msg = (
