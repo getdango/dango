@@ -120,6 +120,22 @@ def test_the_same_holds_for_a_child_table_and_a_merge_table(
     assert f'DROP TABLE "raw_ev"."{table}"' in one_line(output)
 
 
+@pytest.mark.parametrize("missing", ["_dlt_id", "_dlt_parent_id", "_dlt_list_idx"])
+def test_a_nested_table_missing_one_of_dlts_columns_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    root = project(tmp_path, "p1")
+    load_then_remove(root, "ev")
+    replaced_by(
+        root, "raw_ev.events__kids", f"SELECT * EXCLUDE ({missing}) FROM raw_ev.events__kids"
+    )
+
+    output = cleaned(root, monkeypatch)
+
+    assert raw_tables(root) == {"raw_ev": EV_TABLES}
+    assert 'DROP TABLE "raw_ev"."events__kids"' in one_line(output)
+
+
 def test_the_users_table_in_a_merge_staging_schema_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
