@@ -46,9 +46,14 @@ def _finished(result: Result, cloud_yml: Path, server: DestroyServer) -> str:
 
 
 def _removal_commands(out: str, project: str = PROJECT) -> None:
-    label = f"--filter label=com.docker.compose.project={project}"
-    assert f"docker ps -aq {label} | xargs -r docker rm -f" in out
-    assert f"docker volume ls -q {label} | xargs -r docker volume rm" in out
+    """A command is printed for containers only; volumes are named and left to the user."""
+    command = (
+        f"docker ps -aq --filter label=com.docker.compose.project={project} | xargs -r docker rm -f"
+    )
+    assert (command in out) == (f"container {project}" in out), out
+    assert "docker volume rm" not in out, out
+    advice = "hold this deployment's data" in out
+    assert advice == (f"volume {project}" in out), out
 
 
 @pytest.mark.parametrize("helper", [False, True])

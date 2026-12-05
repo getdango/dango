@@ -148,13 +148,17 @@ def _unfinished(
             )
             return lines
         lines.append(
-            "If destroy does not remove them, check that they belong to this deployment and "
-            "remove them on the server:"
+            "Run destroy again after fixing the cause. Whatever is still listed then must be "
+            "removed on the server by hand, after checking that it belongs to this deployment."
         )
-        for project in dict.fromkeys(project for _, project, _ in items):
+        for project in dict.fromkeys(project for kind, project, _ in items if kind == "container"):
             label = f"--filter label=com.docker.compose.project={project}"
-            lines.append(f"  docker ps -aq {label} | xargs -r docker rm -f")
-            lines.append(f"  docker volume ls -q {label} | xargs -r docker volume rm")
+            lines.append(f"Containers: docker ps -aq {label} | xargs -r docker rm -f")
+        if any(kind == "volume" for kind, _, _ in items):
+            lines.append(
+                "Volumes: those named above hold this deployment's data (including Metabase). "
+                "Remove them only once you no longer need that data, then run destroy again."
+            )
     elif failed and not busy:
         lines.append(
             "No containers or volumes of this project were found. If the teardown keeps "
