@@ -30,11 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-<<<<<<< HEAD
 - **The Windows installer's global option now finds the folder `dango.exe` is installed in.** It looked for `Scripts` directly under Python's user folder, but pip installs it one level deeper (for example `Python312\Scripts`). When that folder was not already on PATH, the installer offered to add the wrong folder, printed a `dango.exe` path that did not exist, and with a new project did not initialise it. If you ran it before, add to your user PATH the folder printed by `python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))"` (use the Python you installed with), or run the installer again. The folder is also read correctly when its path has non-ASCII characters, such as an accented or Cyrillic user name, which could be garbled before. The option's description also no longer says it checks for package conflicts: the Windows installer has no such check.
-=======
+
 - **The safety backup that `dango backup restore` takes can now be restored when the project has hard-linked files.** A file with two or more names among the backed-up files (for example when one folder under `custom_sources/` is a local Git clone of another) was stored in full once and then as a link, and restore refused the whole safety backup. Each name is now stored as an ordinary file with the full contents. A restore writes them as separate files, so they are no longer linked to each other. On Windows, a read-only hard-linked file that is still in the project stops a restore as described in the next entry. A safety backup taken by an earlier version is unchanged: restore still refuses it, and its files can be extracted by hand into an empty folder with `tar -xzf`.
->>>>>>> origin/v1.0.15
 
 - **Fewer duplicate rows after a sync that fails once its data is loaded (built-in connectors).** If something failed after dlt had committed the load (for example a timeout while Metabase restarted, or the row count could not be read), the previous incremental position was put back, so the next sync appended those rows a second time. For built-in connectors the new position is now kept when everything the run loaded is committed and no `replace` table may be built from the previous one (a first zendesk or pipedrive sync, for example, still restores it). `dlt_native` and `rest_api` sources behave as before. The sync still reports the failure. Rows already duplicated are not removed.
 
