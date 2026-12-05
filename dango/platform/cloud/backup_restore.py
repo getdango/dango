@@ -171,18 +171,18 @@ def auth_config_keeps_auth_on(text: str) -> bool:
 
 #: The warehouse; restoring it makes the live local dlt state stale (see :func:`set_aside_pipeline_state_cmd`).
 WAREHOUSE_FILE = "data/warehouse.duckdb"
-#: Project-relative dlt local state, left out of backups and re-derived from the warehouse.
+#: Project-relative dlt local state, left out of backups; not rebuilt from the warehouse.
 PIPELINE_STATE_DIR = ".dlt/pipelines"
 
 
 def set_aside_pipeline_state_cmd(staging: str, project_dir: str, stamp: str) -> str:
     """Shell step moving the live dlt state aside when the archive carries a warehouse.
 
-    dlt adopts the warehouse's stored state only when it is at least as new as the local
-    state; stale local state would skip the rows loaded since the backup.  With the local
-    state gone, dlt re-derives it from the restored warehouse.  Moved (not deleted) so
-    nothing is lost, and numbered if the target is taken; runs as the service user.  The
-    server sets ``DLT_DATA_DIR`` to the project's ``.dlt``, so this is where dlt keeps it.
+    Local state newer than the restored warehouse would leave out the rows loaded since
+    the backup.  Dango does not rebuild the state from the warehouse, so the next sync starts
+    from the beginning and append-type sources can load duplicate rows.  Moved (not
+    deleted), and numbered if the target is taken; runs as the service user.  The server
+    sets ``DLT_DATA_DIR`` to the project's ``.dlt``, so this is where dlt keeps it.
     """
     live = shlex.quote(f"{project_dir}/{PIPELINE_STATE_DIR}")
     kept = shlex.quote(f"{project_dir}/.dlt/pipelines.pre-restore-{stamp}")
