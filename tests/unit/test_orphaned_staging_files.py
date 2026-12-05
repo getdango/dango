@@ -243,7 +243,10 @@ class TestDbClean:
         db.parent.mkdir(parents=True)
         conn = duckdb.connect(str(db))
         conn.execute("CREATE SCHEMA raw_sales")
-        conn.execute("CREATE TABLE raw_sales.sales (id INTEGER)")
+        conn.execute(
+            "CREATE TABLE raw_sales.sales (id INTEGER, _dango_filename VARCHAR, "
+            "_dango_file_mtime TIMESTAMP, _dango_loaded_at TIMESTAMP, _dango_deleted BOOLEAN)"
+        )
         # file metadata: the proof that the loader of a file source `sales` created the table
         conn.execute("CREATE TABLE _dango_file_metadata AS SELECT 'sales' AS source_name")
         conn.close()
