@@ -169,6 +169,7 @@ jobs:
             tests/unit/test_local_restore_interrupted.py \
             tests/unit/test_local_restore_pipeline_state.py \
             tests/unit/test_local_restore_member_paths.py \
+            tests/unit/test_init_existing_files.py \
             tests/unit/test_local_restore_read_only.py
 
       # The journey keeps file encodings at the platform default on purpose so encoding defects
