@@ -1,0 +1,297 @@
+"""tests/unit/test_file_source_refresh_swap.py
+
+A csv / local_files --full-refresh builds the new table apart and swaps it in at once (real DuckDB).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
+
+from dango.ingestion import file_refresh
+from dango.ingestion.csv_loader import CSVLoader
+from dango.ingestion.dlt_runner import DltPipelineRunner
+from tests.factories.partial_file_source import (
+    NAME,
+    SCHEMA,
+    bump_mtime,
+    make_source,
+    run_method,
+    write_good,
+)
+
+pytestmark = pytest.mark.unit
+
+LIVE = f"{SCHEMA}.{NAME}"
+ORIGINAL = [1, 2, 3, 4]
+
+
+@pytest.fixture(params=["csv", "local_files"])
+def kind(request) -> str:
+    return request.param
+
+
+@pytest.fixture
+def uploads(tmp_path: Path) -> Path:
+    directory = tmp_path / "uploads"
+    directory.mkdir()
+    return directory
+
+
+@pytest.fixture
+def runner(tmp_path: Path) -> DltPipelineRunner:
+    return DltPipelineRunner(tmp_path)
+
+
+def _sql(runner: DltPipelineRunner, *statements: str) -> list[tuple]:
+    """Run *statements* in turn and return the rows of the last one."""
+    runner.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = duckdb.connect(str(runner.duckdb_path))
+    try:
+        rows: list[tuple] = []
+        for statement in statements:
+            rows = conn.execute(statement).fetchall()
+        return rows
+    finally:
+        conn.close()
+
+
+def _ids(runner: DltPipelineRunner, table: str = LIVE) -> list[int]:
+    return [r[0] for r in _sql(runner, f"SELECT id FROM {table} ORDER BY id")]
+
+
+def _tables(runner: DltPipelineRunner) -> list[str]:
+    rows = _sql(
+        runner,
+        "SELECT table_name FROM information_schema.tables "
+        f"WHERE lower(table_schema) = '{SCHEMA}' ORDER BY 1",
+    )
+    return [r[0] for r in rows]
+
+
+def _metadata(runner: DltPipelineRunner) -> list[tuple]:
+    return _sql(
+        runner,
+        "SELECT source_name, file_path, rows_loaded, status, file_mtime "
+        "FROM _dango_file_metadata ORDER BY source_name, file_path",
+    )
+
+
+def _indexes(runner: DltPipelineRunner) -> list[str]:
+    rows = _sql(
+        runner,
+        "SELECT index_name FROM duckdb_indexes() "
+        f"WHERE lower(schema_name) = '{SCHEMA}' AND lower(table_name) = '{NAME}' ORDER BY 1",
+    )
+    return [r[0] for r in rows]
+
+
+def _seed(kind: str, uploads: Path, runner: DltPipelineRunner):
+    write_good(uploads / "a.csv", ["1,a", "2,a"])
+    write_good(uploads / "b.csv", ["3,b", "4,b"])
+    src = make_source(kind, uploads)
+    assert run_method(runner, src)["status"] == "success"
+    assert _ids(runner) == ORIGINAL
+    return src
+
+
+def _full(runner: DltPipelineRunner, src, allow: bool = False) -> dict[str, Any]:
+    return run_method(runner, src, full_refresh=True, allow_empty_replace=allow)
+
+
+def _change_b(uploads: Path) -> None:
+    write_good(uploads / "b.csv", ["3,b", "4,b", "5,b"])
+    bump_mtime(uploads / "b.csv")
+
+
+def _no_leftovers(runner: DltPipelineRunner) -> None:
+    assert [t for t in _tables(runner) if t != NAME] == []
+    assert {row[0] for row in _metadata(runner)} == {NAME}
+
+
+def test_the_live_table_keeps_the_old_rows_until_the_new_table_is_swapped_in(
+    kind, uploads, runner, monkeypatch
+):
+    src = _seed(kind, uploads, runner)
+    _change_b(uploads)
+    seen: list[list[int]] = []
+    real_load = CSVLoader.load
+
+    def load_then_look(self, *args, **kwargs):
+        result = real_load(self, *args, **kwargs)
+        seen.append(_ids(runner))  # what any other reader of the warehouse sees now
+        return result
+
+    monkeypatch.setattr(CSVLoader, "load", load_then_look)
+
+    result = _full(runner, src)
+
+    assert result["status"] == "success"
+    assert seen == [ORIGINAL]
+    assert _ids(runner) == [1, 2, 3, 4, 5]
+    _no_leftovers(runner)
+
+
+def test_an_index_on_the_table_is_kept(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    _sql(
+        runner,
+        f"CREATE INDEX by_id ON {LIVE}(id)",
+        f'CREATE UNIQUE INDEX "My Item Index" ON {LIVE}(id, item)',
+    )
+    _change_b(uploads)
+
+    result = _full(runner, src)
+
+    assert result["status"] == "success", result.get("error")
+    assert _ids(runner) == [1, 2, 3, 4, 5]
+    assert _indexes(runner) == ["My Item Index", "by_id"]
+    _no_leftovers(runner)
+
+
+def test_a_unique_index_the_new_rows_break_refuses_and_changes_nothing(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    _sql(runner, f"CREATE UNIQUE INDEX one_per_id ON {LIVE}(id)")
+    before = _metadata(runner)
+    write_good(uploads / "b.csv", ["3,b", "3,again"])
+    bump_mtime(uploads / "b.csv")
+
+    result = _full(runner, src)
+
+    assert result["status"] == "failed"
+    assert result["rows_loaded"] == 0
+    assert "one_per_id" in result["error"]
+    assert _ids(runner) == ORIGINAL
+    assert _indexes(runner) == ["one_per_id"]
+    assert _metadata(runner) == before
+    _no_leftovers(runner)
+
+
+def test_a_foreign_key_to_the_table_refuses_and_changes_nothing(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    _sql(
+        runner,
+        f"ALTER TABLE {LIVE} ADD PRIMARY KEY (id)",
+        f"CREATE TABLE {SCHEMA}.notes (id BIGINT REFERENCES {LIVE}(id))",
+        f"INSERT INTO {SCHEMA}.notes VALUES (1)",
+    )
+    before = _metadata(runner)
+    _change_b(uploads)
+
+    result = _full(runner, src)
+
+    assert result["status"] == "failed"
+    assert f"{SCHEMA}.notes has a foreign key" in result["error"]
+    assert "renamed to a backup" not in result["error"]
+    assert _ids(runner) == ORIGINAL
+    assert _ids(runner, f"{SCHEMA}.notes") == [1]
+    assert _metadata(runner) == before
+    assert sorted(_tables(runner)) == sorted([NAME, "notes"])
+
+
+@pytest.mark.parametrize(
+    "leftover", ["sales_pre_refresh_backup", "sales_second_pre_refresh_backup"]
+)
+def test_a_leftover_backup_table_does_not_block_and_is_not_touched(
+    kind, uploads, runner, leftover, capsys
+):
+    src = _seed(kind, uploads, runner)
+    _sql(runner, f"CREATE TABLE {SCHEMA}.{leftover} AS SELECT 99 AS id")
+    _change_b(uploads)
+
+    result = _full(runner, src)
+
+    assert result["status"] == "success", result.get("error")
+    assert _ids(runner) == [1, 2, 3, 4, 5]
+    assert _ids(runner, f"{SCHEMA}.{leftover}") == [99]
+    out = " ".join(capsys.readouterr().out.split())
+    assert f'DROP TABLE "{SCHEMA}"."{leftover}"' in out
+
+
+def test_a_table_named_like_a_build_that_this_project_did_not_make_is_not_touched(
+    kind, uploads, runner
+):
+    src = _seed(kind, uploads, runner)
+    stranger = f"{NAME}_build_0123abcd_pre_refresh_backup"
+    _sql(runner, f"CREATE TABLE {SCHEMA}.{stranger} AS SELECT 7 AS id")
+    _change_b(uploads)
+
+    assert _full(runner, src)["status"] == "success"
+    assert _full(runner, src)["status"] == "success"
+
+    assert _ids(runner, f"{SCHEMA}.{stranger}") == [7]
+    assert _ids(runner) == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_a_refresh_that_fails_keeps_the_old_rows_when_the_schema_has_other_letter_case(
+    kind, uploads, runner, allow
+):
+    _sql(runner, 'CREATE SCHEMA "Raw_Sales"')
+    src = _seed(kind, uploads, runner)
+    before = _metadata(runner)
+    write_good(uploads / "b.csv", ["zz,x"])  # the id column no longer reads as a number
+    bump_mtime(uploads / "b.csv")
+
+    result = _full(runner, src, allow=allow)
+
+    assert result["status"] in ("failed", "error")
+    assert _ids(runner) == ORIGINAL
+    assert _metadata(runner) == before
+    _no_leftovers(runner)
+
+
+def test_a_refresh_works_when_the_schema_has_other_letter_case(kind, uploads, runner):
+    _sql(runner, 'CREATE SCHEMA "Raw_Sales"')
+    src = _seed(kind, uploads, runner)
+    _change_b(uploads)
+
+    result = _full(runner, src)
+
+    assert result["status"] == "success", result.get("error")
+    assert _ids(runner) == [1, 2, 3, 4, 5]
+    _no_leftovers(runner)
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_an_interrupt_at_the_swap_commit_leaves_one_whole_state(
+    kind, uploads, runner, monkeypatch, when
+):
+    src = _seed(kind, uploads, runner)
+    before = _metadata(runner)
+    _change_b(uploads)
+    real_connect = file_refresh._connect
+
+    class StopAtCommit:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, *args):
+            if sql.strip().upper() != "COMMIT":
+                return self.conn.execute(sql, *args)
+            if when == "after":
+                self.conn.execute(sql, *args)
+            raise KeyboardInterrupt
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+    def connect(duckdb_path, source_name, operation):
+        conn = real_connect(duckdb_path, source_name, operation)
+        return StopAtCommit(conn) if operation.endswith("full-refresh-swap") else conn
+
+    monkeypatch.setattr(file_refresh, "_connect", connect)
+
+    result = _full(runner, src)
+
+    assert result["status"] == "interrupted"
+    if when == "before":
+        assert _ids(runner) == ORIGINAL
+        assert _metadata(runner) == before
+    else:
+        assert _ids(runner) == [1, 2, 3, 4, 5]
+        assert [row[2] for row in _metadata(runner)] == [2, 3]
+    _no_leftovers(runner)
