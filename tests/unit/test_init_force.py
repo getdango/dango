@@ -4,6 +4,7 @@
 """
 
 import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -118,15 +119,29 @@ def test_force_copies_every_file_it_replaces(
         assert rel in out
 
 
-def test_unchanged_packaged_files_are_not_copied(project: Path) -> None:
+def test_unchanged_packaged_files_and_the_driver_are_not_copied(project: Path) -> None:
+    jar = project / "metabase-plugins" / "duckdb.metabase-driver.jar"
+    jar.parent.mkdir(exist_ok=True)
+    jar.write_bytes(b"an older driver")
+
     _init(project, force=True)
 
     [copy] = _copies(project)
+    assert not (copy / "metabase-plugins").exists()
+    assert (copy / ".dango" / "auth.yml").is_file()
     assert not (copy / "entrypoint.sh").exists()
     assert (copy / "dbt" / "dbt_project.yml").is_file()
 
 
-def test_a_second_force_does_not_overwrite_the_first_copy(project: Path) -> None:
+def test_a_second_force_does_not_overwrite_the_first_copy(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SameSecond(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> "SameSecond":
+            return cls(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+    monkeypatch.setattr("dango.cli.init_force.datetime", SameSecond)
     first = _append(project, "dbt/dbt_project.yml")
     _init(project, force=True)
     second = _append(project, "dbt/dbt_project.yml", b"# SECOND EDIT\n")
@@ -216,10 +231,15 @@ def test_force_does_not_ask_the_setup_questions(
 
 
 def test_force_recreates_missing_configuration_files(project: Path) -> None:
+    stripe = (
+        b"version: '1.0'\nsources:\n- name: payments\n  type: stripe\n  enabled: true\n"
+        b"  stripe:\n    stripe_secret_key_env: STRIPE_API_KEY\n"
+    )
+    (project / ".dango" / "sources.yml").write_bytes(stripe)
     (project / ".dango" / "monitors.yml").unlink()
     _init(project, force=True)
     generated = yaml.safe_load((project / ".dango" / "monitors.yml").read_bytes())
-    assert "orders" in str(generated["monitors"])
+    assert "payments" in str(generated["monitors"])
 
     (project / ".dango" / "sources.yml").unlink()
     _init(project, force=True)
