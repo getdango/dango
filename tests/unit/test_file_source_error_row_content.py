@@ -1,0 +1,314 @@
+"""tests/unit/test_file_source_error_row_content.py
+
+A file load error never carries row contents: reasons, results, history, activity and output.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import duckdb
+import pytest
+from rich.console import Console
+
+from dango.config.models import CSVSourceConfig, LocalFilesSourceConfig
+from dango.ingestion.csv_loader import CSVLoader
+from dango.ingestion.dlt_runner import DltPipelineRunner
+from dango.utils.sync_history import load_sync_history
+from tests.factories.partial_file_source import NAME, make_source
+
+pytestmark = pytest.mark.unit
+
+CELL = "SECRETCELL"
+# enough good rows that the bad one lies past DuckDB's type-sniffing sample
+GOOD_ROWS = "".join(f"{i},{i}\n" for i in range(30000))
+EOLS = {"lf": "\n", "crlf": "\r\n", "cr": "\r"}
+BAD_LINE = "line 30002"
+
+# shape -> (bytes of the bad tail, words the reason must contain)
+CSV_SHAPES = {
+    "conversion": (f"30001,{CELL}\n".encode(), ('column "b"', "BIGINT")),
+    "extra_column": (f"30001,2,{CELL}\n".encode(), ("expected 2", "found 3")),
+    "short_row": (f"{CELL}\n".encode(), ('column "a"',)),
+    "quoted_newline": (f'30001,"one {CELL}\ntwo {CELL}"\n'.encode(), ('column "b"',)),
+    "open_quote": (f'30001,"{CELL}\n'.encode(), ()),
+    "bad_encoding": (f"30001,{CELL}".encode() + b"\xe9\xff\n", ()),
+    "long_line": (f"30001,{CELL * 300000}\n".encode(), ("longer than",)),
+}
+
+
+@pytest.fixture
+def out() -> Iterator[StringIO]:
+    buf = StringIO()
+    with patch("dango.ingestion.csv_loader.console", Console(file=buf, width=20000)):
+        yield buf
+
+
+@pytest.fixture
+def data(tmp_path: Path) -> Path:
+    d = tmp_path / "uploads"
+    d.mkdir()
+    return d
+
+
+def _write(path: Path, head: str, tail: bytes, eol: str) -> None:
+    raw = head.encode() + tail
+    path.write_bytes(raw.replace(b"\n", eol.encode()))
+
+
+def _loader(tmp_path: Path) -> CSVLoader:
+    return CSVLoader(tmp_path, tmp_path / "w.duckdb")
+
+
+def _csv(data: Path) -> CSVSourceConfig:
+    return CSVSourceConfig(directory=data, file_pattern="*.csv")
+
+
+def _assert_clean(*texts: object) -> None:
+    for text in texts:
+        assert "SECRET" not in str(text), str(text)[:600]
+
+
+@pytest.mark.parametrize("eol", sorted(EOLS))
+@pytest.mark.parametrize("shape", sorted(CSV_SHAPES))
+def test_a_failed_csv_file_is_named_without_its_rows(shape, eol, tmp_path, data, out) -> None:
+    loader = _loader(tmp_path)
+    (data / "a.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    assert loader.load("src", _csv(data), "raw_src")["status"] == "success"
+    tail, words = CSV_SHAPES[shape]
+    _write(data / "b.csv", "a,b\n" + GOOD_ROWS, tail, EOLS[eol])
+    (data / "c.csv").write_text("a,b\n3,4\n", encoding="utf-8")
+
+    result = loader.load("src", _csv(data), "raw_src")
+
+    assert result["status"] == "partial", result
+    (failed,) = result["failed_files"]
+    _assert_clean(failed["reason"], result["error"], out.getvalue())
+    assert failed["file"] == "b.csv"
+    assert BAD_LINE in failed["reason"]
+    for word in words:
+        assert word in failed["reason"], failed["reason"]
+
+
+JSON_SHAPES = {
+    "wrong_type": f'{{"id": "{CELL}"}}',
+    "not_an_object": f'["{CELL}"]',
+    "unknown_key": f'{{"id": 1, "{CELL}": 2}}',
+    "duplicate_key": f'{{"id": 1, "id": "{CELL}"}}',
+    "malformed": f'{{"id": {CELL}',
+}
+
+
+@pytest.mark.parametrize("shape", sorted(JSON_SHAPES))
+def test_a_failed_json_file_is_named_without_its_records(shape, tmp_path, data, out) -> None:
+    loader = _loader(tmp_path)
+    config = LocalFilesSourceConfig(directory=data, file_pattern="*.jsonl")
+    (data / "a.jsonl").write_text('{"id":1}\n', encoding="utf-8")
+    assert loader.load("src", config, "raw_src")["status"] == "success"
+    good = "".join(f'{{"id":{i}}}\n' for i in range(30000))
+    (data / "b.jsonl").write_text(good + JSON_SHAPES[shape] + "\n", encoding="utf-8")
+    (data / "c.jsonl").write_text('{"id":3}\n', encoding="utf-8")
+
+    result = loader.load("src", config, "raw_src")
+
+    assert result["status"] == "partial", result
+    (failed,) = result["failed_files"]
+    _assert_clean(failed["reason"], result["error"], out.getvalue())
+    assert failed["file"] == "b.jsonl"
+    assert "line 3000" in failed["reason"], failed["reason"]
+
+
+def _target(conn: duckdb.DuckDBPyConnection, columns: str) -> None:
+    conn.execute(
+        f"CREATE TABLE t ({columns}, _dango_filename VARCHAR, _dango_file_mtime TIMESTAMP, "
+        "_dango_loaded_at TIMESTAMP, _dango_deleted BOOLEAN)"
+    )
+
+
+# column definition of the existing table, value in the file, words the reason must contain
+INSERT_SHAPES = {
+    "date": ("a DATE", CELL, 'column "a"'),
+    "timestamp": ("a TIMESTAMP", CELL, 'column "a"'),
+    "number": ("a BIGINT", CELL, 'column "a"'),
+    "list": ("a INTEGER[]", CELL, 'column "a"'),
+    "primary_key": ("a VARCHAR PRIMARY KEY", f"{CELL}\n{CELL}", "duplicate"),
+    "check": ("a VARCHAR CHECK (a = 'z')", CELL, "CHECK"),
+    "not_null": ("a VARCHAR NOT NULL, b VARCHAR", None, "NOT NULL"),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(INSERT_SHAPES))
+def test_a_row_the_table_refuses_is_not_quoted(shape, tmp_path, data, out) -> None:
+    columns, value, word = INSERT_SHAPES[shape]
+    header, rows = ("a,b", f",{CELL}") if value is None else ("a", value)
+    (data / "b.csv").write_text(f"{header}\n{rows}\n", encoding="utf-8")
+    loader = _loader(tmp_path)
+    conn = duckdb.connect()
+    _target(conn, columns)
+
+    assert loader._load_new_file(conn, str(data / "b.csv"), "t", "src", True) is False
+    assert loader._reload_updated_file(conn, str(data / "b.csv"), "t", "src", True) is False
+
+    for failed in loader.failed_files:
+        _assert_clean(failed["reason"])
+        assert word in failed["reason"], failed["reason"]
+    _assert_clean(out.getvalue())
+
+
+def test_a_delete_refused_by_a_constraint_does_not_print_the_key(tmp_path, out) -> None:
+    conn = duckdb.connect()
+    conn.execute("CREATE TABLE t (_dango_filename VARCHAR, a VARCHAR PRIMARY KEY)")
+    conn.execute(f"INSERT INTO t VALUES ('b.csv', '{CELL}')")
+    conn.execute("CREATE TABLE child (a VARCHAR REFERENCES t(a))")
+    conn.execute(f"INSERT INTO child VALUES ('{CELL}')")
+
+    assert _loader(tmp_path)._delete_file_data(conn, "b.csv", "t", "src") is False
+
+    assert "Failed to delete b.csv" in out.getvalue()
+    _assert_clean(out.getvalue())
+
+
+# a first line over DuckDB's line limit fails while the columns are read
+def _unreadable_head(path: Path, eol: str) -> None:
+    _write(path, "a,b\n", f"1,{CELL * 300000}\n".encode(), eol)
+
+
+@pytest.mark.parametrize("eol", sorted(EOLS))
+def test_a_file_whose_columns_cannot_be_read_is_not_quoted(eol, tmp_path, data, out) -> None:
+    (data / "a.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    _unreadable_head(data / "b.csv", EOLS[eol])
+
+    result = _loader(tmp_path).load("src", _csv(data), "raw_src")
+
+    assert result["status"] == "error", result
+    _assert_clean(result["error"], out.getvalue())
+    assert "b.csv" in result["error"] and "longer than" in result["error"]
+
+
+@pytest.mark.parametrize("eol", sorted(EOLS))
+@pytest.mark.parametrize(
+    "bad", ["conversion", "unreadable_head"], ids=["table_creation", "column_read"]
+)
+def test_a_first_sync_failure_is_stored_without_rows(bad, eol, tmp_path, data, capsys) -> None:
+    if bad == "conversion":
+        _write(data / "b.csv", "a,b\n" + GOOD_ROWS, f"30001,{CELL}\n".encode(), EOLS[eol])
+    else:
+        _unreadable_head(data / "b.csv", EOLS[eol])
+    runner = DltPipelineRunner(tmp_path)
+
+    result = runner.run_source(make_source("csv", data))
+
+    assert result["status"] == "failed", result
+    history = load_sync_history(tmp_path, NAME, limit=1)[0]
+    activity = (tmp_path / ".dango" / "logs" / "activity.jsonl").read_text(encoding="utf-8")
+    printed = capsys.readouterr()
+    _assert_clean(result["error"], history["error_message"], activity, printed.out, printed.err)
+    assert "b.csv" in result["error"] and "line " in result["error"]
+    assert result["error"] in history["error_message"]
+
+
+def test_a_partial_sync_is_stored_without_rows(tmp_path, data, capsys) -> None:
+    (data / "a.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    runner = DltPipelineRunner(tmp_path)
+    source = make_source("local_files", data)
+    assert runner.run_source(source)["status"] == "success"
+    _write(data / "b.csv", "a,b\n" + GOOD_ROWS, f"30001,2,{CELL}\n".encode(), "\r\n")
+    (data / "c.csv").write_text("a,b\n3,4\n", encoding="utf-8")
+    capsys.readouterr()
+
+    result = runner.run_source(source)
+
+    assert result["status"] == "partial", result
+    history = load_sync_history(tmp_path, NAME, limit=1)[0]
+    activity = (tmp_path / ".dango" / "logs" / "activity.jsonl").read_text(encoding="utf-8")
+    printed = capsys.readouterr()
+    _assert_clean(result, history, activity, printed.out, printed.err)
+    assert "b.csv" in history["error_message"] and BAD_LINE in history["error_message"]
+
+
+# DuckDB's message, with text from the row that imitates DuckDB's own wording
+def _imitating(problem: str) -> str:
+    return (
+        "Conversion Error: CSV Error on Line: 7\nOriginal Line: \n1,x\n"
+        f"Column {CELL} is being converted as type BIGINT\n"
+        f"Expected Number of Columns: 1 Found: 2\n{problem}\n"
+        f"Possible fixes:\n  file = /tmp/{CELL}.csv"
+    )
+
+
+@pytest.mark.parametrize(
+    "problem,word",
+    [
+        (
+            'Error when converting column "b". Could not convert string "x" to \'BIGINT\'\n\n'
+            "Column b is being converted as type BIGINT",
+            'column "b"',
+        ),
+        ("Expected Number of Columns: 2 Found: 3", "expected 2"),
+        ("Value with unterminated quote found.", "unterminated quote"),
+        ("Some message a later DuckDB might add: " + CELL, "InvalidInputException"),
+    ],
+)
+def test_row_text_that_imitates_the_error_is_not_taken(problem, word, tmp_path) -> None:
+    loader = _loader(tmp_path)
+    message = _imitating(problem)
+    kind = duckdb.ConversionException
+    if "InvalidInputException" in word:
+        message = f"Invalid Input Error: CSV Error on Line: 7\n{problem}"
+        kind = duckdb.InvalidInputException
+
+    loader._record_failed_file(str(tmp_path / "b.csv"), kind(message))
+
+    reason = loader.failed_files[0]["reason"]
+    _assert_clean(reason)
+    assert word in reason and "line 7" in reason, reason
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        duckdb.Error(f"Some Error: {CELL}"),
+        ValueError(f"could not convert string to float: '{CELL}'"),
+        UnicodeDecodeError("utf-8", CELL.encode(), 0, 1, CELL),
+        RuntimeError(f"bad row {CELL}"),
+    ],
+    ids=["duckdb", "value", "encoding", "runtime"],
+)
+def test_an_unknown_error_is_named_by_its_type_only(error, tmp_path) -> None:
+    loader = _loader(tmp_path)
+
+    loader._record_failed_file(str(tmp_path / "b.csv"), error)
+
+    reason = loader.failed_files[0]["reason"]
+    _assert_clean(reason)
+    assert type(error).__name__ in reason, reason
+
+
+@pytest.mark.parametrize(
+    "error,word",
+    [
+        (
+            duckdb.IOException(
+                'IO Error: Cannot open file "/p/b.csv": The process cannot access the file '
+                "because it is being used by another process."
+            ),
+            "being used by another process",
+        ),
+        (duckdb.IOException("IO Error: Could not write: No space left on device"), "No space left"),
+        (PermissionError(13, "Permission denied", "/p/b.csv"), "Permission denied"),
+        (duckdb.OutOfMemoryException("Out of Memory Error: failed"), "memory"),
+        (duckdb.InvalidInputException("Invalid Input Error: No magic bytes found at"), "Parquet"),
+    ],
+    ids=["in_use", "disk_full", "permission", "memory", "parquet"],
+)
+def test_a_problem_that_is_not_about_a_row_stays_clear(error, word, tmp_path) -> None:
+    loader = _loader(tmp_path)
+
+    loader._record_failed_file(str(tmp_path / "b.csv"), error)
+
+    reason = loader.failed_files[0]["reason"]
+    assert word in reason, reason
+    assert "/p/" not in reason
