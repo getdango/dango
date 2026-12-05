@@ -159,10 +159,11 @@ def test_the_statements_for_a_foreign_key_keep_the_rows_and_clear_the_way(kind, 
     assert f"{SCHEMA}.notes has a foreign key" in result["error"]
     copy = re.search(r'CREATE TABLE "[^"]+"\."[^"]+" AS FROM "[^"]+"\."[^"]+"', result["error"])
     drop = re.search(r'DROP TABLE "[^"]+"\."[^"]+"', result["error"])
-    assert copy and drop, result["error"]
-    _sql(runner, copy.group(0), drop.group(0))
+    back = re.search(r'ALTER TABLE "[^"]+"\."[^"]+" RENAME TO "[^"]+"', result["error"])
+    assert copy and drop and back, result["error"]
+    _sql(runner, copy.group(0), drop.group(0), back.group(0))
     assert _full(runner, src, allow=False)["status"] == "success"
-    assert _ids(runner, f"{SCHEMA}.notes_without_key") == [1]
+    assert _ids(runner, f"{SCHEMA}.notes") == [1]
 
 
 def test_a_key_on_the_table_itself_is_not_listed_as_a_blocker(kind, uploads, runner):
