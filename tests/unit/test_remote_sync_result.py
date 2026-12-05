@@ -136,6 +136,11 @@ class TestCliOutcomeUnknown:
         assert "Killed [/x]" in plain
         assert "Found 1 file(s)" in plain
 
+    def test_success_line_with_an_error_status_is_not_trusted(self, tmp_path: Path) -> None:
+        res = _res(_NOISE + _line("success"), code=139)
+        _assert_unknown(*_cli(tmp_path, res))
+        assert _mcp(tmp_path, res)["status"] == "unknown"
+
     def test_connection_lost_while_waiting(self, tmp_path: Path) -> None:
         result, plain = _cli(tmp_path, CloudSSHError("channel timed out"))
         _assert_unknown(result, plain)
