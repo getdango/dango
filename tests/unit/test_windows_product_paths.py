@@ -9,7 +9,7 @@ import os
 import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import duckdb
 import pytest
@@ -294,7 +294,16 @@ def test_web_upload_writes_into_the_nested_folder(web: Any) -> None:
 def test_web_delete_accepts_a_file_in_the_nested_folder(web: Any) -> None:
     root, client = web
     target = _nested(root) / "orders.csv"
-    with patch("dango.web.routes.upload.run_dbt_after_delete"):
+    (root / "data" / "warehouse.duckdb").unlink(missing_ok=True)
+    duckdb.connect(str(root / "data" / "warehouse.duckdb")).close()
+    config = MagicMock()
+    config.platform.duckdb_path = "data/warehouse.duckdb"
+    loader = MagicMock()
+    loader.return_value.load_config.return_value = config
+    with (
+        patch("dango.web.routes.upload.run_dbt_after_delete"),
+        patch("dango.config.ConfigLoader", loader),
+    ):
         response = client.delete(
             "/api/sources/orders/csv-files",
             params={"file_path": str(target)},
@@ -302,3 +311,59 @@ def test_web_delete_accepts_a_file_in_the_nested_folder(web: Any) -> None:
         )
     assert response.status_code == 200, response.text
     assert not target.exists()
+
+
+# ---------------------------------------------------------------------------
+# Push change detection compares local keys with the server's
+# ---------------------------------------------------------------------------
+
+
+def _nested_dbt_files(root: Path) -> str:
+    """One unchanged model and macro in subfolders; returns their MD5."""
+    import hashlib
+
+    content = b"select 1\n"
+    for kind in ("models", "macros"):
+        folder = root / "dbt" / kind / "staging"
+        folder.mkdir(parents=True)
+        (folder / f"{kind}_item.sql").write_bytes(content)
+    return hashlib.md5(content, usedforsecurity=False).hexdigest()
+
+
+def test_local_hash_keys_use_forward_slashes(tmp_path: Path) -> None:
+    from dango.platform.cloud.file_sync import _compute_local_hashes
+
+    _nested_dbt_files(tmp_path)
+    keys = list(_compute_local_hashes(tmp_path / "dbt" / "models", "*.sql"))
+    assert keys == ["staging/models_item.sql"]
+
+
+def test_unchanged_nested_files_are_not_reported_as_changed(tmp_path: Path) -> None:
+    from dango.platform.cloud import file_sync
+    from dango.platform.cloud.ssh import CommandResult
+
+    md5 = _nested_dbt_files(tmp_path)
+    remote = file_sync.REMOTE_PROJECT_DIR
+
+    def exec_command(command: str, **_kwargs: Any) -> CommandResult:
+        out = ""
+        for kind in ("models", "macros"):
+            if command.startswith(f"find {remote}/dbt/{kind} "):
+                out = f"{md5}  {remote}/dbt/{kind}/staging/{kind}_item.sql\n"
+        return CommandResult(stdout=out, stderr="", exit_code=0)
+
+    ssh = MagicMock()
+    ssh.exec_command.side_effect = exec_command
+    with (
+        patch.object(file_sync.shutil, "which", return_value="rsync"),
+        patch.object(file_sync, "refuse_empty_mirrors"),
+        patch.object(file_sync, "rsync_target"),
+        patch.object(file_sync, "_rsync_directory"),
+    ):
+        result = file_sync.sync_project_files(
+            ssh, tmp_path, remote_host="203.0.113.10", dry_run=True
+        )
+
+    assert result.is_first_deploy is False
+    assert (result.added_models, result.changed_models, result.removed_models) == ([], [], [])
+    assert result.has_macro_changes is False
