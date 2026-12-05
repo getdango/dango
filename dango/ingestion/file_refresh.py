@@ -175,7 +175,7 @@ def live_row_count(conn: duckdb.DuckDBPyConnection, refresh: FileRefresh) -> int
     if not table_exists(conn, refresh.target_schema, refresh.source_name):
         return None
     live = refresh.qualified(refresh.source_name)
-    return int(conn.execute(f"SELECT COUNT(*) FROM {live}").fetchall()[0][0])
+    return int(conn.execute("SELECT COUNT(*) FROM query_table(?)", [live]).fetchall()[0][0])
 
 
 # --- Build ownership record -------------------------------------------------------------------
@@ -217,7 +217,7 @@ def _write_record(project_root: Path, source_name: str, names: list[str]) -> Non
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{source_name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump({"builds": names}, handle)
         os.replace(tmp, path)
     except BaseException:

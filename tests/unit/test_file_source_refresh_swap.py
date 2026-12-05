@@ -164,9 +164,34 @@ def test_a_unique_index_the_new_rows_break_refuses_and_changes_nothing(kind, upl
 
     assert result["status"] == "failed"
     assert result["rows_loaded"] == 0
-    assert "one_per_id" in result["error"]
+    assert "break the unique index one_per_id" in result["error"]
     assert _ids(runner) == ORIGINAL
     assert _indexes(runner) == ["one_per_id"]
+    assert _metadata(runner) == before
+    _no_leftovers(runner)
+
+
+def test_an_index_on_a_column_the_new_files_lack_refuses_without_calling_it_unique(
+    kind, uploads, runner
+):
+    (uploads / "a.csv").write_text("id,item,extra\n1,a,x\n2,a,y\n", encoding="utf-8")
+    (uploads / "b.csv").write_text("id,item,extra\n3,b,x\n4,b,y\n", encoding="utf-8")
+    src = make_source(kind, uploads)
+    assert run_method(runner, src)["status"] == "success"
+    _sql(runner, f"CREATE INDEX by_extra ON {LIVE}(extra)")
+    before = _metadata(runner)
+    write_good(uploads / "a.csv", ["1,a", "2,a"])
+    write_good(uploads / "b.csv", ["3,b", "4,b"])
+    bump_mtime(uploads / "a.csv")
+    bump_mtime(uploads / "b.csv")
+
+    result = _full(runner, src)
+
+    assert result["status"] == "failed"
+    assert "index by_extra on it could not be created again" in result["error"]
+    assert "unique" not in result["error"]
+    assert _ids(runner) == ORIGINAL
+    assert _indexes(runner) == ["by_extra"]
     assert _metadata(runner) == before
     _no_leftovers(runner)
 
@@ -259,7 +284,7 @@ def test_a_refresh_works_when_the_schema_has_other_letter_case(kind, uploads, ru
 
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_an_interrupt_at_the_swap_commit_leaves_one_whole_state(
-    kind, uploads, runner, monkeypatch, when
+    kind, uploads, runner, monkeypatch, capsys, when
 ):
     src = _seed(kind, uploads, runner)
     before = _metadata(runner)
@@ -292,10 +317,32 @@ def test_an_interrupt_at_the_swap_commit_leaves_one_whole_state(
     if when == "before":
         assert _ids(runner) == ORIGINAL
         assert _metadata(runner) == before
+    shown = capsys.readouterr().out
+    if when == "before":
+        assert "The previous data was not changed" in shown
+        assert "already been applied" not in shown
     else:
         assert _ids(runner) == [1, 2, 3, 4, 5]
         assert [row[2] for row in _metadata(runner)] == [2, 3]
+        assert "The full refresh had already been applied" in shown
+        assert "The previous data was not changed" not in shown
     _no_leftovers(runner)
+
+
+def test_a_failed_refresh_of_an_empty_table_leaves_the_table_and_its_records(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    _sql(runner, f"DELETE FROM {LIVE}")
+    before = _metadata(runner)
+    (uploads / "a.csv").unlink()
+    (uploads / "b.csv").unlink()
+
+    result = _full(runner, src)
+
+    assert result["status"] == "error"
+    assert "No files found to load" in result["error"]
+    assert _ids(runner) == []
+    assert _tables(runner) == [NAME]
+    assert _metadata(runner) == before
 
 
 def test_an_edited_build_record_never_drops_a_table_that_is_not_a_build(kind, uploads, runner):

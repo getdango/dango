@@ -246,7 +246,8 @@ def _swap_refused_reason(
     """Why the swap failed (after its rollback), and how to clear what blocks it.
 
     Another table's foreign key to the live table blocks the drop; a UNIQUE index the new rows
-    break blocks creating it again. Otherwise DuckDB's own reason is given.
+    break blocks creating it again, and so does an index on a column the new files no longer
+    have. Otherwise DuckDB's own reason is given.
     """
     schema, name = refresh.target_schema, refresh.source_name
 
@@ -277,11 +278,17 @@ def _swap_refused_reason(
             "Use a DuckDB client, or the duckdb Python package installed with Dango, on "
             "data/warehouse.duckdb. " + " ".join(steps) + " Then run the refresh again."
         )
-    elif refresh.failing_index:
+    elif refresh.failing_index and isinstance(exc, duckdb.ConstraintException):
         how = (
             f"The new rows break the unique index {refresh.failing_index} on it "
             f"({str(exc).splitlines()[0]}). Fix the file(s), or drop the index with DROP INDEX "
             f"{_named(refresh.failing_index)}, then run the refresh again."
+        )
+    elif refresh.failing_index:
+        how = (
+            f"The index {refresh.failing_index} on it could not be created again on the new "
+            f"table (DuckDB: {str(exc).splitlines()[0]}). Fix the file(s), or drop the index "
+            f"with DROP INDEX {_named(refresh.failing_index)}, then run the refresh again."
         )
     else:
         how = f"DuckDB: {str(exc).splitlines()[0]}"
