@@ -17,6 +17,28 @@ from dango.utils.private_files import write_private_text
 console = Console()
 
 
+def _stored_expiry(meta: dict[str, Any]) -> datetime | None:
+    """Stored ``expires_at`` as a UTC datetime, or None when the connection has no expiry.
+
+    ``google`` connections hold a refresh token, which has no fixed expiry. The web sign-in in
+    1.0.14 and earlier stored the access token's lifetime for them, so that value is ignored.
+    A value without a timezone was written as the local time of the machine that saved it.
+    """
+    if meta.get("provider") == "google" or not meta.get("expires_at"):
+        return None
+    return datetime.fromisoformat(meta["expires_at"]).astimezone(timezone.utc)
+
+
+def _failure_text(exc: Exception) -> str:
+    """Describe a storage failure without the exception message, which can quote secrets.toml."""
+    if isinstance(exc, toml.TomlDecodeError):
+        line, column = getattr(exc, "lineno", "?"), getattr(exc, "colno", "?")
+        return f".dlt/secrets.toml is not valid TOML (line {line}, column {column})"
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    return type(exc).__name__
+
+
 @dataclass
 class OAuthCredential:
     """
@@ -194,7 +216,7 @@ class OAuthStorage:
             return True
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to save OAuth credential: {e}[/red]")
+            console.print(f"[red]✗ Failed to save OAuth credential: {_failure_text(e)}[/red]")
             return False
 
     def get(self, source_type: str) -> OAuthCredential | None:
@@ -258,16 +280,17 @@ class OAuthStorage:
                     if meta.get("created_at")
                     else datetime.now(tz=timezone.utc)
                 )
-                expires_at = (
-                    datetime.fromisoformat(meta["expires_at"]) if meta.get("expires_at") else None
-                )
+                expires_at = _stored_expiry(meta)
                 last_refreshed = (
                     datetime.fromisoformat(meta["last_refreshed"])
                     if meta.get("last_refreshed")
                     else None
                 )
             except ValueError as e:
-                console.print(f"[red]✗ Corrupted credential metadata for {source_type}: {e}[/red]")
+                console.print(
+                    f"[red]✗ Corrupted credential metadata for {source_type}: "
+                    f"{_failure_text(e)}[/red]"
+                )
                 return None
 
             return OAuthCredential(
@@ -283,7 +306,10 @@ class OAuthStorage:
             )
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to load OAuth credential for {source_type}: {e}[/red]")
+            console.print(
+                f"[red]✗ Failed to load OAuth credential for {source_type}: "
+                f"{_failure_text(e)}[/red]"
+            )
             return None
 
     def list(self, provider: str | None = None) -> list[OAuthCredential]:
@@ -343,9 +369,7 @@ class OAuthStorage:
                         created_at=datetime.fromisoformat(meta["created_at"])
                         if meta.get("created_at")
                         else datetime.now(tz=timezone.utc),
-                        expires_at=datetime.fromisoformat(meta["expires_at"])
-                        if meta.get("expires_at")
-                        else None,
+                        expires_at=_stored_expiry(meta),
                         last_refreshed=datetime.fromisoformat(meta["last_refreshed"])
                         if meta.get("last_refreshed")
                         else None,
@@ -353,13 +377,15 @@ class OAuthStorage:
                     )
                     credentials.append(cred)
                 except Exception as e:
-                    console.print(f"[yellow]Warning: Could not load {source_type}: {e}[/yellow]")
+                    console.print(
+                        f"[yellow]Warning: Could not load {source_type}: {_failure_text(e)}[/yellow]"
+                    )
                     continue
 
             return credentials
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to list OAuth credentials: {e}[/red]")
+            console.print(f"[red]✗ Failed to list OAuth credentials: {_failure_text(e)}[/red]")
             return []
 
     def delete(self, source_type: str) -> bool:
@@ -412,7 +438,7 @@ class OAuthStorage:
             return True
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to delete OAuth credential: {e}[/red]")
+            console.print(f"[red]✗ Failed to delete OAuth credential: {_failure_text(e)}[/red]")
             return False
 
     def exists(self, source_type: str) -> bool:
