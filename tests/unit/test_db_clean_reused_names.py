@@ -34,6 +34,11 @@ def _throwaway_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     isolate_home(monkeypatch, tmp_path / "home")
 
 
+def one_line(output: str) -> str:
+    """The output with the console's line wrapping undone."""
+    return " ".join(output.split())
+
+
 def replaced_by(root: Path, table: str, query: str) -> None:
     """The user replaces `table` with a table of their own, built by `query`."""
     sql(
@@ -91,8 +96,8 @@ def test_the_users_table_under_a_recorded_name_is_kept(
 
     assert raw_tables(root) == {"raw_ev": EV_TABLES}
     assert "Dropped" not in output
-    assert "Kept raw_ev.events: " in output
-    assert 'DROP TABLE "raw_ev"."events"' in output
+    assert "Kept raw_ev.events: a load once recorded this name" in one_line(output)
+    assert 'DROP TABLE "raw_ev"."events"' in one_line(output)
 
     sql(root, "DROP TABLE raw_ev.events")  # the user's own way out
     cleaned(root, monkeypatch)
@@ -112,7 +117,7 @@ def test_the_same_holds_for_a_child_table_and_a_merge_table(
     output = cleaned(root, monkeypatch)
 
     assert raw_tables(root) == {"raw_ev": before}
-    assert f'DROP TABLE "raw_ev"."{table}"' in output
+    assert f'DROP TABLE "raw_ev"."{table}"' in one_line(output)
 
 
 def test_the_users_table_in_a_merge_staging_schema_is_kept(
@@ -125,7 +130,7 @@ def test_the_users_table_in_a_merge_staging_schema_is_kept(
     output = cleaned(root, monkeypatch)
 
     assert raw_tables(root) == {"raw_mrg_staging": ["_dlt_version", "orders", "orders__kids"]}
-    assert 'DROP TABLE "raw_mrg_staging"."orders"' in output
+    assert 'DROP TABLE "raw_mrg_staging"."orders"' in one_line(output)
 
 
 def test_status_and_the_orphan_report_keep_it_too(
@@ -168,7 +173,7 @@ def test_the_users_table_in_place_of_a_file_table_is_kept(
 
     assert raw_tables(root) == {"raw_files": ["files"]}
     assert "Kept raw_files.files: " in output
-    assert 'DROP TABLE "raw_files"."files"' in output
+    assert 'DROP TABLE "raw_files"."files"' in one_line(output)
 
 
 # --- the loader's own tables are still cleaned (controls) ----------------------------------------
@@ -223,6 +228,23 @@ def _one_resource_source(name: str, table: str, rows: list[Any], disposition: st
     return _src()
 
 
+def test_a_column_any_stored_version_recorded_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later version that records fewer columns takes nothing away."""
+    root = project(tmp_path, "p1")
+    load_then_remove(root, "ev")
+    sql(
+        root,
+        "INSERT INTO raw_ev._dlt_version SELECT * REPLACE "
+        '(\'{"tables": {"events": {"columns": {}}}}\' AS schema) FROM raw_ev._dlt_version LIMIT 1',
+    )
+
+    cleaned(root, monkeypatch)
+
+    assert raw_tables(root) == {}
+
+
 def test_a_table_without_dlt_columns_is_kept_with_its_schema(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -239,3 +261,21 @@ def test_a_table_without_dlt_columns_is_kept_with_its_schema(
 
     assert raw_tables(root) == {"raw_ev": EV_TABLES}
     assert "Dropped" not in output
+
+
+def test_a_column_only_a_full_refresh_brought_keeps_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The full-refresh swap does not record its columns, so nothing shows the load made this one."""
+    root = project(tmp_path, "p1", entry("ev"))
+    runner = DltPipelineRunner(root)
+    for rows, full_refresh in (([{"id": 1}], False), ([{"id": 1, "added": 2}], True)):
+        source = _one_resource_source("ev", "events", rows, "append")
+        result = sync(runner, "native", "ev", source, full_refresh=full_refresh)
+        assert result["status"] == "success", result
+    write_sources(root)
+
+    output = cleaned(root, monkeypatch)
+
+    assert raw_tables(root) == {"raw_ev": [*DLT_TABLES, "events"]}
+    assert "Kept raw_ev.events: " in output
