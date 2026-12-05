@@ -65,13 +65,13 @@ from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
     MergeStagingRefused,
-    drop_merge_staging_schemas,
     drop_refresh_staging_schemas,
+    drop_staging_after_sync,
+    ensure_staging_tables,
     merge_staging_refusal,
     staged_refresh_claim_refusal,
     staged_refresh_content_refusal,
     staging_collision_refusals,
-    staging_schemas_to_drop,
 )
 from dango.ingestion.status_codes import has_status_code
 from dango.utils.dlt_error_text import rewrite_dlt_advice
@@ -306,6 +306,22 @@ def _enable_load_package_cleanup() -> None:
     so an operator can override it. Failed packages keep their job files either way.
     """
     os.environ.setdefault("LOAD__DELETE_COMPLETED_JOBS", "true")
+
+
+def _warehouse_destination(duckdb_path: Path) -> Any:
+    """dlt's DuckDB destination for a sync's own pipeline (not the staged full refresh's).
+
+    A replace table is loaded into `<dataset>_staging` first and then copied into the live table
+    (`insert-from-staging`), and dlt runs each copy and each merge in one transaction
+    (`supports_transactions`). So a failure, an interrupt or a kill leaves every replace or merge
+    table with all its old rows or all its new ones. DuckDB's default empties a replace table
+    when the load starts. Arguments given here take priority over a user's dlt config.
+    """
+    return dlt.destinations.duckdb(
+        credentials=str(duckdb_path),
+        replace_strategy="insert-from-staging",
+        supports_transactions=True,
+    )
 
 
 def _dlt_pipelines_dir() -> Path:
@@ -1576,7 +1592,7 @@ class DltPipelineRunner:
             pipeline_name = config.pipeline_name or source_name
             pipeline = dlt.pipeline(
                 pipeline_name=pipeline_name,
-                destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                destination=_warehouse_destination(self.duckdb_path),
                 dataset_name=dataset_name,
             )
         finally:
@@ -1649,7 +1665,7 @@ class DltPipelineRunner:
                 # would for a pipeline_name that has never been synced before.
                 pipeline = dlt.pipeline(
                     pipeline_name=pipeline_name,
-                    destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                    destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
 
@@ -2109,7 +2125,7 @@ class DltPipelineRunner:
             # Create pipeline with DuckDB destination
             pipeline = dlt.pipeline(
                 pipeline_name=source_name,
-                destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                destination=_warehouse_destination(self.duckdb_path),
                 dataset_name=dataset_name,
             )
         finally:
@@ -2185,7 +2201,7 @@ class DltPipelineRunner:
                 # would for a pipeline_name that has never been synced before.
                 pipeline = dlt.pipeline(
                     pipeline_name=source_name,
-                    destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                    destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
 
@@ -3369,7 +3385,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 lock.acquire(timeout=max_lock_wait)
                 console.print("  [dim]🔒 Lock acquired for write phase[/dim]")
 
-                # dlt must not use a staging schema that holds anything but its own merge staging
+                # dlt must not use a staging schema that holds anything but its own staging tables
                 refusal = merge_staging_refusal(
                     pipeline,
                     source_name,
@@ -3380,6 +3396,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 )
                 if refusal is not None:
                     raise MergeStagingRefused(refusal)
+                ensure_staging_tables(pipeline)
 
                 _LOCK_MAX_RETRIES = 5
                 _LOCK_RETRY_WAIT = 10  # seconds
@@ -3702,6 +3719,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
         console.print("  🔄 Full refresh: staging reload before swapping into destination")
         _enable_load_package_cleanup()
+        # dlt's defaults here: this pipeline loads into its own schema, and the swap below
+        # moves the tables into the live schema in one transaction
         staging_pipeline = dlt.pipeline(
             pipeline_name=staging_pipeline_name,
             destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
@@ -4405,27 +4424,19 @@ def run_sync(
 
     console.print(f"{'=' * 60}\n")
 
-    # Clean up dlt's merge-staging schemas after successful sync
+    # Clean up dlt's staging schemas after successful sync (under the dbt and source locks)
     if success_sources:
         try:
-            conn = _connect_with_lock_retry(
-                project_root / "data" / "warehouse.duckdb", "multiple", "staging-cleanup"
+            dropped = drop_staging_after_sync(
+                project_root,
+                success_sources,
+                sources,
+                lambda: _connect_with_lock_retry(
+                    project_root / "data" / "warehouse.duckdb", "multiple", "staging-cleanup"
+                ),
             )
-            try:
-                schemas = conn.execute(
-                    "SELECT schema_name FROM information_schema.schemata "
-                    "WHERE schema_name LIKE '%\\_staging' ESCAPE '\\'"
-                ).fetchall()
-                # Only schemas of sources that synced and that no configured source loads into,
-                # and of those only the ones that look like merge staging
-                candidates = staging_schemas_to_drop(
-                    [row[0] for row in schemas], success_sources, project_root, sources
-                )
-                dropped = drop_merge_staging_schemas(conn, candidates)
-                if dropped:
-                    console.print(f"[dim]🧹 Cleaned up {len(dropped)} staging schema(s)[/dim]")
-            finally:
-                conn.close()
+            if dropped:
+                console.print(f"[dim]🧹 Cleaned up {len(dropped)} staging schema(s)[/dim]")
         except Exception:  # noqa: BLE001
             pass  # Don't fail sync for cleanup errors
 
