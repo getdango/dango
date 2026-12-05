@@ -32,7 +32,7 @@ def is_unwanted_empty_result(result: dict[str, Any], allow_empty_replace: bool) 
     read and had no rows and the run did not ask for an empty result. A file that failed, or one
     that was not read again, makes it a load that did not work instead.
     """
-    if result.get("rows_loaded") != 0 or result.get("failed_files") or result.get("skipped"):
+    if result.get("rows_loaded") != 0 or result.get("skipped"):
         return False
     if result.get("files_read_empty"):
         return not allow_empty_replace

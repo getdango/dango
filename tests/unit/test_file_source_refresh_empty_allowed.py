@@ -203,10 +203,15 @@ def test_allowed_empty_with_no_files_says_how_to_remove_the_rows(kind, uploads, 
     assert _ids(runner) == []
 
 
-def test_files_that_were_not_read_again_are_not_an_empty_result(kind, uploads, runner, monkeypatch):
+@pytest.mark.parametrize("allow", [False, True])
+@pytest.mark.parametrize("new_empty_file", [False, True])
+def test_files_that_were_not_read_again_are_not_an_empty_result(
+    kind, uploads, runner, monkeypatch, new_empty_file, allow
+):
     """The file records could not be cleared, so the old files count as already loaded."""
     src = _seed(kind, uploads, runner)
-    write_good(uploads / "c.csv", [])
+    if new_empty_file:
+        write_good(uploads / "c.csv", [])
     real_connect = dlt_runner._connect_with_lock_retry
 
     class KeepsRecords:
@@ -227,7 +232,10 @@ def test_files_that_were_not_read_again_are_not_an_empty_result(kind, uploads, r
 
     monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
 
-    assert _full(runner, src, allow=True)["status"] == "failed"
+    result = _full(runner, src, allow=allow)
+
+    assert result["status"] == "failed"
+    assert FLAG not in result["error"]
     assert _ids(runner) == ORIGINAL
     assert _tables(runner) == [NAME]
 
@@ -262,6 +270,18 @@ def test_a_leftover_backup_and_the_current_rows_are_both_kept(kind, uploads, run
     src = _seed(kind, uploads, runner)
     _sql(runner, f"CREATE TABLE {SCHEMA}.{BACKUP} AS SELECT 77 AS id")
     _one_unreadable_file(uploads)
+
+    assert _full(runner, src, allow=True)["status"] == "failed"
+
+    assert _ids(runner) == ORIGINAL
+    assert _ids(runner, f"{SCHEMA}.{BACKUP}") == [77]
+    assert _tables(runner) == [NAME, BACKUP]
+
+
+def test_an_empty_result_restores_the_current_rows_not_the_leftover(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    _sql(runner, f"CREATE TABLE {SCHEMA}.{BACKUP} AS SELECT 77 AS id")
+    _no_files(uploads)
 
     assert _full(runner, src, allow=True)["status"] == "failed"
 
