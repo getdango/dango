@@ -18,12 +18,17 @@ console = Console()
 
 
 def _not_toml_error(label: str, cause: Exception) -> ConfigError:
-    """Error for a .dlt TOML file with a syntax error (nothing is read or replaced)."""
+    """Error for a .dlt TOML file with a syntax error (nothing is read or replaced).
+
+    Only the position is kept: the parser's message can quote lines of the file.
+    """
+    line = getattr(cause, "lineno", None)
+    where = type(cause).__name__ if line is None else f"line {line}, column {cause.colno}"
     return ConfigError(
-        f"{label} is not valid TOML ({cause}); fix it by hand (the file was left unchanged)",
+        f"{label} is not valid TOML ({where}); fix it by hand (the file was left unchanged)",
         user_message=format_structured_error(
             what_failed=f"Cannot read {label}: the file is not valid TOML",
-            causes=[f"Syntax error: {cause}"],
+            causes=[f"Syntax error: {where}"],
             suggested_fix="Fix the syntax error in your editor and try again",
         ),
     )
@@ -212,7 +217,7 @@ truncate_staging_dataset = true
             # Returning {} here would let a later save drop every other credential.
             raise _not_utf8_error(".dlt/secrets.toml") from e
         except (toml.TomlDecodeError, IndexError) as e:
-            raise _not_toml_error(".dlt/secrets.toml", e) from e
+            raise _not_toml_error(".dlt/secrets.toml", e) from None
         except Exception as e:
             console.print(f"[yellow]Warning: Could not load .dlt/secrets.toml: {e}[/yellow]")
             return {}
@@ -235,7 +240,7 @@ truncate_staging_dataset = true
             # Returning {} here would let a later save drop every other credential.
             raise _not_utf8_error(".dlt/config.toml") from e
         except (toml.TomlDecodeError, IndexError) as e:
-            raise _not_toml_error(".dlt/config.toml", e) from e
+            raise _not_toml_error(".dlt/config.toml", e) from None
         except Exception as e:
             console.print(f"[yellow]Warning: Could not load .dlt/config.toml: {e}[/yellow]")
             return {}

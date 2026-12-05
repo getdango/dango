@@ -38,7 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A Google web sign-in that returns no refresh token is no longer saved or reported as connected.** Any connection already stored is left as it was, and the Secrets page asks you to connect again. Other web sign-in errors now show a sentence instead of a code.
 
-- **Errors from reading or writing `.dlt/secrets.toml` no longer print the parser's message,** which can quote a line of the file. They give the line and column for a file that is not valid TOML.
+- **Errors about an unreadable `.dlt/secrets.toml` or `config.toml` no longer include the parser's message,** which can quote lines of the file. They give the line and column for a file that is not valid TOML, and the Secrets page's connection routes log only the type of an error.
+
+- **A Facebook web sign-in that returns no access token is no longer saved or reported as connected.** Any connection already stored is left as it was.
 
 - **The web sign-in for a data source no longer says it connected when the credentials were not saved.** If `.dlt/secrets.toml` could not be read or written, the Secrets page reported success although nothing had been stored. It now says the credentials could not be saved and what to check, and no "source connected" audit event is recorded.
 
