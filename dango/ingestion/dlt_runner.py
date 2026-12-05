@@ -60,6 +60,7 @@ from dango.ingestion.refresh_outcome import (
 )
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.shared_dataset import shared_dataset_refusal
+from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
     MergeStagingRefused,
@@ -4303,15 +4304,20 @@ def run_sync(
                 source_config.name, refused[source_config.name], full_refresh
             )
         else:
-            result = runner.run_source(
-                source_config,
-                start_date,
-                end_date,
-                full_refresh,
-                limit=limit,
-                allow_empty_replace=allow_empty_replace,
-                max_lock_wait=max_lock_wait,
-            )
+            with source_sync_lock(project_root, source_config.name) as busy:
+                if busy:
+                    result = runner.refuse_source(source_config.name, busy, full_refresh)
+                    result["error_type"] = ALREADY_RUNNING_ERROR_TYPE
+                else:
+                    result = runner.run_source(
+                        source_config,
+                        start_date,
+                        end_date,
+                        full_refresh,
+                        limit=limit,
+                        allow_empty_replace=allow_empty_replace,
+                        max_lock_wait=max_lock_wait,
+                    )
         results.append(result)
 
         if result.get("status") == "interrupted":
