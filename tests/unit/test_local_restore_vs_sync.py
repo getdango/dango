@@ -12,14 +12,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import dlt
 import pytest
 from click.testing import CliRunner
 
 from dango.config.models import DataSource, DltNativeConfig, SourceType
-from dango.ingestion.dlt_runner import DltPipelineRunner
+from dango.ingestion.dlt_runner import run_sync
 from dango.ingestion.source_lock import source_sync_lock
 from tests.factories.dlt_state_projects import (
     FIXTURE_MODULE,
@@ -97,17 +97,19 @@ def test_a_restore_during_a_sync_changes_nothing_and_no_row_is_skipped(project: 
     def _import(name: str, *args: Any, **kwargs: Any) -> Any:
         return module if name == "fixture_module" else real_import(name, *args, **kwargs)
 
-    with patch("dango.ingestion.dlt_runner.importlib.import_module", side_effect=_import):
-        with source_sync_lock(project, NAME) as busy:  # as run_sync does around run_source
-            assert busy is None
-            result = DltPipelineRunner(project).run_source(config)
+    with (
+        patch("dango.ingestion.dlt_runner.importlib.import_module", side_effect=_import),
+        patch("dango.transformation.generator.DbtModelGenerator", MagicMock()),
+        patch("dango.utils.post_sync.dispatch_post_sync_hooks", return_value=None),
+    ):
+        summary = run_sync(project, [config], skip_dbt=True)
 
     _refused_for(during[0], NAME)
     assert (project / "notebooks" / "a.py").read_text(encoding="utf-8") == "newer"
     assert not (project / MARKER).exists()
     assert not list((project / ".dango" / "backups").glob("*"))
     assert not list(pipelines_dir().glob(f"{NAME}.pre-restore-*"))
-    assert result["status"] == "success", result
+    assert summary["success_sources"] == [NAME], summary
     assert rows(project) == list(range(1, NEWER + 4))
     assert sync(project, NEWER + 3)["status"] == "success"
     assert rows(project) == list(range(1, NEWER + 4))
@@ -116,9 +118,13 @@ def test_a_restore_during_a_sync_changes_nothing_and_no_row_is_skipped(project: 
 @pytest.mark.parametrize("name", [NAME, "removed_since"])
 def test_a_source_syncing_in_another_process_refuses_the_restore(project: Path, name: str) -> None:
     """``removed_since`` is not in sources.yml: only its lock file is left to find it by."""
-    with syncing_elsewhere(project, name):
-        result = _restore(project, project / "older.tar.gz")
+    with syncing_elsewhere(project, name) as holder:
+        # the dbt lock is not even tried: that would get in the way of the sync's own load
+        with patch("dango.utils.dbt_lock.dbt_lock") as dbt_lock:
+            result = _restore(project, project / "older.tar.gz")
+        dbt_lock.assert_not_called()
         _refused_for(result, name)
+        assert f"process {holder.pid}," in _plain(result.output)
         _untouched(project)
     result = _restore(project, project / "older.tar.gz")
     assert result.exit_code == 0, result.output
@@ -178,11 +184,11 @@ def test_every_source_is_locked_for_the_whole_restore_and_released_after(project
     for error in seen:
         assert "`dango backup restore` is running" in error, error
         assert "Nothing was loaded or changed" in error, error
+    for holder in (project / _LOCKS).glob("*.holder.json"):
+        assert "restore" not in holder.read_text(encoding="utf-8")
     for name in ("never_synced", NAME):
         with source_sync_lock(project, name) as busy:
             assert busy is None
-    for holder in (project / _LOCKS).glob("*.holder.json"):
-        assert "restore" not in holder.read_text(encoding="utf-8")
 
 
 def test_a_failed_restore_releases_the_sources(project: Path) -> None:
