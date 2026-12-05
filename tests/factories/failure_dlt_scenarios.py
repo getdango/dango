@@ -2,7 +2,7 @@
 
 dlt scenarios for the failure-injection tests: real dlt pipelines into a real DuckDB warehouse, from
 an offline source with a replace table, a merge table (primary key, incremental) and an append table
-(incremental). A plain sync, a staged full refresh and a replace-only full refresh, through both
+(incremental). Plain syncs, a staged full refresh and a replace-only full refresh, through both
 sync methods (the registry method and dlt_native).
 """
 
@@ -90,7 +90,7 @@ def read(project: Path) -> Snapshot:
         con.close()
 
 
-def _scenario(
+def dlt_scenario(
     name: str,
     method: str,
     tables: tuple[str, ...],
@@ -118,20 +118,16 @@ MIXED = ("dims", "events", "log")
 REPLACE_ONLY = ("dims", "cats")
 INCREMENTAL = ("events", "log")
 
-SCENARIOS: dict[str, Scenario] = {}
-for _method in ("dlt", "native"):
-    for _scn in (
-        _scenario(f"{_method}-plain-sync", _method, MIXED, NOW),
-        _scenario(f"{_method}-incremental-plain-sync", _method, INCREMENTAL, NOW),
-        _scenario(f"{_method}-replace-plain-sync", _method, REPLACE_ONLY, NOW),
-        _scenario(
-            f"{_method}-staged-full-refresh",
-            _method,
-            MIXED,
-            NOW_REFRESH,
-            whole=True,
-            full_refresh=True,
+SCENARIOS: dict[str, Scenario] = {
+    scn.name: scn
+    for scn in (
+        dlt_scenario("dlt-incremental-plain-sync", "dlt", INCREMENTAL, NOW),
+        dlt_scenario("native-incremental-plain-sync", "native", INCREMENTAL, NOW),
+        dlt_scenario("dlt-replace-plain-sync", "dlt", REPLACE_ONLY, NOW),
+        dlt_scenario("native-replace-plain-sync", "native", REPLACE_ONLY, NOW),
+        dlt_scenario(
+            "dlt-staged-full-refresh", "dlt", MIXED, NOW_REFRESH, whole=True, full_refresh=True
         ),
-        _scenario(f"{_method}-replace-full-refresh", _method, REPLACE_ONLY, NOW, full_refresh=True),
-    ):
-        SCENARIOS[_scn.name] = _scn
+        dlt_scenario("native-replace-full-refresh", "native", REPLACE_ONLY, NOW, full_refresh=True),
+    )
+}

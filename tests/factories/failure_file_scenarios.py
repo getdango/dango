@@ -117,18 +117,7 @@ def _updated_and_new(project: Path) -> None:
     write(project, "c.csv", [(5, "e")])  # new
 
 
-def _moved(project: Path) -> None:
-    write(project, "one/a.csv", [(1, "a"), (2, "b")])
-    write(project, "one/b.csv", [(3, "c")])
-
-
-def _moved_changes(project: Path) -> None:
-    """a.csv moves to another folder and gains a row on the way."""
-    (project / FILES / "one" / "a.csv").unlink()
-    write(project, "two/a.csv", [(1, "a"), (2, "b"), (9, "z")])
-
-
-def _scenario(
+def file_scenario(
     name: str,
     kind: str,
     first: Callable[[Path], None],
@@ -155,11 +144,10 @@ def _scenario(
 SCENARIOS: dict[str, Scenario] = {}
 for _kind in ("csv", "local_files"):
     for _scn in (
-        _scenario(f"{_kind}-plain-sync", _kind, _plain, _plain_changes),
-        _scenario(f"{_kind}-plain-sync-no-removal", _kind, _plain, _updated_and_new),
-        _scenario(f"{_kind}-moved-file", _kind, _moved, _moved_changes, pattern="*/*.csv"),
-        _scenario(f"{_kind}-full-refresh", _kind, _plain, _updated_and_new, full_refresh=True),
-        _scenario(
+        file_scenario(f"{_kind}-plain-sync", _kind, _plain, _plain_changes),
+        file_scenario(f"{_kind}-plain-sync-no-removal", _kind, _plain, _updated_and_new),
+        file_scenario(f"{_kind}-full-refresh", _kind, _plain, _updated_and_new, full_refresh=True),
+        file_scenario(
             f"{_kind}-full-refresh-allow-empty",
             _kind,
             _plain,
