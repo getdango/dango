@@ -144,6 +144,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Secrets are now masked as log files are written.** Values from `.env` and `.dlt/secrets.toml` (six characters or longer) and secret-looking patterns such as passwords in connection URLs are now masked in the sync logs (`.dango/logs/sync_*.log`), in `.dango/logs/dango.log`, in the output of `dango.platform.scheduling.sync_trigger` and in the dbt output and node messages returned by the MCP `run_transform` tool; `dango run` also masks the dbt node messages it prints. Because any value of those two files is masked, an ordinary setting kept there (a region or dataset name, say) shows as `[REDACTED]` too. Logs written before upgrading are not changed, and masking is not complete protection, so still check a log before sharing it.
+
 - **A file source's `file_pattern` can no longer point outside its folder when set by an agent or the wizard.** `create_source` and `update_source` (and so the MCP tools) and the source wizard now refuse a `file_pattern` that is absolute, starts with a drive letter or `\\`, or contains `..`; patterns for sub-folders such as `2026-*/*.csv` still work. A pattern already saved in `sources.yml` is not changed, and an update that touches such a source reports the problem.
 
 - **`.dlt/secrets.toml` is now private and saved safely.** New files are created readable by you only (mode `0600` on macOS and Linux; Windows uses the folder's permissions), an existing file is tightened the next time Dango writes it, and every write goes through a temporary file, so a crash can no longer leave it empty.
