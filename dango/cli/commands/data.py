@@ -175,7 +175,7 @@ def db_status(ctx: click.Context) -> None:
                     console.print("Run 'dango db clean' to remove the raw tables listed above")
                 console.print(
                     "'dango db clean' does not remove the staging tables listed above; "
-                    "drop them with a DuckDB client"
+                    "they stay unless you drop them with a DuckDB client"
                 )
         else:
             console.print("[green]✅ No orphaned tables found[/green]")
