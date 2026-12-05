@@ -308,6 +308,7 @@ jobs:
       # A global install (option [2]) of the wheel: the folder the installer adds to the user PATH
       # must be the one pip wrote dango.exe into. The user site is a throwaway PYTHONUSERBASE (same
       # layout as the default one) because the hosted runner already has the default folder on PATH.
+      # Its name has an accented letter, as a user profile folder can; [char] keeps this script ASCII.
       - name: Installer global mode (the PATH entry holds dango.exe)
         if: ${{ matrix.os == 'windows-latest' && !cancelled() }}
         shell: powershell
@@ -321,7 +322,7 @@ jobs:
           $env:DANGO_INSTALL_MODE = '2'
           $env:DANGO_INSTALL_SETUP = '1'
           $env:DANGO_INSTALL_ADD_TO_PATH = 'y'
-          $env:PYTHONUSERBASE = Join-Path $env:RUNNER_TEMP 'global-userbase'
+          $env:PYTHONUSERBASE = Join-Path $env:RUNNER_TEMP ('global-userbase-Jos' + [char]0x00E9)
           $work = Join-Path $env:RUNNER_TEMP 'installer-global'
           New-Item -ItemType Directory -Force -Path $work | Out-Null
           Set-Location $work

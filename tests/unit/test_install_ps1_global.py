@@ -5,6 +5,7 @@ install.ps1 global mode: the user scripts folder it looks up, and what it says a
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import subprocess
@@ -21,8 +22,8 @@ TEXT = (Path(__file__).resolve().parents[2] / "install.ps1").read_text(encoding=
 
 def _lookup_code() -> str:
     """The Python one-liner install.ps1 runs to find the user scripts folder."""
-    found = re.search(r'^\s*\$userScriptsDir = & \$PythonCmd -c "([^"$`]+)"\s*$', TEXT, re.M)
-    assert found, "the $userScriptsDir lookup was not found in install.ps1"
+    found = re.search(r'^\s*\$encoded = & \$PythonCmd -c "([^"$`]+)"\s*$', TEXT, re.M)
+    assert found, "the user scripts folder lookup was not found in install.ps1"
     return found.group(1)
 
 
@@ -38,6 +39,14 @@ def _run(code: str, user_base: Path) -> str:
     return proc.stdout.strip()
 
 
+def _lookup(user_base: Path, setup: str = "") -> str:
+    """Run the lookup and decode its output the way install.ps1 does."""
+    printed = _run(setup + _lookup_code(), user_base)
+    # PowerShell reads it in the console code page, so only ASCII arrives unchanged.
+    assert printed.isascii(), printed
+    return base64.b64decode(printed, validate=True).decode("utf-8")
+
+
 def test_lookup_prints_the_folder_pip_puts_user_scripts_in(tmp_path: Path) -> None:
     expected = _run(
         "import sysconfig; "
@@ -45,7 +54,7 @@ def test_lookup_prints_the_folder_pip_puts_user_scripts_in(tmp_path: Path) -> No
         tmp_path,
     )
     assert Path(expected).is_relative_to(tmp_path)  # PYTHONUSERBASE took effect
-    assert os.path.normpath(_run(_lookup_code(), tmp_path)) == os.path.normpath(expected)
+    assert os.path.normpath(_lookup(tmp_path)) == os.path.normpath(expected)
 
 
 def test_lookup_follows_the_windows_user_scheme_when_that_is_the_platforms(tmp_path: Path) -> None:
@@ -54,7 +63,16 @@ def test_lookup_follows_the_windows_user_scheme_when_that_is_the_platforms(tmp_p
     expected = _run("import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))", tmp_path)
     version = sysconfig.get_config_var("py_version_nodot_plat") or ""
     assert Path(expected) == tmp_path / f"Python{version}" / "Scripts"
-    assert os.path.normpath(_run(windows + _lookup_code(), tmp_path)) == os.path.normpath(expected)
+    assert os.path.normpath(_lookup(tmp_path, windows)) == os.path.normpath(expected)
+
+
+def test_lookup_keeps_a_non_ascii_user_folder_intact(tmp_path: Path) -> None:
+    user_base = tmp_path / "Jos\u00e9 \u0418\u0432\u0430\u043d"
+    assert Path(_lookup(user_base)).is_relative_to(user_base)
+    assert (
+        "$userScriptsDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))"
+        in TEXT
+    )
 
 
 def test_global_option_does_not_claim_a_conflict_check() -> None:
