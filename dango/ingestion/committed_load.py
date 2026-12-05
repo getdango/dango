@@ -7,6 +7,7 @@ Level 1 module (standard library only).
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 _logger = logging.getLogger(__name__)
@@ -17,12 +18,23 @@ def _fully_loaded(package: Any) -> bool:
     return bool(package.state == "loaded" and not package.jobs.get("failed_jobs"))
 
 
+def _feeding_chain(source: Any, resource: Any) -> Iterator[tuple[str, Any]]:
+    """``(name, write_disposition)`` of *resource* and of every parent resource feeding it."""
+    yield resource.name, resource.write_disposition
+    pipe = resource._pipe  # missing in some other dlt: the caller then claims nothing
+    while pipe.has_parent:
+        pipe = pipe.parent
+        # a parent the source does not expose has no known disposition (None)
+        yield pipe.name, getattr(source.resources.get(pipe.name), "write_disposition", None)
+
+
 def _replace_state_carries_over(source: Any, pipeline: Any) -> bool:
-    """True when the resource behind a replace table keeps its state into the next run.
+    """True when what a replace table is built from keeps its state into the next run.
 
     dlt clears a resource's state before extracting it only when its ``write_disposition`` is the
-    string ``"replace"``. With the dict form (or a table-level hint) the cursor carries over, so
-    keeping it after a failed run would leave that run's rows out of the table's next replacement.
+    string ``"replace"``. With the dict form, a table-level hint, or a parent resource that is not
+    replace, the cursor carries over, so keeping it after a failed run would leave that run's rows
+    out of the table's next replacement.
     """
     holding_state = {
         name
@@ -32,11 +44,13 @@ def _replace_state_carries_over(source: Any, pipeline: Any) -> bool:
     }
     for schema in pipeline.schemas.values():
         for table in schema.tables.values():
-            name = table.get("resource")
-            if table.get("write_disposition") != "replace" or name not in holding_state:
+            if table.get("write_disposition") != "replace":
                 continue
-            resource = source.selected_resources.get(name)
-            if resource is not None and resource.write_disposition != "replace":
+            resource = source.selected_resources.get(table.get("resource"))
+            if resource is not None and any(
+                name in holding_state and disposition != "replace"
+                for name, disposition in _feeding_chain(source, resource)
+            ):
                 return True
     return False
 
@@ -46,7 +60,8 @@ class RunLoad:
 
     "Committed" is claimed only when it can be shown for every one of them. A package that is
     still pending, was aborted (a job failed terminally, even if other jobs wrote their rows), has
-    failed jobs, or cannot be read leaves the answer at no, and the caller does what it did before.
+    failed jobs, or cannot be read leaves the answer at no, as does a replace table whose cursor
+    carries over; the caller then does what it did before.
     """
 
     def __init__(self, source: Any, packages_before: frozenset[str] | None) -> None:

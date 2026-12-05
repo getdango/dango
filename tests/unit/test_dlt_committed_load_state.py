@@ -326,6 +326,40 @@ def _package(load_id: str) -> Any:
     return SimpleNamespace(load_id=load_id, state="loaded", jobs={})
 
 
+def fed_by_a_cursor(count: int, exposed: bool) -> Any:
+    """A replace table `detail` fed by an incremental parent (returned by the source or not)."""
+
+    @dlt.resource(name="events", write_disposition="append")
+    def parent(updated_at: Any = dlt.sources.incremental("updated_at", initial_value=0)) -> Any:
+        for i in range(1, count + 1):
+            yield {"id": i, "updated_at": i}
+
+    @dlt.transformer(name="detail", write_disposition="replace")
+    def detail(item: Any) -> Any:
+        yield item
+
+    @dlt.source(name=NAME)
+    def _src() -> Any:
+        events_resource = parent()
+        child = events_resource | detail()
+        return [events_resource, child] if exposed else [child]
+
+    return _src()
+
+
+@pytest.mark.parametrize("exposed", [True, False], ids=["parent returned", "parent hidden"])
+def test_replace_table_fed_by_an_incremental_parent(tmp_path: Any, exposed: bool) -> None:
+    """dlt keeps the parent's cursor, so the rows are read again as before."""
+    runner = DltPipelineRunner(tmp_path)
+    assert run(runner, "dlt", fed_by_a_cursor(3, exposed))["status"] == "success"
+    with post_load_error(), pytest.raises(RuntimeError, match="post"):
+        run(runner, "dlt", fed_by_a_cursor(5, exposed))
+    assert cursor() == 3
+
+    assert run(runner, "dlt", fed_by_a_cursor(6, exposed))["status"] == "success"
+    assert events(runner, "detail") == [4, 5, 6]
+
+
 def test_retry_without_the_failing_resource_then_a_later_error(tmp_path: Any) -> None:
     runner = seeded(tmp_path, "dlt", extra=("other",))
     with (
