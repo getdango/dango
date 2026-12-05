@@ -166,7 +166,17 @@ def db_status(ctx: click.Context) -> None:
             console.print(table)
             console.print()
             console.print("[yellow]⚠️  Found orphaned tables (no source config)[/yellow]")
-            console.print("Run 'dango db clean' to remove them")
+            # `db clean` scans only raw schemas, so it is not promised for `staging` ones
+            staging = sum(1 for schema, _name, _size in orphaned_tables if schema == "staging")
+            if not staging:
+                console.print("Run 'dango db clean' to remove them")
+            else:
+                if staging < len(orphaned_tables):
+                    console.print("Run 'dango db clean' to remove the raw tables listed above")
+                console.print(
+                    "'dango db clean' does not remove the staging tables listed above; "
+                    "they stay unless you drop them with a DuckDB client"
+                )
         else:
             console.print("[green]✅ No orphaned tables found[/green]")
 
