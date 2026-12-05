@@ -108,31 +108,36 @@ DASHBOARD_QUERIES = {
         "visualization": "table",
     },
     "row_counts_trend": {
-        "name": "Row Counts Over Time",
-        "description": "Track data growth across all sources",
+        "name": "Rows in Synced Tables by Day",
+        "description": (
+            "Size of the tables loaded that day, not rows added: each source's largest "
+            "successful sync, summed across sources. 0 means no successful sync loaded rows."
+        ),
         "sql": """
-        -- Cumulative (not per-day) total: sync_history.rows_processed is the
-        -- count processed *in that sync* (often an incremental delta), not a
-        -- running warehouse total, so a running SUM approximates overall
-        -- data growth over the window — matching the "Row Counts Over Time"
-        -- / area-chart intent better than a per-day bar would.
+        -- sync_history.rows_processed is the number of rows held in the tables a sync
+        -- loaded, not the rows that sync added. It must not be summed over syncs or
+        -- over days: take the largest value per source per day, then add the sources.
         WITH dates AS (
             SELECT date_trunc('day', CURRENT_DATE - INTERVAL (n) DAY) as date
             FROM generate_series(0, 29) as t(n)
         ),
-        daily_rows AS (
+        source_days AS (
             SELECT
                 date_trunc('day', sync_timestamp) as date,
-                SUM(rows_processed) as rows_that_day
+                source_name,
+                MAX(rows_processed) as source_rows
             FROM _dango_meta.sync_history
             WHERE status = 'success'
+            GROUP BY 1, 2
+        ),
+        daily_rows AS (
+            SELECT date, SUM(source_rows) as rows_that_day
+            FROM source_days
             GROUP BY 1
         )
         SELECT
             d.date::DATE as date,
-            SUM(COALESCE(dr.rows_that_day, 0)) OVER (
-                ORDER BY d.date ROWS UNBOUNDED PRECEDING
-            ) as total_rows
+            COALESCE(dr.rows_that_day, 0) as rows_in_synced_tables
         FROM dates d
         LEFT JOIN daily_rows dr ON dr.date = d.date
         ORDER BY d.date
