@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from dlt.destinations.insert_job_client import InsertValuesLoadJob
 import dango.ingestion.dlt_runner as runner_module
 from dango.config.models import DataSource, SourceType
 from dango.exceptions import SyncTimeoutError
+from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.empty_guard_runs import METHODS, ids, sync
 
@@ -46,7 +48,8 @@ def source(
 ) -> Any:
     """Append + incremental table `events` (and one per `extra`) with ids 1..count.
 
-    `snap` adds a table `snap` with that write disposition (no cursor unless it is a dict);
+    `snap` adds a table `snap` with that write disposition (a cursor for a dict or `"window"`,
+    which is the string `"replace"` with a cursor);
     the resource named `broken` fails while extracting.
     """
 
@@ -62,7 +65,7 @@ def source(
         return rows
 
     resources = [tracked(table) for table in ("events", *extra)]
-    if isinstance(snap, str):
+    if snap == "replace":
 
         @dlt.resource(name="snap", write_disposition=snap)
         def fixed() -> Any:
@@ -70,8 +73,9 @@ def source(
 
         resources.append(fixed)
     elif snap is not None:
+        disposition = "replace" if snap == "window" else snap
 
-        @dlt.resource(name="snap", write_disposition=snap)
+        @dlt.resource(name="snap", write_disposition=disposition)
         def window(updated_at: Any = dlt.sources.incremental("updated_at", initial_value=0)) -> Any:
             for i in range(1, count + 1):
                 yield {"id": i, "updated_at": i}
@@ -189,6 +193,16 @@ class TestFailureAfterCommit:
             run(runner, method, source(5, snap="replace"))
         self._assert_rows_arrive_once(runner, method, snap="replace")
 
+    def test_replace_table_with_a_cursor_next_to_the_append_table(
+        self, tmp_path: Any, method: str
+    ) -> None:
+        """dlt clears this resource's cursor before the next extract, so keeping it is harmless."""
+        runner = seeded(tmp_path, method, snap="window")
+        with post_load_error(), pytest.raises(RuntimeError, match="post"):
+            run(runner, method, source(5, snap="window"))
+        self._assert_rows_arrive_once(runner, method, snap="window")
+        assert events(runner, "snap") == upto(6)
+
     def test_row_count_unreadable_makes_the_empty_check_fail(
         self, tmp_path: Any, method: str
     ) -> None:
@@ -290,6 +304,26 @@ class TestNotProvablyCommittedStillRestores:
 
         assert run(runner, method, source(6, snap=disposition))["status"] == "success"
         assert events(runner, "snap") == [4, 5, 6]
+
+
+@pytest.mark.parametrize("pending", [None, frozenset()], ids=["dlt cannot say", "no new package"])
+def test_not_committed_without_a_package_to_show(pending: Any) -> None:
+    run_load = RunLoad(source(1), frozenset())
+    run_load.normalized(pending)
+    assert run_load.committed(object()) is False
+
+
+def test_one_unreadable_answer_outweighs_a_committed_package() -> None:
+    """The retry path normalizes twice: if dlt could not say once, nothing is claimed."""
+    run_load = RunLoad(source(1), frozenset())
+    run_load.normalized(frozenset({"1"}))
+    run_load.normalized(None)
+    run_load.loaded(SimpleNamespace(load_packages=[_package("1")]))
+    assert run_load.committed(dlt.pipeline(pipeline_name=NAME)) is False
+
+
+def _package(load_id: str) -> Any:
+    return SimpleNamespace(load_id=load_id, state="loaded", jobs={})
 
 
 def test_retry_without_the_failing_resource_then_a_later_error(tmp_path: Any) -> None:
