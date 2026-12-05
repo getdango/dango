@@ -288,7 +288,10 @@ class TestScriptsSeeDotenv:
 
 
 class TestUnreadableEnvFile:
-    def test_non_utf8_env_aborts_with_a_clear_message(self, project: Path) -> None:
+    def test_non_utf8_env_aborts_with_a_clear_message(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("COLUMNS", "300")  # the path must not wrap mid-name
         (project / ".env").write_bytes(b"WP35_VAR=ok\nWP35_OTHER=caf\xe9\n")
         started: list[str] = []
         result = _invoke_start(project, lambda *a, **k: started.append("server") or 1)
@@ -334,8 +337,9 @@ class TestUnreadableEnvFile:
         ids=["nul_byte", "utf16_without_bom"],
     )
     def test_nul_bytes_abort_with_a_clear_message_and_no_rollback(
-        self, project: Path, name: str, content: bytes
+        self, project: Path, monkeypatch: pytest.MonkeyPatch, name: str, content: bytes
     ) -> None:
+        monkeypatch.setenv("COLUMNS", "300")  # the path must not wrap mid-name
         (project / ".env").write_bytes(content)
         rollback = MagicMock()
         stop_server = MagicMock()
