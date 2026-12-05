@@ -184,10 +184,16 @@ def fake_api(upstream: dict[str, int]) -> FakeHttp:
 
     def tickets(_request: Any) -> Any:
         found = [
-            {"id": i, "updated_at": day(i), "created_at": day(1), "due_at": None,
-             "custom_fields": [{"id": 7, "value": "v0"}], "fields": []}
+            {
+                "id": i,
+                "updated_at": day(i),
+                "created_at": day(1),
+                "due_at": None,
+                "custom_fields": [{"id": 7, "value": "v0"}],
+                "fields": [],
+            }
             for i in rows()
-        ]  # fmt: skip
+        ]
         return {"tickets": found, "end_of_stream": True}
 
     def ticket_events(_request: Any) -> Any:
