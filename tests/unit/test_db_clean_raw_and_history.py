@@ -273,7 +273,11 @@ def test_a_record_that_cannot_prove_itself_is_not_given_an_end_date(
 ) -> None:
     root = project(tmp_path, "p1")
     load_then_remove(root, "ev")
-    sql(root, 'UPDATE raw_ev._dlt_version SET schema = \'{"tables": {"events": {}}}\'')
+    sql(
+        root,
+        "UPDATE raw_ev._dlt_version SET schema = "
+        "json_object('tables', json_object('events', json_extract(schema, '$.tables.events')))",
+    )
 
     output = cleaned(root, monkeypatch)
 
