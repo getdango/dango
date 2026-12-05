@@ -83,6 +83,26 @@ jobs:
         continue-on-error: true
         run: python scripts/find_assertionless_tests.py --fail-on-hits tests
 
+  # Not a required check. Runs the whole unit suite on Windows so that portability failures
+  # are visible on every PR. A red job is the intended signal; do not hide it.
+  test-windows:
+    name: Test (Windows, Python 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -c constraints.txt -e ".[dev]"
+      - name: pytest (unit)
+        env:
+          DANGO_LOG_LEVEL: ERROR
+        # Same marker filter and xdist settings as the Linux matrix above. faulthandler_timeout
+        # prints the stack of any test still running after 10 minutes, so a hang is traceable.
+        run: pytest tests/unit --tb=short -q -m "not egress" -n 4 --dist loadfile -o faulthandler_timeout=600
+
   security:
     name: Security (pip-audit)
     # Blocks merges. Accepted advisories live, with expiry dates, in
