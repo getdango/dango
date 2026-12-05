@@ -266,3 +266,99 @@ def test_plain_init_says_what_force_does(project: Path, capsys: pytest.CaptureFi
     assert "sources.yml" in out
     assert "replaces" in out
     assert ".dango/backups/" in out
+
+
+# Written by "someone else" while a --force run is going; the last two are folders the run may add.
+OTHERS = (
+    "data/uploads/orders_new.csv",
+    "data/warehouse.duckdb.wal",
+    "dbt/models/staging/stg_orders.sql",
+    ".dango/state/sync_history.json",
+    "custom_sources/mine.py",
+)
+CONFIG_AND_DBT = (
+    ".dango/project.yml",
+    ".dango/auth.yml",
+    ".gitignore",
+    "docker-compose.yml",
+    "entrypoint.sh",
+    "dbt/dbt_project.yml",
+    "dbt/profiles.yml",
+    "dbt/macros/get_custom_schema.sql",
+)
+
+
+def _write_others(project: Path) -> None:
+    for rel in OTHERS:
+        (project / rel).parent.mkdir(parents=True, exist_ok=True)
+        (project / rel).write_bytes(b"written during the run\n")
+
+
+@pytest.mark.parametrize("failure", ["docs", "error", "interrupt"])
+def test_failed_force_puts_files_back_and_deletes_nothing_in_folders(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    for rel in ("dbt/dbt_project.yml", "dbt/profiles.yml", "dbt/macros/get_custom_schema.sql"):
+        _append(project, rel)
+    # Login off, so the auth step rewrites project.yml and auth.yml before the failure
+    for rel in (".dango/project.yml", ".dango/auth.yml"):
+        path = project / rel
+        path.write_bytes(path.read_bytes().replace(b"enabled: true", b"enabled: false"))
+    shutil.rmtree(project / "custom_sources")
+    before = {rel: (project / rel).read_bytes() for rel in CONFIG_AND_DBT}
+    real_auth = ProjectInitializer._setup_auth
+
+    def docs(self: Any) -> bool:
+        _write_others(project)
+        return failure != "docs"
+
+    def auth_then_stop(self: Any, **kwargs: Any) -> bool:
+        real_auth(self, **kwargs)
+        assert (project / ".dango" / "project.yml").read_bytes() != before[".dango/project.yml"]
+        raise RuntimeError("stop") if failure == "error" else KeyboardInterrupt()
+
+    monkeypatch.setattr(ProjectInitializer, "_generate_dbt_docs", docs)
+    monkeypatch.setattr(ProjectInitializer, "_setup_auth", auth_then_stop)
+    capsys.readouterr()
+
+    with pytest.raises(RuntimeError if failure == "error" else SystemExit):
+        _init(project, force=True)
+
+    for rel in OTHERS:
+        assert (project / rel).is_file(), rel
+    for rel, data in before.items():
+        assert (project / rel).read_bytes() == data, rel
+    [copy] = _copies(project)
+    out = _unwrapped(capsys)
+    assert f"Copiesofthepreviousfiles:.dango/backups/{copy.name}" in out
+    assert "dangoinit--force" in out
+    if failure == "docs":
+        assert "Retry:dangoinit--force" in out
+
+
+def test_a_file_that_cannot_be_put_back_is_named_and_the_rest_are_restored(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    edited = {rel: _append(project, rel) for rel in ("dbt/dbt_project.yml", "dbt/profiles.yml")}
+    real_copy = shutil.copy2
+
+    def refuse_dbt_project(source: Any, target: Any, **kwargs: Any) -> Any:
+        if Path(target) == project / "dbt" / "dbt_project.yml":
+            raise OSError("read-only")
+        return real_copy(source, target, **kwargs)
+
+    def docs(self: Any) -> bool:
+        monkeypatch.setattr(shutil, "copy2", refuse_dbt_project)
+        return False
+
+    monkeypatch.setattr(ProjectInitializer, "_generate_dbt_docs", docs)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit):
+        _init(project, force=True)
+
+    assert (project / "dbt" / "profiles.yml").read_bytes() == edited["dbt/profiles.yml"]
+    assert "Couldnotrestoredbt/dbt_project.yml" in _unwrapped(capsys)
