@@ -3,6 +3,7 @@
 Handles creation of new Dango projects.
 """
 
+import os
 import re
 from pathlib import Path
 
@@ -14,6 +15,13 @@ from rich.panel import Panel
 from dango.config import ConfigLoader, DangoConfig, ProjectContext, SourcesConfig
 from dango.config.credentials import ensure_sensitive_artifact_gitignores
 
+from .init_force import (
+    finish_force_rollback,
+    load_kept_config,
+    refuse_existing_project,
+    save_copies,
+    save_project_config,
+)
 from .init_guard import (
     PRE_COMMIT_CONFIG,
     SCHEMA_MACRO,
@@ -34,6 +42,8 @@ class ProjectInitializer:
         self.project_dir = project_dir.resolve()
         self.loader = ConfigLoader(self.project_dir)
         self._snapshot: InitSnapshot | None = None
+        self._existing = False  # reinitializing an existing project (`--force`)
+        self._copies: str | None = None  # where that run saved the files it may rewrite
 
     def initialize(self, skip_wizard: bool = False, force: bool = False):
         """
@@ -41,24 +51,24 @@ class ProjectInitializer:
 
         Args:
             skip_wizard: Skip interactive wizard, create blank project
-            force: Force initialization even if project already exists
+            force: Reinitialize an existing project. Its configuration is kept (see
+                `init_force.py`) and the wizard is not run
 
         Raises:
-            SystemExit: If project already exists and not force, or if a directory that is not
-                a Dango project holds files init would replace (`force` does not override)
+            SystemExit: If project already exists and not force; if an existing project's
+                configuration cannot be read or copies cannot be saved; or if a directory that
+                is not a Dango project holds files init would replace (`force` does not override)
         """
         # Track initialization status
         warnings = []
 
         # Check if project already exists
-        if self.loader.is_dango_project() and not force:
-            print_error(
-                f"Dango project already exists at {self.project_dir}\nUse --force to reinitialize."
-            )
-            raise SystemExit(1)
+        existing = self._existing = self.loader.is_dango_project()
+        if existing and not force:
+            refuse_existing_project(self.project_dir)
 
         # Outside a Dango project nothing of the user's is replaced: stop before any write
-        if not self.loader.is_dango_project():
+        if not existing:
             self._refuse_to_replace_files()
 
         # Create project directory if it doesn't exist
@@ -66,12 +76,17 @@ class ProjectInitializer:
             console.print(f"Creating directory: {self.project_dir}")
             self.project_dir.mkdir(parents=True)
 
-        # Run wizard or create blank config
-        if skip_wizard:
+        # Keep an existing project's config, else run wizard or create blank config
+        if existing:
+            config = load_kept_config(self.loader)
+        elif skip_wizard:
             config = self._create_blank_config()
         else:
             wizard = ProjectWizard(self.project_dir)
             config = wizard.run()
+
+        # Copies are saved before the snapshot, so a rollback never removes them
+        self._copies = save_copies(self.project_dir) if existing else None
 
         # Remember what exists so a rollback removes only what this run creates
         self._snapshot = take_snapshot(self.project_dir)
@@ -82,7 +97,7 @@ class ProjectInitializer:
             self._create_directory_structure()
 
             # Save configuration
-            self.loader.save_config(config)
+            save_project_config(self.loader, config, existing=existing)
 
             # Create monitors config
             self._create_monitors_config(force=force)
@@ -129,7 +144,7 @@ class ProjectInitializer:
                 console.print("\n[yellow]To fix:[/yellow]")
                 console.print("  1. Install dbt-duckdb: pip install dbt-duckdb")
                 console.print("  2. Verify dbt works: dbt --version")
-                console.print("  3. Retry: dango init")
+                console.print(f"  3. Retry: dango init{' --force' if existing else ''}")
                 raise SystemExit(1)
 
             # Setup authentication (admin user + auth.yml)
@@ -167,6 +182,10 @@ class ProjectInitializer:
 
         # Print success message
         self._print_success_message(warnings=warnings, auth_success=auth_success)
+        if self._copies:
+            console.print(
+                f"Copies of the previous files: {self._copies}", markup=False, soft_wrap=True
+            )
 
         # First-run anonymous telemetry consent (install ping now, plus a
         # periodic heartbeat while the project exists — one consent answer
@@ -209,12 +228,13 @@ class ProjectInitializer:
         return DangoConfig(project=project, sources=sources)
 
     def _create_monitors_config(self, *, force: bool = False) -> None:
-        """Create ``.dango/monitors.yml`` with default monitors.
+        """Create ``.dango/monitors.yml`` with default monitors, never over an existing one.
 
-        Fresh init creates an empty config.  ``--force`` re-init with existing
-        sources generates templates for configured source types by reading
-        the on-disk ``sources.yml`` (not the wizard config, which is blank).
+        Fresh init creates an empty config.  ``--force`` re-init of a project without
+        ``monitors.yml`` generates templates for the source types in ``sources.yml``.
         """
+        if os.path.lexists(self.project_dir / ".dango" / "monitors.yml"):
+            return
         try:
             from dango.analysis.config import save_monitors_config
             from dango.analysis.models import MonitorsConfig
@@ -1274,7 +1294,10 @@ on-run-end:
         project_yml = self.project_dir / ".dango" / "project.yml"
         if project_yml.exists():
             data = self.loader.load_yaml(project_yml)
-            data.setdefault("auth", {})["enabled"] = True
+            auth = data.setdefault("auth", {})
+            if auth.get("enabled") is True:
+                return  # nothing to change: leave the user's file and its comments alone
+            auth["enabled"] = True
             self.loader.save_yaml(data, project_yml)
 
     def _setup_auth(self, *, skip_wizard: bool = False, force: bool = False) -> bool:
@@ -1434,6 +1457,8 @@ on-run-end:
         Removes only paths created since init started (compared with a snapshot taken
         before the first write); files and directories that existed before are kept, and a
         pre-existing top-level file init changed (such as `.gitignore`) is put back.
+        In an existing project nothing inside a folder is deleted, and the saved copies are put
+        back instead.
         """
         from dango.logging import close_file_handlers
 
@@ -1446,8 +1471,12 @@ on-run-end:
             console.print("[dim]  Nothing recorded to roll back; no files were removed.[/dim]")
             return
 
-        for line in rollback_to_snapshot(self.project_dir, self._snapshot):
+        for line in rollback_to_snapshot(
+            self.project_dir, self._snapshot, existing_project=self._existing
+        ):
             console.print(f"[dim]  {escape(line)}[/dim]")
+        if self._copies:
+            finish_force_rollback(self.project_dir, self._copies)
 
         console.print("[green]✓[/green] Cleanup complete")
 

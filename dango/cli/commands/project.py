@@ -12,7 +12,12 @@ from dango.cli import console
 @click.command()
 @click.argument("project_name", required=False, default=".")
 @click.option("--skip-wizard", is_flag=True, help="Skip interactive wizard, create blank project")
-@click.option("--force", is_flag=True, help="Force initialization even if project exists")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Reinitialize an existing project. Keeps project.yml, sources.yml and monitors.yml; "
+    "copies the files it replaces to .dango/backups/.",
+)
 @click.pass_context
 def init(ctx: click.Context, project_name: str, skip_wizard: bool, force: bool) -> None:
     """
