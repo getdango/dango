@@ -1583,7 +1583,7 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
-        # A full refresh discards waiting rows, so not while some are of a resource it skips
+        # A full refresh discards waiting rows: not those of a resource it does not reload
         if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
             return {**refused, "uses_replace_mode": uses_replace_mode}
 
@@ -2116,7 +2116,7 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
-        # A full refresh discards waiting rows, so not while some are of a resource it skips
+        # A full refresh discards waiting rows: not those of a resource it does not reload
         if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
             return {**refused, "uses_replace_mode": uses_replace_mode}
 
