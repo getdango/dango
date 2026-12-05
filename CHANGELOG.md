@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A remote command that writes a lot of error or log output no longer stalls.** Over SSH, Dango read all of a server command's normal output before any of its error output. Once a few megabytes of error output (which includes log lines) were waiting, the command stopped on the server until Dango timed out; for `dango remote sync --wait` that could hold the sync lock, with Metabase stopped, for up to an hour. Both are now read together. This applies to every server command run this way, and only the computer running Dango needs this version.
+
 - **Connecting a data source no longer breaks the OAuth list, health checks and syncs.** A connection with a stored expiry (web sign-in for Google or Facebook, or `dango oauth facebook_ads`) raised an error when it was read back: the Secrets page list came back short or empty and a sync of that source stopped. Expiry times are now stored and compared in UTC, and connections saved by 1.0.14 or earlier work without signing in again. A Google connection has no expiry date (the value saved before was the lifetime of a short-lived access token), so none is shown for it. Expiry dates are shown as UTC dates.
 
 - **Disconnecting a data source on the Secrets page no longer reports success when the credentials were not removed.** It now shows an error and records no "source disconnected" audit event.
