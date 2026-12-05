@@ -58,6 +58,7 @@ def _sources(project: Path, names: tuple[str, ...]) -> None:
 
 
 def _archive(tmp_path: Path, members: list[str]) -> Path:
+    (tmp_path / "archived.duckdb").unlink(missing_ok=True)
     make_duckdb(tmp_path / "archived.duckdb", "archive")
     archive = tmp_path / "backup-1.tar.gz"
     with tarfile.open(archive, mode="w:gz") as tf:
@@ -263,3 +264,21 @@ def test_a_marked_project_is_not_synced_and_the_message_says_what_to_do(
         assert "older.tar.gz" in result["error"]
     assert rows(project) == list(range(1, NEWER + 1))
     assert "did not finish" in load_sync_history(project, NAME)[0]["error_message"]
+
+
+def test_an_interrupt_right_after_the_early_state_rename_puts_the_state_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, pipelines = _project(tmp_path, monkeypatch)
+    real = os.replace
+
+    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        real(src, dst, *args, **kwargs)
+        if ".pre-restore-" in Path(dst).name:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", replace)
+    result = _restore(tmp_path, project, [_WAREHOUSE])
+    assert result.exit_code == 1 and "Aborted!" in result.output, result.output
+    assert (pipelines / "mine" / "state.json").is_file() and not _kept(pipelines)
+    assert not (project / MARKER).exists()

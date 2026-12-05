@@ -61,7 +61,7 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path,
     project = tmp_path / "project"
     archive = prepare(project)
     snapshot = Snapshot(tmp_path, project, home)
-    with stop_at(0, None) as writes:
+    with stop_at(project, 0, None) as writes:
         assert restore(project, archive) is None
     assert any("warehouse.duckdb" in w for w in writes), writes
     assert _check(project, archive, "uninterrupted") is None
@@ -77,7 +77,7 @@ def test_an_exception_or_interrupt_at_any_write_loses_no_row(
     broken: list[str] = []
     for number in range(1, count + 1):
         snapshot.put_back()
-        with stop_at(number, failure) as writes:
+        with stop_at(project, number, failure) as writes:
             restore(project, archive)
         problem = _check(project, archive, f"{failure.__name__} before write {writes[number - 1]}")
         broken += [problem] if problem else []

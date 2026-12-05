@@ -93,8 +93,19 @@ class Snapshot:
             shutil.copytree(kept, live, symlinks=True)
 
 
+def _path_of(target: Any) -> str:
+    """The path of a write target: a path, or an open file."""
+    return os.fspath(target.name if hasattr(target, "write") else target)
+
+
+def _of_the_restore(project: Path, target: Any) -> bool:
+    """A file of the project or of dlt's state (not a temporary file a library makes elsewhere)."""
+    path = os.path.realpath(_path_of(target))
+    return path.startswith(os.path.realpath(project) + os.sep) or ".dlt" in Path(path).parts
+
+
 @contextmanager
-def stop_at(number: int, failure: type[BaseException] | None) -> Iterator[list[str]]:
+def stop_at(project: Path, number: int, failure: type[BaseException] | None) -> Iterator[list[str]]:
     """Count the restore's writes (copy, rename, delete); stop just before the *number*-th.
 
     *failure* is raised there; None kills the process.  Yields the writes seen.  The safety backup
@@ -105,9 +116,9 @@ def stop_at(number: int, failure: type[BaseException] | None) -> Iterator[list[s
 
     def wrap(real: Any, label: str) -> Any:
         def write(*args: Any, **kwargs: Any) -> Any:
-            if counting[0]:
-                target = args[1] if label != "delete" else args[0]
-                seen.append(f"{label} {getattr(target, 'name', target)}")
+            target = args[0] if label == "delete" else args[1]
+            if counting[0] and "dir_fd" not in kwargs and _of_the_restore(project, target):
+                seen.append(f"{label} {os.path.basename(_path_of(target))}")
                 if len(seen) == number:
                     counting[0] = failure is not None  # a later write may still fail the cleanup
                     if failure is None:
@@ -164,5 +175,5 @@ def killed_restore(project: Path, archive: Path, number: int) -> int:
 
 
 if __name__ == "__main__":
-    with stop_at(int(sys.argv[3]), None):
+    with stop_at(Path(sys.argv[1]), int(sys.argv[3]), None):
         restore(Path(sys.argv[1]), Path(sys.argv[2]))
