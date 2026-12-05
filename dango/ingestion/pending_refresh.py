@@ -1,22 +1,25 @@
 """dango/ingestion/pending_refresh.py
 
-Whether a `--full-refresh` would discard rows it does not reload. An earlier failed run can leave
-rows waiting to load. A full refresh discards them (the staged path drops the pipeline's pending
-packages after its swap, the replace-only path drops the whole pipeline), so it must not run when
-some of them belong to a resource this run does not reload (a narrowed or removed resource): the
-position of that resource is already past those rows. Reads the pipeline's local packages only.
-Local code: runs on Windows, macOS and Linux.
+What a `--full-refresh` must not discard of the resources it does not reload.
+
+Rows waiting to load: a full refresh discards the packages an earlier failed run left (the staged
+path drops them after its swap, the replace-only path drops the whole pipeline), so it must not run
+when some belong to a resource this run does not reload (narrowed or removed): that resource's
+position is already past them. Saved positions: the replace-only path drops the pipeline's state, so
+the state of a resource of the source that this run does not extract is put back.
+Reads and writes the local pipeline only. Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["unreloaded_rows_refusal"]
+__all__ = ["put_back_resource_state", "unreloaded_resource_state", "unreloaded_rows_refusal"]
 
 
 def _waiting_resources(pipeline: Any) -> set[tuple[str, str]]:
@@ -83,3 +86,34 @@ def unreloaded_rows_refusal(pipeline: Any, source: Any, source_name: str) -> str
             "its own schema."
         )
     return message
+
+
+def unreloaded_resource_state(pipeline: Any, source: Any) -> dict[tuple[str, str], Any]:
+    """Saved state of the source's resources that this run does not extract, by (dlt source, name).
+
+    A resource this run extracts is not in it, the parents of a selected one included (listed in
+    the source or not): it starts over. Neither is state under a name the source has no resource
+    for. Empty when the state cannot be read, as a full refresh also repairs a broken pipeline.
+    """
+    try:
+        extracted = {pipe.name for pipe in source.resources.extracted_pipes}
+        left_out = set(source.resources) - extracted
+        return {
+            (origin, name): copy.deepcopy(state)
+            for origin, section in pipeline.state.get("sources", {}).items()
+            for name, state in section.get("resources", {}).items()
+            if name in left_out
+        }
+    except Exception as exc:
+        logger.debug("pipeline_state_unreadable", error_type=type(exc).__name__)
+        return {}
+
+
+def put_back_resource_state(pipeline: Any, saved: dict[tuple[str, str], Any]) -> None:
+    """Write what `unreloaded_resource_state` returned into the new, empty *pipeline*."""
+    if not saved:
+        return
+    with pipeline.managed_state() as state:
+        for (origin, name), value in saved.items():
+            section = state.setdefault("sources", {}).setdefault(origin, {})
+            section.setdefault("resources", {})[name] = value
