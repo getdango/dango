@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
+from dango.config.models import DataSource
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from dango.ingestion.sources.setup_lifecycle import remove_source
 from tests.factories.custom_dataset_projects import tables_by_schema, warehouse
@@ -96,6 +97,18 @@ def loaded(root: Path, name: str, dataset: str | None = None) -> None:
     native = {"dataset_name": dataset} if dataset else {}
     write_sources(root, entry(name, **native))
     load(root, name, dataset=dataset)
+
+
+def csv_load_then_keep(root: Path, name: str) -> None:
+    """A configured csv source with one file, loaded by the real file loader."""
+    folder = root / "data" / f"{name}_files"
+    folder.mkdir(parents=True)
+    (folder / "a.csv").write_text("id,n\n1,x\n2,y\n", encoding="utf-8")
+    config = {"directory": str(folder), "file_pattern": "*.csv"}
+    write_sources(root, {"name": name, "type": "csv", "csv": config})
+    source = DataSource(name=name, type="csv", csv=config)
+    result = DltPipelineRunner(root)._run_csv_source(source)
+    assert result["status"] == "success", result
 
 
 def sentence_with(text: str, needle: str) -> str:
@@ -187,6 +200,38 @@ def test_remove_of_a_never_synced_source_claims_no_data(
     assert "Data still exists" not in out
     assert "raw_other" not in out
     assert "nothing for `dango db clean` to remove" in out
+
+
+@pytest.mark.usefixtures("_no_docs")
+def test_remove_with_only_dlt_tables_left_does_not_say_there_is_nothing_to_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "p"
+    loaded(root, "shop")
+    sql(root, "DROP TABLE raw_shop.events", "DROP TABLE raw_shop.events__kids")
+
+    out = removed(root, monkeypatch, "shop")
+
+    assert "nothing for" not in out
+    assert "no data tables of 'shop' were found" in out
+    assert "bookkeeping tables left in raw_shop" in out
+    cleaned(root, monkeypatch)
+    assert "raw_shop" not in tables_by_schema(root)
+
+
+@pytest.mark.usefixtures("_no_docs")
+def test_remove_of_a_file_source_names_its_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "p"
+    csv_load_then_keep(root, "files")
+
+    out = removed(root, monkeypatch, "files")
+
+    can = sentence_with(out, "raw_files.files")
+    assert can.startswith("`dango db clean` can remove")
+    cleaned(root, monkeypatch)
+    assert "raw_files" not in tables_by_schema(root)
 
 
 @pytest.mark.usefixtures("_no_docs")

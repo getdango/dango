@@ -475,6 +475,7 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
     from rich.prompt import Confirm
 
     from dango.config import get_config
+    from dango.ingestion.sources.kept_data import PREFIX
     from dango.ingestion.sources.setup_lifecycle import remove_source
     from dango.ingestion.sources.setup_schema import SourceSetupError
 
@@ -522,7 +523,7 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
                     "(the next 'dango run' fails until they are updated or removed).[/yellow]"
                 )
             console.print("[dim]Note: This does NOT delete data from DuckDB[/dim]")
-            console.print("[dim]      Use 'dango db clean' afterwards to remove data[/dim]\n")
+            console.print("[dim]      What stays is listed after removal[/dim]\n")
 
             if not Confirm.ask(f"Remove source '{source_name}'?"):
                 console.print("[yellow]Cancelled[/yellow]")
@@ -545,7 +546,7 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
                 f"[green]✓[/green] Removed {len(result.monitors_removed)} analysis monitor(s)"
             )
         for warning in result.warnings:
-            if not warning.startswith("Warehouse data is not deleted"):
+            if not warning.startswith(PREFIX):
                 console.print(f"[yellow]⚠️  {escape(warning)}[/yellow]")
         if result.files_failed:
             console.print(
@@ -616,17 +617,10 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
         console.print()
         console.print("[yellow]⚠️  Important:[/yellow]")
         console.print("  • Source configuration removed from sources.yml")
-        console.print("  • [bold]Data still exists[/bold] in DuckDB tables:")
-        console.print(f"    - raw.{source_name}")
-        console.print(f"    - staging.{source_name}")
-        console.print()
-        console.print("[dim]To clean up orphaned tables:[/dim]")
-        console.print(
-            "  [cyan]dango db clean[/cyan]  # Removes tables without source config (including this one)"
-        )
-        console.print()
-        console.print("[dim]Or to check data before cleanup:[/dim]")
-        console.print(f'  [cyan]dango db query "SELECT COUNT(*) FROM raw.{source_name}"[/cyan]')
+        console.print("  • No warehouse data was deleted")
+        for warning in result.warnings:
+            if warning.startswith(PREFIX):
+                console.print(f"  • {escape(warning)}", highlight=False)
         console.print()
 
     except SourceSetupError as e:

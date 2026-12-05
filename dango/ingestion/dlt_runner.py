@@ -3225,16 +3225,22 @@ Possible causes:
   • Staging model out of sync
 
 How to fix:
-  1. Run full refresh to reload schema
+  1. See the error details for what changed
   2. Check if staging model needs update
   3. Review API documentation for changes
 
 Fix commands:
-  # Reload all data with latest schema
-  dango sync {source_name} --full-refresh
+  # Sync again once the cause is fixed
+  dango sync {source_name}
 
   # Re-run dbt to update models
   dango run
+
+As a last resort: dango sync {source_name} --full-refresh
+It replaces this source's loaded tables with what the source returns now.
+Rows the source can no longer return are lost (short history, or rows loaded
+with --since or --backfill from before the start date). To keep a copy, run
+'dango stop' and copy data/warehouse.duckdb first.
 
 Error details: {shown}
 """
@@ -3296,8 +3302,7 @@ Troubleshooting steps:
   1. Check logs: dango start → Activity Logs
   2. Verify configuration: .dango/sources.yml
   3. Test with smaller date range
-  4. Try full refresh: dango sync {source_name} --full-refresh
-  5. Check API documentation for breaking changes
+  4. Check API documentation for breaking changes
 
 Need help? Visit: https://github.com/getdango/dango/issues
 """
