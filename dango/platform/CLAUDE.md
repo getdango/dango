@@ -122,7 +122,7 @@ platform/
 | `local/routing.py` | Read-only `routing.json` access (same file as `NetworkConfig.routing_file`); used by auth-disabled mode | `routing_file_path()`, `get_registered_domains()` |
 | `local/watcher.py` | File change detection | `DebouncedFileHandler`, `FileWatcher`, `MultiTargetWatcher`, `SyncTrigger` |
 | `local/watcher_lifecycle.py` | Watcher subprocess lifecycle. `kill_orphan_watchers` matches only the command line `[python, .../watcher_runner.py, <absolute project directory>]` whose directory resolves to exactly this project (never a substring or relative path) | `start_file_watcher`, `stop_file_watcher`, `get_watcher_status`, `get_watcher_pid_file_path` |
-| `local/watcher_runner.py` | Background watcher process | `main` |
+| `local/watcher_runner.py` | Background watcher process. Its output (`.dango/watcher.log`) is masked as written (`utils/log_redaction.redact_standard_streams`), and a failed command's stderr is masked before the 500-character cut | `main` |
 | `scheduling/scheduler.py` | APScheduler wrapper with SQLite persistence, event listeners, retry callback | `SchedulerService` |
 | `scheduling/resilience.py` | Resilience: retry with backoff, timeout via thread kill, cancellation | `ResilienceConfig`, `run_with_resilience`, `_execute_with_timeout`, `_raise_in_thread` |
 | `scheduling/history.py` | Execution history tracking for scheduled jobs | `record_start`, `record_completion`, `record_failure`, `get_schedule_history`, `get_recent_history`, `get_average_duration`, `get_last_run`, `cleanup_old_records` |
