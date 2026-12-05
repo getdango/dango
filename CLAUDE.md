@@ -117,7 +117,8 @@ dango/                          # Python package source
 │   ├── helpers/                # CLI helper subpackage (TASK-006)
 │   │   ├── __init__.py         # Package marker
 │   │   ├── port_manager.py     # Port checking utilities
-│   │   └── process_manager.py  # FastAPI server process management
+│   │   ├── process_manager.py  # FastAPI server process management
+│   │   └── start_guard.py      # What a failed `dango start` says and undoes
 │   ├── utils.py                # CLI display helpers + project context
 │   ├── db_helpers.py           # Database inspection helpers
 │   ├── env_helpers.py          # Environment setup helpers
