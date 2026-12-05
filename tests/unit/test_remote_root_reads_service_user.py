@@ -61,7 +61,10 @@ def _assert_no_root_project_tool(command: str) -> None:
 class TestResetMetabase:
     def _run(self, tmp_path: Path) -> list[str]:
         ssh = MagicMock()
-        ssh.exec_command.side_effect = lambda c, *a, **k: _ok("a" * 32 if "print(" in c else "ok")
+        gone = CommandResult(stdout="", stderr="no such volume", exit_code=1)
+        ssh.exec_command.side_effect = lambda c, *a, **k: (
+            gone if "docker volume inspect" in c else _ok("a" * 32 if "print(" in c else "ok")
+        )
         p1, p2 = _patch_cloud(ssh, tmp_path)
         with (
             p1,

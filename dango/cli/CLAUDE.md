@@ -44,7 +44,7 @@ Click-based command-line interface for all Dango operations — project init, so
 | `commands/remote.py` (703 lines) | `remote` group → `push`, `rollback`, `firewall`, `domain` subgroups + management commands | `remote`, `remote_push()`, `remote_rollback()`, `firewall`, `domain` |
 | `commands/migrate.py` | `migrate` group (`status`, `run`) | `migrate` |
 | `commands/serve.py` (382 lines) | `serve` production foreground server with `--workers` option; binds 127.0.0.1 on a cloud server or when local auth is explicitly off and no `--host` is given (see `helpers/bind_host.py`). Metabase setup failure is non-fatal (prints warning, continues to uvicorn). Detects (never repairs) a lost Metabase admin credential: `missing`/`unreadable` print the repair commands synchronously (no HTTP); `rejected` is checked by a daemon thread started just before uvicorn (polls `/api/health` up to 180 s, then one login; silent if Metabase never becomes healthy). Runs only when the credential migration returned `not_required` (at most one login per start). | `serve()` |
-| `commands/deploy.py` (1087 lines) | `deploy` group (wizard default, --byos, destroy). BYOS destroy checks for mounts (`platform/cloud/destroy_guard.py`) before anything is stopped and again before each recursive delete; a refusal, failed delete, lost or missing SSH access exits non-zero and keeps `.dango/cloud.yml` | `deploy`, `deploy_destroy()` |
+| `commands/deploy.py` (1071 lines) | `deploy` group (wizard default, --byos, destroy). BYOS destroy checks for mounts (`platform/cloud/destroy_guard.py`) before anything is stopped and again before each recursive delete; the Docker teardown (`platform/cloud/destroy_teardown.py`) must succeed and leave no container or volume of the project; a refusal, unfinished teardown, failed delete, lost or missing SSH access exits non-zero and keeps `.dango/cloud.yml` | `deploy`, `deploy_destroy()` |
 | `commands/deploy_wizard.py` (923 lines) | Interactive wizard steps 1-8 + BYOS wizard + non-interactive | `run_wizard()`, `run_non_interactive()`, `WizardConfig`, `run_byos_wizard()`, `run_byos_non_interactive()`, `BYOSConfig` |
 | `commands/deploy_provision.py` (1000 lines) | Provisioning orchestration (DO + BYOS) + cleanup | `run_provisioning()`, `run_byos_setup()`, `ProvisionResult`, `BYOSResult`, `_ResourceTracker` |
 | `commands/remote_env.py` | `remote env` subgroup (set, get, list, delete) | `env` (Click group) |
@@ -136,7 +136,7 @@ dango (top-level group)
 │   ├── upload                   ← commands/remote_upload.py
 │   ├── upgrade, resize, migrate (off) ← commands/remote_ops.py
 │   ├── metabase-repair-admin    ← commands/remote_metabase_admin.py
-│   ├── repair, reset-metabase   ← commands/remote_repair.py (repair's remote schema scan resolves admin credentials through `dango.security.metabase_config`, with cloud mode explicit because SSH does not inherit the systemd environment)
+│   ├── repair, reset-metabase   ← commands/remote_repair.py (repair's remote schema scan resolves admin credentials through `dango.security.metabase_config`, with cloud mode explicit because SSH does not inherit the systemd environment; `reset-metabase` deletes `metabase.yml` and the saved credential only after `platform/cloud/metabase_volume.py` proves the old volume is gone)
 │   ├── env (subgroup)          ← commands/remote_env.py
 │   │   ├── set, get, list, delete
 │   ├── auth (subgroup)         ← commands/remote_auth.py

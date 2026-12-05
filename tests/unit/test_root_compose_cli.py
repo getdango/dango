@@ -34,6 +34,8 @@ class _CliSSH(FakeRootSSH):
         result = super().exec_command(command, timeout=timeout, **kw)
         if "MetabaseCredentialStore" in command:
             return CommandResult(_ID + "\n", "", 0)
+        if "docker volume inspect" in command:
+            return CommandResult("", "no such volume", 1)  # the volume check after removal
         return result
 
 
@@ -209,5 +211,5 @@ class TestDestroy:
         assert result.exit_code == 0, result.output
         assert (
             f"legacy:cd /srv/dango/project && COMPOSE_PROJECT_NAME={_PROJECT} docker compose "
-            "down --volumes --rmi local 2>/dev/null || true"
+            "down --volumes --rmi local"
         ) in ssh.events
