@@ -45,7 +45,8 @@ def add_tree(tf: tarfile.TarFile, root: Path, arcname: str) -> None:
     """Add regular files and directories below *root* as *arcname*/…, never following links.
 
     ``BACKUP_EXCLUDES`` names are left out; links and special files are left out with a
-    warning (a restore refuses archives that contain them).
+    warning (a restore refuses archives that contain them).  Open *tf* with
+    ``dereference=True``, or the other names of a hard linked file become link members.
     """
     tf.add(str(root), arcname=arcname, recursive=False)
     for dirpath, dirnames, filenames in os.walk(root):

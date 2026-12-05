@@ -2140,6 +2140,7 @@ def {module_name}_resource(api_key: str):
             console.print("  • start_date is only used for the FIRST sync")
             console.print("  • Future syncs load NEW data since last run")
             console.print("  • To reload history, use 'dango sync --full-refresh'")
+            console.print("    Rows the source can no longer return are lost.")
 
             # Per-source education (use dlt_function from metadata as identifier)
             dlt_func = (metadata or {}).get("dlt_function", "")
@@ -2149,6 +2150,7 @@ def {module_name}_resource(api_key: str):
                 console.print("  • Yesterday's data may be incomplete until processed")
                 console.print("  • Lookback window (7 days) automatically re-fetches recent data")
                 console.print("  • Changing dimensions later requires 'dango sync --full-refresh'")
+                console.print("    Rows the source can no longer return are lost.")
             elif dlt_func == "google_ads":
                 console.print("\n[yellow]Google Ads-specific notes:[/yellow]")
                 console.print("  • start_date controls the initial history load")

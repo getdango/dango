@@ -126,17 +126,24 @@ def fresh_dlt_runtime(monkeypatch: pytest.MonkeyPatch):
     dlt initialises its runtime (and starts telemetry) once per process, when the run context
     is first created, so a test that asserts the runtime starts during a sync only sees that
     when no earlier test in the same process has already created the context.
+
+    Both are reset again afterwards: the context keeps the settings of the project it was
+    pointed at (its ``.dlt/config.toml`` and secrets), which later tests must not inherit.
     """
     from dlt.common.configuration.container import Container
     from dlt.common.configuration.specs.pluggable_run_context import PluggableRunContext
     from dlt.common.runtime import anon_tracker, telemetry
 
-    telemetry.stop_telemetry()
-    container = Container()
-    if PluggableRunContext in container:
-        del container[PluggableRunContext]
+    def _reset() -> None:
+        telemetry.stop_telemetry()
+        container = Container()
+        if PluggableRunContext in container:
+            del container[PluggableRunContext]
+
+    _reset()
     monkeypatch.setattr(anon_tracker, "_ANON_TRACKER_ENDPOINT", None)
     yield
+    _reset()
 
 
 def pytest_sessionstart(session):

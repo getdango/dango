@@ -47,6 +47,7 @@ from dango.ingestion.file_refresh import (
     finish_aborted_refresh,
     restore_refresh_backup,
     run_in_write_window,
+    settle_refresh_backup,
 )
 from dango.ingestion.interrupts import (
     find_sync_timeout,
@@ -72,7 +73,6 @@ from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_ski
 from dango.utils.duckdb_lock_text import is_lock_error_text, rewrite_lock_text
 from dango.utils.error_text import redacted_error_text, rich_error_text
 from dango.utils.redact import redact_project_text
-from dango.utils.refresh_backup import refresh_backup_table_name
 from dango.utils.tls_errors import print_guidance_for_install_failure
 
 if TYPE_CHECKING:
@@ -1212,7 +1212,7 @@ class DltPipelineRunner:
                 "csv-empty-replace-restore",
             )
             error_msg = (
-                f"Sync returned 0 rows — existing {pre_refresh_rows:,} rows "
+                f"Sync returned 0 rows — existing {refresh.previous_rows:,} rows "
                 f"preserved. To force sync with empty data, use: "
                 f"dango sync {source_config.name} --allow-empty-replace"
             )
@@ -1226,18 +1226,17 @@ class DltPipelineRunner:
                 "uses_replace_mode": True,
             }
 
-        # Clean up backup table on success
-        if refresh.has_backup:
-            conn = _connect_with_lock_retry(
-                self.duckdb_path, source_config.name, "csv-backup-cleanup"
-            )
-            try:
-                conn.execute(
-                    f"DROP TABLE IF EXISTS "
-                    f'"{target_schema}"."{refresh_backup_table_name(source_config.name)}"'
-                )
-            finally:
-                conn.close()
+        # Drop the backup, or put it back when failed files leave the new table short of it
+        kept = settle_refresh_backup(
+            refresh,
+            merged,
+            duckdb_path=self.duckdb_path,
+            source_name=source_config.name,
+            target_schema=target_schema,
+            label="csv",
+        )
+        if kept is not None:
+            return kept
 
         # No files found, no data loaded, no deletions → error
         if (
@@ -1385,7 +1384,7 @@ class DltPipelineRunner:
                 "local-files-empty-replace-restore",
             )
             error_msg = (
-                f"Sync returned 0 rows — existing {pre_refresh_rows:,} rows "
+                f"Sync returned 0 rows — existing {refresh.previous_rows:,} rows "
                 f"preserved. To force sync with empty data, use: "
                 f"dango sync {source_config.name} --allow-empty-replace"
             )
@@ -1399,18 +1398,17 @@ class DltPipelineRunner:
                 "uses_replace_mode": True,
             }
 
-        # Clean up backup table on success
-        if refresh.has_backup:
-            conn = _connect_with_lock_retry(
-                self.duckdb_path, source_config.name, "local-files-backup-cleanup"
-            )
-            try:
-                conn.execute(
-                    f"DROP TABLE IF EXISTS "
-                    f'"{target_schema}"."{refresh_backup_table_name(source_config.name)}"'
-                )
-            finally:
-                conn.close()
+        # Drop the backup, or put it back when failed files leave the new table short of it
+        kept = settle_refresh_backup(
+            refresh,
+            merged,
+            duckdb_path=self.duckdb_path,
+            source_name=source_config.name,
+            target_schema=target_schema,
+            label="local-files",
+        )
+        if kept is not None:
+            return kept
 
         # No files found, no data loaded, no deletions → error
         if (
@@ -3239,16 +3237,23 @@ Possible causes:
   • Staging model out of sync
 
 How to fix:
-  1. Run full refresh to reload schema
+  1. See the error details for what changed
   2. Check if staging model needs update
   3. Review API documentation for changes
 
 Fix commands:
-  # Reload all data with latest schema
-  dango sync {source_name} --full-refresh
+  # Sync again once the cause is fixed
+  dango sync {source_name}
 
   # Re-run dbt to update models
   dango run
+
+As a last resort: dango sync {source_name} --full-refresh
+It replaces this source's loaded tables with what the source returns now.
+Rows the source can no longer return are lost (short history, or rows loaded
+with --since or --backfill from before the start date). To keep a copy, run
+'dango stop' and copy data/warehouse.duckdb (and
+data/warehouse.duckdb.wal, if it is there) first.
 
 Error details: {shown}
 """
@@ -3310,8 +3315,7 @@ Troubleshooting steps:
   1. Check logs: dango start → Activity Logs
   2. Verify configuration: .dango/sources.yml
   3. Test with smaller date range
-  4. Try full refresh: dango sync {source_name} --full-refresh
-  5. Check API documentation for breaking changes
+  4. Check API documentation for breaking changes
 
 Need help? Visit: https://github.com/getdango/dango/issues
 """

@@ -1026,6 +1026,11 @@ async function triggerFullRefresh(sourceName) {
         return;
     }
 
+    // A full refresh can lose rows, so one click on the menu item must not start it
+    if (!confirm(`Full refresh of "${sourceName}"?\n\nThe tables this source loads are replaced with what the source returns now. Rows the source can no longer return are lost.`)) {
+        return;
+    }
+
     try {
         activeSyncs.set(sourceName, Date.now());
         updateSourceStatus(sourceName, 'syncing');
