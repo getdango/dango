@@ -3240,7 +3240,8 @@ As a last resort: dango sync {source_name} --full-refresh
 It replaces this source's loaded tables with what the source returns now.
 Rows the source can no longer return are lost (short history, or rows loaded
 with --since or --backfill from before the start date). To keep a copy, run
-'dango stop' and copy data/warehouse.duckdb first.
+'dango stop' and copy data/warehouse.duckdb (and
+data/warehouse.duckdb.wal, if it is there) first.
 
 Error details: {shown}
 """

@@ -116,9 +116,15 @@ def kept_data_warnings(
         else:
             stays = [*stays, row]
     if stays:
+        # The sync position stays while the source's own tables do: dropped by hand, it would
+        # still be applied to a source added again under the same name.
+        again = (
+            f". If you drop them and later add '{name}' again, run `dango sync {name} "
+            "--full-refresh` as its first sync (Dango still remembers what it already loaded)."
+        )
         lines.append(
             f"{PREFIX}`dango db clean` does not remove these, they stay until you drop them with "
-            f"a DuckDB client: {_listed(stays)}"
+            f"a DuckDB client: {_listed(stays)}{again if len(stays) > len(staging) else ''}"
         )
     for sharers, tables in sorted(shared.items()):
         who = " and ".join(f"source '{other}'" for other in sharers)

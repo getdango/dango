@@ -1089,7 +1089,8 @@ def sync(
         if full_refresh:
             console.print(
                 "[yellow]Full refresh mode: the tables each source loads this run will be "
-                "dropped and reloaded; tables it does not load stay untouched[/yellow]"
+                "dropped and reloaded; tables it does not load stay untouched. "
+                "Rows the source can no longer return are lost.[/yellow]"
             )
             if not yes and not safe_confirm(
                 "Full refresh will reload the tables each source loads. Continue?", default=False

@@ -5,6 +5,7 @@ Advice after a failed sync must not lead to lost rows, and `source remove` must 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -13,12 +14,16 @@ from unittest.mock import patch
 import pytest
 from click.testing import CliRunner
 
+from dango.cli import source_wizard
+from dango.cli.commands import mcp_operations
 from dango.config.models import DataSource
 from dango.ingestion.dlt_runner import DltPipelineRunner
+from dango.ingestion.sources.registry import SOURCE_REGISTRY
 from dango.ingestion.sources.setup_lifecycle import remove_source
 from tests.factories.custom_dataset_projects import tables_by_schema, warehouse
 from tests.factories.dlt_state_projects import entry, isolate_home, write_sources
 from tests.factories.ownership_runs import cleaned, load, sql
+from tests.unit.test_sync_full_refresh_prompt import _invoke
 
 pytestmark = pytest.mark.unit
 
@@ -47,6 +52,7 @@ def test_schema_error_advice_says_what_a_full_refresh_loses() -> None:
     assert "Rows the source can no longer return are lost" in flat
     assert "--since" in flat and "--backfill" in flat
     assert "dango stop" in flat and "data/warehouse.duckdb" in flat
+    assert "data/warehouse.duckdb.wal, if it is there" in flat
 
 
 def test_generic_error_advice_does_not_suggest_a_full_refresh() -> None:
@@ -71,6 +77,36 @@ def test_generic_error_advice_does_not_suggest_a_full_refresh() -> None:
 def test_no_error_category_names_full_refresh_without_its_cost(message: str) -> None:
     flat = " ".join(guidance(message).split())
     assert "full-refresh" not in flat or "are lost" in flat
+
+
+# --- other places that offer a full refresh --------------------------------------------------------
+
+COST = "Rows the source can no longer return are lost."
+
+
+def test_cli_full_refresh_confirm_says_what_is_lost() -> None:
+    result, _run_sync = _invoke(["--full-refresh"], input_text="yes\nno\n", interactive=True)
+    plain = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+    assert COST in plain, plain
+
+
+def test_mcp_full_refresh_warning_and_docstring_say_what_is_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_sources(tmp_path, entry("shop"))
+    monkeypatch.setattr(mcp_operations, "_get_project_root", lambda: tmp_path)
+    result = mcp_operations.run_sync("shop", full_refresh=True, dry_run=True)
+    assert COST in result["warnings"], result
+    assert COST in " ".join(str(mcp_operations.run_sync.__doc__).split())
+
+
+def test_wizard_full_refresh_hints_say_what_is_lost() -> None:
+    hint = [line for line in SOURCE_REGISTRY["google_analytics"]["setup_guide"] if "full" in line]
+    assert hint and all(COST in line for line in hint), hint
+    wizard = Path(source_wizard.__file__).read_text(encoding="utf-8").splitlines()
+    offers = [n for n, line in enumerate(wizard) if "dango sync --full-refresh" in line]
+    assert len(offers) == 2
+    assert all(COST in wizard[n + 1] for n in offers)
 
 
 # --- what `source remove` says it left behind ----------------------------------------------------
@@ -140,6 +176,7 @@ def test_remove_names_the_real_tables_and_what_db_clean_does_with_each(
     stays = sentence_with(out, "staging.stg_shop__events")
     assert "`dango db clean` does not remove" in stays
     assert "raw_shop" not in stays
+    assert "--full-refresh" not in stays  # only dbt tables stay: no sync position at stake
 
     cleaned(root, monkeypatch)  # the claims hold
     left = tables_by_schema(root)
@@ -159,6 +196,9 @@ def test_remove_of_a_custom_dataset_does_not_promise_db_clean(
     assert "raw.shop" not in out and "raw_shop" not in out
     stays = sentence_with(out, "analytics.events")
     assert "`dango db clean` does not remove" in stays
+    assert "add 'shop' again, run `dango sync shop --full-refresh` as its first sync" in stays, (
+        stays
+    )
     assert "can remove" not in out
 
     cleaned(root, monkeypatch)
@@ -255,7 +295,14 @@ def test_service_result_carries_the_notes_without_changing_the_warehouse(tmp_pat
     root = tmp_path / "p"
     loaded(root, "shop")
     other: Any = {"name": "crm", "type": "dlt_native", "dlt_native": entry("crm")["dlt_native"]}
-    write_sources(root, entry("shop"), other)
+    longer: Any = {**other, "name": "shop__eu"}
+    write_sources(root, entry("shop"), other, longer)
+    sql(
+        root,
+        "CREATE SCHEMA staging",
+        "CREATE TABLE staging.stg_shop__events AS SELECT 1 AS id",
+        "CREATE TABLE staging.stg_shop__eu__events AS SELECT 1 AS id",
+    )
     before = tables_by_schema(root)
 
     dry = remove_source(root, "shop", dry_run=True)
@@ -263,6 +310,9 @@ def test_service_result_carries_the_notes_without_changing_the_warehouse(tmp_pat
 
     for result in (dry, real):
         notes = [w for w in result.warnings if w.startswith("Warehouse: ")]
-        assert any("raw_shop.events" in note for note in notes), result.warnings
+        can = [note for note in notes if "raw_shop.events" in note]
+        assert can and can[0].startswith("Warehouse: `dango db clean` can remove"), notes
+        assert any("staging.stg_shop__events" in note for note in notes), notes
+        assert not any("stg_shop__eu__events" in note for note in notes), notes
         assert all(note.isascii() for note in notes)
     assert tables_by_schema(root) == before
