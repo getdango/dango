@@ -116,6 +116,17 @@ def logging_to(project: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
 
 @pytest.mark.unit
 class TestBookkeepingIsNotSecret:
+    def test_those_field_names_stay_secret_outside_a_service_account_key(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".dlt").mkdir()
+        (tmp_path / ".dlt" / "secrets.toml").write_text(
+            '[sources.custom]\ntype = "canary-type-value"\ntoken_uri = "canary-uri-value"\n',
+            encoding="utf-8",
+        )
+
+        assert load_secret_values(tmp_path) == {"canary-type-value", "canary-uri-value"}
+
     def test_ordinary_words_survive_and_credentials_do_not(self, project: Path) -> None:
         values = load_secret_values(project)
 
