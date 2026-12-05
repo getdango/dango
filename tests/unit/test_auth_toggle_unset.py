@@ -122,6 +122,39 @@ class TestRequests:
         assert "dango auth enable" in calls[0].kwargs["detail"]
         assert "dango auth disable" in calls[0].kwargs["detail"]
 
+    def test_a_file_removed_while_running_keeps_sign_in_on(self, project: AuthProject) -> None:
+        project.create_db()
+        project.write_toggle("enabled: true\n")
+        client = build_client(project.root)
+        assert client.get("/api/probe").status_code == 401
+
+        project.toggle_path.unlink()
+        with patch("dango.web.middleware.auth.logger") as logger:
+            with patch("dango.web.middleware.auth._AUTH_TOGGLE_CACHE_TTL", 0.0):
+                resp = client.get("/api/probe")
+
+        assert resp.status_code == 401
+        calls = [c for c in logger.warning.call_args_list if c.args[0] == "auth_toggle_no_value"]
+        assert len(calls) == 1
+        assert "missing" in calls[0].kwargs["detail"]
+
+    def test_the_logged_steps_work_for_a_removed_file(self, project: AuthProject) -> None:
+        project.create_db()
+        project.add_user(email="admin@test.com", role=Role.ADMIN)
+        client = build_client(project.root)
+
+        with patch("dango.web.middleware.auth._AUTH_TOGGLE_CACHE_TTL", 0.0):
+            assert client.get("/api/probe").status_code == 401
+            _cli(project, "enable", answers="admin@test.com\n")
+            _cli(project, "disable", answers="y\n")
+            assert client.get("/api/probe").status_code == 200
+
+    def test_no_file_and_no_auth_db_is_unchanged(self, project: AuthProject) -> None:
+        resp = build_client(project.root).get("/api/probe")
+
+        assert resp.status_code == 200
+        assert resp.json()["auth_disabled"] is True
+
 
 @pytest.mark.unit
 class TestCommands:
