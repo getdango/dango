@@ -601,8 +601,11 @@ function Install-DangoGlobal {
     Write-Host ""
 
     # Get the folder pip --user puts dango.exe in. Ask Python: on Windows it is
-    # USER_BASE\PythonXY\Scripts, not USER_BASE\Scripts.
-    $userScriptsDir = & $PythonCmd -c "import sysconfig; print(sysconfig.get_path('scripts', sysconfig.get_preferred_scheme('user')))"
+    # USER_BASE\PythonXY\Scripts, not USER_BASE\Scripts. It comes back as base64 because Python
+    # writes a pipe in one code page and Windows PowerShell reads it in another, which garbles an
+    # accented or Cyrillic user name.
+    $encoded = & $PythonCmd -c "import base64, sysconfig; print(base64.b64encode(sysconfig.get_path('scripts', sysconfig.get_preferred_scheme('user')).encode('utf-8')).decode('ascii'))"
+    $userScriptsDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
     $script:DangoExe = Join-Path $userScriptsDir "dango.exe"
 
     # Check if dango command is accessible BEFORE we modify PATH
