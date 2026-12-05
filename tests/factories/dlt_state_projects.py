@@ -124,15 +124,29 @@ def drop_schema(root: Path, schema: str) -> None:
 
 
 def record_tables(con: Any, schema: str) -> None:
-    """Add a `_dlt_version` naming every table of `schema`: the proof `db clean` needs to drop them."""
-    names = [
-        row[0]
-        for row in con.execute(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = ?", [schema]
-        ).fetchall()
-    ]
-    stored = json.dumps({"tables": {name: {} for name in [*names, "_dlt_version"]}})
+    """Give `schema` the proof `db clean` needs to drop its tables.
+
+    Every table not named `_dlt_*` gets dlt's row columns, and a `_dlt_version` records the name
+    and columns of every table, as a dlt load would.
+    """
+    rows = con.execute(
+        "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = ?",
+        [schema],
+    ).fetchall()
     quoted = schema.replace('"', '""')
+    tables: dict[str, Any] = {"_dlt_version": {}}
+    for name, kind in rows:
+        qualified = f'"{quoted}"."{name.replace(chr(34), chr(34) * 2)}"'
+        if kind == "BASE TABLE" and not name.startswith("_dlt_"):
+            for column in ("_dlt_load_id", "_dlt_id"):
+                con.execute(f"ALTER TABLE {qualified} ADD COLUMN IF NOT EXISTS {column} VARCHAR")
+        columns = con.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = ? AND table_name = ?",
+            [schema, name],
+        ).fetchall()
+        tables[name] = {"columns": {column: {} for (column,) in columns}}
+    stored = json.dumps({"tables": tables})
     con.execute(f'CREATE OR REPLACE TABLE "{quoted}"._dlt_version AS SELECT ? AS schema', [stored])
 
 
