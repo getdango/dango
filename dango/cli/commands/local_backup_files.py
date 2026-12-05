@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import tarfile
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from rich.markup import escape
 
@@ -27,6 +27,14 @@ from dango.platform.cloud.restore_pipeline_state import (
 )
 
 SRV_PREFIX = "/srv/dango/project/"
+
+#: Windows reserves these names for devices, with or without an extension.
+_WINDOWS_DEVICES = frozenset(
+    ["con", "prn", "aux", "nul", "conin$", "conout$"]
+    + [port + digit for port in ("com", "lpt") for digit in "0123456789¹²³"]
+)
+#: Not allowed in a Windows file name; ``\\`` separates and ``:`` names a drive or a stream.
+_WINDOWS_FORBIDDEN = frozenset('\\:<>"|?*') | frozenset(map(chr, range(32)))
 
 
 def add_tree(tf: tarfile.TarFile, root: Path, arcname: str) -> None:
@@ -135,3 +143,26 @@ def is_backup_member(rel_path: str) -> bool:
     if rel_path in DB_SIDECARS:  # carried by a safety backup when a checkpoint failed
         return True
     return any(rel_path.startswith(d + "/") for d in BACKUP_DIRS)
+
+
+def is_safe_member_path(rel_path: str, *, windows: bool = os.name == "nt") -> bool:
+    """True if every part of *rel_path* is an ordinary file name on this system.
+
+    ``..`` is refused everywhere: it passes the prefix check of :func:`is_backup_member`
+    and then points somewhere else.  On Windows, names the system would reject, rewrite
+    or open as something other than that file are refused too.
+    """
+    parts = rel_path.split("/")
+    if ".." in parts:
+        return False
+    return not windows or not any(
+        _WINDOWS_FORBIDDEN.intersection(part)
+        or part.endswith((".", " "))
+        or part.split(".", 1)[0].rstrip(" ").lower() in _WINDOWS_DEVICES
+        for part in parts
+    )
+
+
+def is_inside(dest: PurePath, root: PurePath) -> bool:
+    """True if resolved path *dest* is below resolved path *root* (case as the system treats it)."""
+    return root in dest.parents

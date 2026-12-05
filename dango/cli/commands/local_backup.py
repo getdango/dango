@@ -11,6 +11,7 @@ Command hierarchy::
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import tarfile
 import tempfile
@@ -27,6 +28,8 @@ from dango.cli.commands.local_backup_files import (
     add_tree,
     clear_sidecar,
     is_backup_member,
+    is_inside,
+    is_safe_member_path,
     member_rel_path,
     reset_state_for_restored_warehouse,
 )
@@ -186,9 +189,10 @@ def _extract_archive(
     ``.dlt/secrets.toml``, is skipped and listed.  Metabase H2 files (metabase/) are
     skipped — they are Docker volume paths not relevant locally.  On a cloud server an
     ``auth.yml`` that would turn authentication off is not restored.  Each file is
-    streamed to a temporary file and renamed into place.  Paths that resolve outside
-    *project_root* (path traversal, or a symlink pointing elsewhere) are not written;
-    their relative paths are returned so the caller can report an incomplete restore.
+    streamed to a temporary file and renamed into place.  Unsafe names
+    (:func:`is_safe_member_path`) and paths that resolve outside *project_root* (for
+    example through a symlink) are not written; their relative paths are returned so the
+    caller can report an incomplete restore.
     Once the warehouse has been replaced, the dlt state is reset even if a later step
     fails or is interrupted (that error propagates).
     """
@@ -210,7 +214,12 @@ def _extract_archive(
                 if member_rel_path(m.name).rstrip("/").split("/", 1)[0] != "metabase" and m.isfile()
             ]
             # Where each member lands; a WAL carried by the archive (safety backup) is kept.
-            carried = {(project_root / member_rel_path(m.name)).resolve() for m in members}
+            # Other names are never resolved: a network path would be contacted on Windows.
+            carried = {
+                (project_root / rel).resolve()
+                for rel in (member_rel_path(m.name) for m in members)
+                if is_backup_member(rel) and is_safe_member_path(rel)
+            }
             for member in members:
                 rel_path = member_rel_path(member.name)
                 if rel_path == CLOUD_CONFIG_FILE:  # an older archive's copy describes the server
@@ -221,9 +230,12 @@ def _extract_archive(
                 if not is_backup_member(rel_path):
                     rejected.append(rel_path)
                     continue
+                # Defend against path traversal: unsafe names, then links leading outside.
+                if not is_safe_member_path(rel_path):
+                    skipped.append(rel_path)
+                    continue
                 dest = (project_root / rel_path).resolve()
-                # Defend against path traversal (absolute paths, .. components, outside symlinks)
-                if not str(dest).startswith(str(resolved_root) + "/") and dest != resolved_root:
+                if not is_inside(dest, resolved_root):
                     skipped.append(rel_path)
                     continue
                 src_f = tf.extractfile(member)
@@ -427,19 +439,22 @@ def _restore_locked(project_root: Path, archive_path: Path, yes: bool) -> None:
     except (OSError, tarfile.TarError) as exc:
         console.print(f"[red]Error:[/red] Restore failed: {escape(str(exc))}")
         if safety_path and safety_path.exists():
+            # A Windows path cannot contain '"', so double quotes are always enough there.
+            quoted = f'"{safety_path}"' if os.name == "nt" else shlex.quote(str(safety_path))
             console.print(
                 f"[yellow]You can recover from the safety backup: "
-                f"dango backup restore {safety_path} --yes[/yellow]"
+                f"dango backup restore {escape(quoted)} --yes[/yellow]"
             )
         raise click.Abort() from exc
 
     if skipped:
         console.print(
             "[red]Restore incomplete:[/red] these files were not restored because their "
-            "destination is outside the project (for example a symlink pointing elsewhere):"
+            "destination is outside the project (for example a symlink pointing elsewhere) "
+            "or their name is not allowed (it contains '..', or this system cannot use it):"
         )
         for rel_path in skipped:
-            console.print(f"  {rel_path}")
+            console.print(f"  {escape(rel_path)}")
         if safety_path and safety_path.exists():
             console.print(f"  Safety backup: {safety_path.name}")
         raise click.Abort()
