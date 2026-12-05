@@ -41,7 +41,7 @@ def _flat(output: str) -> str:
 
 
 def _docker_port_conflict(port: int, platform: str, tools: set[str]) -> str:
-    """The text `_check_docker_ports` prints for a busy Metabase port on *platform*."""
+    """The advice `_check_docker_ports` prints for a busy port on *platform*."""
     config = MagicMock(metabase_port=port, dbt_docs_port=port)
 
     @click.command()
@@ -58,7 +58,8 @@ def _docker_port_conflict(port: int, platform: str, tools: set[str]) -> str:
     ):
         result = CliRunner().invoke(command, [])
     assert result.exit_code == 1, result.output
-    return _flat(result.output)
+    # from the advice on: a debug log of the failed process lookup comes before it
+    return _flat(result.output).split("Other options:", 1)[1]
 
 
 class TestDockerPortConflictAdvice:

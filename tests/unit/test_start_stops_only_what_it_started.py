@@ -195,6 +195,21 @@ class TestWarehouseLocked:
 
 
 class TestUnexpectedErrorRollback:
+    def test_project_that_cannot_be_found_stops_nothing(
+        self, project: Path, free_port: int
+    ) -> None:
+        run = _Run(project, free_port)
+        run.extra.append(
+            patch("dango.cli.utils.require_project_context", side_effect=ValueError("no project"))
+        )
+
+        result, output = run.invoke()
+
+        assert result.exit_code == 1, output
+        run.assert_nothing_stopped()
+        assert "Unexpected error: no project" in output
+        assert "nothing to roll back" in output
+
     def test_before_anything_started(self, project: Path, free_port: int) -> None:
         run = _Run(project, free_port)
         run.extra.append(
@@ -206,7 +221,7 @@ class TestUnexpectedErrorRollback:
         assert result.exit_code == 1, output
         run.assert_nothing_stopped()
         assert "Unexpected error: broken [warehouse]" in output
-        assert "Nothing was stopped" in output
+        assert "nothing to roll back" in output
         assert "Rolling back" not in output
 
     def test_after_containers_only_containers_are_stopped(
@@ -291,6 +306,23 @@ class TestServerAlreadyRunning:
         assert "dango stop" in output
         assert server_stand_in.poll() is None
         assert _recorded_pid(project) == server_stand_in.pid
+
+    def test_old_format_pid_file_is_not_called_this_server(
+        self, project: Path, free_port: int, server_stand_in: subprocess.Popen[bytes]
+    ) -> None:
+        """A bare PID may have been reused: say so, and still stop nothing."""
+        get_pid_file_path(project).write_text(str(server_stand_in.pid), encoding="utf-8")
+        run = _Run(project, free_port)
+
+        result, output = run.invoke()
+
+        assert result.exit_code == 1, output
+        run.assert_nothing_stopped()
+        run.start_docker.assert_not_called()
+        assert "cannot tell whether it is this project's web server" in output
+        assert "delete .dango/web.pid" in output
+        assert "already running" not in output
+        assert server_stand_in.poll() is None
 
     def test_server_recorded_during_the_run_keeps_its_containers(
         self, project: Path, free_port: int, server_stand_in: subprocess.Popen[bytes]
