@@ -11,6 +11,7 @@ Command hierarchy::
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import tarfile
 import tempfile
@@ -438,9 +439,11 @@ def _restore_locked(project_root: Path, archive_path: Path, yes: bool) -> None:
     except (OSError, tarfile.TarError) as exc:
         console.print(f"[red]Error:[/red] Restore failed: {escape(str(exc))}")
         if safety_path and safety_path.exists():
+            # A Windows path cannot contain '"', so double quotes are always enough there.
+            quoted = f'"{safety_path}"' if os.name == "nt" else shlex.quote(str(safety_path))
             console.print(
                 f"[yellow]You can recover from the safety backup: "
-                f"dango backup restore {safety_path} --yes[/yellow]"
+                f"dango backup restore {escape(quoted)} --yes[/yellow]"
             )
         raise click.Abort() from exc
 
