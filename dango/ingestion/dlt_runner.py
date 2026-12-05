@@ -3051,11 +3051,12 @@ class DltPipelineRunner:
         prev_total = None
         for entry in history:
             if entry.get("status") == "success":
-                # Prefer total_row_count (new field), fall back to rows_processed
-                if entry.get("total_row_count", 0) > 0:
+                # Prefer total_row_count (new field), fall back to rows_processed.
+                # Either can be recorded as null (e.g. after a staged --full-refresh).
+                if (entry.get("total_row_count") or 0) > 0:
                     prev_total = entry["total_row_count"]
                     break
-                elif entry.get("rows_processed", 0) > 0:
+                elif (entry.get("rows_processed") or 0) > 0:
                     prev_total = entry["rows_processed"]
                     break
 
