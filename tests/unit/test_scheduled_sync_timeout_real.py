@@ -168,6 +168,9 @@ def _run_job(
             patch("dango.platform.sync_process.launch_sync_subprocess", launch),
             patch("dango.platform.scheduling.jobs._try_finish_record", record),
             patch("dango.platform.scheduling.jobs._check_freshness"),
+            # an event loop left by another test would block here, inside "except Exception",
+            # and swallow the injected timeout
+            patch("dango.platform.scheduling.jobs._broadcast"),
         ):
             if time_out:
                 watcher.start()
