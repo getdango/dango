@@ -385,6 +385,9 @@ class CSVLoader:
                 no_data: dict[str, Any] = {"status": "error", "error": error_msg, **stats}
                 if failed:
                     no_data["failed_files"] = failed
+                elif not stats["skipped"]:
+                    # every matched file was read, and none had a row
+                    no_data["files_read_empty"] = True
                 return no_data
 
             console.print(

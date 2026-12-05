@@ -47,12 +47,16 @@ from dango.ingestion.file_refresh import (
     finish_aborted_refresh,
     restore_refresh_backup,
     run_in_write_window,
-    settle_refresh_backup,
 )
 from dango.ingestion.interrupts import (
     find_sync_timeout,
     interrupts_stay_interrupts,
     sigterm_as_interrupt,
+)
+from dango.ingestion.refresh_outcome import (
+    empty_result_error,
+    is_unwanted_empty_result,
+    settle_refresh_backup,
 )
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.shared_dataset import shared_dataset_refusal
@@ -1201,20 +1205,17 @@ class DltPipelineRunner:
             "uses_replace_mode": True,  # CSV sources always do full refresh
         }
 
-        # Empty replace protection: restore backup table + metadata if 0 rows loaded
-        if refresh.has_backup and merged["rows_loaded"] == 0:
+        # Empty replace protection: no files, or files read as empty and that was not asked for
+        if refresh.has_backup and is_unwanted_empty_result(merged, allow_empty_replace):
             restore_refresh_backup(
                 self.duckdb_path,
                 source_config.name,
                 target_schema,
                 refresh.metadata_backup,
                 "csv-empty-replace-restore",
+                refresh.backup_name,
             )
-            error_msg = (
-                f"Sync returned 0 rows — existing {refresh.previous_rows:,} rows "
-                f"preserved. To force sync with empty data, use: "
-                f"dango sync {source_config.name} --allow-empty-replace"
-            )
+            error_msg = empty_result_error(refresh, merged, allow_empty_replace)
             console.print(f"  [red]❌ {error_msg}[/red]")
             return {
                 "status": "failed",
@@ -1225,7 +1226,7 @@ class DltPipelineRunner:
                 "uses_replace_mode": True,
             }
 
-        # Drop the backup, or put it back when failed files leave the new table short of it
+        # Drop the backup, or put it back unless the new table can replace the previous one
         kept = settle_refresh_backup(
             refresh,
             merged,
@@ -1233,6 +1234,7 @@ class DltPipelineRunner:
             source_name=source_config.name,
             target_schema=target_schema,
             label="csv",
+            allow_empty_replace=allow_empty_replace,
         )
         if kept is not None:
             return kept
@@ -1373,20 +1375,17 @@ class DltPipelineRunner:
             "uses_replace_mode": True,  # Local file sources always do full refresh
         }
 
-        # Empty replace protection: restore backup table + metadata if 0 rows loaded
-        if refresh.has_backup and merged["rows_loaded"] == 0:
+        # Empty replace protection: no files, or files read as empty and that was not asked for
+        if refresh.has_backup and is_unwanted_empty_result(merged, allow_empty_replace):
             restore_refresh_backup(
                 self.duckdb_path,
                 source_config.name,
                 target_schema,
                 refresh.metadata_backup,
                 "local-files-empty-replace-restore",
+                refresh.backup_name,
             )
-            error_msg = (
-                f"Sync returned 0 rows — existing {refresh.previous_rows:,} rows "
-                f"preserved. To force sync with empty data, use: "
-                f"dango sync {source_config.name} --allow-empty-replace"
-            )
+            error_msg = empty_result_error(refresh, merged, allow_empty_replace)
             console.print(f"  [red]❌ {error_msg}[/red]")
             return {
                 "status": "failed",
@@ -1397,7 +1396,7 @@ class DltPipelineRunner:
                 "uses_replace_mode": True,
             }
 
-        # Drop the backup, or put it back when failed files leave the new table short of it
+        # Drop the backup, or put it back unless the new table can replace the previous one
         kept = settle_refresh_backup(
             refresh,
             merged,
@@ -1405,6 +1404,7 @@ class DltPipelineRunner:
             source_name=source_config.name,
             target_schema=target_schema,
             label="local-files",
+            allow_empty_replace=allow_empty_replace,
         )
         if kept is not None:
             return kept
