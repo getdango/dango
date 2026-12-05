@@ -38,6 +38,7 @@ def _restore(tmp_path: Path, project: Path, sources_yml: str | None) -> Any:
 def _pipelines(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # dlt reads this one on Windows
     monkeypatch.delenv("DLT_DATA_DIR", raising=False)
     pipelines = home / ".dlt" / "pipelines"
     for name in ("mine", "other_project"):
