@@ -331,7 +331,10 @@ async def oauth_callback(
             created_at=datetime.now(),
             expires_at=expires_at,
         )
-        storage.save(oauth_cred)
+        # save() reports its own failures by returning False rather than raising
+        if not storage.save(oauth_cred):
+            logger.error("oauth_credential_save_failed", source_type=source_type)
+            return RedirectResponse(url=f"{secrets_url}?error=save_failed")
     except Exception:
         logger.error("oauth_credential_save_failed", source_type=source_type, exc_info=True)
         return RedirectResponse(url=f"{secrets_url}?error=save_failed")
