@@ -197,7 +197,8 @@ def test_an_interrupt_while_comparing_keeps_the_backup(kind, uploads, runner, mo
 
     monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
 
-    with pytest.raises(duckdb.InterruptException):
+    # reported as every other interrupt in the loader is
+    with pytest.raises(KeyboardInterrupt):
         run_method(runner, src, full_refresh=True)
 
     assert _ids(runner, KEPT) == ORIGINAL
@@ -328,4 +329,18 @@ def test_control_a_failing_file_that_was_never_loaded_leaves_the_partial_result(
 
     assert result["status"] == "partial"
     assert _ids(runner) == [1, 2, 9]
+    assert _tables(runner) == [NAME]
+
+
+def test_control_a_refresh_whose_rename_failed_reports_what_it_loaded(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    # an index blocks the rename: no backup is made and the table is loaded into as it is
+    _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")
+    write_good(uploads / "c.csv", ["5,c"])
+    write_latin1(uploads / "d.csv")
+
+    result = run_method(runner, src, full_refresh=True)
+
+    assert result["status"] == "partial"
+    assert _ids(runner) == [*ORIGINAL, 5]
     assert _tables(runner) == [NAME]
