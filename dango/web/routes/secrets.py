@@ -151,8 +151,9 @@ async def list_secrets(
                     "source": "oauth",
                 }
             )
-    except Exception:
-        logger.warning("secrets_oauth_list_failed", exc_info=True)
+    except Exception as exc:
+        # No traceback: an exception message can quote .dlt/secrets.toml or a token
+        logger.warning("secrets_oauth_list_failed", error_type=type(exc).__name__)
 
     return JSONResponse(content={"env_vars": env_items, "oauth_credentials": oauth_items})
 
@@ -283,8 +284,9 @@ async def list_oauth_credentials(
             item["valid"] = result.valid
             item["error"] = result.message if not result.valid else None
             item["error_code"] = result.error_code
-    except Exception:
-        logger.warning("secrets_oauth_list_failed", exc_info=True)
+    except Exception as exc:
+        # No traceback: an exception message can quote .dlt/secrets.toml or a token
+        logger.warning("secrets_oauth_list_failed", error_type=type(exc).__name__)
 
     return JSONResponse(content=items)
 
@@ -313,9 +315,19 @@ async def disconnect_oauth(
                 content={"message": f"No OAuth credentials for '{source_type}'."},
             )
 
-        storage.delete(source_type)
-    except Exception:
-        logger.warning("secrets_oauth_disconnect_failed", source_type=source_type, exc_info=True)
+        # delete() reports its own failures by returning False rather than raising
+        deleted = storage.delete(source_type)
+        if not deleted:
+            logger.warning("secrets_oauth_disconnect_failed", source_type=source_type)
+    except Exception as exc:
+        # No traceback: a TOML parse error quotes .dlt/secrets.toml
+        logger.warning(
+            "secrets_oauth_disconnect_failed",
+            source_type=source_type,
+            error_type=type(exc).__name__,
+        )
+        deleted = False
+    if not deleted:
         return JSONResponse(
             status_code=500,
             content={"message": "Failed to disconnect OAuth credentials."},
