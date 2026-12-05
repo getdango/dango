@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from dango.config.comment_backup import keep_comment_copy
 from dango.transformation.model_common import ModelServiceError
 
 
@@ -82,8 +83,10 @@ def resolve_docs_path(project_root: Path, layer: str, model_name: str) -> Path:
 
 def _write_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    text = yaml.dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True)
+    keep_comment_copy(path, text)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        yaml.dump(data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        f.write(text)
 
 
 def validate_column_entries(
@@ -170,6 +173,7 @@ def remove_model_docs(project_root: Path, layer: str, model_name: str) -> str | 
     ]
     rel = str(path.relative_to(project_root))
     if not data["models"] and set(data) <= {"version", "models"}:
+        keep_comment_copy(path, "")
         path.unlink()
     else:
         _write_yaml(path, data)
