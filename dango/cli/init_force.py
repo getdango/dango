@@ -95,20 +95,36 @@ def save_copies(project_dir: Path) -> str | None:
 
 
 def finish_force_rollback(project_dir: Path, copies: str) -> None:
-    """After a failed run, put the saved files back and say where they are and how to retry."""
+    """After a failed run, put the saved files back and say where they are and how to retry.
+
+    A live file that differs from its copy (this run's output, or someone else's edit) is first
+    saved under `<copies>/live-at-failure/`; if that fails it is not overwritten.
+    """
     source = project_dir / copies
+    set_aside = False
     for saved in sorted(path for path in source.rglob("*") if path.is_file()):
         rel = saved.relative_to(source).as_posix()
         target = project_dir / rel
         try:
-            if target.is_file() and target.read_bytes() == saved.read_bytes():
-                continue
+            if target.is_file():
+                if target.read_bytes() == saved.read_bytes():
+                    continue
+                live = source / "live-at-failure" / rel
+                live.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, live)
+                set_aside = True
             shutil.copy2(saved, target)
             line = f"  Restored {rel}"
         except OSError as exc:
             line = f"  Could not restore {rel}: {exc}"
         console.print(line, markup=False, highlight=False, soft_wrap=True)
     console.print(f"Copies of the previous files: {copies}", markup=False, soft_wrap=True)
+    if set_aside:
+        console.print(
+            f"Files as they were when it failed: {copies}/live-at-failure",
+            markup=False,
+            soft_wrap=True,
+        )
     console.print("Retry with: dango init --force", markup=False)
 
 

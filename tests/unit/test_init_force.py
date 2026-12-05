@@ -440,3 +440,20 @@ def test_failed_force_deletes_nothing_in_folders_even_without_a_copy_folder(
 
     for rel in OTHERS:
         assert (project / rel).is_file(), rel
+
+
+def test_nothing_is_set_aside_when_the_run_fails_before_writing(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def stop(self: Any) -> None:
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(ProjectInitializer, "_create_directory_structure", stop)
+    capsys.readouterr()
+
+    with pytest.raises(RuntimeError):
+        _init(project, force=True)
+
+    [copy] = _copies(project)
+    assert not (copy / "live-at-failure").exists()
+    assert "live-at-failure" not in _unwrapped(capsys)

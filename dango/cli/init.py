@@ -42,7 +42,8 @@ class ProjectInitializer:
         self.project_dir = project_dir.resolve()
         self.loader = ConfigLoader(self.project_dir)
         self._snapshot: InitSnapshot | None = None
-        self._copies: str | None = None  # set when reinitializing an existing project
+        self._existing = False  # reinitializing an existing project (`--force`)
+        self._copies: str | None = None  # where that run saved the files it may rewrite
 
     def initialize(self, skip_wizard: bool = False, force: bool = False):
         """
@@ -62,7 +63,7 @@ class ProjectInitializer:
         warnings = []
 
         # Check if project already exists
-        existing = self.loader.is_dango_project()
+        existing = self._existing = self.loader.is_dango_project()
         if existing and not force:
             refuse_existing_project(self.project_dir)
 
@@ -1470,9 +1471,8 @@ on-run-end:
             console.print("[dim]  Nothing recorded to roll back; no files were removed.[/dim]")
             return
 
-        existing = self._copies is not None
         for line in rollback_to_snapshot(
-            self.project_dir, self._snapshot, existing_project=existing
+            self.project_dir, self._snapshot, existing_project=self._existing
         ):
             console.print(f"[dim]  {escape(line)}[/dim]")
         if self._copies:
