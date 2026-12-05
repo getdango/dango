@@ -18,6 +18,7 @@ from rich.markup import escape
 from dango.cli import console
 from dango.cli.commands.remote import remote
 from dango.cli.commands.remote_sync import _PROJECT_ROOT, _VENV_PYTHON, SERVICE_ENV
+from dango.exceptions import CloudSSHError
 
 # Server-side Dango code runs as the service user from /, never as root.
 _AS_SERVICE_USER = "cd / && runuser -u dango --"
@@ -301,7 +302,8 @@ def remote_reset_metabase(ctx: click.Context) -> None:
     """Reset Metabase to a fresh state without losing warehouse data.
 
     Stops Metabase, removes its Docker volume (H2 database), restarts
-    it, and lets dango-web re-run Metabase setup on next startup.
+    it, and lets dango-web re-run Metabase setup on next startup.  Saved
+    files are deleted only once the old volume is proven gone.
     """
     from dango.cli.commands.remote_mgmt import (
         _load_cloud_config_with_ip,
@@ -329,14 +331,8 @@ def remote_reset_metabase(ctx: click.Context) -> None:
         ssh.connect(cloud_cfg.droplet_ip)
 
         _server_project_dir = "/srv/dango/project"
-        from dango.platform.cloud.backup import (
-            DOCKER_BUSY_MESSAGE,
-            get_remote_compose_project_name,
-            helper_branch_active,
-            root_helper_timeout,
-        )
-        from dango.platform.cloud.compose_helper import server_compose_cmd
-        from dango.platform.compose_exec import EXIT_BUSY
+        from dango.platform.cloud.backup import get_remote_compose_project_name
+        from dango.platform.cloud.metabase_volume import remove_metabase_volume
 
         _proj_name = get_remote_compose_project_name(ssh, _server_project_dir)
 
@@ -367,29 +363,22 @@ def remote_reset_metabase(ctx: click.Context) -> None:
 
         # 2. Stop and remove Metabase container + volume
         console.print("Removing Metabase data...")
-        down_mb = ssh.exec_command(
-            server_compose_cmd(
-                "down-volumes",
-                "metabase",
-                legacy=(
-                    f"cd {_server_project_dir} && "
-                    f"COMPOSE_PROJECT_NAME={_proj_name} docker compose down metabase --volumes "
-                    "2>/dev/null || true"
-                ),
-            ),
-            timeout=root_helper_timeout("down-volumes") if helper_branch_active(ssh) else 60,
-        )
-        if down_mb.exit_code != 0:
-            # The volume was not removed (busy or failed): nothing else is deleted. Put
-            # dango-web back and let the user retry.
-            ssh.exec_command("systemctl start dango-web", timeout=30)
-            detail = (
-                DOCKER_BUSY_MESSAGE
-                if down_mb.exit_code == EXIT_BUSY
-                else f"The Metabase volume could not be removed (exit {down_mb.exit_code}); retry later."
+        problem = remove_metabase_volume(ssh, _server_project_dir, _proj_name, project_id)
+        if problem:
+            # Not proven gone: no saved file is deleted. Put dango-web back for a retry.
+            try:
+                web_started = ssh.exec_command("systemctl start dango-web", timeout=30).success
+            except CloudSSHError:
+                web_started = False
+            web_state = (
+                "dango-web was started again."
+                if web_started
+                else "dango-web could not be started again (try dango remote repair)."
             )
             console.print(
-                f"[red]Error:[/red] {detail} Nothing was removed; dango-web was started again."
+                f"[red]Error:[/red] {problem} metabase.yml and the saved Metabase credential "
+                f"were not deleted. {web_state} Retry with "
+                "[bold]dango remote reset-metabase[/bold]."
             )
             raise click.Abort()
 
