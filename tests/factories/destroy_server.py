@@ -89,8 +89,12 @@ class DestroyServer:
         self.project = self.srv / "project"
         self.bin = self.root / "bin"
         self.bin.mkdir(parents=True)
-        for tool in ("sh", "cat"):
-            found = shutil.which(tool)
+        # dash where there is one: it is the ``sh`` of the Ubuntu servers and of CI, and it
+        # differs from bash (``command -v`` of a missing program exits 127, not 1).
+        for tool, found in (
+            ("sh", shutil.which("dash") or shutil.which("sh")),
+            ("cat", shutil.which("cat")),
+        ):
             assert found
             os.symlink(found, self.bin / tool)
         self.state_file = self.root / "docker.json"
