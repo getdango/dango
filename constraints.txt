@@ -10,6 +10,10 @@ dbt-duckdb==1.11.0
 dbt-core==1.11.14
 dlt==1.28.1
 #
+# Test runner — the CI test matrix runs pytest in parallel (.github/workflows/ci.yml)
+pytest-xdist==3.8.0
+execnet==2.1.2          # pytest-xdist's worker transport
+#
 # Transitive — prevent known breakage
 starlette>=1.0.0
 pydantic-core>=2.20.0
