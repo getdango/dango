@@ -60,6 +60,11 @@ def _tree(root: Path) -> dict[str, bytes | None]:
     }
 
 
+def _unwrapped(capsys: pytest.CaptureFixture[str]) -> str:
+    """Console output without whitespace: the terminal width may wrap even inside a name."""
+    return "".join(capsys.readouterr().out.split())
+
+
 def _copies(project: Path) -> list[Path]:
     return sorted((project / ".dango" / "backups").glob("init-force-*"))
 
@@ -113,7 +118,7 @@ def test_force_copies_every_file_it_replaces(
     for rel, data in edited.items():
         assert (copy / rel).read_bytes() == data, rel
         assert (project / rel).read_bytes() != data, rel
-    out = capsys.readouterr().out
+    out = _unwrapped(capsys)
     assert copy.name in out
     for rel in REPLACED:
         assert rel in out
@@ -179,9 +184,9 @@ def test_force_refuses_unreadable_configuration(
 
     assert stopped.value.code == 1
     assert _tree(project) == before
-    out = capsys.readouterr().out
+    out = _unwrapped(capsys)
     assert Path(rel).name in out
-    assert "Nothing was changed" in out
+    assert "Nothingwaschanged" in out
 
 
 def test_force_changes_nothing_when_a_copy_cannot_be_saved(
@@ -201,7 +206,7 @@ def test_force_changes_nothing_when_a_copy_cannot_be_saved(
     for rel, data in edited.items():
         assert (project / rel).read_bytes() == data, rel
     assert (project / ".dango" / "sources.yml").read_bytes() == SOURCES
-    assert "No space left on device" in capsys.readouterr().out
+    assert "Nospaceleftondevice" in _unwrapped(capsys)
 
 
 def test_copies_survive_a_failed_force(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -255,8 +260,8 @@ def test_plain_init_says_what_force_does(project: Path, capsys: pytest.CaptureFi
 
     assert stopped.value.code == 1
     assert _tree(project) == before
-    out = " ".join(capsys.readouterr().out.split())
-    assert "Nothing was changed" in out
+    out = _unwrapped(capsys)
+    assert "Nothingwaschanged" in out
     assert "--force" in out
     assert "sources.yml" in out
     assert "replaces" in out
