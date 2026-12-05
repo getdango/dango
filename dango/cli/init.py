@@ -68,10 +68,6 @@ class ProjectInitializer:
         if not existing:
             self._refuse_to_replace_files()
 
-        # Outside a Dango project nothing of the user's is replaced: stop before any write
-        if not self.loader.is_dango_project():
-            self._refuse_to_replace_files()
-
         # Create project directory if it doesn't exist
         if not self.project_dir.exists():
             console.print(f"Creating directory: {self.project_dir}")
