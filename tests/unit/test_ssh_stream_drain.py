@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
+from unittest.mock import MagicMock
 
 import paramiko
 import pytest
@@ -158,6 +159,25 @@ class TestTimeoutAndDecodingUnchanged:
                 assert time.monotonic() - started < 5
             finally:
                 release.set()
+            # The reader thread ends while the connection is still open.
+            for thread in _drain_threads():
+                thread.join(5)
+            assert _drain_threads() == []
+
+    def test_stderr_that_never_ends_times_out_instead_of_being_cut_short(self):
+        from dango.platform.cloud.ssh_streams import read_streams
+
+        def never_ends(size: int) -> bytes:
+            time.sleep(0.01)
+            raise TimeoutError
+
+        stdout = MagicMock()
+        stdout.read.return_value = b"out"
+        stderr = MagicMock()
+        stderr.read.side_effect = never_ends
+
+        with pytest.raises(TimeoutError):
+            read_streams(stdout, stderr, 0.2)
 
         for thread in _drain_threads():
             thread.join(5)
