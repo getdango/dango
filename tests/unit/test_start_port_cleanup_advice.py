@@ -66,7 +66,9 @@ class TestDockerPortConflictAdvice:
     def test_windows(self, busy_port: int) -> None:
         output = _docker_port_conflict(busy_port, "win32", {"lsof"})
 
-        assert f"netstat -ano | findstr :{busy_port}" in output
+        assert f'netstat -ano | findstr /C:":{busy_port} "' in output
+        assert 'tasklist /FI "PID eq <PID>"' in output
+        assert "do not stop it" in output
         assert "taskkill /PID <PID> /F" in output
         assert "lsof" not in output
         assert "xargs" not in output
@@ -75,6 +77,7 @@ class TestDockerPortConflictAdvice:
         output = _docker_port_conflict(busy_port, "linux", {"lsof", "ss"})
 
         assert f"lsof -ti :{busy_port} | xargs kill -9" in output
+        assert "do not stop it" in output
         assert "netstat" not in output
 
     def test_linux_without_lsof(self, busy_port: int) -> None:
@@ -113,7 +116,13 @@ class TestDockerPortConflictAdvice:
         pytest.param(
             "win32",
             set(),
-            ["netstat -ano | findstr :41001", "netstat -ano | findstr :41002", "taskkill /PID"],
+            [
+                'netstat -ano | findstr /C:":41001 "',
+                'netstat -ano | findstr /C:":41002 "',
+                "tasklist /FI",
+                "taskkill /PID",
+                "do not stop it",
+            ],
             ["lsof", "xargs"],
             id="windows",
         ),
