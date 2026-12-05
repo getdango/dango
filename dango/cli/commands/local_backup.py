@@ -31,6 +31,7 @@ from dango.cli.commands.local_backup_files import (
     is_inside,
     is_safe_member_path,
     member_rel_path,
+    replace_file,
     reset_state_for_restored_warehouse,
 )
 from dango.cli.utils import require_project_context, safe_confirm
@@ -171,7 +172,7 @@ def _write_streamed(
             shutil.copyfileobj(src_f, out, 1024 * 1024)
         before_replace()
         replaced.append(rel_path)
-        os.replace(tmp, dest)
+        replace_file(tmp, dest)
     except BaseException:
         if os.path.lexists(tmp):
             del replaced[before:]
