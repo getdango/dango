@@ -66,6 +66,7 @@ from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
     MergeStagingRefused,
     drop_merge_staging_schemas,
+    drop_refresh_staging_schemas,
     merge_staging_refusal,
     staged_refresh_claim_refusal,
     staged_refresh_content_refusal,
@@ -3669,8 +3670,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     project_root=self.project_root,
                 )
                 try:
-                    db.execute(f'DROP SCHEMA IF EXISTS "{staging_dataset_name}" CASCADE')
-                    db.execute(f'DROP SCHEMA IF EXISTS "{staging_internal_dataset}" CASCADE')
+                    drop_refresh_staging_schemas(
+                        db, [staging_dataset_name, staging_internal_dataset]
+                    )
                 finally:
                     db.close()
             except Exception as e:

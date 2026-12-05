@@ -170,7 +170,11 @@ class TestTheEndOfSyncCleanup:
         with patch.object(SqlJobClientBase, "_update_schema_in_storage", compressed):
             interrupted_merge_load(root, method)
         assert not execute(root, f'SELECT "schema" FROM {MERGE}._dlt_version')[0][0].startswith("{")
+        execute(root, f"CREATE TABLE {MERGE}.mine AS SELECT 1 AS id")
 
+        sync_all(root, [source_of(method, "a")], disposition="merge")
+        assert ids_in(root, MERGE, "mine") == [1]  # told apart from dlt's tables
+        execute(root, f"DROP TABLE {MERGE}.mine")
         sync_all(root, [source_of(method, "a")], disposition="merge")
 
         assert MERGE not in tables_by_schema(root)

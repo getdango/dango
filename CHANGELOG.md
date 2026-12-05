@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cleaning up staging schemas no longer drops them with `CASCADE`.** After a sync, and around a `--full-refresh`, Dango removed dlt's temporary schemas together with everything in them, including a table you had put there, and any table elsewhere that used a sequence from them. It now drops dlt's own tables one by one and then the schema, and keeps what dlt did not make. If a sync's staging schema holds anything else, or something elsewhere depends on it, the whole schema is left in place. A `--full-refresh` whose leftover staging schema holds a table dlt did not make is refused with nothing changed.
+
 - **A `--full-refresh` that does not reload every resource no longer discards rows still waiting to load.** When an earlier sync failed after extracting, those rows wait for the next sync, and the resource's incremental position has already moved past them. A full refresh that did not include that resource (for example after narrowing `resources:`) discarded the rows. It is now refused with nothing changed: run `dango sync <source>` first so they load, or include the resource in the refresh.
 
 - **A schedule's `script_path` is now checked as a real path inside `scripts/`.** It is resolved, including `..` and symlinks, and must lie within the project's `scripts/` directory, matching the check the Scripts page already uses. A schedule whose script resolves anywhere else is not activated or run; move the script into `scripts/`.
