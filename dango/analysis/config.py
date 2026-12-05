@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from dango.analysis.models import MonitorConfig, MonitorsConfig
+from dango.config.comment_backup import keep_comment_copy
 from dango.exceptions import AnalysisConfigError
 from dango.logging import get_logger
 
@@ -95,7 +96,9 @@ def save_monitors_config(
 
     lines.append(yaml.dump(data, default_flow_style=False, sort_keys=False))
 
-    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    text = "\n".join(lines)
+    keep_comment_copy(path, text)
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def add_monitors_to_config(
