@@ -56,7 +56,9 @@ from dango.ingestion.refresh_state import adopt_staged_state, staged_source_stat
 from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
+    MergeStagingRefused,
     drop_merge_staging_schemas,
+    merge_staging_refusal,
     staged_refresh_claim_refusal,
     staged_refresh_content_refusal,
     staging_collision_refusals,
@@ -1800,6 +1802,11 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
+        except MergeStagingRefused as refusal:
+            return self._merge_staging_refused(
+                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+            )
+
         except Exception:
             # A package this run extracted is still waiting: keep the state that matches it.
             # Otherwise restore the state as it was before the run.
@@ -1811,6 +1818,34 @@ class DltPipelineRunner:
                 self._restore_dlt_state(state_backup)
                 self._state_outcome = "restored"
             raise
+
+    def _merge_staging_refused(
+        self,
+        refusal: MergeStagingRefused,
+        pipeline: Any,
+        source_name: str,
+        state_backup: Path | None,
+        packages_before: frozenset[str] | None,
+        uses_replace_mode: bool,
+    ) -> dict[str, Any]:
+        """Failed result of a load that was refused before dlt wrote anything.
+
+        What this run extracted is dropped and the state put back. Without a state backup, or when
+        dlt cannot say which packages are new, both are kept: they match, and a later run loads them.
+        """
+        if state_backup is not None and packages_before is not None:
+            _drop_packages_of_this_run(pipeline, packages_before)
+            self._restore_dlt_state(state_backup)
+        else:
+            self._cleanup_state_backup(state_backup)
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {
+            "status": "failed",
+            "source": source_name,
+            "error": str(refusal),
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
 
     def _detect_write_disposition(self, source: Any) -> bool:
         """
@@ -2310,6 +2345,11 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
+        except MergeStagingRefused as refusal:
+            return self._merge_staging_refused(
+                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+            )
+
         except Exception as e:
             # Pipeline failed - restore previous state
             console.print(f"  ❌ Pipeline failed: {self._rich_err(e, source_name)}")
@@ -2409,6 +2449,15 @@ class DltPipelineRunner:
                             "rows_loaded": 0,
                             "uses_replace_mode": uses_replace_mode,
                         }
+                    except MergeStagingRefused as refusal:
+                        return self._merge_staging_refused(
+                            refusal,
+                            pipeline,
+                            source_name,
+                            state_backup,
+                            packages_before,
+                            uses_replace_mode,
+                        )
                     except Exception:
                         console.print("  ❌ Partial sync also failed")
 
@@ -3280,6 +3329,18 @@ Need help? Visit: https://github.com/getdango/dango/issues
             try:
                 lock.acquire(timeout=max_lock_wait)
                 console.print("  [dim]🔒 Lock acquired for write phase[/dim]")
+
+                # dlt must not use a staging schema that holds anything but its own merge staging
+                refusal = merge_staging_refusal(
+                    pipeline,
+                    source_name,
+                    lambda: self.duckdb_path,
+                    lambda: _connect_with_lock_retry(
+                        self.duckdb_path, source_name, "merge-staging-check"
+                    ),
+                )
+                if refusal is not None:
+                    raise MergeStagingRefused(refusal)
 
                 _LOCK_MAX_RETRIES = 5
                 _LOCK_RETRY_WAIT = 10  # seconds
