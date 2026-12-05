@@ -293,6 +293,24 @@ def test_a_count_that_cannot_be_made_at_all_touches_nothing(kind, uploads, runne
     assert _tables(runner) == [NAME]
 
 
+def test_control_a_refresh_whose_rename_failed_reports_what_it_loaded(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    # an index blocks the rename: no backup can be made, so nothing is loaded
+    _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")
+    before = _metadata(runner)
+    write_good(uploads / "c.csv", ["5,c"])
+    write_latin1(uploads / "d.csv")
+
+    result = run_method(runner, src, full_refresh=True)
+
+    assert result["status"] == "failed"
+    assert result["rows_loaded"] == 0
+    assert "nothing was dropped or loaded" in result["error"]
+    assert _ids(runner) == ORIGINAL
+    assert _tables(runner) == [NAME]
+    assert _metadata(runner) == before
+
+
 # Controls: green before and after the change.
 
 
@@ -329,18 +347,4 @@ def test_control_a_failing_file_that_was_never_loaded_leaves_the_partial_result(
 
     assert result["status"] == "partial"
     assert _ids(runner) == [1, 2, 9]
-    assert _tables(runner) == [NAME]
-
-
-def test_control_a_refresh_whose_rename_failed_reports_what_it_loaded(kind, uploads, runner):
-    src = _seed(kind, uploads, runner)
-    # an index blocks the rename: no backup is made and the table is loaded into as it is
-    _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")
-    write_good(uploads / "c.csv", ["5,c"])
-    write_latin1(uploads / "d.csv")
-
-    result = run_method(runner, src, full_refresh=True)
-
-    assert result["status"] == "partial"
-    assert _ids(runner) == [*ORIGINAL, 5]
     assert _tables(runner) == [NAME]
