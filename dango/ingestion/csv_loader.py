@@ -71,6 +71,7 @@ class CSVLoader:
         self.duckdb_path = duckdb_path
         # Files of the current load() that failed to read or insert (a 0-row file is not one)
         self.failed_files: list[dict[str, str]] = []
+        self.empty_files: list[str] = []  # new files read with no rows
 
     def _record_failed_file(self, filepath: str, error: BaseException) -> None:
         """Remember that *filepath* failed to load, with a short, redacted, single-line reason."""
@@ -144,7 +145,7 @@ class CSVLoader:
             Dictionary with load statistics
         """
         console.print(f"📄 Loading file source: {source_name}")
-        self.failed_files = []
+        self.failed_files, self.empty_files = [], []
 
         # Resolve directory path (relative to project root if not absolute)
         directory = config.directory
@@ -385,6 +386,9 @@ class CSVLoader:
                 no_data: dict[str, Any] = {"status": "error", "error": error_msg, **stats}
                 if failed:
                     no_data["failed_files"] = failed
+                elif not stats["skipped"]:
+                    # every matched file was read, and none had a row
+                    no_data["files_read_empty"] = True
                 return no_data
 
             console.print(
@@ -393,6 +397,8 @@ class CSVLoader:
             )
 
             result: dict[str, Any] = {"status": "success", **stats}
+            if self.empty_files:
+                result["empty_files"] = list(self.empty_files)
             if self.failed_files:
                 # Some files loaded and stay recorded; the failed ones are tried again next sync
                 failed = list(self.failed_files)
@@ -1181,6 +1187,7 @@ class CSVLoader:
 
             if row_count == 0:
                 console.print(f"    ⚠️  Skipping {filename} (0 rows)")
+                self.empty_files.append(filename)
                 conn.execute(f"DROP TABLE {temp_table}")
                 return False
 
