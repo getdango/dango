@@ -304,6 +304,41 @@ jobs:
           if ($LASTEXITCODE -ne 0) { "successful one-shot: expected exit code 0, got $LASTEXITCODE"; exit 1 }
           if (-not ($out -match 'after-installer')) { "successful one-shot: the command after the installer did not run"; exit 1 }
 
+      # A global install (option [2]) of the wheel: the folder the installer adds to the user PATH
+      # must be the one pip wrote dango.exe into. The user site is a throwaway PYTHONUSERBASE (same
+      # layout as the default one) because the hosted runner already has the default folder on PATH.
+      - name: Installer global mode (the PATH entry holds dango.exe)
+        if: ${{ matrix.os == 'windows-latest' && !cancelled() }}
+        shell: powershell
+        run: |
+          if (Get-Command dango -ErrorAction SilentlyContinue) { "dango is already on PATH, so this would prove nothing"; exit 1 }
+          $installer = (Resolve-Path install.ps1).Path
+          $env:DANGO_INSTALL_SPEC = (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          $env:DANGO_INSTALL_NONINTERACTIVE = '1'
+          $env:DANGO_INSTALL_DOCKER_CONTINUE = 'y'
+          $env:DANGO_INSTALL_ALLOW_EXECUTION_POLICY = 'y'
+          $env:DANGO_INSTALL_MODE = '2'
+          $env:DANGO_INSTALL_SETUP = '1'
+          $env:DANGO_INSTALL_ADD_TO_PATH = 'y'
+          $env:PYTHONUSERBASE = Join-Path $env:RUNNER_TEMP 'global-userbase'
+          $work = Join-Path $env:RUNNER_TEMP 'installer-global'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          Set-Location $work
+          $before = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';')
+          $out = powershell -NoProfile -File $installer
+          $code = $LASTEXITCODE
+          $out
+          $added = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and ($before -notcontains $_) })
+          $exes = @(Get-ChildItem $env:PYTHONUSERBASE -Recurse -Filter dango.exe -ErrorAction SilentlyContinue)
+          "installer exit code: $code"
+          "added to the user PATH: $($added -join '; ')"
+          "dango.exe written by pip: $($exes.FullName -join '; ')"
+          if ($code -ne 0) { "expected exit code 0"; exit 1 }
+          if ($exes.Count -lt 1) { "pip wrote no dango.exe under the user site"; exit 1 }
+          if ($added.Count -ne 1) { "expected exactly one new user PATH entry"; exit 1 }
+          if (-not (Test-Path (Join-Path $added[0] 'dango.exe'))) { "no dango.exe in the PATH entry the installer added"; exit 1 }
+          if (-not ($out -match 'dango command is now available')) { "the installer could not find dango after adding it"; exit 1 }
+
       - name: First-user journey through the installer
         id: journey
         if: ${{ !cancelled() }}

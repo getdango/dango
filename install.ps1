@@ -437,7 +437,7 @@ function Get-InstallMode {
     Write-Host "    + Works immediately - no setup needed"
     Write-Host "    + Just type 'dango' anywhere"
     Write-Host "    ! May upgrade packages that other Python programs use"
-    Write-Host "      (We'll check for conflicts before installing)"
+    Write-Host "      (This installer does not check for conflicts first; [1] avoids them)"
     Write-Host ""
     Write-Host "Tip: Press Ctrl+C anytime to quit" -ForegroundColor DarkGray
     Write-Host ""
@@ -600,8 +600,9 @@ function Install-DangoGlobal {
     }
     Write-Host ""
 
-    # Get the user Scripts directory
-    $userScriptsDir = & $PythonCmd -c "import site, os; print(os.path.join(site.USER_BASE, 'Scripts'))"
+    # Get the folder pip --user puts dango.exe in. Ask Python: on Windows it is
+    # USER_BASE\PythonXY\Scripts, not USER_BASE\Scripts.
+    $userScriptsDir = & $PythonCmd -c "import sysconfig; print(sysconfig.get_path('scripts', sysconfig.get_preferred_scheme('user')))"
     $script:DangoExe = Join-Path $userScriptsDir "dango.exe"
 
     # Check if dango command is accessible BEFORE we modify PATH
