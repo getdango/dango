@@ -104,6 +104,7 @@ dependencies = [
 dev = [
     "pytest>=9.0.3",              # CVE-2025-71176 fixed in 9.0.3
     "pytest-cov>=5.0.0",
+    "pytest-xdist>=3.8.0",        # CI runs the test matrix in parallel (pinned in constraints.txt)
     "black>=24.0.0",  # CVE-2026-32274 in <26.3.1; dbt-core 1.11 now allows pydantic<3 (unblocked),
     # but black>=26.3.1 needs pathspec>=1.0.0 while dbt-core pins pathspec<0.13,>=0.9 (still blocked)
     "ruff>=0.6.0",
