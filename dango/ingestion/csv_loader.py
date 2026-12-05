@@ -10,7 +10,7 @@ import glob
 import os
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from rich.markup import escape
 
 from dango.config.models import CSVSourceConfig
 from dango.exceptions import CSVSchemaMismatchError
+from dango.ingestion.csv_date_order import DateOrder
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -38,6 +39,12 @@ _MAX_LISTED_FAILED_FILES = 5
 # DuckDB quotes the cell it could not convert: `Could not convert string "x" to 'BIGINT'`
 _QUOTED_CELL = re.compile(r"""(\bstring\s+)(["'])(.*?)\2(?=\s+to\b)""", re.DOTALL)
 
+# Archives and some file systems keep a file's time to whole or even seconds only
+_MTIME_ROUNDING = timedelta(seconds=2)
+# Recorded times are local time, so a time-zone change moves them by a multiple of this
+_TIMEZONE_STEP = timedelta(minutes=15)
+_MAX_TIMEZONE_SHIFT = timedelta(hours=26)
+
 # DuckDB read functions keyed by file extension
 SUPPORTED_READ_FUNCTIONS: dict[str, str] = {
     ".csv": "read_csv_auto",
@@ -46,6 +53,24 @@ SUPPORTED_READ_FUNCTIONS: dict[str, str] = {
     ".ndjson": "read_json_auto",
     ".parquet": "read_parquet",
 }
+
+
+def _file_changed(
+    metadata: dict[str, Any], loaded_mtime: datetime, loaded_size: int | None
+) -> bool:
+    """True if a loaded file differs from the one recorded, by time or by size.
+
+    A replacement that keeps both the size and the time (within the allowances here) is not seen.
+    """
+    if metadata["mtime"] > loaded_mtime:
+        return True
+    if loaded_size is not None and metadata["size"] != loaded_size:
+        return True
+    older_by = loaded_mtime - metadata["mtime"]
+    if older_by <= _MTIME_ROUNDING:
+        return False
+    timezone_shift = older_by <= _MAX_TIMEZONE_SHIFT and not older_by % _TIMEZONE_STEP
+    return not timezone_shift
 
 
 class CSVLoader:
@@ -72,6 +97,7 @@ class CSVLoader:
         # Files of the current load() that failed to read or insert (a 0-row file is not one)
         self.failed_files: list[dict[str, str]] = []
         self.empty_files: list[str] = []  # new files read with no rows
+        self._date_formats: dict[str, str] = {}  # CSV files read in the other date order
 
     def _record_failed_file(self, filepath: str, error: BaseException) -> None:
         """Remember that *filepath* failed to load, with a short, redacted, single-line reason."""
@@ -109,6 +135,11 @@ class CSVLoader:
             supported = ", ".join(sorted(SUPPORTED_READ_FUNCTIONS.keys()))
             raise ValueError(f"Unsupported file format '{ext}'. Supported extensions: {supported}")
         return SUPPORTED_READ_FUNCTIONS[ext]
+
+    def _date_arg(self, filepath: str) -> str:
+        """The ``dateformat`` read argument for a file read in the other date order, or ''."""
+        fmt = self._date_formats.get(filepath)
+        return f", dateformat='{self._sql_quote(fmt)}'" if fmt else ""
 
     @staticmethod
     def _sql_quote(value: str) -> str:
@@ -283,6 +314,16 @@ class CSVLoader:
         # Note: We don't drop the table when all files are deleted
         # Instead, we let the file deletion logic below handle it by deleting rows
         # This keeps the table schema intact and allows dbt models to run (producing 0 rows)
+
+        self._date_formats = {}
+        if files_to_validate:
+            date_order = DateOrder(conn, source_name).plan(
+                loading=[f for f, _m in files_to_validate],
+                unchanged=[f for f, _m in classified["unchanged"]],
+            )
+            self._date_formats = date_order.formats
+            for message in date_order.messages:
+                console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
 
         if not table_exists and (classified["new"] or classified["updated"]):
             first_file = (classified["new"] + classified["updated"])[0][0]
@@ -549,7 +590,7 @@ class CSVLoader:
         prev_files = {}
         result = conn.execute(
             """
-            SELECT file_path, file_mtime, status
+            SELECT file_path, file_mtime, status, file_size
             FROM _dango_file_metadata
             WHERE source_name = ?
         """,
@@ -559,8 +600,8 @@ class CSVLoader:
         # Files whose rows were removed (status 'deleted') count as not loaded,
         # so the same file returning (e.g. moved back, mtime unchanged) reloads.
         reloadable = set()
-        for file_path, mtime, status in result:
-            prev_files[file_path] = mtime
+        for file_path, mtime, status, size in result:
+            prev_files[file_path] = (mtime, size)
             if status == "deleted":
                 reloadable.add(file_path)
 
@@ -573,7 +614,7 @@ class CSVLoader:
 
             if filepath not in prev_files or filepath in reloadable:
                 new_files.append((filepath, metadata))
-            elif metadata["mtime"] > prev_files[filepath]:
+            elif _file_changed(metadata, *prev_files[filepath]):
                 updated_files.append((filepath, metadata))
             else:
                 unchanged_files.append((filepath, metadata))
@@ -1180,7 +1221,7 @@ class CSVLoader:
                     TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
                     CURRENT_TIMESTAMP AS _dango_loaded_at,
                     false AS _dango_deleted
-                FROM {read_fn}('{filepath_escaped}')
+                FROM {read_fn}('{filepath_escaped}'{self._date_arg(filepath)})
             """)
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]
@@ -1277,7 +1318,7 @@ class CSVLoader:
                     TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
                     CURRENT_TIMESTAMP AS _dango_loaded_at,
                     false AS _dango_deleted
-                FROM {read_fn}('{filepath_escaped}')
+                FROM {read_fn}('{filepath_escaped}'{self._date_arg(filepath)})
             """)
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]

@@ -5,6 +5,7 @@ CSV dates that could be day-first or month-first are read the same way across a 
 
 from __future__ import annotations
 
+import os
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -115,32 +116,51 @@ class TestOneOrderPerSource:
             3: date(2026, 7, 8),
         }
 
-    def test_timestamps_follow_the_source(self, source: _Source) -> None:
+    def test_date_and_time_columns_are_left_as_before(self, source: _Source) -> None:
         source.write("a.csv", "1,05/06/2026 10:11:12")
-        source.write("b.csv", "2,06/25/2026 10:11:12")
+        source.write("b.csv", "2,25/06/2026 10:11:12")
         source.load()
 
-        assert source.dates()[1] == datetime(2026, 5, 6, 10, 11, 12)
+        assert source.dates()[1] == datetime(2026, 6, 5, 10, 11, 12)
 
-    def test_am_pm_times_follow_a_day_first_file(self, source: _Source) -> None:
-        """DuckDB reads an ambiguous 12-hour time month first; the source can say otherwise."""
-        source.write("a.csv", "1,05/06/2026 10:11:12 PM")
-        source.write("b.csv", "2,25/06/2026 10:11:12 PM")
-        source.load()
-
-        assert source.dates()[1] == datetime(2026, 6, 5, 22, 11, 12)
-
-    def test_two_files_that_can_both_be_read_either_way_prove_nothing(
+    def test_a_file_with_day_first_times_keeps_its_dates_day_first_too(
         self, source: _Source
     ) -> None:
-        # DuckDB picks month first for the first and day first for the second
-        source.write("a.csv", "1,05/06/2026 10:11:12 PM,05/06/2026", header="id,d,e")
-        source.write("b.csv", "2,07/08/2026 10:11:12 PM,07/08/2026", header="id,d,e")
-        source.write("c.csv", "3,09/10/2026 22:11:12,09/10/2026", header="id,d,e")
-        source.load(allow_schema_changes=True)
+        """Dates and times of one row must not end up in different orders."""
+        header = "id,d,ts"
+        source.write("a.csv", "1,05/06/2026,05/06/2026 10:00:00", header=header)
+        source.write("b.csv", "2,06/25/2026,2026-06-25 10:00:00", header=header)
+        source.load()
 
-        assert source.dates()[1] == datetime(2026, 5, 6, 22, 11, 12)
-        assert source.dates("e")[1] == date(2026, 6, 5)
+        assert source.dates()[1] == date(2026, 6, 5)
+        assert source.dates("ts")[1] == datetime(2026, 6, 5, 10, 0, 0)
+        assert "also has date-and-time values" in source.output
+
+    def test_month_first_times_in_the_file_do_not_stop_the_dates(self, source: _Source) -> None:
+        """DuckDB reads an ambiguous 12-hour time month first already."""
+        header = "id,d,ts"
+        source.write("a.csv", "1,05/06/2026,05/06/2026 10:00:00 PM", header=header)
+        source.write("b.csv", "2,06/25/2026,06/25/2026 10:00:00 PM", header=header)
+        source.load()
+
+        assert source.dates()[1] == date(2026, 5, 6)
+        assert source.dates("ts")[1] == datetime(2026, 5, 6, 22, 0, 0)
+
+    def test_only_recently_modified_unchanged_files_are_looked_at(self, source: _Source) -> None:
+        old_proof = source.write("old.csv", "1,06/25/2026")
+        newer = source.write("newer.csv", "2,2026-06-02")
+        os.utime(old_proof, (1_700_000_000, 1_700_000_000))
+        os.utime(newer, (1_750_000_000, 1_750_000_000))
+        source.load()
+        source.write("a.csv", "3,05/06/2026")
+        with patch("dango.ingestion.csv_date_order._MAX_UNCHANGED_LOOKED_AT", 1):
+            source.load()
+        assert source.dates()[3] == date(2026, 6, 5)
+
+        os.utime(old_proof, (1_760_000_000, 1_760_000_000))  # now reloaded: always looked at
+        source.write("c.csv", "4,05/06/2026")
+        source.load()
+        assert source.dates()[4] == date(2026, 5, 6)
 
     def test_another_date_layout_is_not_evidence(self, source: _Source) -> None:
         source.write("a.csv", "1,05.06.2026")
@@ -186,7 +206,11 @@ class TestOneOrderPerSource:
         source.write("b.csv", "100000,06/25/2026")
         source.load()
 
-        assert "month first" not in source.output
+        # a.csv can only be read day first, so it is not switched
+        assert "could be read either way: read" not in source.output
+        assert source.query("SELECT d FROM raw_sales.sales WHERE id = 99999") == [
+            (date(2026, 6, 25),)
+        ]
 
     def test_a_failure_while_looking_leaves_the_file_read_as_before(self, source: _Source) -> None:
         source.write("a.csv", "1,05/06/2026")
@@ -210,9 +234,19 @@ class TestOneOrderPerSource:
         ):
             source.load()
 
-    def test_a_quote_in_the_file_name_is_handled(self, source: _Source) -> None:
+    def test_a_quote_and_brackets_in_the_file_name_are_handled(self, source: _Source) -> None:
         source.write("o'brien [red].csv", "1,05/06/2026")
         source.write("b.csv", "2,06/25/2026")
         source.load()
 
-        assert source.dates()[2] == date(2026, 6, 25)
+        assert source.dates() == {1: date(2026, 5, 6), 2: date(2026, 6, 25)}
+        assert "o'brien [red].csv" in source.output
+
+    def test_many_switched_files_are_reported_in_one_line(self, source: _Source) -> None:
+        for number in range(1, 6):
+            source.write(f"a{number}.csv", f"{number},05/06/2026")
+        source.write("b.csv", "9,06/25/2026")
+        source.load()
+
+        assert source.output.count("could be read either way") == 1
+        assert "a1.csv, a2.csv, a3.csv and 2 more" in source.output
