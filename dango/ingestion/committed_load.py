@@ -28,31 +28,48 @@ def _feeding_chain(source: Any, resource: Any) -> Iterator[tuple[str, Any]]:
         yield pipe.name, getattr(source.resources.get(pipe.name), "write_disposition", None)
 
 
-def _replace_state_carries_over(source: Any, pipeline: Any) -> bool:
-    """True when what a replace table is built from keeps its state into the next run.
+def _state_beside_resources(pipeline: Any) -> dict[str, dict[str, Any]]:
+    """Per source, the state kept outside its resources' (``dlt.current.source_state()``)."""
+    found = {}
+    for name, source_state in pipeline.state.get("sources", {}).items():
+        own = {key: value for key, value in source_state.items() if key != "resources"}
+        if own:
+            found[name] = own
+    return found
 
-    dlt clears a resource's state before extracting it only when its ``write_disposition`` is the
-    string ``"replace"``. With the dict form, a table-level hint, or a parent resource that is not
-    replace, the cursor carries over, so keeping it after a failed run would leave that run's rows
-    out of the table's next replacement.
+
+def _replace_state_carries_over(source: Any, pipeline: Any, beside_before: Any) -> bool:
+    """True when what a replace table is built from may keep state into the next run.
+
+    State beside the resources does not say which table it feeds, so any change to it during a run
+    that loads a replace table counts (`beside_before` is None when it could not be read). dlt
+    clears a resource's state before extracting it only when its ``write_disposition`` is the string
+    ``"replace"``. With the dict form, a table-level hint, or a parent resource that is not replace,
+    the cursor carries over, so keeping it after a failed run would leave that run's rows out of the
+    table's next replacement.
     """
+    replaced = [
+        resource
+        for schema in pipeline.schemas.values()
+        for table in schema.tables.values()
+        if table.get("write_disposition") == "replace"
+        and (resource := source.selected_resources.get(table.get("resource"))) is not None
+    ]
+    if not replaced:
+        return False
+    if _state_beside_resources(pipeline) != beside_before:
+        return True
     holding_state = {
         name
         for source_state in pipeline.state.get("sources", {}).values()
         for name, value in source_state.get("resources", {}).items()
         if value
     }
-    for schema in pipeline.schemas.values():
-        for table in schema.tables.values():
-            if table.get("write_disposition") != "replace":
-                continue
-            resource = source.selected_resources.get(table.get("resource"))
-            if resource is not None and any(
-                name in holding_state and disposition != "replace"
-                for name, disposition in _feeding_chain(source, resource)
-            ):
-                return True
-    return False
+    return any(
+        name in holding_state and disposition != "replace"
+        for resource in replaced
+        for name, disposition in _feeding_chain(source, resource)
+    )
 
 
 class RunLoad:
@@ -60,12 +77,17 @@ class RunLoad:
 
     "Committed" is claimed only when it can be shown for every one of them. A package that is
     still pending, was aborted (a job failed terminally, even if other jobs wrote their rows), has
-    failed jobs, or cannot be read leaves the answer at no, as does a replace table whose cursor
-    carries over; the caller then does what it did before.
+    failed jobs, or cannot be read leaves the answer at no, as does a replace table whose position
+    may carry over; the caller then does what it did before. Make it before the run extracts.
     """
 
-    def __init__(self, source: Any, packages_before: frozenset[str] | None) -> None:
+    def __init__(self, source: Any, packages_before: frozenset[str] | None, pipeline: Any) -> None:
         self._source = source
+        try:
+            self._beside_before: Any = _state_beside_resources(pipeline)
+        except Exception as exc:
+            _logger.debug("pipeline_state_unreadable: %s", type(exc).__name__)
+            self._beside_before = None
         self._before = packages_before
         self._ids: set[str] = set()
         self._committed: set[str] = set()
@@ -101,7 +123,7 @@ class RunLoad:
                 # the error came from inside the load: ask what dlt wrote to disk
                 if not _fully_loaded(pipeline.get_load_package_info(load_id)):
                     return False
-            return not _replace_state_carries_over(self._source, pipeline)
+            return not _replace_state_carries_over(self._source, pipeline, self._beside_before)
         except Exception as exc:
             _logger.debug("load_package_outcome_unreadable: %s", type(exc).__name__)
             return False

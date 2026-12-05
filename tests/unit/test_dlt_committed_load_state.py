@@ -308,14 +308,14 @@ class TestNotProvablyCommittedStillRestores:
 
 @pytest.mark.parametrize("pending", [None, frozenset()], ids=["dlt cannot say", "no new package"])
 def test_not_committed_without_a_package_to_show(pending: Any) -> None:
-    run_load = RunLoad(source(1), frozenset())
+    run_load = RunLoad(source(1), frozenset(), None)
     run_load.normalized(pending)
     assert run_load.committed(object()) is False
 
 
 def test_one_unreadable_answer_outweighs_a_committed_package() -> None:
     """The retry path normalizes twice: if dlt could not say once, nothing is claimed."""
-    run_load = RunLoad(source(1), frozenset())
+    run_load = RunLoad(source(1), frozenset(), None)
     run_load.normalized(frozenset({"1"}))
     run_load.normalized(None)
     run_load.loaded(SimpleNamespace(load_packages=[_package("1")]))
