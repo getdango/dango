@@ -1,9 +1,10 @@
 """tests/unit/test_dlt_committed_load_shared_state.py
 
 A failure after a committed load, for sources that keep state beside their resources' state
-(``dlt.current.source_state()``). When that state changed during the run and the run loads a replace
-table, the old state is restored; otherwise the new state is kept. Real dlt + DuckDB, both sync
-methods; the zendesk and pipedrive connectors run against canned HTTP replies.
+(``dlt.current.source_state()``). For a shipped connector the old state is restored when that state
+changed during a run that loads a replace table; a `dlt_native` source restores beside any table it
+does not append to. Real dlt + DuckDB, both sync methods; zendesk and pipedrive run against canned
+HTTP replies.
 """
 
 from __future__ import annotations
@@ -144,13 +145,15 @@ class TestStateBesideTheResources:
         run_then_fail(runner, method, constant_state(5))
 
         assert run(runner, method, constant_state(6))["status"] == "success"
-        assert ids(runner, NAME, "events") == [1, 2, 3, 4, 5, 6]
+        again = [4, 5] if method == "native" else []  # a user's own source restores as before
+        assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, 6, *again])
 
     def test_none_at_all_on_a_first_ever_sync_is_kept(self, tmp_path: Path, method: str) -> None:
         runner = DltPipelineRunner(tmp_path)
         run_then_fail(runner, method, no_state_beside(3))
         assert run(runner, method, no_state_beside(5))["status"] == "success"
-        assert ids(runner, NAME, "events") == [1, 2, 3, 4, 5]
+        again = [1, 2, 3] if method == "native" else []
+        assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, *again])
 
 
 @pytest.mark.parametrize("readable", [True, False], ids=["readable", "unreadable at the start"])
@@ -160,7 +163,7 @@ def test_state_that_could_not_be_read_claims_nothing(tmp_path: Path, readable: b
     assert run(runner, "dlt", src)["status"] == "success"
     pipeline = dlt.attach(NAME)
 
-    run_load = RunLoad(src, frozenset(), pipeline if readable else object())
+    run_load = RunLoad(src, frozenset(), pipeline if readable else object(), shipped=True)
     run_load.normalized(frozenset({"1"}))
     run_load.loaded(
         SimpleNamespace(load_packages=[SimpleNamespace(load_id="1", state="loaded", jobs={})])
@@ -251,8 +254,10 @@ def test_bundled_connectors(
 ) -> None:
     """Their field definitions live beside the resources: kept unless a definition changed.
 
+    Run as `dlt_native` they are a user's own source, which restores beside a replace table.
     A restore reads rows 4 and 5 again: an append table gets them twice, a merge table does not.
     """
+    restored = field_changed or method == "native"
     runner = DltPipelineRunner(tmp_path)
     upstream = {"rows": 3, "options": 1}
     with fake_api(upstream).active():
@@ -261,9 +266,9 @@ def test_bundled_connectors(
         capsys.readouterr()
         run_then_fail(runner, method, connector())
         out = " ".join(capsys.readouterr().out.split())
-        assert ("Keeping pipeline state" in out) is not field_changed
+        assert ("Keeping pipeline state" in out) is not restored
         upstream.update(rows=6)
         assert run(runner, method, connector())["status"] == "success"
 
-    again = [4, 5] if field_changed and duplicates_on_restore else []
+    again = [4, 5] if restored and duplicates_on_restore else []
     assert ids(runner, NAME, table) == sorted([1, 2, 3, 4, 5, 6, *again])

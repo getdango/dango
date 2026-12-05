@@ -2177,7 +2177,9 @@ class DltPipelineRunner:
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
-        self._run_load = RunLoad(source, packages_before, pipeline)
+        # rest_api tables are written the way the user's endpoint settings say
+        shipped = source_type != SourceType.REST_API
+        self._run_load = RunLoad(source, packages_before, pipeline, shipped=shipped)
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)

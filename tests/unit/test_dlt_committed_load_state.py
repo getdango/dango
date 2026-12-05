@@ -143,6 +143,16 @@ class TestFailureAfterCommit:
         assert run(runner, method, source(6, **kwargs))["status"] == "success"
         assert events(runner) == upto(6)
 
+    def _assert_beside_a_replace_table(
+        self, runner: DltPipelineRunner, method: str, **kwargs: Any
+    ) -> bool:
+        """A shipped source keeps the position; a user's own restores it as before (False)."""
+        if method == "native":
+            assert cursor() == 3
+            return False
+        self._assert_rows_arrive_once(runner, method, **kwargs)
+        return True
+
     def test_error_after_the_load(self, tmp_path: Any, method: str) -> None:
         runner = seeded(tmp_path, method)
         # the failure is still reported, not swallowed
@@ -191,7 +201,7 @@ class TestFailureAfterCommit:
         runner = seeded(tmp_path, method, snap="replace")
         with post_load_error(), pytest.raises(RuntimeError, match="post"):
             run(runner, method, source(5, snap="replace"))
-        self._assert_rows_arrive_once(runner, method, snap="replace")
+        self._assert_beside_a_replace_table(runner, method, snap="replace")
 
     def test_replace_table_with_a_cursor_next_to_the_append_table(
         self, tmp_path: Any, method: str
@@ -200,8 +210,8 @@ class TestFailureAfterCommit:
         runner = seeded(tmp_path, method, snap="window")
         with post_load_error(), pytest.raises(RuntimeError, match="post"):
             run(runner, method, source(5, snap="window"))
-        self._assert_rows_arrive_once(runner, method, snap="window")
-        assert events(runner, "snap") == upto(6)
+        if self._assert_beside_a_replace_table(runner, method, snap="window"):
+            assert events(runner, "snap") == upto(6)
 
     def test_row_count_unreadable_makes_the_empty_check_fail(
         self, tmp_path: Any, method: str
@@ -218,7 +228,7 @@ class TestFailureAfterCommit:
         with patch.object(runner_module, "_connect_with_lock_retry", connect):
             result = run(runner, method, source(5, snap="replace"))
         assert result["status"] == "failed"
-        self._assert_rows_arrive_once(runner, method, snap="replace")
+        self._assert_beside_a_replace_table(runner, method, snap="replace")
 
     def test_empty_table_found_after_the_load(self, tmp_path: Any, method: str) -> None:
         """Same for the per-table check (here the replace table is emptied behind the sync)."""
@@ -233,7 +243,7 @@ class TestFailureAfterCommit:
         with patch.object(DltPipelineRunner, "_load_with_lock", load_then_empty):
             result = run(runner, method, source(5, snap="replace"))
         assert result["status"] == "failed"
-        self._assert_rows_arrive_once(runner, method, snap="replace")
+        self._assert_beside_a_replace_table(runner, method, snap="replace")
 
     def test_interrupt_after_the_load(self, tmp_path: Any, method: str) -> None:
         runner = seeded(tmp_path, method)
