@@ -8,6 +8,7 @@ not Level 3 (cli/).
 """
 
 import logging
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -28,17 +29,33 @@ def get_watcher_pid_file_path(project_root: Path) -> Path:
     return project_root / ".dango" / "watcher.pid"
 
 
+def _watches_project(cmdline: list[str], project_root: Path) -> bool:
+    """True only for ``[python, .../watcher_runner.py, <this project's directory>]``.
+
+    The directory is compared as a whole path, with symlinks resolved and letter case
+    ignored where the OS ignores it (Windows), never as a substring: ``shop`` is not
+    ``shop-dev``. A relative argument belongs to the other process's working directory,
+    so it proves nothing.
+    """
+    if len(cmdline) != 3 or os.path.basename(cmdline[1]) != "watcher_runner.py":
+        return False
+    if not os.path.isabs(cmdline[2]):
+        return False
+    try:
+        watched = os.path.normcase(os.path.realpath(cmdline[2]))
+        return watched == os.path.normcase(os.path.realpath(project_root))
+    except (OSError, ValueError):
+        return False
+
+
 def kill_orphan_watchers(project_root: Path) -> int:
     """Scan for and kill orphaned watcher_runner.py processes for this project.
 
     Catches orphans that have no PID file (e.g., parent crashed before writing it).
     Returns count of killed orphans.
     """
-    import os
-
     import psutil
 
-    resolved_root = str(project_root.resolve())
     killed = 0
     current_pid = os.getpid()
 
@@ -47,11 +64,7 @@ def kill_orphan_watchers(project_root: Path) -> int:
             if proc.pid == current_pid:
                 continue
             cmdline = proc.info.get("cmdline") or []
-            if not cmdline:
-                continue
-            has_runner = any("watcher_runner.py" in arg for arg in cmdline)
-            has_root = any(resolved_root in arg for arg in cmdline)
-            if has_runner and has_root:
+            if _watches_project(cmdline, project_root):
                 logger.warning("Killing orphaned watcher process (PID %d)", proc.pid)
                 kill_process(proc.pid)
                 killed += 1

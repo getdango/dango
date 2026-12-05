@@ -3,6 +3,7 @@
 FastAPI server process management and PID file helpers.
 """
 
+import contextlib
 import subprocess
 import time
 from pathlib import Path
@@ -194,12 +195,20 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
             **process_group.detach_kwargs(),  # Detach from parent session
         )
 
+        # Record the PID at once, so that an interrupt during the wait below does not leave
+        # a server `dango stop` cannot find. Best effort: it is written again afterwards.
+        with contextlib.suppress(Exception):
+            write_pid_file(project_root, proc.pid)
+
         # Give server a moment to start
         time.sleep(2)
 
         # Check if process is still running
         if proc.poll() is not None:
-            # Process exited immediately, something went wrong
+            # Process exited immediately, something went wrong. Remove only our own record.
+            record = read_pid_record_for_project(project_root)
+            if record is not None and record.pid == proc.pid:
+                remove_pid_file(project_root)
             log_handle.close()
             raise RuntimeError(f"FastAPI server failed to start. Check logs at {log_file}")
 
