@@ -22,8 +22,8 @@ def _not_toml_error(label: str, cause: Exception) -> ConfigError:
 
     Only the position is kept: the parser's message can quote lines of the file.
     """
-    line = getattr(cause, "lineno", None)
-    where = type(cause).__name__ if line is None else f"line {line}, column {cause.colno}"
+    line, column = getattr(cause, "lineno", None), getattr(cause, "colno", None)
+    where = type(cause).__name__ if line is None else f"line {line}, column {column}"
     return ConfigError(
         f"{label} is not valid TOML ({where}); fix it by hand (the file was left unchanged)",
         user_message=format_structured_error(
