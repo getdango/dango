@@ -9,10 +9,10 @@ cookie-authenticated state-changing requests, and populates
 ``require_permission()`` dependency.
 
 Auth can be toggled via ``.dango/auth.yml``; when disabled, all requests
-pass through with ``user=None``.  A file without a usable ``enabled`` value
-does not disable auth once ``auth.db`` exists (see ``signin_stays_on``).
-Public routes (login page, health endpoints, static assets) always bypass
-authentication.
+pass through with ``user=None``.  Once ``auth.db`` exists, a file without a
+usable ``enabled`` value (see ``signin_stays_on``), or one removed while the
+server runs, does not disable auth.  Public routes (login page, health
+endpoints, static assets) always bypass authentication.
 
 Fail-closed rules: an unreadable ``auth.yml`` counts as "auth enabled"
 whenever ``auth.db`` exists or the process runs on a cloud server, and that
@@ -33,7 +33,12 @@ from pathlib import Path
 from typing import Any
 
 from dango.auth import sessions
-from dango.auth.admin import get_auth_db_path, is_auth_enabled, signin_stays_on
+from dango.auth.admin import (
+    get_auth_config_path,
+    get_auth_db_path,
+    is_auth_enabled,
+    signin_stays_on,
+)
 from dango.auth.models import User
 from dango.config.helpers import is_running_on_cloud
 from dango.logging import get_logger
@@ -343,7 +348,13 @@ class AuthMiddleware:
 
         try:
             enabled = is_auth_enabled(self.project_root)
-            unset = not enabled and signin_stays_on(self.project_root)
+            unset = not enabled and (
+                signin_stays_on(self.project_root)
+                or (
+                    not get_auth_config_path(self.project_root).exists()
+                    and self._get_db_path().exists()
+                )
+            )
         except Exception:
             # Unreadable toggle must never mean "auth off": closed if auth was ever set up.
             self._toggle_read_failed = True
@@ -362,8 +373,9 @@ class AuthMiddleware:
         if unset and not self._toggle_unset_logged:
             logger.warning(
                 "auth_toggle_no_value",
-                detail="auth.yml has no usable 'enabled' value, so sign-in stays on. Run "
-                "'dango auth enable' to record it, or 'dango auth disable' to turn sign-in off.",
+                detail="auth.yml is missing or has no usable 'enabled' value, so sign-in stays "
+                "on. Run 'dango auth enable' to record it; after that, 'dango auth disable' "
+                "turns sign-in off.",
             )
         self._toggle_unset_logged = unset
         self._toggle_read_failed = False

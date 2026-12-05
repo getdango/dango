@@ -83,7 +83,8 @@ def signin_stays_on(project_root: Path) -> bool:
 
     Callers combine it as ``is_auth_enabled(root) or signin_stays_on(root)``, so a file without a
     usable ``enabled`` value keeps sign-in on once ``auth.db`` exists. A missing file is not
-    covered: the web app writes ``enabled: true`` for it at startup.
+    covered here: the web app writes ``enabled: true`` for it at startup, and the auth
+    middleware keeps sign-in on if it disappears later.
     """
     return (
         get_auth_config_path(project_root).is_file()
