@@ -301,7 +301,7 @@ def test_only_a_plain_file_is_ever_made_writable(
     tmp = _file(tmp_path / "dest.restore-tmp", b"archive")
     fake = _Windows(monkeypatch)
     fake.held.add(dest)
-    with pytest.raises(PermissionError, match="Could not replace"):
+    with pytest.raises(PermissionError, match="Close any program that has it open"):
         replace_file(tmp, dest)
     assert fake.replaced == [dest] and fake.changed == []
     assert outside.read_bytes() == b"theirs" and _is_read_only(outside)
