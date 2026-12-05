@@ -109,7 +109,12 @@ def _create_safety_backup(project_root: Path) -> Path | None:
             prefix=f"pre-restore-{timestamp}-", suffix=".tar.gz", dir=backup_dir
         )
         safety_path = Path(name)
-        with os.fdopen(fd, "wb") as handle, tarfile.open(fileobj=handle, mode="w:gz") as tf:
+        # dereference: tarfile would store a second (hard linked) name of a file as a link
+        # member, which a restore refuses.  Symlinks are left out by add_tree itself.
+        with (
+            os.fdopen(fd, "wb") as handle,
+            tarfile.open(fileobj=handle, mode="w:gz", dereference=True) as tf,
+        ):
             # Committed writes may still live only in a WAL, which the restore
             # deletes: fold it in, or keep the WAL in the archive.
             carried: list[str] = []
