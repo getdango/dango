@@ -116,7 +116,7 @@ def _recorded_tables(connection: Any, schema: str) -> set[str] | None:
 
     table = f"{quote_identifier(schema)}.{quote_identifier(_DLT_VERSION_TABLE)}"
     try:
-        rows = connection.execute(f'SELECT "schema" FROM {table}').fetchall()
+        rows = connection.execute('SELECT "schema" FROM query_table(?)', [table]).fetchall()
         names = set(_DLT_TABLES)
         for (stored,) in rows:
             try:
