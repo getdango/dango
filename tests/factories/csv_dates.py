@@ -25,7 +25,7 @@ class DateSource:
     def __init__(self, root: Path, kind: str = "local_files", **settings: str) -> None:
         self.root = root
         self.data = root / "files"
-        self.data.mkdir()
+        self.data.mkdir(parents=True)
         self.db = root / "w.duckdb"
         self.loader = CSVLoader(root, self.db)
         config_class = LocalFilesSourceConfig if kind == "local_files" else CSVSourceConfig
@@ -52,7 +52,8 @@ class DateSource:
             conn.close()
 
     def values(self, column: str = "d") -> dict[int, Any]:
-        return dict(self.query(f'SELECT id, "{column}" FROM {SCHEMA}.{NAME} ORDER BY id'))
+        ident = '"' + column.replace('"', '""') + '"'
+        return dict(self.query(f"SELECT id, {ident} FROM {SCHEMA}.{NAME} ORDER BY id"))
 
     def type_of(self, column: str = "d") -> str:
         rows = self.query(f"DESCRIBE {SCHEMA}.{NAME}")

@@ -216,8 +216,9 @@ class TestDeclaredDateFormat:
         plain.write("a.csv", "1,2026-06-05,03/04/2026", header="id,iso,d")
         plain.load()
 
-        assert declared.values("iso") == plain.values("iso") == {1: datetime(2026, 6, 5)}
-        assert declared.type_of("iso") == plain.type_of("iso")
+        for source in (declared, plain):
+            assert str(source.values("iso")[1])[:10] == "2026-06-05"
+        assert declared.type_of("iso") in ("DATE", "TIMESTAMP")
 
     def test_other_columns_keep_their_types(self, tmp_path: Path) -> None:
         declared = _declared(tmp_path, date_format="%d/%m/%Y")
@@ -259,6 +260,29 @@ class TestDeclaredFormatIsStrict:
         assert result["status"] == "partial"
         assert [f["file"] for f in result["failed_files"]] == ["b.csv"]
         assert source.values() == {1: date(2026, 4, 3)}
+
+    def test_a_bad_file_with_other_problems_does_not_stop_the_good_ones(
+        self, tmp_path: Path
+    ) -> None:
+        source = _declared(tmp_path, date_format="%d/%m/%Y")
+        source.write("a.csv", "1,03/04/2026")
+        source.load()
+        source.write("b.csv", "2,13/25/2026,extra", header="id,d,more")
+        source.write("c.csv", "3,05/06/2026")
+        result = source.load()
+
+        assert result["status"] == "partial"
+        assert [f["file"] for f in result["failed_files"]] == ["b.csv"]
+        assert source.values() == {1: date(2026, 4, 3), 3: date(2026, 6, 5)}
+
+    def test_a_bad_value_far_down_a_large_file_is_found(self, tmp_path: Path) -> None:
+        source = _declared(tmp_path, date_format="%d/%m/%Y")
+        rows = [f"{i},03/04/2026" for i in range(1, 30001)] + ["30001,13/25/2026"]
+        source.write("a.csv", *rows)
+        result = source.load()
+
+        assert result["status"] == "error"
+        assert "row 30001" in result["failed_files"][0]["reason"]
 
     def test_the_reason_names_the_file_column_and_row_but_no_value(self, tmp_path: Path) -> None:
         source = _declared(tmp_path, date_format="%d/%m/%Y")

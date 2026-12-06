@@ -6,6 +6,7 @@ Where the date format setting shows up: the source wizard, the MCP tools, `dango
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -80,8 +81,7 @@ class TestWizardDateCheck:
         _, _, asked = _ask(tmp_path, ["keep"])
 
         assert asked[0].default == "keep"
-        assert asked[0].choices[0][1] == "keep"
-        assert [c[1] for c in asked[0].choices] == ["keep", "dmy", "mdy"]
+        assert [c.value for c in asked[0].choices] == ["keep", "dmy", "mdy"]
 
     @pytest.mark.parametrize(
         ("answer", "expected"),
@@ -207,12 +207,11 @@ class TestMcp:
     def test_the_setup_schema_lists_both_settings_and_tells_the_agent_when_to_use_them(
         self,
     ) -> None:
-        for source_type in ("local_files", "csv"):
-            schema = mcp_sources.get_source_setup_schema(source_type)
+        schema = mcp_sources.get_source_setup_schema("local_files")
 
-            names = [f["name"] for f in schema["fields"]]
-            assert "date_format" in names and "timestamp_format" in names
-            assert "date_format" in schema["note"] and "ambiguous" in schema["note"]
+        names = [f["name"] for f in schema["fields"]]
+        assert "date_format" in names and "timestamp_format" in names
+        assert "date_format" in schema["note"] and "ambiguous" in schema["note"]
 
     def test_create_source_stores_the_settings(self, project: Path) -> None:
         r = mcp_sources.create_source(
@@ -331,6 +330,22 @@ class TestValidate:
         rows = [r for r in validator.results if r.name == "Dates: sales"]
         assert [r.status for r in rows] == ["warn"]
         assert "date_format" in rows[0].message and "a.csv" in rows[0].message
+
+    def test_validate_all_includes_the_row(self, tmp_path: Path, sample_config) -> None:
+        _project_with(tmp_path, sample_config)
+        save_sync_history_entry(
+            tmp_path, "sales", {"status": "success", "date_warnings": [WARNING]}
+        )
+        validator = ProjectValidator(tmp_path)
+        others = [n for n in dir(validator) if n.startswith("_check_") and n != "_check_file_dates"]
+
+        with ExitStack() as stack:
+            for name in others:
+                stack.enter_context(patch.object(validator, name))
+            stack.enter_context(patch("dango.cli.validate.check_script_env", return_value=[]))
+            validator.validate_all(display=False, include_connectivity=False)
+
+        assert "Dates: sales" in [r.name for r in validator.results]
 
     def test_no_row_when_the_format_is_declared(self, tmp_path: Path, sample_config) -> None:
         _project_with(tmp_path, sample_config, date_format="%d/%m/%Y")

@@ -992,6 +992,8 @@ class DltPipelineRunner:
                 "error_message": error_message,
                 "start_date": effective_start,
             }
+            if result.get("date_warnings"):
+                history_entry["date_warnings"] = list(result["date_warnings"])
             save_sync_history_entry(self.project_root, source_name, history_entry)
 
             if result_status == "partial":

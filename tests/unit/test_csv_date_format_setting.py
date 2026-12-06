@@ -47,7 +47,7 @@ BAD_FORMATS = [
     "%Y/%y/%m/%d",  # year twice
     "%d/%m/%Y %Q",  # unknown code
     "%d/%m/%Y'; DROP TABLE x; --",
-    "%d/%m/%Y\n",
+    "%d/%m\n/%Y",
     "%" * 5,
     "%d/%m/%Y " + "x" * 80,
 ]
@@ -248,7 +248,7 @@ class TestWizardRegistry:
 
         def prompt(param, *args, **kwargs):
             asked.append(param["name"])
-            return None
+            return {"directory": "data/uploads/sales", "file_pattern": "*.csv"}.get(param["name"])
 
         with (
             patch.object(wizard, "_prompt_parameter", side_effect=prompt),
