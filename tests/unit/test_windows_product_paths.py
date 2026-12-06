@@ -367,3 +367,43 @@ def test_unchanged_nested_files_are_not_reported_as_changed(tmp_path: Path) -> N
     assert result.is_first_deploy is False
     assert (result.added_models, result.changed_models, result.removed_models) == ([], [], [])
     assert result.has_macro_changes is False
+
+
+# ---------------------------------------------------------------------------
+# Script names are the keys of scripts.yml and schedules.yml
+# ---------------------------------------------------------------------------
+
+
+def test_a_script_in_a_subfolder_matches_its_config_entry(tmp_path: Path) -> None:
+    from dango.web.routes.scripts_helpers import _discover_scripts
+
+    (tmp_path / "scripts" / "marketing").mkdir(parents=True)
+    (tmp_path / "scripts" / "marketing" / "report.py").write_text("print(1)\n", encoding="utf-8")
+    (tmp_path / ".dango").mkdir()
+    (tmp_path / ".dango" / "scripts.yml").write_text(
+        "scripts:\n- path: marketing/report.py\n  timeout_seconds: 1234\n", encoding="utf-8"
+    )
+
+    scripts = _discover_scripts(tmp_path)
+
+    assert scripts == [
+        {"name": "marketing/report.py", "path": "marketing/report.py", "timeout_seconds": 1234}
+    ]
+
+
+def test_names_typed_with_this_computers_separator_still_match(tmp_path: Path) -> None:
+    """On Windows ``marketing\\report.py`` is the same file as ``marketing/report.py``."""
+    from dango.config.schedules import ScheduleConfig
+    from dango.config.scripts import ScriptConfig
+    from dango.web.routes.scripts_helpers import _get_script_timeout
+
+    typed = os.path.join("marketing", "report.py")
+    (tmp_path / ".dango").mkdir()
+    (tmp_path / ".dango" / "scripts.yml").write_text(
+        f"scripts:\n- path: {typed}\n  timeout_seconds: 1234\n", encoding="utf-8"
+    )
+    schedule = ScheduleConfig(name="report", type="script", cron="0 6 * * *", script_path=typed)
+
+    assert ScriptConfig(path=typed).path == "marketing/report.py"
+    assert schedule.script_path == "marketing/report.py"
+    assert _get_script_timeout(tmp_path, "marketing/report.py") == 1234
