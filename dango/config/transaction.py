@@ -24,7 +24,8 @@ transaction without a stated reason. Local code: runs on Windows, macOS and Linu
 from __future__ import annotations
 
 import os
-from contextlib import AbstractContextManager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,9 +34,21 @@ from dango.utils.file_lock import exclusive_file_lock
 from dango.utils.private_files import apply_private_mode
 
 
+@contextmanager
+def _no_lock() -> Iterator[bool]:
+    yield False
+
+
 def config_transaction(project_root: Path) -> AbstractContextManager[bool]:
-    """Hold the project's configuration lock (``.dango/state/config.lock``) for the block."""
-    return exclusive_file_lock(Path(project_root) / ".dango" / "state" / "config.lock")
+    """Hold the project's configuration lock (``.dango/state/config.lock``) for the block.
+
+    A folder with no ``.dango`` folder is not a project: no other Dango command works on it and
+    no lock file is created in it, so the block just runs (the context yields False).
+    """
+    root = Path(project_root)
+    if not (root / ".dango").is_dir():
+        return _no_lock()
+    return exclusive_file_lock(root / ".dango" / "state" / "config.lock")
 
 
 def write_config_text(

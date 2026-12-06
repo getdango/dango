@@ -6,7 +6,6 @@ Utilities for creating, validating, and managing .env files for credentials.
 import os
 import platform
 import subprocess
-from contextlib import nullcontext
 from pathlib import Path
 
 import click
@@ -26,10 +25,7 @@ def create_env_template(
     Reads the file, adds what is missing and writes it back with no other change in between
     (see ``_create_env_template`` for what is written).
     """
-    # A folder that is not a Dango project has no other Dango writer to wait for (and no lock
-    # file is created in it).
-    guard = config_transaction if (env_file.parent / ".dango").is_dir() else None
-    with guard(env_file.parent) if guard else nullcontext():
+    with config_transaction(env_file.parent):
         _create_env_template(env_file, env_vars, backup)
 
 

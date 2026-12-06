@@ -311,6 +311,8 @@ class TestTemplateWritersCheckUnderTheLock:
     ) -> None:
         from dango.config.credentials import CredentialManager
 
+        (project / ".dlt").mkdir()
+        (project / ".dlt" / "config.toml").write_text("[load]\n", encoding="utf-8")
         self._blocked_while_locked(
             project,
             CredentialManager(project).init_dlt_directory,

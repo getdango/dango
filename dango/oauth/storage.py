@@ -109,8 +109,9 @@ class OAuthStorage:
         self.dlt_dir.mkdir(parents=True, exist_ok=True)
 
         # Create secrets.toml if it doesn't exist
-        if not self.secrets_file.exists():
-            write_private_text(self.secrets_file, "")
+        with config_transaction(self.project_root):  # checked again under the lock
+            if not self.secrets_file.exists():
+                write_private_text(self.secrets_file, "")
 
     def _load_secrets(self) -> dict[str, Any]:
         """Load secrets.toml"""

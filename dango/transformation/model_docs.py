@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 from dango.config.comment_backup import keep_comment_copy
+from dango.config.transaction import config_transaction, write_config_text
 from dango.transformation.model_common import ModelServiceError
 
 
@@ -82,11 +83,10 @@ def resolve_docs_path(project_root: Path, layer: str, model_name: str) -> Path:
 
 
 def _write_yaml(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write a docs file through the config transaction (callers hold it from their read)."""
+    root = next((p for p in path.parents if (p / ".dango").is_dir()), path.parent)
     text = yaml.dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True)
-    keep_comment_copy(path, text)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    write_config_text(root, path, text)
 
 
 def validate_column_entries(
@@ -105,6 +105,24 @@ def validate_column_entries(
         raise _err(errors)
 
 
+def merge_column_docs(entry: dict[str, Any], columns: list[dict[str, Any]]) -> None:
+    """Merge column entries into ``entry["columns"]`` by name (supplied keys override)."""
+    existing = entry.get("columns")
+    existing = existing if isinstance(existing, list) else []
+    for col in columns:
+        target = next(
+            (c for c in existing if isinstance(c, dict) and c.get("name") == col["name"]), None
+        )
+        if target is None:
+            existing.append(dict(col))
+        else:
+            if "data_tests" in col or "tests" in col:  # dbt rejects both keys on one column
+                target.pop("tests", None)
+                target.pop("data_tests", None)
+            target.update(col)
+    entry["columns"] = existing
+
+
 def upsert_model_docs(
     project_root: Path,
     layer: str,
@@ -119,6 +137,18 @@ def upsert_model_docs(
     """
     validate_column_entries(columns, description)
 
+    with config_transaction(project_root):  # read, change and write the docs file as one step
+        return _upsert_locked(project_root, layer, model_name, description, columns)
+
+
+def _upsert_locked(
+    project_root: Path,
+    layer: str,
+    model_name: str,
+    description: str | None,
+    columns: list[dict[str, Any]] | None,
+) -> str | None:
+    """The read-change-write of ``upsert_model_docs`` (the caller holds the config lock)."""
     path = resolve_docs_path(project_root, layer, model_name)
     existed = path.exists()
     data = _load_yaml(path) if existed else {"version": 2, "models": []}
@@ -134,22 +164,7 @@ def upsert_model_docs(
     if description is not None:
         entry["description"] = description
     if columns:
-        existing_cols = entry.get("columns")
-        if not isinstance(existing_cols, list):
-            existing_cols = []
-        for col in columns:
-            target = next(
-                (c for c in existing_cols if isinstance(c, dict) and c.get("name") == col["name"]),
-                None,
-            )
-            if target is None:
-                existing_cols.append(dict(col))
-            else:
-                if "data_tests" in col or "tests" in col:  # dbt rejects both keys on one column
-                    target.pop("tests", None)
-                    target.pop("data_tests", None)
-                target.update(col)
-        entry["columns"] = existing_cols
+        merge_column_docs(entry, columns)
 
     if existed and data == original:
         return None
@@ -163,18 +178,19 @@ def remove_model_docs(project_root: Path, layer: str, model_name: str) -> str | 
     The file is deleted only when no models and no other top-level keys remain.
     Returns the project-relative path if changed.
     """
-    path = locate_model_docs(project_root, model_name)
-    if path is None:
-        return None
-    data = _load_yaml(path)
-    models = data["models"]
-    data["models"] = [
-        m for m in models if not (isinstance(m, dict) and m.get("name") == model_name)
-    ]
-    rel = str(path.relative_to(project_root))
-    if not data["models"] and set(data) <= {"version", "models"}:
-        keep_comment_copy(path, "")
-        path.unlink()
-    else:
-        _write_yaml(path, data)
-    return rel
+    with config_transaction(project_root):
+        path = locate_model_docs(project_root, model_name)
+        if path is None:
+            return None
+        data = _load_yaml(path)
+        models = data["models"]
+        data["models"] = [
+            m for m in models if not (isinstance(m, dict) and m.get("name") == model_name)
+        ]
+        rel = str(path.relative_to(project_root))
+        if not data["models"] and set(data) <= {"version", "models"}:
+            keep_comment_copy(path, "")
+            path.unlink()
+        else:
+            _write_yaml(path, data)
+        return rel

@@ -54,6 +54,7 @@ class TestFilesKeepParallelChanges:
         assert "VAR_A=" in text and "VAR_B=" in text and "EXISTING=1" in text
 
     def test_secrets_toml_template(self, tmp_path: Path) -> None:
+        (tmp_path / ".dango").mkdir()  # a Dango project
         from dango.ingestion.sources import setup_service
 
         (tmp_path / ".dlt").mkdir()
@@ -78,6 +79,7 @@ class TestFilesKeepParallelChanges:
         assert "[sources.sf_a." in text and "[sources.sf_b." in text and "[other]" in text
 
     def test_credential_manager_config_toml(self, tmp_path: Path) -> None:
+        (tmp_path / ".dango").mkdir()  # a Dango project
         from dango.config.credentials import CredentialManager
 
         manager = CredentialManager(tmp_path)
@@ -98,6 +100,7 @@ class TestFilesKeepParallelChanges:
         assert set(manager.load_config()["sources"]) == {"base", "a", "b"}
 
     def test_oauth_storage_delete(self, tmp_path: Path) -> None:
+        (tmp_path / ".dango").mkdir()  # a Dango project
         from dango.config.credentials import CredentialManager
         from dango.oauth.storage import OAuthStorage
 

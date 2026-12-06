@@ -54,6 +54,7 @@ SENSITIVE_ARTIFACT_GITIGNORE_PATTERNS = (
     ".dlt/.encryption_key",
     ".env*.backup",
     ".env*.tmp",
+    ".dlt/*.tmp",
 )
 
 
@@ -120,7 +121,16 @@ class CredentialManager:
         # Create .dlt directory if it doesn't exist
         self.dlt_dir.mkdir(exist_ok=True)
 
-        # Create secrets.toml if it doesn't exist
+        # Create secrets.toml if it doesn't exist (checked again under the lock, so a file another
+        # command saved in between is never overwritten with the template)
+        with config_transaction(self.project_root):
+            self._create_templates()
+
+        # Ensure .gitignore includes .dlt/secrets.toml
+        self._update_gitignore()
+
+    def _create_templates(self) -> None:
+        """Write the secrets.toml and config.toml templates that are missing."""
         if not self.secrets_file.exists():
             secrets_template = """# dlt secrets configuration
 # This file contains sensitive credentials and is gitignored
@@ -156,11 +166,10 @@ truncate_staging_dataset = true
 # [sources.facebook_ads]
 # start_date = "2024-01-01"
 """
-            self.config_file.write_text(config_template, encoding="utf-8", newline="\n")
+            write_config_text(
+                self.project_root, self.config_file, config_template, comment_copy=False
+            )
             console.print(f"[dim]Created {self.config_file.relative_to(self.project_root)}[/dim]")
-
-        # Ensure .gitignore includes .dlt/secrets.toml
-        self._update_gitignore()
 
     def _update_gitignore(self) -> None:
         """
