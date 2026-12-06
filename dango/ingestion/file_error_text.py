@@ -28,15 +28,13 @@ _OPEN_FILE = re.compile(r'\AIO Error: Cannot open file "[^\n]*?": ([^\n]+)')
 # The sentence naming a CSV problem follows the quoted row, so the last one found is DuckDB's own
 _CSV_PROBLEMS = {
     "type": re.compile(
-        r"^Column ([^\n]{1,200}) is being converted as type ([A-Z][A-Z0-9_ ,()]*)\r?$", re.M
+        r"^Column ([^\n]+) is being converted as type ([A-Z][A-Z0-9_ ,()]*)\r?$", re.M
     ),
     "columns": re.compile(r"^Expected Number of Columns: (\d+) Found: (\d+)", re.M),
     "encoding": re.compile(r"^Invalid unicode \(byte sequence mismatch\)", re.M),
     "long": re.compile(r"^Maximum line size of (\d+) bytes exceeded", re.M),
     "quote": re.compile(r"^Value with unterminated quote found", re.M),
 }
-# Likewise the column of a failed insert comes after the value DuckDB quotes
-_CAST_COLUMN = re.compile(r"when casting from source column ([^\n]{1,200}?)\r?$", re.M)
 
 _CONSTRAINTS = (
     ("NOT NULL constraint failed: ", "a required value is missing (NOT NULL constraint)"),
@@ -106,9 +104,8 @@ def _csv_problem(error: BaseException, text: str, line: str, unknown: str) -> st
 
 def _other_problem(error: BaseException, text: str) -> str | None:
     if isinstance(error, duckdb.ConversionException):
-        columns = _CAST_COLUMN.findall(text)
-        where = f'column "{columns[-1]}": ' if columns else ""
-        return f"{where}a value does not match the column's type in the table"
+        # no column: DuckDB names it after the quoted value, and not at all for a nested value
+        return "a value does not match the column's type in the table"
     if isinstance(error, duckdb.ConstraintException):
         for opening, what in _CONSTRAINTS:
             if text.startswith(f"Constraint Error: {opening}"):
