@@ -173,6 +173,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A webhook that cannot be reached no longer fills the `dango sync` output with error tracebacks.** Each failed delivery is now one short warning that names the webhook and the kind of error.
 - **`dango schedule webhook test` no longer crashes on a webhook address it cannot read** (for example a port that is not a number). It prints one error line, like other failed tests.
 
+- **A `rest_api` source added with the wizard now gets staging models.** Its endpoints were saved as `path`/`name` entries, which the staging model generator could not read, so the data loaded but no `stg_` model was written and the sync still reported success. The generator now uses each endpoint's name (or its path), and a failure to generate staging models for a source is shown in the sync output and the activity log.
+
+- **A dbt build that the system stopped is no longer reported as a model error.** When dbt is killed by a signal, usually because the computer ran out of memory, `dango sync`, `dango run` and `dango snapshot run` now say it was stopped by the system and suggest freeing memory and retrying, instead of pointing at your model files.
+
+- **A password reset now changes everything or nothing.** `dango auth reset-password` and the admin page's reset used to make three separate saves (the password, the user's sessions, their API keys), so a failure part-way could change the password while old sessions and keys still worked and the temporary password was never shown. They are now saved in one step, and the temporary password is shown only after it succeeds. Changing your own password on the web does the same, so a failed save no longer leaves old sessions and API keys working.
+
+- **Metabase first setup recovers when it was stopped part-way, and its settings file is written safely.** If Dango stopped after saving the Metabase admin password but before writing `.dango/metabase.yml`, the next `dango start` could not sign in and `dango metabase repair-admin` could not help. Setup now tries the saved credential first and finishes. The one-time site URL update of `metabase.yml` is also written through a temporary file, so an interrupted write can no longer leave it empty.
+
+- **`dango upgrade` always asks PyPI for the latest version.** It used to trust a version looked up up to 24 hours earlier (for example by `dango status`) and could say "Already at version" right after a release. A failed lookup is reported as a failure; `dango status` keeps using its cached lookup for the update notice.
+
+- **`dango validate` no longer shows "API connection OK" for a provider it could not reach.** When the provider cannot be reached (or answers with a server error), the connectivity line is now a warning, "not checked", and syncs are still not blocked.
+
 ### Security
 
 - **A file source's `file_pattern` can no longer point outside its folder when set by an agent or the wizard.** `create_source` and `update_source` (and so the MCP tools) and the source wizard now refuse a `file_pattern` that is absolute, starts with a drive letter or `\\`, or contains `..`; patterns for sub-folders such as `2026-*/*.csv` still work. A pattern already saved in `sources.yml` is not changed, and an update that touches such a source reports the problem.
