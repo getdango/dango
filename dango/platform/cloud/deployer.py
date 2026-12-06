@@ -29,7 +29,12 @@ from dango.logging import get_logger
 from dango.platform.cloud import compose_helper as ch
 from dango.platform.cloud import deploy_lock_cmds as lock_cmds
 from dango.platform.cloud.project_files import read_project_file
-from dango.platform.cloud.service_guard import ServiceGuard, step_running_outside_web
+from dango.platform.cloud.service_guard import (
+    ServiceGuard,
+    ServiceGuardFiredError,
+    fired_in,
+    step_running_outside_web,
+)
 
 logger = get_logger(__name__)
 
@@ -500,8 +505,12 @@ def _run_remote_dbt(
     ssh: SSHManager,
     subcommand: str,
     extra_args: str = "",
+    guard: ServiceGuard | None = None,
 ) -> Any:
     """Run a dbt command on the remote server as the ``dango`` user.
+
+    With *guard*, the check for a site restart runs in the same server command, and a
+    restart raises ``ServiceGuardFiredError`` before dbt runs.
 
     Returns:
         ``CommandResult`` from the SSH command.
@@ -516,7 +525,12 @@ def _run_remote_dbt(
     )
     if extra_args:
         cmd = f"{cmd} {extra_args}"
-    return ssh.exec_command(cmd, timeout=600)
+    if guard is None:
+        return ssh.exec_command(cmd, timeout=600)
+    result = ssh.exec_command(guard.guarded(cmd), timeout=600)
+    if fired_in(result):
+        raise ServiceGuardFiredError
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -796,7 +810,7 @@ def push_deploy(
             all_changed = sync_result.added_models + sync_result.changed_models
             if sync_result.has_macro_changes or force_rebuild:
                 _notify(on_progress, "dbt_run", "running")
-                run_result = _run_remote_dbt(ssh, "run")
+                run_result = _run_remote_dbt(ssh, "run", guard=guard)
                 if run_result.success:
                     models_rebuilt = [
                         "(full rebuild — macros changed)"
@@ -812,7 +826,7 @@ def push_deploy(
                 _validate_model_names(all_changed)
                 _notify(on_progress, "dbt_run", "running")
                 select_arg = " ".join(all_changed)
-                run_result = _run_remote_dbt(ssh, "run", f"--select {select_arg}")
+                run_result = _run_remote_dbt(ssh, "run", f"--select {select_arg}", guard=guard)
                 if run_result.success:
                     models_rebuilt = list(all_changed)
                 else:
