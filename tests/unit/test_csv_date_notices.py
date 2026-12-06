@@ -102,4 +102,16 @@ class TestNotices:
             {"status": "success", "date_warnings": [DATE_WARNING, TIMESTAMP_WARNING, MORE]},
         )
 
-        assert recent_date_warnings(tmp_path) == {"sales": [TIMESTAMP_WARNING, MORE]}
+        shown = recent_date_warnings(tmp_path)["sales"]
+        assert shown[0] == TIMESTAMP_WARNING
+        assert shown[1] == "sales: and more date warning(s)"  # the 4 can include hidden ones
+
+    def test_the_summary_keeps_its_count_when_nothing_is_hidden(
+        self, tmp_path: Path, sample_config
+    ) -> None:
+        _project_with(tmp_path, sample_config)
+        save_sync_history_entry(
+            tmp_path, "sales", {"status": "success", "date_warnings": [DATE_WARNING, MORE]}
+        )
+
+        assert recent_date_warnings(tmp_path) == {"sales": [DATE_WARNING, MORE]}

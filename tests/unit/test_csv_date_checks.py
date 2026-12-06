@@ -278,3 +278,98 @@ class TestRemovedFileWhileSyncing:
         source.loader._prepare_dates(conn, NAME, source.config, classified)
 
         assert source.loader.date_warnings
+
+
+class TestWhichColumnsAreChecked:
+    def test_only_columns_that_look_like_dates_get_the_full_check(self, tmp_path: Path) -> None:
+        source = _declared(tmp_path, date_format="%d/%m/%Y")
+        path = source.write(
+            "a.csv", "1,03/04/2026,hello,5", "2,05/06/2026,world,6", header="id,d,note,n"
+        )
+        spy = _Spy(duckdb.connect())
+
+        scan_file(spy, str(path), DateSettings("%d/%m/%Y"), full=True)
+
+        detail = [sql for sql in spy.sql if "bool_or" in sql]
+        assert detail
+        for sql in detail:
+            assert '"d"' in sql
+            assert not any(f'"{name}"' in sql for name in ("id", "note", "n"))
+
+    @pytest.mark.parametrize(
+        ("setting", "text", "expected"),
+        [
+            ("%d %b %Y", "05 Jun 2026", date(2026, 6, 5)),
+            ("%B %d, %Y", "June 05, 2026", date(2026, 6, 5)),
+        ],
+    )
+    def test_month_names_load_as_dates(
+        self, tmp_path: Path, setting: str, text: str, expected: date
+    ) -> None:
+        source = _declared(tmp_path, date_format=setting)
+        source.write("a.csv", f'1,"{text}"')
+        result = source.load()
+
+        assert result["status"] == "success"
+        assert source.type_of() == "DATE"
+        assert source.values() == {1: expected}
+
+    def test_a_date_column_empty_in_the_sample_is_still_read_with_the_format(
+        self, tmp_path: Path
+    ) -> None:
+        source = _declared(tmp_path, date_format="%d/%m/%Y")
+        rows = [f"{i}," for i in range(1, 30001)] + [f"{i},03/04/2026" for i in range(30001, 30011)]
+        source.write("a.csv", *rows)
+        result = source.load()
+
+        assert result["status"] == "success"
+        assert source.type_of() == "DATE"
+        assert source.values()[30001] == date(2026, 4, 3)
+        assert source.values()[1] is None
+
+    def test_a_bad_value_in_a_column_empty_in_the_sample_fails_the_file(
+        self, tmp_path: Path
+    ) -> None:
+        source = _declared(tmp_path, date_format="%d/%m/%Y")
+        rows = [f"{i}," for i in range(1, 30001)] + ["30001,05/06/26"]
+        source.write("a.csv", *rows)
+        result = source.load()
+
+        assert result["status"] == "error"
+        assert "row 30001" in result["failed_files"][0]["reason"]
+        assert "05/06/26" not in result["error"] + source.output
+
+    def test_text_after_the_sample_leaves_the_column_as_text_and_the_sync_loads(
+        self, tmp_path: Path
+    ) -> None:
+        source = _declared(tmp_path, date_format="%d/%m/%Y")
+        rows = [f"{i},03/04/2026" for i in range(1, 60001)]
+        rows[49999] = "50000,n/a"
+        source.write("a.csv", *rows)
+        result = source.load()
+
+        assert result["status"] == "success"
+        assert source.type_of() == "VARCHAR"
+        assert source.values()[50000] == "n/a"
+        assert source.values()[1] == "03/04/2026"
+
+
+class TestWarningText:
+    def test_a_newline_in_a_file_name_does_not_split_the_line(self, source: DateSource) -> None:
+        source.write("line\nbreak.csv", "1,03/04/2026")
+        warnings = source.load()["date_warnings"]
+
+        assert len(warnings) == 1
+        assert "\n" not in warnings[0] and "break.csv" in warnings[0]
+
+    def test_the_example_matches_a_twelve_hour_clock(self, source: DateSource) -> None:
+        source.write("a.csv", "1,03/04/2026 10:11:12 PM")
+        text = source.load()["date_warnings"][0]
+
+        assert "%I:%M:%S %p" in text and "%H" not in text
+
+    def test_the_example_for_two_digit_years_has_two_digit_years(self, source: DateSource) -> None:
+        source.write("a.csv", "1,05/06/26")
+        text = source.load()["date_warnings"][0]
+
+        assert "'%d/%m/%y'" in text

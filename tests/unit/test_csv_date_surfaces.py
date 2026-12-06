@@ -226,6 +226,22 @@ class TestWizardDateCheck:
 
         assert settings == {"date_format": "%d/%m/%Y"} and len(asked) == 1
 
+    def test_an_order_that_another_column_rules_out_is_not_offered(self, tmp_path: Path) -> None:
+        _files(tmp_path, a="id,d,e\n1,03/04/2026,01/13/2026\n")  # 01/13 can only be month first
+
+        settings, _, asked = _ask(tmp_path, ["mdy"])
+
+        assert [c.value for c in asked[0].choices] == ["keep", "mdy"]
+        assert settings == {"date_format": "%m/%d/%Y"}
+
+    def test_no_order_is_offered_when_the_columns_rule_out_both(self, tmp_path: Path) -> None:
+        _files(tmp_path, a="id,d,e,f\n1,03/04/2026,13/01/2026,01/13/2026\n")
+
+        settings, output, asked = _ask(tmp_path, [])
+
+        assert settings == {} and asked == []
+        assert "date_format" in output and "no single order" in output
+
     def test_only_a_few_files_are_looked_at(self, tmp_path: Path) -> None:
         folder = _files(tmp_path, **{f"f{i:02}": "id,d\n1,2026-06-05\n" for i in range(30)})
         (folder / "zz.csv").write_text("id,d\n1,03/04/2026\n")
