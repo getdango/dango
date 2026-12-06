@@ -1846,10 +1846,11 @@ class DltPipelineRunner:
         norm_info: Any,
         recounted: list[dict[str, int]],
     ) -> None:
-        """Run under the dbt lock just before a replace load whose earlier row count failed.
+        """Run under the dbt lock just before a replace load that has no usable count yet.
 
-        Counts the source's tables again and appends the counts to *recounted* (no warehouse file
-        yet: no rows). Raises `EmptyReplaceRefused`, so nothing is loaded, when the count still
+        Used when the count before extract failed, and by the retry without a failing resource
+        (which has no other check). Counts the source's tables and appends the counts to
+        *recounted* (no warehouse file yet: no rows). Raises `EmptyReplaceRefused`, so nothing is loaded, when the count still
         fails (a writer that does not take the dbt lock) or when a replace-mode table with rows
         would get none this run.
         """
@@ -2515,9 +2516,24 @@ class DltPipelineRunner:
                         # Split phases: extract, normalize, lock+load
                         with interrupts_stay_interrupts():
                             pipeline.extract(partial_source)
-                            pipeline.normalize()
+                            partial_norm = pipeline.normalize()
                         self._run_load.normalized(_pending_package_ids(pipeline))
-                        load_info = self._load_with_lock(pipeline, source_name, max_lock_wait)
+                        # This retry has no check of its own: count under the lock, every time
+                        retry_check = (
+                            partial(
+                                self._recount_under_lock,
+                                partial_source,
+                                pipeline,
+                                source_name,
+                                partial_norm,
+                                [],
+                            )
+                            if uses_replace_mode and not allow_empty_replace
+                            else None
+                        )
+                        load_info = self._load_with_lock(
+                            pipeline, source_name, max_lock_wait, before_load=retry_check
+                        )
                         stats = self._extract_load_stats(load_info)
                         self._cleanup_state_backup(state_backup)
                         console.print(
@@ -2546,6 +2562,15 @@ class DltPipelineRunner:
                         }
                     except MergeStagingRefused as refusal:
                         return self._merge_staging_refused(
+                            refusal,
+                            pipeline,
+                            source_name,
+                            state_backup,
+                            packages_before,
+                            uses_replace_mode,
+                        )
+                    except EmptyReplaceRefused as refusal:
+                        return self._empty_replace_refused(
                             refusal,
                             pipeline,
                             source_name,
