@@ -11,6 +11,7 @@ User authentication and access control for Dango. Handles password-based login w
 | `__init__.py` | 244 | Re-exports 96 public symbols | All public API |
 | `models.py` | 172 | Pydantic models | `Role`, `User`, `UserCreate`, `UserUpdate`, `UserResponse`, `Session`, `APIKey` |
 | `database.py` | 531 | SQLite CRUD (WAL mode, FK enforcement) | `create_user()`, `get_user_by_*()`, `list_users()`, `update_user()`, `create_session()`, `get_session_by_token()`, `create_api_key()` |
+| `password_reset.py` | 62 | Password reset or own-password change in one SQLite transaction (new hash, end sessions, revoke API keys; all or nothing; `must_change_password=` False for a self-service change) | `reset_user_password()` |
 | `security.py` | 389 | Pure crypto utilities | `hash_password()`, `verify_password()`, `check_password_strength()`, `generate_session_token()`, `generate_api_key()`, `generate_invite_token()`, `generate_recovery_codes()` |
 | `sessions.py` | 289 | High-level session + API key lifecycle | `create_session()`, `validate_session()`, `validate_partial_session()`, `create_api_key()`, `validate_api_key()` |
 | `permissions.py` | 212 | 29 permissions, 3 role mappings; `require_permission()` returns a synthetic local admin when `request.state.auth_disabled` is set, except for `users.manage` | `PERMISSIONS`, `ROLE_PERMISSIONS`, `has_permission()`, `require_permission()` |

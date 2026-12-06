@@ -462,7 +462,22 @@ class ProjectValidator:
 
             for result in results:
                 source_type = result.source_type
-                if result.valid:
+                if result.valid and result.error_code in ("network_error", "server_error"):
+                    # Treated as valid so a sync is not blocked, but the provider never
+                    # confirmed the credential: not a pass.
+                    reason = (
+                        "could not reach provider"
+                        if result.error_code == "network_error"
+                        else "provider returned a server error"
+                    )
+                    self.results.append(
+                        ValidationResult(
+                            f"Connectivity: {source_type}",
+                            "warn",
+                            f"API connection not checked ({reason}). Syncs are not blocked.",
+                        )
+                    )
+                elif result.valid:
                     info = result.account_info or ""
                     self.results.append(
                         ValidationResult(
