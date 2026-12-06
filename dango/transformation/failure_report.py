@@ -43,6 +43,58 @@ _FIX_PREFIX = "Suggested fix:"
 # A DuckDB message starts with its kind ("Conversion Error: Could not convert string '<cell>' ...").
 # The text after the kind can quote a row's values, so stored and sent text keeps only the kind.
 _DB_KIND_RE = re.compile(r"^([A-Za-z][A-Za-z-]*(?: [A-Za-z-]+){0,3} Error):")
+# Only a kind on this fixed list (DuckDB's exception type names) is kept, so no word of an error's
+# text can reach stored or sent text: a value can hold a line shaped like "<words> Error: ...".
+_DUCKDB_KINDS = frozenset(
+    f"{name} Error"
+    for name in (
+        "Auto-load",
+        "Binder",
+        "Catalog",
+        "Connection",
+        "Constraint",
+        "Conversion",
+        "Decimal",
+        "Dependency",
+        "Divide by Zero",
+        "Executor",
+        "Expression",
+        "Extension Autoloading",
+        "FATAL",
+        "HTTP",
+        "INTERNAL",
+        "INTERRUPT",
+        "IO",
+        "Index",
+        "Invalid",
+        "Invalid Configuration",
+        "Invalid Input",
+        "Invalid type",
+        "Mismatch Type",
+        "Missing Extension",
+        "Network",
+        "Not implemented",
+        "NullPointer",
+        "Object Size",
+        "Optimizer",
+        "Out of Memory",
+        "Out of Range",
+        "Parameter Not Allowed",
+        "Parameter Not Resolved",
+        "Parser",
+        "Permission",
+        "Planner",
+        "Scheduler",
+        "Sequence",
+        "Serialization",
+        "Settings",
+        "Stat",
+        "Syntax",
+        "TransactionContext",
+        "Unknown Type",
+    )
+)
+_GENERIC_KIND = "Error"
 _WHOLE_KINDS = frozenset({"IO Error"})
 _NODE_RE = re.compile(
     r"^(?:Failure|(?:(Database|Runtime|Compilation) Error)) in (?!test\b)(\w+) ([^\s(]+)"
@@ -122,22 +174,31 @@ def _suggested_fix(text: str) -> list[str]:
     return []
 
 
-def _without_values(line: str) -> str:
-    """*line*, or only its DuckDB error kind when it is a DuckDB message (which can quote values).
-
-    An ``IO Error`` is kept whole: it names a file and the operating system's reason (a held
-    warehouse lock, a full disk), never a row's values, and it tells the user what to do.
-    """
+def _known_kind(line: str) -> str | None:
+    """The DuckDB kind *line* starts with, when it is on the fixed list."""
     kind = _DB_KIND_RE.match(line)
-    if kind is None or kind.group(1) in _WHOLE_KINDS:
+    return kind.group(1) if kind and kind.group(1) in _DUCKDB_KINDS else None
+
+
+def _without_values(line: str) -> str:
+    """*line*, or only its error kind when it is shaped like a DuckDB message (which can quote values).
+
+    A kind that is not on the fixed list becomes the word "Error". An ``IO Error`` is kept whole: it
+    names a file and the operating system's reason (a held warehouse lock, a full disk), never a
+    row's values, and it tells the user what to do.
+    """
+    if _DB_KIND_RE.match(line) is None:
         return line
-    return kind.group(1)
+    kind = _known_kind(line)
+    if kind in _WHOLE_KINDS:
+        return line
+    return kind or _GENERIC_KIND
 
 
 def _failed_nodes(output: str) -> list[str]:
     """``<type> <name> (<error kind>)`` for each failed model, seed, snapshot or hook block.
 
-    Only dbt's header (node type and name) and the DuckDB kind of the first message line are read.
+    Only dbt's header (node type and name) and a DuckDB kind from the fixed list are read.
     """
     lines = output.splitlines()
     start = next((i for i, ln in enumerate(lines) if "Completed with" in ln), None)
@@ -157,9 +218,9 @@ def _failed_nodes(output: str) -> list[str]:
             else:
                 nodes.append([label, dbt_kind, ""])
             continue
-        db_kind = _DB_KIND_RE.match(body)
+        db_kind = _known_kind(body)
         if nodes and db_kind and not nodes[-1][2]:
-            nodes[-1][2] = db_kind.group(1)
+            nodes[-1][2] = db_kind
     # no "name: kind" shape: a name like `x_token` would read as a secret to redact
     return [f"{label} ({db or dbt or 'error'})" for label, dbt, db in nodes[:_DETAIL_BLOCKS]]
 

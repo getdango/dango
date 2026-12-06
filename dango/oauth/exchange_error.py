@@ -4,15 +4,20 @@ What a failed OAuth token exchange may print or log: the HTTP status code and th
 
 The text of a requests error can hold the request URL. Facebook's exchanges are GETs, so that URL
 carries the app secret and tokens as query values. The raw response body may also hold other
-fields. Neither is used: only the provider's error code and message, with known secrets masked.
+fields. Neither is used: only the provider's error code and message (at most 300 characters), with
+known secrets masked as typed, URL-encoded or in any letter case.
 Level 1 module; local code, runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
+from urllib.parse import quote, quote_plus
 
 import requests
+
+_MAX_MESSAGE = 300
 
 
 def _provider_message(response: requests.Response) -> str:
@@ -39,12 +44,25 @@ def _provider_message(response: requests.Response) -> str:
     return " ".join(" ".join(parts).split())
 
 
+def _masked(message: str, secrets: Iterable[str]) -> str:
+    """*message* with each secret masked as typed, URL-encoded (``quote``/``quote_plus``), any case."""
+    for secret in secrets:
+        if not secret:
+            continue
+        for form in sorted(
+            {secret, quote(secret, safe=""), quote(secret), quote_plus(secret)},
+            key=len,
+            reverse=True,
+        ):
+            message = re.sub(re.escape(form), "****", message, flags=re.IGNORECASE)
+    return message
+
+
 def response_error_text(response: requests.Response, secrets: Iterable[str] = ()) -> str:
     """``HTTP <status>: <provider's error>`` for a failed response; any of *secrets* is masked."""
-    message = _provider_message(response)
-    for secret in secrets:
-        if secret:
-            message = message.replace(secret, "****")
+    message = _masked(_provider_message(response), secrets)
+    if len(message) > _MAX_MESSAGE:
+        message = message[: _MAX_MESSAGE - 3] + "..."
     status = f"HTTP {response.status_code}"
     return f"{status}: {message}" if message else status
 
@@ -52,10 +70,13 @@ def response_error_text(response: requests.Response, secrets: Iterable[str] = ()
 def exchange_error(
     error: requests.exceptions.RequestException, provider: str, secrets: Iterable[str] = ()
 ) -> str:
-    """``HTTP <status>: <provider's error>``, or "could not reach <provider> (<type>)".
+    """``HTTP <status>: <provider's error>``, "unreadable reply from <provider>", or "could not reach".
 
-    The error's own text is never used: it can hold the request URL.
+    The error's own text is never used: it can hold the request URL. A reply that is not JSON
+    raises a requests error with no response attached, but the provider was reached.
     """
+    if isinstance(error, requests.exceptions.InvalidJSONError):
+        return f"unreadable reply from {provider} ({type(error).__name__})"
     response = error.response
     if response is None:
         return f"could not reach {provider} ({type(error).__name__})"

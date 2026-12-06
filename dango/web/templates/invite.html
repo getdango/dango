@@ -26,7 +26,7 @@
             </div>
             {% else %}
             <!-- Valid invite (or a link whose token is after "#", checked first) — password form -->
-            <div x-data="inviteForm()" x-init="init()">
+            <div x-data="inviteForm()">
                 <div x-show="checking" class="text-center">
                     <p class="text-sm text-gray-500">Checking your invite link...</p>
                 </div>
