@@ -914,12 +914,13 @@ class DltPipelineRunner:
                         message=f"Sync timeout: {error_message}",
                     )
 
-                    return {
+                    timed_out = {
                         "status": "failed",
                         "source": source_name,
                         "error": error_message,
                         "rows_loaded": 0,
                     }
+                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
             # All other sources: dlt pipelines with timeout
             else:
                 try:
@@ -958,20 +959,17 @@ class DltPipelineRunner:
                         message=f"Sync timeout: {error_message}",
                     )
 
-                    return {
+                    timed_out = {
                         "status": "failed",
                         "source": source_name,
                         "error": error_message,
                         "rows_loaded": 0,
                     }
+                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
 
             # Calculate duration
             duration = (datetime.now(tz=timezone.utc) - start_time).total_seconds()
-            duplicates_text = apply_to_result(self.project_root, source_name, result, full_refresh)
-            if duplicates_text:
-                console.print(
-                    f"\n[yellow]{escape(duplicates_text)}[/yellow]", soft_wrap=True, highlight=False
-                )
+            self._show_possible_duplicates(source_name, result, full_refresh)
 
             # Save sync history and log result
             result_status = result.get("status", "failed")
@@ -1087,12 +1085,25 @@ class DltPipelineRunner:
                 message=f"Sync failed: {error_message}",
             )
 
-            return {
+            failed = {
                 "status": "failed",
                 "source": source_name,
                 "error": error_message,
                 "rows_loaded": 0,
             }
+            return self._show_possible_duplicates(source_name, failed, full_refresh)
+
+    def _show_possible_duplicates(
+        self, source_name: str, result: dict[str, Any], full_refresh: bool
+    ) -> dict[str, Any]:
+        """Add an active "rows may be loaded twice" warning to *result* and print it.
+
+        A successful full refresh clears the warning instead. Returns *result*.
+        """
+        text = apply_to_result(self.project_root, source_name, result, full_refresh)
+        if text:
+            console.print(f"\n[yellow]{escape(text)}[/yellow]", soft_wrap=True, highlight=False)
+        return result
 
     def _run_csv_source(
         self,

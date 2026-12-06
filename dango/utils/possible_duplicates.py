@@ -4,7 +4,8 @@ The saved "rows may be loaded twice" warning of a source: where it lives, readin
 and the message. Detection is in ``dango/ingestion/possible_duplicates.py``.
 
 One JSON file per source in ``.dango/state/possible_duplicates/<source>.json``, replaced atomically.
-It names the dataset, the tables and the dlt load ids whose rows may be there twice. It stays until
+It names the dataset, the tables and the dlt load ids whose rows may be there twice, and for a
+child table (dlt's nested table) its parent tables up to the root table. It stays until
 ``dango source clear-duplicate-warning <source>`` or a successful full refresh of the source.
 A file that cannot be read still counts as a warning (with the tables unknown). Level 0.
 Local code: runs on Windows, macOS and Linux.
@@ -38,15 +39,25 @@ def _parse(source_name: str, text: str) -> dict[str, Any]:
         tables = data["tables"]
         if not isinstance(tables, dict):
             raise TypeError("tables")
+        parents = data.get("parents") or {}
+        if not isinstance(parents, dict):
+            raise TypeError("parents")
         return {
             "source": source_name,
             "dataset": str(data["dataset"]),
             "tables": {str(t): sorted(str(i) for i in ids) for t, ids in tables.items()},
+            "parents": {str(t): [str(p) for p in up] for t, up in parents.items() if t in tables},
             "first_seen": data.get("first_seen"),
         }
     except Exception as exc:
         logger.warning("possible_duplicates_unreadable: %s", type(exc).__name__)
-        return {"source": source_name, "dataset": "", "tables": {}, "first_seen": None}
+        return {
+            "source": source_name,
+            "dataset": "",
+            "tables": {},
+            "parents": {},
+            "first_seen": None,
+        }
 
 
 def read_warning(project_root: Path, source_name: str) -> dict[str, Any] | None:
@@ -73,9 +84,15 @@ def list_warnings(project_root: Path) -> list[dict[str, Any]]:
 
 
 def save_warning(
-    project_root: Path, source_name: str, dataset: str, found: dict[str, set[str]]
+    project_root: Path,
+    source_name: str,
+    dataset: str,
+    found: dict[str, set[str]],
+    parents: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Add *found* (``{table: {load_id}}``) to the source's warning; what was there stays.
+
+    *parents* names, for each child table, its parent tables, nearest first, up to the root.
 
     Raises:
         OSError: the file could not be written (the old one, if any, is unchanged).
@@ -87,12 +104,14 @@ def save_warning(
     tables = {t: set(ids) for t, ids in (old.get("tables") or {}).items()}
     for table, ids in found.items():
         tables.setdefault(table, set()).update(ids)
+    lineages = {**(old.get("parents") or {}), **(parents or {})}
     record = {
         "version": _VERSION,
         "source": source_name,
         "dataset": old.get("dataset") or dataset,
         "first_seen": old.get("first_seen") or datetime.now(tz=timezone.utc).isoformat(),
         "tables": {t: sorted(ids) for t, ids in sorted(tables.items())},
+        "parents": {t: up for t, up in sorted(lineages.items()) if t in tables},
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     write_private_text(path, json.dumps(record, indent=2) + "\n")
@@ -126,11 +145,23 @@ def qualified_tables(warning: dict[str, Any]) -> list[str]:
     return [f"{dataset}.{t}" if dataset else t for t in sorted(warning.get("tables") or {})]
 
 
-def duplicate_query(dataset: str, table: str, load_ids: list[str]) -> str:
-    """Read-only query listing the rows of *table* that are stored more than once."""
+def duplicate_query(
+    dataset: str, table: str, load_ids: list[str], parents: list[str] | None = None
+) -> str:
+    """Read-only query listing the rows of *table* that are stored more than once.
+
+    A root table is narrowed to the rows of *load_ids*. A direct child of the root table is narrowed
+    to the rows under those root rows. A deeper child table is checked whole.
+    """
     where = ""
-    if load_ids:
-        where = f" WHERE _dlt_load_id IN ({', '.join(_quote_text(i) for i in load_ids)})"
+    ids = ", ".join(_quote_text(i) for i in load_ids)
+    if not parents and load_ids:
+        where = f" WHERE _dlt_load_id IN ({ids})"
+    elif parents and len(parents) == 1 and load_ids:
+        root = f"{_quote_ident(dataset)}.{_quote_ident(parents[0])}"
+        where = (
+            f" WHERE _dlt_parent_id IN (SELECT _dlt_id FROM {root} WHERE _dlt_load_id IN ({ids}))"
+        )
     return (
         f"SELECT _dlt_id, COUNT(*) AS copies FROM {_quote_ident(dataset)}.{_quote_ident(table)}"
         f"{where} GROUP BY _dlt_id HAVING COUNT(*) > 1;"
@@ -149,9 +180,17 @@ def warning_text(warning: dict[str, Any]) -> str:
             "Dango has not changed or deleted any row. To list the rows stored more than once",
             "(read-only):",
         ]
+        parents = warning.get("parents") or {}
         lines += [
-            "  " + duplicate_query(warning["dataset"], t, ids) for t, ids in sorted(tables.items())
+            "  " + duplicate_query(warning["dataset"], t, ids, parents.get(t))
+            for t, ids in sorted(tables.items())
         ]
+        lines.append("If a query returns no rows, nothing in that table was stored twice.")
+        if parents:
+            child, up = sorted(parents.items())[0]
+            lines.append(
+                f"(A table such as '{child}' holds the lists found inside the rows of '{up[-1]}'.)"
+            )
     else:
         lines.append("The saved warning cannot be read, so the tables are not known.")
     lines += [

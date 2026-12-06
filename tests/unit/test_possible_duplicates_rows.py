@@ -72,6 +72,11 @@ def test_child_rows_committed_before_their_root_rows(con: Any) -> None:
     assert has_rows(con, "log__items", ["log"])
 
 
+def test_child_rows_of_a_first_load_whose_root_table_is_not_there_yet(con: Any) -> None:
+    con.execute(f"DROP TABLE {DS}.log")
+    assert has_rows(con, "log__items", ["log"])
+
+
 def test_grandchild_rows(con: Any) -> None:
     lineage = ["log__items", "log"]
     assert not has_rows(con, "log__items__tags", lineage)
@@ -82,6 +87,13 @@ def test_grandchild_rows(con: Any) -> None:
 
 
 def test_grandchild_rows_committed_before_their_parent_rows(con: Any) -> None:
+    add(con, "log__items__tags", "t2", "i2")
+    assert has_rows(con, "log__items__tags", ["log__items", "log"])
+
+
+def test_grandchild_rows_of_a_first_load_whose_root_table_is_not_there_yet(con: Any) -> None:
+    con.execute(f"DROP TABLE {DS}.log")
+    add(con, "log__items", "i2", "r2")
     add(con, "log__items__tags", "t2", "i2")
     assert has_rows(con, "log__items__tags", ["log__items", "log"])
 
