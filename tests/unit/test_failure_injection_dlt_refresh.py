@@ -11,8 +11,13 @@ from pathlib import Path
 import pytest
 
 from tests.factories import failure_dlt_scenarios as scenarios
-from tests.factories.failure_cases import References, scenario_failures
-from tests.factories.failure_injection import EXCEPTION, INTERRUPT, first_occurrences
+from tests.factories.failure_cases import References, references, run_case, scenario_failures
+from tests.factories.failure_injection import (
+    BATCH_JOIN,
+    EXCEPTION,
+    INTERRUPT,
+    first_and_batch_occurrences,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -36,6 +41,27 @@ def test_no_row_is_lost(
     def workdir(label: str) -> Path:
         return tmp_path_factory.mktemp(label)
 
-    failures, ran = scenario_failures(scenarios, name, mode, prepared, workdir, first_occurrences)
+    failures, ran = scenario_failures(
+        scenarios, name, mode, prepared, workdir, first_and_batch_occurrences
+    )
     assert ran >= 10, f"{name}: only {ran} case(s) ran"
     assert not failures, "\n".join(failures)
+
+
+def test_the_second_create_batch_is_a_case_of_its_own(
+    prepared: dict[str, References], tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The staged full refresh creates tables in two staging schemas, as two batches of the same
+    kinds of statement. They share a key, so the second batch must still be chosen and reached."""
+    name = "dlt-staged-full-refresh"
+    if name not in prepared:
+        prepared[name] = references(scenarios.SCENARIOS[name], tmp_path_factory.mktemp(name))
+    refs = prepared[name]
+    second = [
+        p
+        for p in first_and_batch_occurrences(refs.points)
+        if BATCH_JOIN in p.key and "CREATE TABLE" in p.key and p.occurrence == 2
+    ]
+    assert len(second) == 1, [p.label() for p in refs.points]
+    outcome = run_case(scenarios.SCENARIOS[name], refs, second[0], EXCEPTION)
+    assert outcome.fired and not outcome.problems, outcome.describe()
