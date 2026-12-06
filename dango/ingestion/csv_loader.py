@@ -10,7 +10,7 @@ import glob
 import os
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,8 @@ from rich.markup import escape
 
 from dango.config.models import CSVSourceConfig
 from dango.exceptions import CSVSchemaMismatchError
+from dango.ingestion.csv_date_warnings import plan_dates
+from dango.ingestion.csv_dates import DateSettings
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -38,6 +40,12 @@ _MAX_LISTED_FAILED_FILES = 5
 # DuckDB quotes the cell it could not convert: `Could not convert string "x" to 'BIGINT'`
 _QUOTED_CELL = re.compile(r"""(\bstring\s+)(["'])(.*?)\2(?=\s+to\b)""", re.DOTALL)
 
+# Archives and some file systems keep a file's time to whole or even seconds only
+_MTIME_ROUNDING = timedelta(seconds=2)
+# Recorded times are local time, so a time-zone change moves them by a multiple of this
+_TIMEZONE_STEP = timedelta(minutes=15)
+_MAX_TIMEZONE_SHIFT = timedelta(hours=26)
+
 # DuckDB read functions keyed by file extension
 SUPPORTED_READ_FUNCTIONS: dict[str, str] = {
     ".csv": "read_csv_auto",
@@ -46,6 +54,24 @@ SUPPORTED_READ_FUNCTIONS: dict[str, str] = {
     ".ndjson": "read_json_auto",
     ".parquet": "read_parquet",
 }
+
+
+def _file_changed(
+    metadata: dict[str, Any], loaded_mtime: datetime, loaded_size: int | None
+) -> bool:
+    """True if a loaded file differs from the one recorded, by time or by size.
+
+    A replacement that keeps both the size and the time (within the allowances here) is not seen.
+    """
+    if metadata["mtime"] > loaded_mtime:
+        return True
+    if loaded_size is not None and metadata["size"] != loaded_size:
+        return True
+    older_by = loaded_mtime - metadata["mtime"]
+    if older_by <= _MTIME_ROUNDING:
+        return False
+    timezone_shift = older_by <= _MAX_TIMEZONE_SHIFT and not older_by % _TIMEZONE_STEP
+    return not timezone_shift
 
 
 class CSVLoader:
@@ -72,6 +98,10 @@ class CSVLoader:
         # Files of the current load() that failed to read or insert (a 0-row file is not one)
         self.failed_files: list[dict[str, str]] = []
         self.empty_files: list[str] = []  # new files read with no rows
+        self._date_reads: dict[str, str] = {}  # CSV files read with their declared date format
+        self._date_failures: dict[str, Exception] = {}  # files whose dates do not match it
+        self.date_warnings: list[str] = []  # ambiguous dates found by the current load()
+        self.dates_scanned = False  # the current load() looked at a CSV file's dates
 
     def _record_failed_file(self, filepath: str, error: BaseException) -> None:
         """Remember that *filepath* failed to load, with a short, redacted, single-line reason."""
@@ -109,6 +139,19 @@ class CSVLoader:
             supported = ", ".join(sorted(SUPPORTED_READ_FUNCTIONS.keys()))
             raise ValueError(f"Unsupported file format '{ext}'. Supported extensions: {supported}")
         return SUPPORTED_READ_FUNCTIONS[ext]
+
+    def _read_source(self, filepath: str) -> str:
+        """The ``FROM`` text that reads a data file (CSV files follow the declared date format)."""
+        if filepath in self._date_reads:
+            return self._date_reads[filepath]
+        read_fn = self._get_read_function(filepath)
+        return f"{read_fn}('{self._sql_quote(filepath)}')"
+
+    def _raise_date_failure(self, filepath: str) -> None:
+        """Fail a file whose dates do not match the declared format (see ``_prepare_dates``)."""
+        failure = self._date_failures.get(filepath)
+        if failure is not None:
+            raise failure
 
     @staticmethod
     def _sql_quote(value: str) -> str:
@@ -151,7 +194,8 @@ class CSVLoader:
             Dictionary with load statistics
         """
         console.print(f"📄 Loading file source: {source_name}")
-        self.failed_files, self.empty_files = [], []
+        self.failed_files, self.empty_files, self.date_warnings = [], [], []
+        self.dates_scanned = False
         record = record_as or source_name
 
         # Resolve directory path (relative to project root if not absolute)
@@ -251,7 +295,12 @@ class CSVLoader:
 
         # PRE-VALIDATE: Check ALL file schemas match before loading ANY data
         # This prevents partial data loading when schema mismatches exist
-        files_to_validate = classified["new"] + classified["updated"]
+        self._prepare_dates(conn, source_name, config, classified)
+        files_to_validate = [
+            entry
+            for entry in classified["new"] + classified["updated"]
+            if entry[0] not in self._date_failures
+        ]
         evolution_columns: dict[str, str] = {}  # new columns to add if evolving
         if files_to_validate:
             try:
@@ -292,8 +341,10 @@ class CSVLoader:
         # This keeps the table schema intact and allows dbt models to run (producing 0 rows)
 
         if not table_exists and (classified["new"] or classified["updated"]):
-            first_file = (classified["new"] + classified["updated"])[0][0]
-            self._create_table_from_file(conn, first_file, target_table, source_name)
+            readable = [f for f, _m in classified["new"] + classified["updated"]]
+            readable = [f for f in readable if f not in self._date_failures]
+            if readable:
+                self._create_table_from_file(conn, readable[0], target_table, source_name)
 
         # Process files
         stats = {
@@ -398,6 +449,8 @@ class CSVLoader:
                 elif not stats["skipped"]:
                     # every matched file was read, and none had a row
                     no_data["files_read_empty"] = True
+                if self.dates_scanned:
+                    no_data["date_warnings"] = list(self.date_warnings)
                 return no_data
 
             console.print(
@@ -406,6 +459,8 @@ class CSVLoader:
             )
 
             result: dict[str, Any] = {"status": "success", **stats}
+            if self.dates_scanned:
+                result["date_warnings"] = list(self.date_warnings)
             if self.empty_files:
                 result["empty_files"] = list(self.empty_files)
             if self.failed_files:
@@ -434,12 +489,38 @@ class CSVLoader:
             conn.close()
             raise
 
+    def _prepare_dates(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        source_name: str,
+        config: CSVSourceConfig,
+        classified: dict[str, list],
+    ) -> None:
+        """Decide how each CSV file about to load is read, and collect the date warnings.
+
+        With a declared date or timestamp format, the files are read as declared and a file with
+        values that do not match is set aside in ``_date_failures`` (it fails when its turn
+        comes). Without one nothing about reading changes: ambiguous dates are only reported.
+        Anything that goes wrong while looking leaves the file to be read, and fail, as before.
+        """
+        settings = DateSettings(config.date_format, config.timestamp_format)
+        plan = plan_dates(
+            conn,
+            source_name,
+            settings,
+            [f for f, _m in classified["new"] + classified["updated"]],
+            classified["unchanged"],
+        )
+        self._date_reads, self._date_failures = plan.reads, plan.failures
+        self.date_warnings, self.dates_scanned = plan.warnings, plan.scanned
+        for message in self.date_warnings:
+            console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
+
     def _has_rows(self, conn: duckdb.DuckDBPyConnection, filepath: str) -> bool:
         """True if the file reads cleanly and has at least one row."""
         try:
-            read_fn = self._get_read_function(filepath)
-            quoted = self._sql_quote(filepath)
-            return bool(conn.execute(f"SELECT COUNT(*) FROM {read_fn}('{quoted}')").fetchone()[0])
+            source = self._read_source(filepath)
+            return bool(conn.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0])
         except Exception:
             reraise_current_if_interrupt()
             return False
@@ -558,7 +639,7 @@ class CSVLoader:
         prev_files = {}
         result = conn.execute(
             """
-            SELECT file_path, file_mtime, status
+            SELECT file_path, file_mtime, status, file_size
             FROM _dango_file_metadata
             WHERE source_name = ?
         """,
@@ -568,8 +649,8 @@ class CSVLoader:
         # Files whose rows were removed (status 'deleted') count as not loaded,
         # so the same file returning (e.g. moved back, mtime unchanged) reloads.
         reloadable = set()
-        for file_path, mtime, status in result:
-            prev_files[file_path] = mtime
+        for file_path, mtime, status, size in result:
+            prev_files[file_path] = (mtime, size)
             if status == "deleted":
                 reloadable.add(file_path)
 
@@ -582,7 +663,7 @@ class CSVLoader:
 
             if filepath not in prev_files or filepath in reloadable:
                 new_files.append((filepath, metadata))
-            elif metadata["mtime"] > prev_files[filepath]:
+            elif _file_changed(metadata, *prev_files[filepath]):
                 updated_files.append((filepath, metadata))
             else:
                 unchanged_files.append((filepath, metadata))
@@ -632,13 +713,11 @@ class CSVLoader:
         Returns:
             List of column names (excluding metadata columns)
         """
-        read_fn = self._get_read_function(filepath)
-        filepath_escaped = self._sql_quote(filepath)
         temp_view = f"_temp_schema_check_{int(datetime.now().timestamp())}"
         try:
             conn.execute(
                 f"CREATE TEMP VIEW {temp_view} AS "
-                f"SELECT * FROM {read_fn}('{filepath_escaped}') LIMIT 0"
+                f"SELECT * FROM {self._read_source(filepath)} LIMIT 0"
             )
             columns = [col[0] for col in conn.execute(f"DESCRIBE {temp_view}").fetchall()]
             conn.execute(f"DROP VIEW {temp_view}")
@@ -695,13 +774,11 @@ class CSVLoader:
         Returns:
             Mapping of {column_name: data_type}
         """
-        read_fn = self._get_read_function(filepath)
-        filepath_escaped = self._sql_quote(filepath)
         temp_view = f"_temp_types_check_{int(datetime.now().timestamp())}"
         try:
             conn.execute(
                 f"CREATE TEMP VIEW {temp_view} AS "
-                f"SELECT * FROM {read_fn}('{filepath_escaped}') LIMIT 0"
+                f"SELECT * FROM {self._read_source(filepath)} LIMIT 0"
             )
             rows = conn.execute(f"DESCRIBE {temp_view}").fetchall()
             conn.execute(f"DROP VIEW {temp_view}")
@@ -978,9 +1055,6 @@ class CSVLoader:
             # and let the file load proceed to surface the real read error.
             return
 
-        read_fn = self._get_read_function(filepath)
-        filepath_escaped = self._sql_quote(filepath)
-
         for col in table_types:
             if col not in file_types:
                 # Column entirely absent from the file — a missing-column case
@@ -999,7 +1073,7 @@ class CSVLoader:
 
             try:
                 bad_value = conn.execute(
-                    f"SELECT {col_ident} FROM {read_fn}('{filepath_escaped}') "
+                    f"SELECT {col_ident} FROM {self._read_source(filepath)} "
                     f"WHERE {col_ident} IS NOT NULL AND "
                     f"TRY_CAST({col_ident} AS {table_types[col]}) IS NULL "
                     f"LIMIT 1"
@@ -1123,8 +1197,6 @@ class CSVLoader:
         metadata = self._get_file_metadata(filepath)
         filename = os.path.basename(filepath)
         filename_escaped = self._sql_quote(filename)
-        filepath_escaped = self._sql_quote(filepath)
-        read_fn = self._get_read_function(filepath)
 
         try:
             # Load to temp table with metadata columns
@@ -1136,7 +1208,7 @@ class CSVLoader:
                     TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
                     CURRENT_TIMESTAMP AS _dango_loaded_at,
                     false AS _dango_deleted
-                FROM {read_fn}('{filepath_escaped}')
+                FROM {self._read_source(filepath)}
             """)
 
             # Create target table from temp (empty)
@@ -1171,6 +1243,7 @@ class CSVLoader:
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
         try:
+            self._raise_date_failure(filepath)
             # Validate schema matches table (strict mode - fail on any mismatch)
             # Skipped when allow_schema_changes=True (pre-validation already handled)
             if not skip_schema_check:
@@ -1178,8 +1251,6 @@ class CSVLoader:
 
             metadata = self._get_file_metadata(filepath)
             filename_escaped = self._sql_quote(filename)
-            filepath_escaped = self._sql_quote(filepath)
-            read_fn = self._get_read_function(filepath)
 
             # Load to temp table
             conn.execute(f"""
@@ -1190,7 +1261,7 @@ class CSVLoader:
                     TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
                     CURRENT_TIMESTAMP AS _dango_loaded_at,
                     false AS _dango_deleted
-                FROM {read_fn}('{filepath_escaped}')
+                FROM {self._read_source(filepath)}
             """)
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]
@@ -1275,6 +1346,7 @@ class CSVLoader:
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
         try:
+            self._raise_date_failure(filepath)
             # Validate schema matches table (strict mode - fail on any mismatch)
             # Skipped when allow_schema_changes=True (pre-validation already handled)
             if not skip_schema_check:
@@ -1282,8 +1354,6 @@ class CSVLoader:
 
             metadata = self._get_file_metadata(filepath)
             filename_escaped = self._sql_quote(filename)
-            filepath_escaped = self._sql_quote(filepath)
-            read_fn = self._get_read_function(filepath)
 
             # Load to temp table
             conn.execute(f"""
@@ -1294,7 +1364,7 @@ class CSVLoader:
                     TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
                     CURRENT_TIMESTAMP AS _dango_loaded_at,
                     false AS _dango_deleted
-                FROM {read_fn}('{filepath_escaped}')
+                FROM {self._read_source(filepath)}
             """)
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]

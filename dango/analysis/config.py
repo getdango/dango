@@ -21,6 +21,7 @@ from dango.analysis.models import MonitorConfig, MonitorsConfig
 from dango.config.comment_backup import keep_comment_copy
 from dango.exceptions import AnalysisConfigError
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 
 logger = get_logger(__name__)
 
@@ -98,7 +99,7 @@ def save_monitors_config(
 
     text = "\n".join(lines)
     keep_comment_copy(path, text)
-    path.write_text(text, encoding="utf-8", newline="\n")
+    write_text_atomic(path, text)
 
 
 def add_monitors_to_config(

@@ -1524,6 +1524,20 @@ def status(ctx: click.Context) -> None:
 
         print_duplicate_warnings(project_root)
 
+        # Ambiguous dates the last syncs found in file sources that declare no format
+        try:
+            from dango.ingestion.csv_date_notices import recent_date_warnings
+
+            date_notices = recent_date_warnings(project_root)
+            if date_notices:
+                console.print("[bold yellow]Dates that can be read two ways[/bold yellow]")
+                for notice_list in date_notices.values():
+                    for notice in notice_list:
+                        console.print(f"  [yellow]⚠[/yellow] {escape(notice)}")
+                console.print()
+        except Exception:
+            logger.debug("date_notice_display_failed", exc_info=True)
+
         # Print quick start commands
         any_running = fastapi_status["running"] or bool(docker_statuses)
         if not any_running:

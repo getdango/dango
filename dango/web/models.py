@@ -176,6 +176,18 @@ class AcceptInviteRequest(BaseModel):
     password: str = Field(max_length=1024)
 
 
+class InviteTokenRequest(BaseModel):
+    """An invite token, posted so that it never appears in a URL."""
+
+    token: str = Field(max_length=1024)
+
+
+class InviteInfoResponse(BaseModel):
+    """The email address a valid, unexpired invite token belongs to."""
+
+    email: str
+
+
 class ChangeRoleRequest(BaseModel):
     """Admin role change payload."""
 

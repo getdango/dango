@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.dango_db import connect
 from dango.utils.dbt_escaping import needs_identifier_quoting, neutralize_jinja
 from dango.utils.generated_file_hashes import is_unmodified, record_current
@@ -529,7 +530,7 @@ def _enrich_staging_tests(project_root: Path, sources: list[str]) -> None:
                         break
                 header = "".join(header_lines)
                 yml_body = yaml.dump(data, default_flow_style=False, sort_keys=False)
-                schema_file.write_text(header + yml_body, encoding="utf-8", newline="\n")
+                write_text_atomic(schema_file, header + yml_body)
                 record_current(project_root, schema_file)
                 logger.debug("staging_tests_enriched", source=source)
         except Exception:
@@ -781,8 +782,11 @@ def _deliver_to_webhooks(
             with httpx.Client(timeout=10.0) as client:
                 resp = client.post(webhook.url, json=json_payload)
             logger.info("webhook_delivered", webhook=webhook.name, status=resp.status_code)
-        except Exception:
-            logger.warning("webhook_delivery_error", webhook=webhook.name, exc_info=True)
+        except Exception as exc:
+            # one line with the error type: a traceback fills the `dango sync` output
+            logger.warning(
+                "webhook_delivery_error", webhook=webhook.name, error_type=type(exc).__name__
+            )
 
 
 def _send_analysis_webhook(
