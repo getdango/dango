@@ -83,3 +83,35 @@ def test_dango_run_says_what_a_signal_exit_means(tmp_path: Path) -> None:
     assert "exit code -9" in flat
     assert "stopped by the system" in flat
     assert "out of memory" in flat
+
+
+@pytest.mark.unit
+class TestSnapshotSignal:
+    def _snapshot(self, tmp_path: Path, returncode: int) -> tuple[bool, str]:
+        from dango.transformation import run_dbt_snapshots
+
+        (tmp_path / "dbt").mkdir(exist_ok=True)
+        done = subprocess.CompletedProcess(
+            args=["dbt"], returncode=returncode, stdout="", stderr=""
+        )
+        with (
+            patch("dango.transformation._get_dbt_executable", return_value="dbt"),
+            patch("dango.transformation.subprocess.run", return_value=done),
+        ):
+            return run_dbt_snapshots(tmp_path)
+
+    @pytest.mark.parametrize("code", [-9, 137])
+    def test_signal_exit_is_not_a_snapshot_configuration_error(
+        self, tmp_path: Path, code: int
+    ) -> None:
+        ok, output = self._snapshot(tmp_path, code)
+        assert ok is False
+        assert "stopped by the system" in output
+        assert "out of memory" in output
+        assert "retry: dango snapshot run" in output
+        assert "Snapshot configuration error" not in output
+
+    def test_ordinary_failure_keeps_its_wording(self, tmp_path: Path) -> None:
+        _, output = self._snapshot(tmp_path, 1)
+        assert "Snapshot configuration error" in output
+        assert "stopped by the system" not in output

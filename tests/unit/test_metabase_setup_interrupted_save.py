@@ -164,3 +164,94 @@ class TestSiteUrlCatchupWritesAtomically:
         assert data["database"] == {"id": 5}
         assert data["metabase_url"] == "http://metabase.test"
         assert [p.name for p in path.parent.iterdir()] == ["metabase.yml"]
+
+
+@pytest.mark.unit
+class TestUpdateMetadataRefusesNewPasswords:
+    """`update_metabase_metadata` rewrites a file; it never adds or changes a password in it."""
+
+    def _file(self, root: Path, admin: dict[str, str]) -> Path:
+        import yaml
+
+        path = root / ".dango" / "metabase.yml"
+        path.parent.mkdir()
+        path.write_text(
+            yaml.safe_dump({"metabase_url": "http://metabase.test", "admin": admin}),
+            encoding="utf-8",
+            newline="\n",
+        )
+        return path
+
+    def test_unchanged_legacy_password_is_kept(self, tmp_path: Path) -> None:
+        import yaml
+
+        from dango.security.metabase_config import update_metabase_metadata
+
+        path = self._file(tmp_path, {"email": "a@example.com", "password": "legacy"})
+        update_metabase_metadata(
+            tmp_path,
+            {
+                "metabase_url": "http://metabase.test",
+                "admin": {"email": "a@example.com", "password": "legacy"},
+                "site_url_set": True,
+            },
+        )
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert data["admin"]["password"] == "legacy"
+        assert data["site_url_set"] is True
+
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            {"admin": {"email": "a@example.com", "password": "new-one"}},
+            {"admin": {"email": "a@example.com"}, "password": "top"},
+            {"admin": {"email": "a@example.com"}, "database": {"client_secret": "s"}},
+            {"admin": {"email": "a@example.com"}, "extra": {"Admin_Password": "p"}},
+        ],
+    )
+    def test_new_or_changed_password_is_refused_and_file_kept(
+        self, tmp_path: Path, metadata: dict[str, object]
+    ) -> None:
+        from dango.security.metabase_config import (
+            MetabaseConfigurationError,
+            update_metabase_metadata,
+        )
+
+        path = self._file(tmp_path, {"email": "a@example.com", "password": "legacy"})
+        original = path.read_bytes()
+        with pytest.raises(MetabaseConfigurationError):
+            update_metabase_metadata(tmp_path, metadata)
+        assert path.read_bytes() == original
+        assert [p.name for p in path.parent.iterdir()] == ["metabase.yml"]
+
+    def test_password_is_refused_when_the_file_held_none(self, tmp_path: Path) -> None:
+        from dango.security.metabase_config import (
+            MetabaseConfigurationError,
+            update_metabase_metadata,
+        )
+
+        self._file(tmp_path, {"email": "a@example.com"})
+        with pytest.raises(MetabaseConfigurationError):
+            update_metabase_metadata(
+                tmp_path, {"admin": {"email": "a@example.com", "password": "new"}}
+            )
+
+
+@pytest.mark.unit
+def test_adopted_credential_success_line_does_not_say_default_credentials(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dango.visualization.metabase import setup_metabase
+
+    session = _initialized_session(200)
+    store = MagicMock()
+    store.load_pending.return_value = None
+    store.load.return_value = "saved-active-password"
+    with ExitStack() as stack:
+        _setup_patches(stack, session, store)
+        stack.enter_context(patch("dango.visualization.metabase.write_metabase_metadata"))
+        setup_metabase(tmp_path, "Test Project", "admin@example.com")
+    out = capsys.readouterr().out
+    assert "trying the saved admin credential" in out
+    assert "Login successful with default credentials" not in out
+    assert "saved admin credential" in out.split("trying the saved admin credential", 1)[1]

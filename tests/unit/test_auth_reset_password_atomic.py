@@ -155,3 +155,94 @@ def test_reset_of_unknown_user_raises_and_changes_nothing(tmp_path: Path) -> Non
     with pytest.raises(UserNotFoundError):
         reset_user_password(db_path, "no-such-id", hash_password(_TEMP))
     _assert_untouched(db_path, bystander, token, raw_key)
+
+
+@pytest.mark.unit
+class TestOwnPasswordChangeIsAllOrNothing:
+    """`POST /api/auth/change-password` saves the password, sessions and API keys together."""
+
+    _NEW = "a-Brand-New-pass-77!"
+
+    @pytest.mark.parametrize("table", ["sessions", "api_keys"])
+    def test_failed_write_changes_nothing_and_logs_no_password(
+        self, tmp_path: Path, table: str
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        from tests.unit.test_web_auth_2fa import _TEST_PASSWORD, _authed, _hdrs
+
+        client, db_path, user = _authed(tmp_path)
+        token, raw_key = _credentials(db_path, user)
+        _fail_updates_on(db_path, table)
+        log = MagicMock()
+        with patch("dango.web.routes.auth.logger", log):
+            resp = client.post(
+                "/api/auth/change-password",
+                json={"current_password": _TEST_PASSWORD, "new_password": self._NEW},
+                headers=_hdrs(),
+            )
+        assert resp.status_code == 500
+        assert self._NEW not in resp.text
+        assert "injected" not in resp.text
+        assert self._NEW not in repr(log.mock_calls)
+        _assert_untouched(db_path, user, token, raw_key)
+
+    def test_success_clears_must_change_and_revokes_in_one_step(self, tmp_path: Path) -> None:
+        from tests.unit.test_web_auth_2fa import _TEST_PASSWORD, _authed, _hdrs
+
+        client, db_path, user = _authed(tmp_path, must_change_password=True)
+        token, raw_key = _credentials(db_path, user)
+        resp = client.post(
+            "/api/auth/change-password",
+            json={"current_password": _TEST_PASSWORD, "new_password": self._NEW},
+            headers=_hdrs(),
+        )
+        assert resp.status_code == 200
+        after = db.get_user_by_id(db_path, user.id)
+        assert after is not None
+        assert after.must_change_password is False
+        assert after.password_hash != user.password_hash
+        assert validate_session(db_path, token, refresh_activity=False) is None
+        assert validate_api_key(db_path, raw_key, record_use=False) is None
+
+    def test_function_keeps_the_flag_off_when_asked(self, tmp_path: Path) -> None:
+        from dango.auth.password_reset import reset_user_password
+        from dango.auth.security import hash_password
+
+        _client, db_path, _admin = _setup_admin_client(tmp_path)
+        target = _make_user(db_path, email="user@example.com")
+        updated = reset_user_password(
+            db_path, target.id, hash_password(_TEMP), must_change_password=False
+        )
+        assert updated.must_change_password is False
+        again = reset_user_password(db_path, target.id, hash_password(_TEMP))
+        assert again.must_change_password is True
+
+
+@pytest.mark.unit
+def test_held_write_lock_changes_nothing(tmp_path: Path) -> None:
+    """Another writer holds the database: the reset fails and nothing is changed."""
+    from dango.auth.password_reset import reset_user_password
+    from dango.auth.security import hash_password
+
+    _client, db_path, _admin = _setup_admin_client(tmp_path)
+    target = _make_user(db_path, email="user@example.com")
+    token, raw_key = _credentials(db_path, target)
+
+    def quick_connect(path: Path) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(path), timeout=0.2)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    holder = sqlite3.connect(str(db_path))
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with (
+            patch("dango.auth.password_reset._connect", quick_connect),
+            pytest.raises(sqlite3.OperationalError),
+        ):
+            reset_user_password(db_path, target.id, hash_password(_TEMP))
+    finally:
+        holder.rollback()
+        holder.close()
+    _assert_untouched(db_path, target, token, raw_key)
