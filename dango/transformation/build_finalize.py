@@ -11,6 +11,7 @@ from typing import Any
 
 from dango.logging import get_logger
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR
+from dango.utils.redact import redact_project_text
 
 logger = get_logger(__name__)
 
@@ -63,7 +64,8 @@ def summarize_run_results(
             status = str(res.get("status"))
             message = res.get("message")
             if message is not None:
-                message = str(message)[:_MESSAGE_CAP]
+                # redact before the cut: part of a secret must not survive it
+                message = redact_project_text(project_root, str(message))[:_MESSAGE_CAP]
             counts[status] = counts.get(status, 0) + 1
             nodes.append(
                 {

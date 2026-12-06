@@ -31,6 +31,7 @@ from uuid import uuid4
 
 import dango
 from dango.logging import get_logger
+from dango.utils.stdio import utf8_stdio_env
 
 logger = get_logger(__name__)
 
@@ -157,6 +158,7 @@ def launch_sync_subprocess(
         process = subprocess.Popen(
             [sys.executable, "-m", "dango.platform.scheduling.sync_trigger", json_args],
             cwd=str(project_root),
+            env=utf8_stdio_env(),
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
