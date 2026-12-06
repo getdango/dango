@@ -235,3 +235,17 @@ def test_bad_whole_list_counts_as_a_record_that_cannot_be_read(tmp_path: Path, v
     warning = read_warning(tmp_path, NAME)
 
     assert warning is not None and warning["tables"] == {}
+
+
+def test_upsert_table_keeps_its_whole_query_when_another_table_leaves(
+    tmp_path: Path, con: Any
+) -> None:
+    from dango.utils.possible_duplicates import save_warning
+
+    save_warning(tmp_path, NAME, DS, {"twice": {"1"}}, verify={"twice"}, whole={"twice"})
+    save_warning(tmp_path, NAME, DS, {"once": {"1"}}, verify={"once"})
+    verify(tmp_path, con)
+
+    after = saved(tmp_path)
+    assert after is not None and after["tables"] == {"twice": ["1"]}
+    assert after["whole"] == ["twice"]

@@ -7,9 +7,11 @@ One JSON file per source in ``.dango/state/possible_duplicates/<source>.json``, 
 It names the dataset, the tables and the dlt load ids whose rows may be there twice, and for a
 child table (dlt's nested table) its parent tables up to the root table. ``verify`` lists the merge
 tables among them: after a later successful load, Dango runs the table's query from the message and
-removes the table when it finds no row stored twice (``remove_tables``). Append tables are never
-removed that way. The rest stays until ``dango source clear-duplicate-warning <source>`` or a
-successful full refresh of the source.
+removes the table when it finds no row stored twice (``remove_tables``). ``whole`` lists the upsert
+tables: their query checks the whole table, because dlt's upsert gives both copies of a row the
+newer load id and parent id when the source sends that key again. Upsert tables, append tables and
+tables saved over a file that could not be read are never removed that way. The rest stays until
+``dango source clear-duplicate-warning <source>`` or a successful full refresh of the source.
 A file that cannot be read still counts as a warning (with the tables unknown). Level 0.
 Local code: runs on Windows, macOS and Linux.
 """
@@ -48,15 +50,17 @@ def _parse(source_name: str, text: str) -> dict[str, Any]:
             for up in parents.values()
         ):
             raise TypeError("parents")  # each child table: a non-empty list of table names
-        verify = data.get("verify") or []
-        if not isinstance(verify, list) or not all(isinstance(t, str) for t in verify):
-            raise TypeError("verify")
+        verify, whole = data.get("verify") or [], data.get("whole") or []
+        for names in (verify, whole):
+            if not isinstance(names, list) or not all(isinstance(t, str) for t in names):
+                raise TypeError("verify or whole")
         return {
             "source": source_name,
             "dataset": str(data["dataset"]),
             "tables": {str(t): sorted(str(i) for i in ids) for t, ids in tables.items()},
             "parents": {str(t): [str(p) for p in up] for t, up in parents.items() if t in tables},
             "verify": sorted(t for t in set(verify) if t in tables),
+            "whole": sorted(t for t in set(whole) if t in tables),
             "first_seen": data.get("first_seen"),
         }
     except Exception as exc:
@@ -67,6 +71,7 @@ def _parse(source_name: str, text: str) -> dict[str, Any]:
             "tables": {},
             "parents": {},
             "verify": [],
+            "whole": [],
             "first_seen": None,
         }
 
@@ -101,12 +106,15 @@ def save_warning(
     found: dict[str, set[str]],
     parents: dict[str, list[str]] | None = None,
     verify: set[str] | None = None,
+    whole: set[str] | None = None,
 ) -> dict[str, Any]:
     """Add *found* (``{table: {load_id}}``) to the source's warning; what was there stays.
 
     *parents* names, for each child table, its parent tables, nearest first, up to the root.
     *verify* names the tables of *found* that a later load may check and remove (merge tables). A
-    table stays checkable only while every save that named it said so.
+    table stays checkable only while every save that named it said so. *whole* names the tables of
+    *found* whose query checks the whole table (upsert tables); such a table stays so and is never
+    checkable. Over a file that could not be read, no table is made checkable.
 
     Raises:
         OSError: the file could not be written (the old one, if any, is unchanged).
@@ -123,6 +131,10 @@ def save_warning(
         else:
             checkable.discard(table)
         tables.setdefault(table, set()).update(ids)
+    whole_tables = set(old.get("whole") or []) | (set(whole or ()) & set(found))
+    if old and not old.get("tables"):
+        checkable = set()  # the unreadable file still stands for a warning: never remove it
+    checkable -= whole_tables
     lineages = {**(old.get("parents") or {}), **(parents or {})}
     record = {
         "version": _VERSION,
@@ -132,6 +144,7 @@ def save_warning(
         "tables": {t: sorted(ids) for t, ids in sorted(tables.items())},
         "parents": {t: up for t, up in sorted(lineages.items()) if t in tables},
         "verify": sorted(checkable),
+        "whole": sorted(whole_tables),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     write_private_text(path, json.dumps(record, indent=2) + "\n")
@@ -164,6 +177,7 @@ def remove_tables(project_root: Path, source_name: str, tables: set[str]) -> Non
         "tables": left,
         "parents": {t: up for t, up in warning["parents"].items() if t in left},
         "verify": [t for t in warning["verify"] if t in left],
+        "whole": [t for t in warning["whole"] if t in left],
     }
     write_private_text(_record_path(project_root, source_name), json.dumps(record, indent=2) + "\n")
 
@@ -196,18 +210,24 @@ def qualified_tables(warning: dict[str, Any]) -> list[str]:
 
 
 def duplicate_query(
-    dataset: str, table: str, load_ids: list[str], parents: list[str] | None = None
+    dataset: str,
+    table: str,
+    load_ids: list[str],
+    parents: list[str] | None = None,
+    whole: bool = False,
 ) -> str:
     """Read-only query listing the rows of *table* that are stored more than once.
 
     A root table is narrowed to the rows of *load_ids*. A direct child of the root table is narrowed
-    to the rows under those root rows. A deeper child table is checked whole.
+    to the rows under those root rows. A deeper child table, or any table when *whole*, is checked
+    whole.
     """
     where = ""
     ids = ", ".join(_quote_text(i) for i in load_ids)
-    if not parents and load_ids:
+    narrow = bool(load_ids) and not whole
+    if narrow and not parents:
         where = f" WHERE _dlt_load_id IN ({ids})"
-    elif parents and len(parents) == 1 and load_ids:
+    elif narrow and parents and len(parents) == 1:
         root = f"{_quote_ident(dataset)}.{_quote_ident(parents[0])}"
         where = (
             f" WHERE _dlt_parent_id IN (SELECT _dlt_id FROM {root} WHERE _dlt_load_id IN ({ids}))"
@@ -215,6 +235,17 @@ def duplicate_query(
     return (
         f"SELECT _dlt_id, COUNT(*) AS copies FROM {_quote_ident(dataset)}.{_quote_ident(table)}"
         f"{where} GROUP BY _dlt_id HAVING COUNT(*) > 1;"
+    )
+
+
+def table_query(warning: dict[str, Any], table: str) -> str:
+    """The query the message gives for *table* of *warning*."""
+    return duplicate_query(
+        warning["dataset"],
+        table,
+        warning["tables"][table],
+        (warning.get("parents") or {}).get(table),
+        table in (warning.get("whole") or []),
     )
 
 
@@ -231,10 +262,7 @@ def warning_text(warning: dict[str, Any]) -> str:
             "(read-only):",
         ]
         parents = warning.get("parents") or {}
-        lines += [
-            "  " + duplicate_query(warning["dataset"], t, ids, parents.get(t))
-            for t, ids in sorted(tables.items())
-        ]
+        lines += ["  " + table_query(warning, t) for t in sorted(tables)]
         lines.append("If a query returns no rows, nothing in that table was stored twice.")
         if parents:
             child, up = sorted(parents.items())[0]

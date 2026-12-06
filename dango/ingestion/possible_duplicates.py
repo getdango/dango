@@ -25,8 +25,11 @@ It saves the warning before the load starts, so a second kill cannot lose it. Wh
 cannot be saved it raises ``WarningNotSaved`` and nothing loads.
 ``verify_after_load()`` runs after a successful load, still under the lock. For each merge table of
 the warning it runs that table's query from the message on the table itself and removes the table
-from the warning when no row is stored twice. A table it cannot check stays. Append tables are only
-removed by the clear command or a full refresh.
+from the warning when no row is stored twice. A table it cannot check stays. Upsert tables are
+never checked this way: dlt's upsert gives both copies of a row the newer load id and parent id
+when the source sends that key again, so their query checks the whole table instead. Append and
+upsert tables are only removed by the clear command or a full refresh.
+A sync timeout or an interrupt during either check is raised as it came, as in the rest of the load.
 ``apply_to_result()`` runs after each source sync: a successful full refresh clears the warning;
 otherwise an active warning is added to the result and its message returned for printing. The saved
 record and the message are in ``dango/utils/possible_duplicates.py``. Local code: runs on Windows,
@@ -41,13 +44,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from dango.ingestion.interrupts import find_sync_timeout, reraise_if_interrupt
 from dango.utils.possible_duplicates import (
     clear_warning,
-    duplicate_query,
     qualified_tables,
     read_warning,
     remove_tables,
     save_warning,
+    table_query,
     warning_text,
 )
 
@@ -75,6 +79,15 @@ class ResumedJobs(NamedTuple):
     tables: dict[str, set[str]]  # table -> load ids of its packages
     parents: dict[str, list[str]]  # child table -> its parent tables, nearest first, up to the root
     merge: dict[str, set[str]]  # the merge tables among them -> their staging schemas
+    whole: set[str]  # the upsert tables among them (root and child)
+
+
+def _raise_if_stopped(error: Exception) -> None:
+    """Raise again a sync timeout or an interrupt that *error* is or wraps; else do nothing."""
+    reraise_if_interrupt(error)
+    timeout = find_sync_timeout(error)
+    if timeout is not None:
+        raise timeout
 
 
 def _lineage(tables: dict[str, Any], table: str) -> list[str]:
@@ -94,12 +107,12 @@ def resumed_jobs(pipeline: Any) -> ResumedJobs:
     dlt's own tables are left out too, and so is a merge table's SQL merge step (it loads no file).
     A child table counts as its root table does (dlt gives it the root's write disposition).
     """
-    from dlt.common.schema.utils import get_write_disposition
+    from dlt.common.schema.utils import get_merge_strategy, get_write_disposition
     from dlt.common.storages.load_package import ParsedLoadJobFileName
 
     from dango.ingestion.staging_cleanup import staging_dataset_name
 
-    found = ResumedJobs({}, {}, {})
+    found = ResumedJobs({}, {}, {}, set())
     load_storage = pipeline._get_load_storage()
     if not load_storage.is_storage_ready():
         return found
@@ -122,6 +135,8 @@ def resumed_jobs(pipeline: Any) -> ResumedJobs:
             if disposition == "merge" and job.file_format != "sql":
                 staging = staging_dataset_name(pipeline, load_id)
                 found.merge.setdefault(table, set()).add(staging)
+                if get_merge_strategy(tables, table) == "upsert":  # a child table: its root's
+                    found.whole.add(table)
             elif disposition != "append":
                 continue
             found.tables.setdefault(table, set()).add(load_id)
@@ -193,6 +208,7 @@ def _has_rows_of(
             rows = _under(rows, old_parents, "anti")
         return rows.limit(1).fetchone() is not None
     except Exception as exc:  # cannot tell: warn rather than stay silent
+        _raise_if_stopped(exc)
         logger.warning("possible_duplicates_check_unreadable: %s", type(exc).__name__)
         return True
 
@@ -213,6 +229,7 @@ def _staging_has_rows(
                 return True
         return False
     except Exception as exc:  # cannot tell: warn rather than stay silent
+        _raise_if_stopped(exc)
         logger.warning("possible_duplicates_check_unreadable: %s", type(exc).__name__)
         return True
 
@@ -239,6 +256,7 @@ def check_before_load(
     try:
         resumed = resumed_jobs(pipeline)
     except Exception as exc:  # dlt cannot list its packages: its own load will report that
+        _raise_if_stopped(exc)
         logger.warning("possible_duplicates_jobs_unreadable: %s", type(exc).__name__)
         return
     if not resumed.tables:
@@ -256,7 +274,9 @@ def check_before_load(
         return
     parents = {t: lineage for t, lineage in resumed.parents.items() if t in found}
     try:
-        save_warning(project_root, source_name, dataset, found, parents, set(resumed.merge))
+        save_warning(
+            project_root, source_name, dataset, found, parents, set(resumed.merge), resumed.whole
+        )
     except Exception as exc:
         raise WarningNotSaved(
             f"Some rows of an earlier, interrupted load of '{source_name}' are already in the "
@@ -271,12 +291,10 @@ def check_before_load(
 def _no_rows_twice(connection: Any, warning: dict[str, Any], table: str) -> bool:
     """True when the message's query for *table* finds no row stored twice; False when it does,
     or cannot run."""
-    query = duplicate_query(
-        warning["dataset"], table, warning["tables"][table], warning["parents"].get(table)
-    )
     try:
-        return connection.execute(query).fetchone() is None
+        return connection.execute(table_query(warning, table)).fetchone() is None
     except Exception as exc:
+        _raise_if_stopped(exc)
         logger.warning("possible_duplicates_verify_failed: %s", type(exc).__name__)
         return False
 
@@ -284,7 +302,8 @@ def _no_rows_twice(connection: Any, warning: dict[str, Any], table: str) -> bool
 def verify_after_load(project_root: Path, source_name: str, connect: Callable[[], Any]) -> None:
     """After a successful load: remove each merge table whose rows are no longer stored twice.
 
-    Never raises: anything that goes wrong keeps the warning as it is.
+    Anything that goes wrong keeps the warning as it is. Raises only a sync timeout or an
+    interrupt.
     """
     try:
         warning = read_warning(project_root, source_name)
@@ -297,6 +316,7 @@ def verify_after_load(project_root: Path, source_name: str, connect: Callable[[]
             connection.close()
         remove_tables(project_root, source_name, clean)
     except Exception as exc:
+        _raise_if_stopped(exc)
         logger.warning("possible_duplicates_verify_failed: %s", type(exc).__name__)
 
 

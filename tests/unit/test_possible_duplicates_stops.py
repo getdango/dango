@@ -93,3 +93,16 @@ def test_check_runs_only_after_a_load_without_failed_jobs(
         DltPipelineRunner._load_with_lock(runner, pipeline, NAME)
 
     assert check.call_count == checks
+
+
+def test_stop_while_dlt_lists_its_packages_goes_through(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from dango.ingestion.possible_duplicates import check_before_load
+
+    def stopped() -> Any:
+        raise SyncTimeoutError("Sync exceeded 1 minute timeout")
+
+    pipeline = SimpleNamespace(_get_load_storage=stopped)
+    with pytest.raises(SyncTimeoutError):
+        check_before_load(tmp_path, NAME, pipeline, DS, lambda: None)
