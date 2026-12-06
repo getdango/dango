@@ -10,6 +10,7 @@ import importlib
 import signal
 import sqlite3
 import subprocess
+import sys
 import textwrap
 import threading
 import time
@@ -232,6 +233,7 @@ def test_a_killed_sync_leaves_the_next_run_with_each_row_once(
     with contextlib.suppress(ModuleNotFoundError):
         monkeypatch.setattr(importlib.import_module(STOP_MODULE), "STOP_GRACE_SECONDS", 1.0)
     assert _run_job(project, children, time_out=True) == [("record_timeout", False)]
-    assert children[0].returncode == -signal.SIGKILL
+    # Windows has no SIGKILL: terminate() ends the process at once with exit code 1
+    assert children[0].returncode == (1 if sys.platform == "win32" else -signal.SIGKILL)
     (project / "swallow").unlink()
     _run_again(project, children)
