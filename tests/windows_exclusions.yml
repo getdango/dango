@@ -718,12 +718,7 @@ tests:
   uses fork:
     tests/unit/test_sync_source_lock_starts.py:
     - test_a_process_forked_during_a_sync_does_not_keep_the_source
-  ? 'POSIX signals sent to a child process: Popen.send_signal(SIGINT) is unsupported on Windows and terminate() is TerminateProcess (WP-148)'
-  : tests/unit/test_scheduled_sync_child_stop.py:
+  'POSIX signals sent to a child process: on Windows terminate() is TerminateProcess, not a catchable signal':
+    tests/unit/test_scheduled_sync_child_stop.py:
     - TestStoppedBeforeTheJobIsRecorded::test_a_sync_that_ignores_the_signal_is_killed_and_its_lock_is_free
     - TestStoppedBeforeTheJobIsRecorded::test_poll_cap_stops_the_sync_with_one_stop_signal
-    tests/unit/test_file_source_real_signal.py:
-    - test_real_signal_in_a_file_load_is_an_interrupt_and_keeps_the_previous_data
-  'WP-127: on Windows the child row stays ''running'' after a timed-out scheduled sync; remove this entry when WP-127 lands':
-    tests/unit/test_scheduled_sync_timeout_real.py:
-    - test_timed_out_sync_stops_cleanly_and_the_next_run_loads_each_row_once

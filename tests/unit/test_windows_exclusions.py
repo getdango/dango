@@ -71,6 +71,22 @@ def test_every_entry_has_a_reason_and_is_listed_once() -> None:
     assert len(entries) == len(set(entries))
 
 
+@pytest.mark.parametrize(
+    ("platform", "override", "expected"),
+    [("linux", None, False), ("win32", None, True), ("win32", "1", False)],
+    ids=["linux", "windows", "windows-with-override"],
+)
+def test_the_list_applies_on_windows_only(
+    monkeypatch: pytest.MonkeyPatch, platform: str, override: str | None, expected: bool
+) -> None:
+    monkeypatch.setattr(sys, "platform", platform)
+    if override is None:
+        monkeypatch.delenv("DANGO_ALL_TESTS", raising=False)
+    else:
+        monkeypatch.setenv("DANGO_ALL_TESTS", override)
+    assert windows_exclusions.active() is expected
+
+
 def test_a_stale_entry_is_reported() -> None:
     """The check itself: a renamed test, a gone parameter and a live one."""
     collected = {"tests/unit/test_a.py::test_one[x]", "tests/unit/test_a.py::TestB::test_two"}
