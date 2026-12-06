@@ -39,7 +39,7 @@ Integrates with dbt for data transformation, including auto-generation of stagin
 - `dango/config/models.py` — `DataSource`, `SourceType`, `DeduplicationStrategy`
 - `dango/utils/dbt_status.py` — `update_model_status` (lazy import in `run_dbt_models` and `build_finalize.py`)
 - `failure_report.py` imports `build_outcome` and `dango/utils/error_text.py`; its callers are `dlt_runner.run_sync` (printed failure) and `platform/scheduling/jobs._run_coalesced_dbt` (activity-log reason)
-- A dbt process stopped by a signal (negative exit code, or 137) is reported by `run_dbt_models` and `dango run` as stopped by the system (`stop_signal`, `stopped_note`), not as a model error
+- A dbt process stopped by a signal (negative exit code, or 137) is reported by `run_dbt_models`, `run_dbt_snapshots` and `dango run` as stopped by the system (`stop_signal`, `stopped_note`), not as a model error
 - The generator names a `rest_api` mapping endpoint by its `name` (else its path); a generation failure becomes a `source_notices` entry with an `error` key, printed by `report_source_notices` (`dango generate` prints errors itself and filters those out)
 - `build_outcome.py` imports `build_finalize.summarize_run_results`; `run_dbt_models` imports `build_outcome` lazily
 - `dango/cli/schema_manager.py`, `dango/visualization/metabase.py` — lazy imports in `build_finalize.py`

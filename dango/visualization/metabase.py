@@ -1234,7 +1234,11 @@ def setup_metabase(
 
                     if login_response.status_code == 200:
                         session_token = login_response.json().get("id")
-                        print("  ✓ Login successful with default credentials")
+                        print(
+                            "  ✓ Signed in to the existing Metabase with the saved admin credential"
+                            if admin_password == saved_password
+                            else "  ✓ Login successful with default credentials"
+                        )
 
                         summary["admin_created"] = True  # Already existed
 

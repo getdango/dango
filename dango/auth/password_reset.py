@@ -1,6 +1,6 @@
 """dango/auth/password_reset.py
 
-Admin password reset as one database transaction: the new password hash, the end of every session
+Password reset or change as one database transaction: the new password hash, the end of every session
 of the user and the revoking of every API key of the user are saved together or not at all.
 """
 
@@ -14,9 +14,14 @@ from dango.auth.models import User
 from dango.exceptions import UserNotFoundError
 
 
-def reset_user_password(db_path: Path, user_id: str, password_hash: str) -> User:
-    """Set ``password_hash`` (the user must change it at the next sign-in), end the user's sessions
-    and revoke the user's API keys, all in one transaction.
+def reset_user_password(
+    db_path: Path, user_id: str, password_hash: str, *, must_change_password: bool = True
+) -> User:
+    """Set ``password_hash``, end the user's sessions and revoke the user's API keys, all in one
+    transaction.
+
+    ``must_change_password`` is True for an admin reset (the user must pick a new password at the
+    next sign-in) and False when users change their own password.
 
     If any step fails nothing is changed: the old password, sessions and API keys stay as they were.
 
@@ -30,9 +35,9 @@ def reset_user_password(db_path: Path, user_id: str, password_hash: str) -> User
         conn.execute("BEGIN IMMEDIATE")
         try:
             cursor = conn.execute(
-                "UPDATE users SET password_hash = ?, must_change_password = 1, "
+                "UPDATE users SET password_hash = ?, must_change_password = ?, "
                 "password_changed_at = ?, updated_at = ? WHERE id = ?",
-                (password_hash, now, now, user_id),
+                (password_hash, int(must_change_password), now, now, user_id),
             )
             if cursor.rowcount == 0:
                 raise UserNotFoundError(f"User '{user_id}' not found", context={"user_id": user_id})

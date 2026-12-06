@@ -134,9 +134,35 @@ def update_metabase_metadata(project_root: Path, metadata: dict[str, Any]) -> No
 
     Unlike ``write_metabase_metadata`` this accepts a file that still holds a legacy admin
     password: the credential migration owns removing it, and a one-key update must not fail or
-    drop it. Same temporary file + replace, mode ``0600``.
+    drop it. It never adds or changes a password: any password-like key (anywhere in
+    ``metadata``) is refused unless it is ``admin.password`` with exactly the value the file on
+    disk already holds. Same temporary file + replace, mode ``0600``.
     """
+    on_disk = load_metabase_metadata(project_root) or {}
+    for path, value in _password_like_entries(metadata):
+        if path == ("admin", "password") and value == _legacy_admin_password(on_disk):
+            continue
+        raise MetabaseConfigurationError("Metabase metadata must not contain a new password.")
     _replace_metadata_file(project_root, metadata)
+
+
+def _password_like_entries(
+    node: Any, prefix: tuple[str, ...] = ()
+) -> list[tuple[tuple[str, ...], Any]]:
+    """Every (key path, value) in ``node`` whose key name looks like a password or secret."""
+    found: list[tuple[tuple[str, ...], Any]] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            path = (*prefix, str(key))
+            if any(word in str(key).lower() for word in ("password", "secret", "passwd")):
+                found.append((path, value))
+            found.extend(_password_like_entries(value, path))
+    return found
+
+
+def _legacy_admin_password(metadata: dict[str, Any]) -> Any:
+    admin = metadata.get("admin")
+    return admin.get("password") if isinstance(admin, dict) else None
 
 
 def _replace_metadata_file(project_root: Path, metadata: dict[str, Any]) -> None:

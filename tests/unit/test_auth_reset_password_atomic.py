@@ -182,6 +182,7 @@ class TestOwnPasswordChangeIsAllOrNothing:
                 headers=_hdrs(),
             )
         assert resp.status_code == 500
+        assert "Nothing was changed" in resp.json()["message"]
         assert self._NEW not in resp.text
         assert "injected" not in resp.text
         assert self._NEW not in repr(log.mock_calls)

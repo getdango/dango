@@ -239,6 +239,8 @@ def run_dbt_snapshots(
     Returns:
         Tuple of (success, output)
     """
+    from dango.transformation.build_outcome import stop_signal
+
     dbt_dir = project_root / "dbt"
 
     # Get dbt executable path
@@ -267,7 +269,17 @@ def run_dbt_snapshots(
 
         output = result.stdout + result.stderr
         output_lower = output.lower()
-        if "compilation error" in output_lower or "parsing error" in output_lower:
+        stopped_by = stop_signal(result.returncode)
+        if stopped_by is not None:
+            causes = [
+                f"dbt was stopped by the system (signal {stopped_by}), possibly because it "
+                "ran out of memory"
+            ]
+            fix = (
+                "Close other programs to free memory, then retry: dango snapshot run "
+                "(or run fewer snapshots: dango snapshot run --select snapshot_name)"
+            )
+        elif "compilation error" in output_lower or "parsing error" in output_lower:
             causes = [
                 "SQL syntax error in a snapshot file",
                 "Missing source() target",
