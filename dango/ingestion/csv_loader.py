@@ -20,17 +20,8 @@ from rich.markup import escape
 
 from dango.config.models import CSVSourceConfig
 from dango.exceptions import CSVSchemaMismatchError
-from dango.ingestion.csv_dates import (
-    MAX_EARLIER_FILES,
-    MAX_WARNINGS,
-    ColumnScan,
-    DateFormatMismatch,
-    DateSettings,
-    ambiguity_warnings,
-    disagreement_warnings,
-    read_declared,
-    scan_file,
-)
+from dango.ingestion.csv_date_warnings import plan_dates
+from dango.ingestion.csv_dates import DateSettings
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -110,6 +101,7 @@ class CSVLoader:
         self._date_reads: dict[str, str] = {}  # CSV files read with their declared date format
         self._date_failures: dict[str, Exception] = {}  # files whose dates do not match it
         self.date_warnings: list[str] = []  # ambiguous dates found by the current load()
+        self.dates_scanned = False  # the current load() looked at a CSV file's dates
 
     def _record_failed_file(self, filepath: str, error: BaseException) -> None:
         """Remember that *filepath* failed to load, with a short, redacted, single-line reason."""
@@ -197,6 +189,7 @@ class CSVLoader:
         """
         console.print(f"📄 Loading file source: {source_name}")
         self.failed_files, self.empty_files, self.date_warnings = [], [], []
+        self.dates_scanned = False
 
         # Resolve directory path (relative to project root if not absolute)
         directory = config.directory
@@ -447,7 +440,7 @@ class CSVLoader:
                 elif not stats["skipped"]:
                     # every matched file was read, and none had a row
                     no_data["files_read_empty"] = True
-                if self.date_warnings:
+                if self.dates_scanned:
                     no_data["date_warnings"] = list(self.date_warnings)
                 return no_data
 
@@ -457,7 +450,7 @@ class CSVLoader:
             )
 
             result: dict[str, Any] = {"status": "success", **stats}
-            if self.date_warnings:
+            if self.dates_scanned:
                 result["date_warnings"] = list(self.date_warnings)
             if self.empty_files:
                 result["empty_files"] = list(self.empty_files)
@@ -501,46 +494,16 @@ class CSVLoader:
         comes). Without one nothing about reading changes: ambiguous dates are only reported.
         Anything that goes wrong while looking leaves the file to be read, and fail, as before.
         """
-        self._date_reads, self._date_failures, self.date_warnings = {}, {}, []
         settings = DateSettings(config.date_format, config.timestamp_format)
-        loading = [
-            f
-            for f, _m in classified["new"] + classified["updated"]
-            if Path(f).suffix.lower() == ".csv"
-        ]
-        scanned: dict[str, list[ColumnScan]] = {}
-        for path in loading:
-            try:
-                scans = scan_file(conn, path, settings, full=settings.declared)
-                reading = read_declared(path, scans, settings) if settings.declared else None
-            except DateFormatMismatch as exc:
-                self._date_failures[path] = exc
-                continue
-            except Exception as exc:
-                reraise_if_interrupt(exc)
-                if settings.declared:
-                    self._date_failures[path] = exc
-                continue
-            scanned[path] = scans
-            if reading is not None and reading.source:
-                self._date_reads[path] = reading.source
-        warnings = ambiguity_warnings(source_name, scanned, settings)
-        dated = [
-            path
-            for path, scans in scanned.items()
-            if any(c.kind == "date" and c.numeric and not c.iso_only for c in scans)
-        ]
-        if dated and not settings.date_format:
-            earlier = sorted(
-                (f for f, _m in classified["unchanged"] if Path(f).suffix.lower() == ".csv"),
-                key=os.path.getmtime,
-                reverse=True,
-            )[:MAX_EARLIER_FILES]
-            warnings += disagreement_warnings(conn, source_name, dated, earlier)
-        extra = len(warnings) - MAX_WARNINGS
-        self.date_warnings = warnings[:MAX_WARNINGS]
-        if extra > 0:
-            self.date_warnings.append(f"{source_name}: and {extra} more date warning(s)")
+        plan = plan_dates(
+            conn,
+            source_name,
+            settings,
+            [f for f, _m in classified["new"] + classified["updated"]],
+            classified["unchanged"],
+        )
+        self._date_reads, self._date_failures = plan.reads, plan.failures
+        self.date_warnings, self.dates_scanned = plan.warnings, plan.scanned
         for message in self.date_warnings:
             console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
 

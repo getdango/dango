@@ -13,7 +13,8 @@ import duckdb
 import pytest
 
 from dango.config.models import DataSource, LocalFilesSourceConfig, SourceType
-from dango.ingestion.csv_dates import DateSettings, disagreement_warnings, scan_file
+from dango.ingestion.csv_date_warnings import disagreement_warnings
+from dango.ingestion.csv_dates import DateSettings, scan_file
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from dango.utils.sync_history import load_sync_history
 from tests.factories.csv_dates import NAME, DateSource

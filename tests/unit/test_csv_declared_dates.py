@@ -156,7 +156,7 @@ class TestDeclaredDateFormat:
         assert result["status"] == "success"
         assert source.values() == expected
         assert source.type_of() == "DATE"
-        assert "date_warnings" not in result
+        assert result["date_warnings"] == []
 
     @pytest.mark.parametrize(
         ("setting", "expected"),

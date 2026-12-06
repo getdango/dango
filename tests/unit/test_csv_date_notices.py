@@ -41,6 +41,14 @@ def _project_with(root: Path, sample_config, **settings: str) -> Path:
 
 
 class TestNotices:
+    def test_a_summary_line_alone_is_not_a_notice(self, tmp_path: Path, sample_config) -> None:
+        _project_with(tmp_path, sample_config, date_format="%d/%m/%Y")
+        save_sync_history_entry(
+            tmp_path, "sales", {"status": "success", "date_warnings": [DATE_WARNING, MORE]}
+        )
+
+        assert recent_date_warnings(tmp_path) == {}
+
     def test_a_clean_sync_clears_the_notice(self, tmp_path: Path, sample_config) -> None:
         _project_with(tmp_path, sample_config)
         save_sync_history_entry(

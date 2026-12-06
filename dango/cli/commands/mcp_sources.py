@@ -137,14 +137,11 @@ def get_source_setup_schema(source_type: str) -> dict[str, Any]:
             if source_type in _LEGACY_SOURCE_TYPES:
                 schema["use_instead"] = _LEGACY_SOURCE_TYPES[source_type]
                 schema["note"] = _legacy_note(source_type)
-            elif source_type in ("local_files", "csv"):
-                note = _DATE_NOTE
-                if source_type == "local_files":
-                    note = (
-                        "To import a local file, pass file_path to create_source and omit "
-                        "'directory': the file is copied to data/uploads/<source_name>/. "
-                    ) + note
-                schema["note"] = note
+            elif source_type == "local_files":
+                schema["note"] = (
+                    "To import a local file, pass file_path to create_source and omit "
+                    "'directory': the file is copied to data/uploads/<source_name>/. "
+                ) + _DATE_NOTE
             return schema
         except SourceSetupError as e:
             return _service_error(e)

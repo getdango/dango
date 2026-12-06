@@ -992,7 +992,8 @@ class DltPipelineRunner:
                 "error_message": error_message,
                 "start_date": effective_start,
             }
-            if result.get("date_warnings"):
+            if isinstance(result.get("date_warnings"), list):
+                # [] when the sync looked at CSV files and found nothing: it ends an old notice
                 history_entry["date_warnings"] = list(result["date_warnings"])
             save_sync_history_entry(self.project_root, source_name, history_entry)
 
