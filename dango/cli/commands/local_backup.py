@@ -25,6 +25,7 @@ from rich.markup import escape
 
 from dango.cli import console
 from dango.cli.commands.local_backup_files import (
+    RestoreState,
     add_tree,
     clear_sidecar,
     is_backup_member,
@@ -32,7 +33,6 @@ from dango.cli.commands.local_backup_files import (
     is_safe_member_path,
     member_rel_path,
     replace_file,
-    reset_state_for_restored_warehouse,
 )
 from dango.cli.utils import require_project_context, safe_confirm
 from dango.platform.cloud.backup import (
@@ -54,7 +54,6 @@ from dango.platform.cloud.backup_restore import (
     auth_config_keeps_auth_on,
     unsafe_tar_members,
 )
-from dango.platform.cloud.restore_pipeline_state import pipeline_names
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -199,14 +198,15 @@ def _extract_archive(
     (:func:`is_safe_member_path`) and paths that resolve outside *project_root* (for
     example through a symlink) are not written; their relative paths are returned so the
     caller can report an incomplete restore.
-    Once the warehouse has been replaced, the dlt state is reset even if a later step
-    fails or is interrupted (that error propagates).
+    The dlt state is moved aside before the warehouse is renamed into place, and stays aside
+    once it is replaced, even if a later step fails or is interrupted (that error propagates).
+    A restore that is killed leaves the marker that makes syncs refuse (:class:`RestoreState`).
     """
     from dango.config.helpers import is_running_on_cloud
 
     on_server = is_running_on_cloud()
     resolved_root = project_root.resolve()
-    live_pipelines = pipeline_names(project_root) or []
+    state = RestoreState(project_root, archive_path, on_server)
     replaced: list[str] = []
     state_failure: Exception | None = None
     skipped: list[str] = []
@@ -226,6 +226,10 @@ def _extract_archive(
                 for rel in (member_rel_path(m.name) for m in members)
                 if is_backup_member(rel) and is_safe_member_path(rel)
             }
+            if any(member_rel_path(m.name) == WAREHOUSE_FILE for m in members) and is_inside(
+                (project_root / WAREHOUSE_FILE).resolve(), resolved_root
+            ):  # a warehouse linked to outside the project is skipped below: nothing to mark
+                state.begin()
             for member in members:
                 rel_path = member_rel_path(member.name)
                 if rel_path == CLOUD_CONFIG_FILE:  # an older archive's copy describes the server
@@ -274,8 +278,10 @@ def _extract_archive(
                     # A leftover live WAL would be replayed into the restored database.
                     # The database type comes from its logical name; the sidecars sit
                     # next to the file actually written (which may be a symlink target).
-                    for side_rel in wal_sidecar_names(rel):
-                        side = Path(str(target) + side_rel[len(rel) :])
+                    sides = [Path(str(target) + s[len(rel) :]) for s in wal_sidecar_names(rel)]
+                    if rel == WAREHOUSE_FILE:
+                        state.before_warehouse(sides)
+                    for side in sides:
                         if side not in carried:
                             clear_sidecar(side, keep_wal_suffix)
 
@@ -283,10 +289,7 @@ def _extract_archive(
                 _write_streamed(src_f, dest, clear_sidecars, rel_path, replaced)
     finally:
         # Newer dlt state beside the restored warehouse would make later syncs skip rows.
-        if WAREHOUSE_FILE in replaced:
-            state_failure = reset_state_for_restored_warehouse(
-                project_root, live_pipelines, on_server
-            )
+        state_failure = state.finish(WAREHOUSE_FILE in replaced)
     if state_failure is not None:
         raise state_failure
     if rejected:
@@ -396,21 +399,28 @@ def backup_restore(ctx: click.Context, file: str, yes: bool) -> None:
         raise click.Abort()
 
     from dango.exceptions import DbtLockError
+    from dango.ingestion.source_lock import every_source_sync_lock
     from dango.utils.dbt_lock import dbt_lock
 
-    try:
-        with dbt_lock(project_root, source="cli", operation="restore", timeout=5):
-            _restore_locked(project_root, archive_path, yes)
-    except DbtLockError as exc:
-        console.print(
-            "[red]Error:[/red] A sync or dbt run is in progress for this project. "
-            f"{escape(stop_first)}"
-        )
-        raise click.Abort() from exc
+    # A sync holds its source's lock while it fetches, long before it takes the dbt lock. Taken
+    # first, so that a refused restore never gets in the way of a running sync's load.
+    with every_source_sync_lock(project_root) as busy:
+        if busy is not None:
+            console.print(f"[red]Error:[/red] {escape(busy)}")
+            raise click.Abort()
+        try:
+            with dbt_lock(project_root, source="cli", operation="restore", timeout=5):
+                _restore_locked(project_root, archive_path, yes)
+        except DbtLockError as exc:
+            console.print(
+                "[red]Error:[/red] A sync or dbt run is in progress for this project. "
+                f"{escape(stop_first)}"
+            )
+            raise click.Abort() from exc
 
 
 def _restore_locked(project_root: Path, archive_path: Path, yes: bool) -> None:
-    """Confirm, take a safety backup and extract *archive_path* (caller holds the dbt lock)."""
+    """Confirm, take a safety backup and extract *archive_path* (caller holds the locks)."""
     if not yes:
         if not safe_confirm(
             f"This will restore project data from '{archive_path.name}'. "
