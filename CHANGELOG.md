@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Connecting a data source no longer breaks the OAuth list, health checks and syncs.** A connection with a stored expiry (web sign-in for Google or Facebook, or `dango oauth facebook_ads`) raised an error when it was read back: the Secrets page list came back short or empty and a sync of that source stopped. Expiry times are now stored and compared in UTC, and connections saved by 1.0.14 or earlier work without signing in again. A Google connection has no expiry date (the value saved before was the lifetime of a short-lived access token), so none is shown for it. Expiry dates are shown as UTC dates.
+
+- **Disconnecting a data source on the Secrets page no longer reports success when the credentials were not removed.** It now shows an error and records no "source disconnected" audit event.
+
+- **A Google web sign-in that returns no refresh token is no longer saved or reported as connected.** Any connection already stored is left as it was, and the Secrets page asks you to connect again. Other web sign-in errors now show a sentence instead of a code.
+
+- **Errors about an unreadable `.dlt/secrets.toml` or `config.toml` no longer include the parser's message,** which can quote lines of the file. They give the line and column for a file that is not valid TOML, and the Secrets page's connection routes log only the type of an error.
+
+- **A Facebook web sign-in that returns no access token is no longer saved or reported as connected.** Any connection already stored is left as it was.
+
+
 - **The web sign-in for a data source no longer says it connected when the credentials were not saved.** If `.dlt/secrets.toml` could not be read or written, the Secrets page reported success although nothing had been stored. It now says the credentials could not be saved and what to check, and no "source connected" audit event is recorded.
 
 - **`dango remote sync --wait` no longer reports success for a failed sync.** The server prints the sync's own progress before its result, so the command could not read the result: it printed the output and exited 0 even when the sync had failed, and the MCP `remote_sync` tool answered `unknown` for syncs that had finished. Both now read the result from among that output, and the command exits 1 for a failed sync. When no result is received (lost connection, stopped process, cut-off output) the command exits 1 and says the outcome is unknown: check the sync history on the server before running it again. Only the computer running the command needs this version.
