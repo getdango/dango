@@ -126,6 +126,9 @@ class FakeServer:
     kill: KillRule | None = None
     fail_patterns: list[str] = field(default_factory=list)
     guards: set[str] = field(default_factory=set)  # armed restart-guard units
+    fired: set[str] = field(default_factory=set)  # runs whose guard started the site
+    fire_after: str | None = None  # the guard fires once a command containing this has run
+    busy_step: bool = False  # a Dango step started by an earlier client still runs
     _counter: int = 0
     _order: list[str] = field(default_factory=list)
 
@@ -148,6 +151,9 @@ class FakeServer:
             raise Killed(f"killed before: {rule.pattern}")
         partial = hit and rule is not None and rule.when == "partial"
         result = self._apply(command, partial=partial)
+        if self.fire_after is not None and self.fire_after in command:
+            self.fire_after = None
+            self.fire_guards()
         if hit and rule is not None:
             self.lost = self.lost or rule.drop_connection
             raise Killed(f"killed during: {rule.pattern}")
@@ -176,6 +182,8 @@ class FakeServer:
                 return self._fail("injected failure")
         if SERVICE_GUARD_PREFIX in cmd:
             return self._guard_command(cmd)
+        if cmd.startswith("for p in $(pgrep -f "):  # a Dango step outside dango-web?
+            return self._ok() if self.busy_step else self._fail()
         if cmd.startswith("cat ") and cmd.endswith(".json 2>/dev/null"):
             path = shlex.split(cmd)[1]
             return self._ok(self.manifests[path]) if path in self.manifests else self._fail()
@@ -324,10 +332,28 @@ class FakeServer:
                     self.guards = {g for g in self.guards if not g.startswith(name[:-1])}
                 else:
                     self.guards.discard(name)
+            for run in re.findall(r"rm -f \S*-fired-(\w+)", cmd):
+                self.fired.discard(run)
             return self._ok()
         if cmd.startswith("systemctl list-units"):
             return self._ok() if self.guards else self._fail()
+        if cmd.startswith("test -e "):  # has this run's guard started the site?
+            run = re.search(r"-fired-(\w+)", cmd)
+            return self._ok() if run and run.group(1) in self.fired else self._fail()
         return self._ok()
+
+    def fire_guards(self) -> None:
+        """Every armed guard fires: it marks its run as fired and starts dango-web (+ Metabase).
+
+        This is what the server does while a paused client (a sleeping laptop) makes no progress.
+        """
+        prefix = f"{SERVICE_GUARD_PREFIX}-"
+        for unit in self.guards:
+            self.fired.add(unit.removeprefix(prefix).rsplit("-", 1)[0])
+        if self.guards:
+            self.guards = set()
+            self.web_active = True
+            self.metabase_up = True
 
     def guard_pending(self) -> bool:
         """True when a restart guard is armed: the server starts dango-web by itself later."""

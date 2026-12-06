@@ -117,6 +117,44 @@ def test_a_push_from_this_computer_that_is_still_running_is_not_taken_over(
     assert server.lock == held
 
 
+def test_a_dead_push_whose_server_step_still_runs_is_not_taken_over(tmp_path: Path) -> None:
+    """The client died, but a command it started (say a long dbt run) still runs on the server."""
+    server = FakeServer()
+    _dead_push(server, tmp_path)
+    _with_ended_client(server)
+    held = server.lock
+    server.busy_step = True
+    with pytest.raises(CloudProvisioningError, match="Deploy lock held") as info:
+        _deploy(server, tmp_path)
+    text = " ".join(str(info.value).split())
+    assert "still running on the server" in text
+    assert "rollback" not in text
+    assert server.lock == held
+
+    server.busy_step = False  # the step ended: now the lock is taken over
+    result = _deploy(server, tmp_path)
+    assert server.lock is None
+    assert any("earlier push from this computer did not finish" in w for w in result.warnings)
+
+
+def test_a_reused_process_id_counts_as_an_ended_push(tmp_path: Path) -> None:
+    """The recorded PID is alive, but it started at another time: a different process has it."""
+    import os
+
+    server = FakeServer()
+    _dead_push(server, tmp_path)
+    data = _lock(server)
+    started = get_process_start_time(os.getpid())
+    assert started is not None
+    data["client_pid"], data["client_started"] = os.getpid(), started - 100.0
+    server.lock = json.dumps(data)
+
+    result = _deploy(server, tmp_path)
+
+    assert server.lock is None
+    assert any("earlier push from this computer did not finish" in w for w in result.warnings)
+
+
 def test_a_lock_from_another_computer_is_still_refused(tmp_path: Path) -> None:
     server = FakeServer()
     _dead_push(server, tmp_path)
