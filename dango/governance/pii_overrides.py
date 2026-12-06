@@ -18,6 +18,7 @@ from typing import Any
 
 import yaml
 
+from dango.config.comment_backup import keep_comment_copy
 from dango.logging import get_logger
 from dango.validation import validate_identifier, validate_source_name
 
@@ -87,6 +88,7 @@ def _save_overrides(project_root: Path, overrides: list[dict[str, Any]]) -> None
         sort_keys=False,
         allow_unicode=True,
     )
+    keep_comment_copy(path, content)
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".yml.tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:

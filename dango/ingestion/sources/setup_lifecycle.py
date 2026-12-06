@@ -10,6 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from dango.config.comment_backup import keep_comment_copy
 from dango.ingestion.sources.kept_data import kept_data_warnings, owned_staging
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
 from dango.ingestion.sources.setup_hosts import HOST_BEARING_PARAMS, destination_host
@@ -397,7 +398,9 @@ def _remove_config_toml_section(
         del sources_section[st]
         if not sources_section:
             del doc["sources"]
-        config_toml.write_text(tomlkit.dumps(doc), encoding="utf-8", newline="\n")
+        text = tomlkit.dumps(doc)
+        keep_comment_copy(config_toml, text)
+        config_toml.write_text(text, encoding="utf-8", newline="\n")
     except Exception as exc:
         result.config_toml_section_removed = False
         result.warnings.append(f"Could not clean up .dlt/config.toml: {exc}")

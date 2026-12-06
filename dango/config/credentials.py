@@ -9,6 +9,7 @@ from typing import Any
 import toml
 from rich.console import Console
 
+from dango.config.comment_backup import keep_comment_copy
 from dango.error_format import format_structured_error
 from dango.exceptions import ConfigError
 from dango.utils.private_files import write_private_text
@@ -17,12 +18,17 @@ console = Console()
 
 
 def _not_toml_error(label: str, cause: Exception) -> ConfigError:
-    """Error for a .dlt TOML file with a syntax error (nothing is read or replaced)."""
+    """Error for a .dlt TOML file with a syntax error (nothing is read or replaced).
+
+    Only the position is kept: the parser's message can quote lines of the file.
+    """
+    line, column = getattr(cause, "lineno", None), getattr(cause, "colno", None)
+    where = type(cause).__name__ if line is None else f"line {line}, column {column}"
     return ConfigError(
-        f"{label} is not valid TOML ({cause}); fix it by hand (the file was left unchanged)",
+        f"{label} is not valid TOML ({where}); fix it by hand (the file was left unchanged)",
         user_message=format_structured_error(
             what_failed=f"Cannot read {label}: the file is not valid TOML",
-            causes=[f"Syntax error: {cause}"],
+            causes=[f"Syntax error: {where}"],
             suggested_fix="Fix the syntax error in your editor and try again",
         ),
     )
@@ -211,7 +217,7 @@ truncate_staging_dataset = true
             # Returning {} here would let a later save drop every other credential.
             raise _not_utf8_error(".dlt/secrets.toml") from e
         except (toml.TomlDecodeError, IndexError) as e:
-            raise _not_toml_error(".dlt/secrets.toml", e) from e
+            raise _not_toml_error(".dlt/secrets.toml", e) from None
         except Exception as e:
             console.print(f"[yellow]Warning: Could not load .dlt/secrets.toml: {e}[/yellow]")
             return {}
@@ -234,7 +240,7 @@ truncate_staging_dataset = true
             # Returning {} here would let a later save drop every other credential.
             raise _not_utf8_error(".dlt/config.toml") from e
         except (toml.TomlDecodeError, IndexError) as e:
-            raise _not_toml_error(".dlt/config.toml", e) from e
+            raise _not_toml_error(".dlt/config.toml", e) from None
         except Exception as e:
             console.print(f"[yellow]Warning: Could not load .dlt/config.toml: {e}[/yellow]")
             return {}
@@ -259,8 +265,10 @@ truncate_staging_dataset = true
             merged = secrets
 
         # Write to file
+        text = toml.dumps(merged)
+        keep_comment_copy(self.secrets_file, text)
         with open(self.secrets_file, "w", encoding="utf-8", newline="\n") as f:
-            toml.dump(merged, f)
+            f.write(text)
 
         console.print("[green]✓[/green] Saved credentials to .dlt/secrets.toml")
 
@@ -284,8 +292,10 @@ truncate_staging_dataset = true
             merged = config
 
         # Write to file
+        text = toml.dumps(merged)
+        keep_comment_copy(self.config_file, text)
         with open(self.config_file, "w", encoding="utf-8", newline="\n") as f:
-            toml.dump(merged, f)
+            f.write(text)
 
         console.print("[green]✓[/green] Saved config to .dlt/config.toml")
 

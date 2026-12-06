@@ -287,6 +287,10 @@ def remote_sync(
     backfill: e.g. "7d", "2w", "1m". wait=True blocks until the sync finishes (up to 1 hour,
     which can exceed the MCP client's own timeout; the sync keeps running on the server);
     wait=False starts it in the background and returns immediately.
+
+    With wait=True, status "success" or "failed" is the server's own result. Status
+    "unknown" means no result was received: the sync may have completed, failed or still be
+    running, so check the server before running it again.
     """
     try:
         from dango.cli.commands.mcp_governance import _check_source
@@ -311,7 +315,13 @@ def remote_sync(
     def go(ssh: Any, _cfg: Any, _root: Path) -> dict[str, Any]:
         """Operation body run over the connected SSH session."""
         from dango.cli.commands.remote_mgmt import _VENV_PYTHON
-        from dango.cli.commands.remote_sync import _PROJECT_ROOT, SERVICE_ENV
+        from dango.cli.commands.remote_sync import (
+            _PROJECT_ROOT,
+            OUTCOME_UNKNOWN,
+            SERVICE_ENV,
+            read_sync_result,
+        )
+        from dango.exceptions import CloudSSHError
 
         payload: dict[str, object] = {
             "sources": [source_name],
@@ -334,14 +344,25 @@ def remote_sync(
             if not res.success:
                 return {"status": "failed", "error": _safe(res.stderr or "Could not start sync")}
             return {"status": "started", "source": source_name}
-        res = ssh.exec_command(cmd, timeout=3600, check=False)
-        if res.success and res.stdout:
-            try:
-                data = json.loads(res.stdout.strip())
-            except ValueError:
-                return {"status": "unknown", "output": _safe(res.stdout)}
-            return _json_safe(data) if isinstance(data, dict) else {"status": "unknown"}
-        return {"status": "failed", "error": _safe(res.stderr or "No output")}
+        unknown = {"status": "unknown", "message": f"Sync {OUTCOME_UNKNOWN}"}
+        try:
+            res = ssh.exec_command(cmd, timeout=3600, check=False)
+        except CloudSSHError as e:
+            return {**unknown, "error": f"SSH command failed: {_safe(str(e))}"}
+        stdout = (res.stdout or "").strip()
+        data, output = read_sync_result(stdout) if res.success else (None, stdout)
+        if data is not None:
+            if "error" in data:
+                data["error"] = _safe(str(data["error"]))
+            return data
+        if 0 < res.exit_code < 128 and not output:
+            # The command ended with an error before the sync printed anything: it did not run.
+            return {"status": "failed", "error": _safe(res.stderr or "No output")}
+        if output:
+            unknown["output"] = _safe(output)
+        if res.stderr:
+            unknown["error"] = _safe(res.stderr)
+        return unknown
 
     return _run(go)  # type: ignore[return-value]
 

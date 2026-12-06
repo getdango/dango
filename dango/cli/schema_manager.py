@@ -11,6 +11,7 @@ import yaml
 from rich.console import Console
 from rich.markup import escape
 
+from dango.config.comment_backup import CommentCopyError, keep_comment_copy
 from dango.utils.dbt_escaping import needs_identifier_quoting, neutralize_jinja
 
 console = Console()
@@ -100,7 +101,13 @@ class SchemaManager:
         updated_schema, changes = self._merge_schema(model_name, columns, existing_schema, layer)
 
         # Write updated schema
-        self._write_schema_yml(schema_path, updated_schema)
+        try:
+            self._write_schema_yml(schema_path, updated_schema)
+        except CommentCopyError as e:
+            console.print(
+                f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
+            )
+            return
 
         # Notify user of changes
         self._report_changes(model_name, changes, schema_path)
@@ -282,8 +289,10 @@ class SchemaManager:
         """
         schema_path.parent.mkdir(parents=True, exist_ok=True)
 
+        text = yaml.dump(schema, default_flow_style=False, sort_keys=False, allow_unicode=True)
+        keep_comment_copy(schema_path, text)
         with open(schema_path, "w", encoding="utf-8", newline="\n") as f:
-            yaml.dump(schema, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
+            f.write(text)
 
     def _report_changes(self, model_name: str, changes: dict[str, Any], schema_path: Path) -> None:
         """
