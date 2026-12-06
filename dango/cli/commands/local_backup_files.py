@@ -27,6 +27,7 @@ from dango.platform.cloud.restore_pipeline_state import (
     pipeline_names,
     set_aside_pipeline_state,
 )
+from dango.utils.restore_marker import clear_marker, read_marker, write_marker
 
 SRV_PREFIX = "/srv/dango/project/"
 
@@ -130,13 +131,17 @@ def replace_file(tmp: Path, dest: Path) -> None:
 
 
 def reset_state_for_restored_warehouse(
-    project_root: Path, live_pipelines: list[str], on_server: bool
+    project_root: Path,
+    live_pipelines: list[str],
+    on_server: bool,
+    already_moved: list[Path] | None = None,
 ) -> Exception | None:
     """After the warehouse was replaced: move the dlt state aside and warn about duplicates.
 
     Also runs while a restore is failing or was interrupted, so it does not raise: each
     pipeline is moved on its own, every failure is printed, and the first one is returned
-    for the caller to raise when nothing else failed.
+    for the caller to raise when nothing else failed.  *already_moved* is state moved aside
+    before the warehouse was renamed; it is reported with the rest.
     """
     try:
         restored = pipeline_names(project_root)
@@ -148,7 +153,7 @@ def reset_state_for_restored_warehouse(
             "resetting dlt state for the sources the project had before the restore."
         )
     extra_root = project_root / ".dlt" / "pipelines" if on_server else None
-    moved: list[Path] = []
+    moved: list[Path] = list(already_moved or [])
     failed: list[tuple[str, Exception]] = []
     for name in sorted(set(live_pipelines + (restored or []))):
         try:
@@ -162,11 +167,99 @@ def reset_state_for_restored_warehouse(
     for name, error in failed:
         console.print(
             f"[red]Error:[/red] Could not move the dlt state of pipeline {escape(name)} aside: "
-            f"{escape(str(error))}. Rename its directory under .dlt/pipelines before the next "
-            "sync, or rows loaded since the backup may be missed."
+            f"{escape(str(error))}. Rows loaded since the backup could be missed, so syncs are "
+            "refused: close what holds its directory under .dlt/pipelines (or rename it), then "
+            "run the restore again."
         )
     console.print(f"[yellow]Warning:[/yellow] {DUPLICATE_ROWS_WARNING}")
     return failed[0][1] if failed else None
+
+
+class RestoreState:
+    """What one restore does about dlt state and the unfinished-restore marker.
+
+    A restore that replaces the warehouse has to move dlt's state aside too, and no two renames
+    are atomic together.  So: the marker (which makes syncs refuse) is written before the first
+    file changes, the state is moved before the warehouse is renamed, and the marker is removed
+    only when both agree again.  A killed restore leaves the marker behind.
+    """
+
+    def __init__(self, project_root: Path, archive_path: Path, on_server: bool) -> None:
+        previous = read_marker(project_root)
+        self.project_root = project_root
+        self.archive_path = archive_path
+        self.on_server = on_server
+        self.was_unfinished = previous is not None
+        names = (previous or {}).get("pipelines")
+        known = [n for n in names if isinstance(n, str)] if isinstance(names, list) else []
+        self.pipelines = sorted(set((pipeline_names(project_root) or []) + known))
+        self._moves: list[tuple[Path, Path]] = []
+        self._wals: list[Path] = []
+
+    def begin(self) -> None:
+        """Before the first file of a restore that brings back the warehouse (raises OSError)."""
+        write_marker(self.project_root, self.archive_path, self.pipelines)
+
+    def before_warehouse(self, sidecars: list[Path]) -> None:
+        """Just before the warehouse's WAL *sidecars* are cleared and it is renamed into place.
+
+        A pipeline that cannot be moved here is tried again, and reported, by :meth:`finish`.
+        """
+        self._wals += [p for p in sidecars if p.is_file() and p.stat().st_size > 0]
+        extra_root = self.project_root / ".dlt" / "pipelines" if self.on_server else None
+        for name in self.pipelines:
+            with contextlib.suppress(Exception):
+                set_aside_pipeline_state([name], extra_root, self._moves)
+
+    def finish(self, warehouse_replaced: bool) -> Exception | None:
+        """After the restore, however it ended: reset or put back the state, then the marker.
+
+        Returns the first failure of the reset (the caller raises it when nothing else failed).
+        """
+        failure: Exception | None = None
+        if warehouse_replaced:
+            moved = [new for _, new in self._moves if os.path.lexists(new)]
+            failure = reset_state_for_restored_warehouse(
+                self.project_root, self.pipelines, self.on_server, moved
+            )
+            settled = failure is None
+        else:
+            put_back = self._put_state_back()
+            # A cleared WAL may have held rows the kept state counts as loaded.
+            wal_kept = all(os.path.lexists(p) for p in self._wals)
+            settled = put_back and wal_kept and not self.was_unfinished
+        if settled:
+            try:
+                clear_marker(self.project_root)
+            except OSError as exc:
+                console.print(
+                    f"[red]Error:[/red] Syncs are refused until this file is deleted: "
+                    f"{escape(str(exc))}"
+                )
+        elif read_marker(self.project_root) is not None:
+            console.print(
+                "[red]Syncs are refused[/red] for this project until a restore that brings back "
+                "the warehouse completes. Run the restore again."
+            )
+        return failure
+
+    def _put_state_back(self) -> bool:
+        """Undo the moves (the warehouse was not replaced).  False if any state stays aside."""
+        complete = True
+        for old, new in reversed(self._moves):
+            if not os.path.lexists(new):
+                continue
+            try:
+                if os.path.lexists(old):
+                    raise FileExistsError(f"{old} exists again")
+                new.replace(old)
+            except OSError as exc:
+                complete = False
+                console.print(
+                    f"[red]Error:[/red] Could not put the dlt state back from {escape(str(new))}: "
+                    f"{escape(str(exc))}"
+                )
+        return complete
 
 
 def member_rel_path(name: str) -> str:
