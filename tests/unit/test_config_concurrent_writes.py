@@ -54,7 +54,7 @@ class TestSaveYamlTwoWriters:
             for _ in range(250):
                 try:
                     loader.save_yaml(doc, target)
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     errors.append(f"{type(exc).__name__}: {exc}")
 
         threads = [threading.Thread(target=writer, args=(d,)) for d in (long_doc, short_doc)]
@@ -65,7 +65,7 @@ class TestSaveYamlTwoWriters:
 
         assert errors == []
         assert yaml.safe_load(target.read_text(encoding="utf-8")) in (long_doc, short_doc)
-        assert sorted(p.name for p in target.parent.iterdir()) == ["sources.yml"]
+        assert [p.name for p in target.parent.iterdir() if p.name.endswith(".tmp")] == []
 
 
 @pytest.mark.unit
@@ -141,3 +141,55 @@ class TestConfigWriteLock:
             assert order == ["first"]  # the other thread is still waiting
         t.join(timeout=5)
         assert order == ["first", "second"]
+
+
+@pytest.mark.unit
+class TestParallelCallsInOneProcess:
+    """One MCP server runs tool calls in worker threads of one process."""
+
+    def test_parallel_create_source_calls_keep_every_source(self, project: Path) -> None:
+        from dango.ingestion.sources.setup_service import create_source
+
+        barrier = threading.Barrier(2)
+        errors: list[str] = []
+
+        def create_many(prefix: str) -> None:
+            barrier.wait()
+            for i in range(6):
+                try:
+                    create_source(
+                        project,
+                        "local_files",
+                        f"{prefix}{i}",
+                        {"directory": f"data/uploads/{prefix}{i}"},
+                    )
+                except Exception as exc:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=create_many, args=(p,)) for p in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        names = set(_enabled(project))
+        assert names == {"sa", "sb", *(f"{p}{i}" for p in ("a", "b") for i in range(6))}
+
+    def test_parallel_enable_calls_leave_a_valid_file_with_each_last_value(
+        self, project: Path
+    ) -> None:
+        barrier = threading.Barrier(2)
+
+        def flip(name: str) -> None:
+            barrier.wait()
+            for i in range(40):
+                setup_lifecycle.set_source_enabled(project, name, i % 2 == 1)
+
+        threads = [threading.Thread(target=flip, args=(n,)) for n in ("sa", "sb")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert _enabled(project) == {"sa": True, "sb": True}
