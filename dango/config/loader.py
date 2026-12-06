@@ -22,6 +22,7 @@ from .models import (
     ProjectContext,
     SourcesConfig,
 )
+from .source_paths import read_directory
 
 if TYPE_CHECKING:
     from .schedules import SchedulesConfig
@@ -232,6 +233,15 @@ class ConfigLoader:
                     "version": sources.version,
                 },
             )
+
+        for source in sources.sources:
+            for block in (source.csv, source.local_files):
+                if block is None:
+                    continue
+                stored = str(block.directory)
+                read = read_directory(self.project_root, stored)
+                if read != stored:
+                    block.directory = Path(read)
 
         return sources
 

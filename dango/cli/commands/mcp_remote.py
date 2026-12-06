@@ -416,6 +416,9 @@ def remote_push(dry_run: bool = True, confirm: bool = False) -> dict[str, Any]:
             )
         }
     try:
+        from dango.platform.cloud.rsync_transport import require_push_supported
+
+        require_push_supported()  # native Windows: refuse before anything is read or sent
         project_root = _get_project_root()
         cloud_cfg = _cloud(project_root)
         if cloud_cfg is None:
@@ -463,8 +466,10 @@ def remote_push(dry_run: bool = True, confirm: bool = False) -> dict[str, Any]:
                 git_info=git_info if git_info.is_git_repo else None,
             )
         except Exception as e:  # noqa: BLE001
+            from dango.platform.cloud.deployer import DeployLockHeldError
+
             msg = f"Push failed: {_safe(str(e))}"
-            if not dry_run:
+            if not dry_run and not isinstance(e, DeployLockHeldError):  # nothing was changed
                 msg += (
                     " A pre-deploy backup may have been created; rollback is CLI-only "
                     "(`dango remote rollback`)."

@@ -112,6 +112,7 @@ def remote_status(ctx: click.Context) -> None:
         collect_server_status,
         local_client_version,
     )
+    from dango.platform.cloud.service_guard import guard_pending
 
     cloud_cfg, project_root = _load_cloud_config_with_ip(ctx)
 
@@ -133,6 +134,10 @@ def remote_status(ctx: click.Context) -> None:
     try:
         status = collect_server_status(ssh, cloud_cfg)
         backup_lines = backup_notices.backup_status_lines(ssh)
+        site_stopped = any(
+            s.name == "dango-web" and s.status in ("inactive", "failed") for s in status.services
+        )
+        work_pending = site_stopped and guard_pending(ssh)
     except CloudSSHError as exc:
         console.print(f"[red]Error:[/red] Could not read server status: {escape(str(exc))}")
         raise SystemExit(1) from exc
@@ -175,6 +180,19 @@ def remote_status(ctx: click.Context) -> None:
             style = "green" if svc.status in ("running", "active") else "red"
             svc_table.add_row(svc.name, f"[{style}]{svc.status}[/{style}]")
         console.print(Panel(svc_table, title="Services", border_style="blue"))
+    if site_stopped:
+        console.print(
+            "[red]The site is stopped:[/red] dango-web is not running, so the web app, "
+            "dashboards and scheduled syncs are down."
+        )
+        if work_pending:
+            console.print(
+                "A push, restore or backup on the server is still running or did not finish; "
+                "the server starts the site again by itself once that work stops. If none is "
+                "running, start it now with: dango remote repair"
+            )
+        else:
+            console.print("Start it with: dango remote repair")
 
     # --- Resources ---
     resource_lines = []

@@ -92,7 +92,7 @@ exemptions:
     review_by: "v1.1"
 
   - file: dango/cli/commands/deploy.py
-    lines: 1071
+    lines: 1073
     category: exempt
     reason: "TASK-029+075e: Deploy group with DO + BYOS routing, destroy command for both providers. Splitting would scatter the provider selection and destroy dispatch logic. R12-N1 threaded non_interactive flag."
     review_by: "v1.1"
@@ -129,7 +129,7 @@ exemptions:
     review_by: "v1.1"
 
   - file: dango/cli/commands/remote.py
-    lines: 771
+    lines: 773
     category: exempt
     reason: "Remote server management: push + rollback + firewall subgroup + domain subgroup + registration of management and backup subgroups. P8-004 added git guard rails (--allow-dirty/--allow-branch) to push command. R12-K added auth subgroup registration."
     review_by: "v1.1"
@@ -147,7 +147,7 @@ exemptions:
     review_by: "v1.1"
 
   - file: dango/config/schedules.py
-    lines: 699
+    lines: 707
     category: exempt
     reason: "R2-D13b: Added trigger comparison in reload_schedules() to preserve missed job state on restart."
     review_by: "v1.1"
@@ -285,7 +285,7 @@ exemptions:
     review_by: "v1.1"
 
   - file: dango/config/models.py
-    lines: 675
+    lines: 738
     category: exempt
     reason: "TASK-090 added CloudConfig, SpacesConfig, DbtOverrides (~40 lines). Config models are data-only with no refactoring path."
     review_by: "v1.1"

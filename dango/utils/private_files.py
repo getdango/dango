@@ -1,11 +1,12 @@
 """dango/utils/private_files.py
 
-Apply an owner-only mode to an open file without requiring a POSIX-only API, and write a private file atomically.
+Apply an owner-only mode to an open file without requiring a POSIX-only API, write a private file atomically, and keep a private copy of one that is about to be replaced.
 """
 
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -56,3 +57,41 @@ def write_private_text(path: Path, text: str) -> None:
             os.close(fd)
         temporary.unlink(missing_ok=True)
         raise
+
+
+def keep_private_copy(path: Path) -> Path | None:
+    """Copy a non-empty file to ``backups/ssh-keys/<time>/`` beside it before it is replaced.
+
+    The copy is created ``0o600`` where modes apply; on Windows it keeps the ACLs inherited from
+    the folder. A ``.gitignore`` there keeps every copy out of version control. Returns the copy,
+    or ``None`` when there is nothing to keep (no file, or an empty one).
+
+    Raises:
+        OSError: The file could not be read or the copy could not be written.
+    """
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    if not data:
+        return None
+
+    base = path.parent / "backups" / "ssh-keys"
+    base.mkdir(parents=True, exist_ok=True)
+    (base / ".gitignore").write_text("*\n", encoding="utf-8", newline="\n")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    folder = base / f"{stamp}-{uuid4().hex[:8]}"
+    folder.mkdir()
+    copy = folder / path.name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(copy, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            apply_private_mode(handle.fileno(), 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError:
+        copy.unlink(missing_ok=True)
+        raise
+    return copy
