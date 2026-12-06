@@ -17,8 +17,8 @@ pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-#: (module, definition) pairs with a known finding that is handled outside this rule.
-KNOWN = frozenset({("dango.platform.cloud.ssh", "SSHManager")})
+#: (module, definition, name) findings that are handled in a separate change.
+KNOWN = frozenset({("dango.platform.cloud.ssh", "SSHManager", "fchmod")})
 
 
 def _load_rule() -> Any:
@@ -164,9 +164,7 @@ def _package_sources() -> dict[str, str]:
 
 
 def test_local_code_reaches_no_unguarded_unix_only_server_function() -> None:
-    found = sorted(
-        finding for finding in find_reached_findings(_package_sources()) if finding[:2] not in KNOWN
-    )
+    found = sorted(find_reached_findings(_package_sources()) - KNOWN)
     assert not found, f"Unix-only use reachable from a command on a person's computer: {found}"
 
 
