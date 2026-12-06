@@ -311,11 +311,15 @@ def ensure_staging_tables(pipeline: Any) -> None:
     on a missing replace staging table on every try. Call it under the dbt lock, after
     `merge_staging_refusal`: it only adds tables, and only to a schema that check allowed.
     """
+    from dlt.common.schema.utils import has_table_seen_data
+
     for schema, client in _clients_of_waiting_packages(pipeline):
+        # as `_staging_schemas_of_load`: dlt makes no staging table for a table without data yet
         tables = [
             table
             for table in schema.data_table_names()
-            if client.should_load_data_to_staging_dataset(table)
+            if has_table_seen_data(schema.tables[table])
+            and client.should_load_data_to_staging_dataset(table)
         ]
         if not tables:
             continue
