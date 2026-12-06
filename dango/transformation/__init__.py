@@ -111,6 +111,8 @@ def run_dbt_models(
         UNEXPLAINED_NOTE,
         assess_failed_build,
         failure_notes,
+        stop_signal,
+        stopped_note,
         tests_only_note,
     )
     from dango.utils.dbt_status import update_model_status
@@ -158,7 +160,17 @@ def run_dbt_models(
             update_model_status(project_root)
             return (True, f"{output}\n{tests_only_note(verdict)}\n")
         output_lower = output.lower()
-        if is_lock_error_text(output) or _is_corruption_text(output_lower):
+        stopped_by = stop_signal(result.returncode)
+        if stopped_by is not None:
+            causes = [
+                f"dbt was stopped by the system (signal {stopped_by}), possibly because it "
+                "ran out of memory"
+            ]
+            fix = (
+                "Close other programs to free memory, then retry: dango run "
+                "(or build fewer models: dango run --select model_name)"
+            )
+        elif is_lock_error_text(output) or _is_corruption_text(output_lower):
             causes = [
                 "DuckDB write lock held by another process",
                 "Database file corrupted",
@@ -189,7 +201,10 @@ def run_dbt_models(
         structured = format_structured_error(
             what_failed="dbt build failed", causes=causes, suggested_fix=fix
         )
-        detail = "\n".join(failure_notes(verdict)) or UNEXPLAINED_NOTE
+        notes = failure_notes(verdict)
+        if stopped_by is not None:
+            notes = [stopped_note(stopped_by), *notes]
+        detail = "\n".join(notes) or UNEXPLAINED_NOTE
         return (False, f"{structured}\n\n{detail}\n\nFull output:\n{output}")
 
     except subprocess.TimeoutExpired:

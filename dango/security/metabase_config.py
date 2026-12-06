@@ -126,7 +126,21 @@ def write_metabase_metadata(project_root: Path, metadata: dict[str, Any]) -> Non
     admin = metadata.get("admin")
     if isinstance(admin, dict) and "password" in admin:
         raise MetabaseConfigurationError("Metabase metadata must not contain an admin password.")
+    _replace_metadata_file(project_root, metadata)
 
+
+def update_metabase_metadata(project_root: Path, metadata: dict[str, Any]) -> None:
+    """Atomically rewrite an existing ``metabase.yml`` with one changed key, keeping its content.
+
+    Unlike ``write_metabase_metadata`` this accepts a file that still holds a legacy admin
+    password: the credential migration owns removing it, and a one-key update must not fail or
+    drop it. Same temporary file + replace, mode ``0600``.
+    """
+    _replace_metadata_file(project_root, metadata)
+
+
+def _replace_metadata_file(project_root: Path, metadata: dict[str, Any]) -> None:
+    """Write ``metadata`` to a private temporary file, then replace ``.dango/metabase.yml``."""
     path = Path(project_root) / ".dango" / "metabase.yml"
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.parent / f".{path.name}.{uuid4().hex}.tmp"

@@ -129,7 +129,6 @@ class TestWebResetIsAllOrNothing:
 @pytest.mark.unit
 def test_reset_of_one_user_leaves_another_users_credentials(tmp_path: Path) -> None:
     from dango.auth.password_reset import reset_user_password
-
     from dango.auth.security import hash_password
 
     client, db_path, _admin = _setup_admin_client(tmp_path)
@@ -146,7 +145,6 @@ def test_reset_of_one_user_leaves_another_users_credentials(tmp_path: Path) -> N
 @pytest.mark.unit
 def test_reset_of_unknown_user_raises_and_changes_nothing(tmp_path: Path) -> None:
     from dango.auth.password_reset import reset_user_password
-
     from dango.auth.security import hash_password
     from dango.exceptions import UserNotFoundError
 
