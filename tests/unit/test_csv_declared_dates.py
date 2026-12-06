@@ -99,20 +99,20 @@ class TestUndeclaredWarnings:
         source.write("a.csv", *rows)
         result = source.load()
 
-        assert "date_warnings" not in result
+        assert result["date_warnings"] == []
         assert "date_format" not in source.output
 
     def test_text_that_is_not_a_date_is_not_reported(self, source: DateSource) -> None:
         source.write("a.csv", "1,see 03/04/2026", "2,n/a", header="id,note")
         result = source.load()
 
-        assert "date_warnings" not in result
+        assert result["date_warnings"] == []
 
     def test_a_file_loaded_earlier_is_not_reported_again(self, source: DateSource) -> None:
         source.write("a.csv", "1,03/04/2026")
         assert "date_warnings" in source.load()
         source.write("b.csv", "2,2026-06-05")
-        assert "date_warnings" not in source.load()
+        assert source.load()["date_warnings"] == []
 
     def test_json_files_are_not_looked_at(self, tmp_path: Path) -> None:
         src = DateSource(tmp_path)

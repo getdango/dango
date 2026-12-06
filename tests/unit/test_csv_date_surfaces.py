@@ -183,6 +183,49 @@ class TestWizardDateCheck:
 
         assert settings == {}
 
+    def test_a_year_style_that_changes_inside_a_column_offers_no_format(
+        self, tmp_path: Path
+    ) -> None:
+        _files(tmp_path, a="id,d\n1,03/04/2026\n2,05/06/26\n")
+
+        settings, output, asked = _ask(tmp_path, [])
+
+        assert settings == {} and asked == []
+        assert "date_format" in output and "more than one" in output
+
+    def test_columns_written_in_different_layouts_offer_no_single_format(
+        self, tmp_path: Path
+    ) -> None:
+        _files(tmp_path, a="id,d,e\n1,03/04/2026,05/06/26\n")
+
+        settings, _, asked = _ask(tmp_path, [])
+
+        assert settings == {} and asked == []
+
+    def test_files_that_write_the_year_differently_offer_no_single_format(
+        self, tmp_path: Path
+    ) -> None:
+        _files(tmp_path, a="id,d\n1,03/04/2026\n", b="id,d\n2,05/06/26\n")
+
+        settings, _, asked = _ask(tmp_path, [])
+
+        assert settings == {} and asked == []
+
+    def test_a_date_column_in_another_layout_stops_the_offer_too(self, tmp_path: Path) -> None:
+        # the declared format would govern the second column as well, and fail it
+        _files(tmp_path, a="id,d,e\n1,03/04/2026,2026/04/05\n")
+
+        settings, _, asked = _ask(tmp_path, [])
+
+        assert settings == {} and asked == []
+
+    def test_columns_in_one_layout_across_files_still_get_the_offer(self, tmp_path: Path) -> None:
+        _files(tmp_path, a="id,d\n1,03/04/2026\n", b="id,d\n2,25/06/2026\n")
+
+        settings, _, asked = _ask(tmp_path, ["dmy"])
+
+        assert settings == {"date_format": "%d/%m/%Y"} and len(asked) == 1
+
     def test_only_a_few_files_are_looked_at(self, tmp_path: Path) -> None:
         folder = _files(tmp_path, **{f"f{i:02}": "id,d\n1,2026-06-05\n" for i in range(30)})
         (folder / "zz.csv").write_text("id,d\n1,03/04/2026\n")
