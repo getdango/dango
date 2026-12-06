@@ -337,9 +337,10 @@ class FakeServer:
             return self._ok()
         if cmd.startswith("systemctl list-units"):
             return self._ok() if self.guards else self._fail()
-        if cmd.startswith("test -e "):  # has this run's guard started the site?
+        if cmd.startswith("if [ -e ") and "-fired-" in cmd:  # did this run's guard fire?
             run = re.search(r"-fired-(\w+)", cmd)
-            return self._ok() if run and run.group(1) in self.fired else self._fail()
+            fired = run is not None and run.group(1) in self.fired
+            return self._ok("dango-guard-fired\n" if fired else "")
         return self._ok()
 
     def fire_guards(self) -> None:

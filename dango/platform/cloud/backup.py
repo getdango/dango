@@ -65,7 +65,7 @@ from dango.platform.cloud.compose_helper import (
 from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
-from dango.platform.cloud.service_guard import ServiceGuard
+from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError
 from dango.platform.compose_exec import EXIT_BUSY
 from dango.platform.docker import _legacy_path_hash
 
@@ -900,7 +900,14 @@ def create_backup(
             include_secrets=include_secrets,
             warnings=warnings,
         )
-        _notify(on_progress, "create_archive", "done")
+        try:
+            _notify(on_progress, "create_archive", "done")
+        except ServiceGuardFiredError:
+            # Made while the site may have started again: it can mix files from before and after,
+            # so it must never be picked by a rollback.
+            manifest_dest = archive_path.replace(".tar.gz", ".json")
+            ssh.exec_command(f"rm -f {shlex.quote(archive_path)} {shlex.quote(manifest_dest)}")
+            raise ServiceGuardFiredError("The backup made during the pause was not kept.") from None
     finally:
         if restart_services and not nothing_stopped:
             try:
@@ -1063,9 +1070,12 @@ def restore_from_archive(
                 backup_type="pre-restore",
                 restart_services=False,
                 on_server_retention=999,
+                on_progress=guard.watch(None),  # its steps are checkpoints too
             )
             warnings.append(f"Pre-restore safety backup created: {safety.archive_path}")
             safety_ok = True
+        except ServiceGuardFiredError:
+            raise
         except Exception as exc:
             safety_ok = False
             warnings.append(f"Pre-restore safety backup skipped (continuing): {exc}")
@@ -1162,6 +1172,7 @@ def restore_from_archive(
                 )
             for dpath in BACKUP_DIRS:
                 restore_cmds.append(restore_backup_dir_cmd(staging, PROJECT_DIR, dpath, kept_dir))
+            guard.checkpoint()  # last check before files are copied over the project
             _run_checked(ssh, " && ".join(restore_cmds), step="restore_files", timeout=300)
             if ssh.exec_command(f"test -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')}").success:
                 warnings.append(DUPLICATE_ROWS_WARNING)

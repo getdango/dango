@@ -89,10 +89,17 @@ Operation = Callable[[FakeServer, Any, Path], Any]
 
 
 def _between(events: list[tuple[str, str]], first: tuple[str, str]) -> list[tuple[str, str]]:
-    """Events from *first* (the first one after the guard is armed) up to the client's own start."""
+    """Events from *first* (the first one after the guard is armed) up to the last step's end.
+
+    The last step's ``done`` is left out: no step follows it, only the client's own start.
+    """
     start = events.index(first)
     end = events.index(("start_services", "running"))
-    return events[start:end]
+    return events[start : end - 1]
+
+
+def _last_step_done(events: list[tuple[str, str]]) -> tuple[str, str]:
+    return events[events.index(("start_services", "running")) - 1]
 
 
 CASES: list[tuple[str, Operation, tuple[str, str]]] = [
@@ -166,7 +173,9 @@ def test_a_pause_while_the_restore_prepares_its_copy_stops_before_the_copy(tmp_p
     assert server.live_data == "live"
 
 
-@pytest.mark.parametrize(("name", "operation"), [("backup", _backup), ("push", _push)])
+@pytest.mark.parametrize(
+    ("name", "operation"), [("backup", _backup), ("push", _push), ("restore", _restore)]
+)
 def test_an_archive_made_while_the_site_started_again_is_not_kept(
     tmp_path: Path, name: str, operation: Operation
 ) -> None:
@@ -176,8 +185,30 @@ def test_an_archive_made_while_the_site_started_again_is_not_kept(
     with pytest.raises(CloudProvisioningError, match=FIRED) as caught:
         operation(server, PauseAt(server), tmp_path)
     assert server.complete_archives() == [ARCHIVE], f"{name} kept the archive made in the pause"
+    assert server.live_data == "live"
     assert server.partial_archives() == []
     assert "backup" in str(caught.value)
+
+
+LAST_STEP = {
+    "backup": _last_step_done(BACKUP_EVENTS),
+    "restore": _last_step_done(RESTORE_EVENTS),
+    "rollback": _last_step_done(RESTORE_EVENTS),
+    "push": _last_step_done(PUSH_EVENTS),
+}
+
+
+@pytest.mark.parametrize(("name", "operation"), OPERATIONS, ids=[n for n, _ in OPERATIONS])
+def test_a_pause_after_the_last_step_finishes_normally(
+    tmp_path: Path, name: str, operation: Operation
+) -> None:
+    """Every change was made while the site was stopped; only the client's own start is left."""
+    server = _server()
+    rec = PauseAt(server, LAST_STEP[name])
+    operation(server, rec, tmp_path)
+    assert ("start_services", "done") in rec.events
+    assert server.web_active
+    assert not server.guard_pending()
 
 
 @pytest.mark.parametrize(("name", "operation"), OPERATIONS, ids=[n for n, _ in OPERATIONS])

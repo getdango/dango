@@ -29,7 +29,7 @@ from dango.logging import get_logger
 from dango.platform.cloud import compose_helper as ch
 from dango.platform.cloud import deploy_lock_cmds as lock_cmds
 from dango.platform.cloud.project_files import read_project_file
-from dango.platform.cloud.service_guard import ServiceGuard
+from dango.platform.cloud.service_guard import ServiceGuard, step_running_outside_web
 
 logger = get_logger(__name__)
 
@@ -283,6 +283,12 @@ def _acquire_lock(
                     f"{held}. Another push may be running. If it was interrupted, "
                     "`dango remote status` shows whether the site is stopped, and the lock "
                     f"expires {expiry}. Use --force to override if no push is running."
+                )
+            if step_running_outside_web(ssh):
+                raise DeployLockHeldError(
+                    f"{held}: that push from this computer has ended, but a Dango step is still "
+                    "running on the server (for example its dbt run, or a scheduled backup). "
+                    "Try again when it has finished; `dango remote status` shows the server."
                 )
             if notes is not None:
                 notes.append(
