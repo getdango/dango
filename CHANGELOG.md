@@ -175,7 +175,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Invite links now keep their token out of web server logs.** New links look like `https://<your-dango>/invite/#<token>`. The part after `#` stays in the browser, so it is not written to Dango's web log or to a proxy's access log. Links made before this release still work until they expire (72 hours).
 
-- **A failed Facebook token exchange in `dango oauth` no longer prints your app secret.** The error showed the full request address, which holds the app secret and the token. It now shows the HTTP status code and Facebook's error message only.
+- **A failed OAuth token exchange no longer shows your app secret, tokens or the raw provider reply.** This covers `dango oauth` for Facebook and Google, and connecting a source from the Secrets page. Before, the error could show the full request address (which holds the app secret and the token) or the provider's whole reply. Now it shows the HTTP status code and the provider's error message only, with any secret hidden. If Dango cannot reach the provider, it names the type of error only.
 
 ## [1.0.14] - 2026-11-13
 
