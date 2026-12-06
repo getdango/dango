@@ -190,3 +190,48 @@ def test_missing_staging_table_does_not_count(staging: Any) -> None:
 def test_staging_table_that_cannot_be_read_counts(staging: Any) -> None:
     staging.execute(f"CREATE TABLE {STAGING}.odd (_dlt_id VARCHAR)")  # no _dlt_load_id column
     assert staged(staging, "odd", [])
+
+
+def test_save_over_an_unreadable_record_is_never_checked(tmp_path: Path, con: Any) -> None:
+    from dango.utils.possible_duplicates import read_warning, save_warning
+
+    path = tmp_path / RECORD
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"dataset": DS, "tables": {"t": ["1"]}, "parents": {"t": []}}))
+    save_warning(tmp_path, NAME, DS, {"once": {"1"}}, verify={"once"})
+    warning = read_warning(tmp_path, NAME)
+    assert warning is not None and warning["verify"] == []
+
+    # So the check after a load cannot remove the warning the unreadable record stood for
+    verify(tmp_path, con)
+    after = saved(tmp_path)
+    assert after is not None and after["tables"] == {"once": ["1"]}
+
+
+def test_upsert_table_is_never_checked_and_its_query_checks_the_whole_table(
+    tmp_path: Path,
+) -> None:
+    from dango.utils.possible_duplicates import read_warning, save_warning, warning_text
+
+    found = {"log": {"1"}, "log__tags": {"1"}}
+    parents = {"log__tags": ["log"]}
+    save_warning(tmp_path, NAME, DS, found, parents, verify=set(found), whole=set(found))
+    save_warning(tmp_path, NAME, DS, {"log": {"2"}}, verify={"log"})  # stays whole once whole
+    warning = read_warning(tmp_path, NAME)
+
+    assert warning is not None and warning["verify"] == []
+    assert warning["whole"] == ["log", "log__tags"]
+    queries = [q for q in warning_text(warning).splitlines() if "COUNT(*)" in q]
+    assert queries and not any("WHERE" in q for q in queries)
+
+
+@pytest.mark.parametrize("value", ["log", [1]])
+def test_bad_whole_list_counts_as_a_record_that_cannot_be_read(tmp_path: Path, value: Any) -> None:
+    from dango.utils.possible_duplicates import read_warning
+
+    path = tmp_path / RECORD
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"dataset": DS, "tables": {"log": ["1"]}, "whole": value}))
+    warning = read_warning(tmp_path, NAME)
+
+    assert warning is not None and warning["tables"] == {}

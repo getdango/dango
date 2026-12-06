@@ -50,7 +50,9 @@ def message_query(project: Path, table: str) -> str:
     warning = read_warning(project, nested.NAME)
     assert warning is not None
     lines = [line.strip() for line in warning_text(warning).splitlines()]
-    found = [q for q in lines if q.startswith("SELECT") and f'"{nested.SCHEMA}"."{table}" ' in q]
+    # The table's own query (a child table's query also names its root table, in a subquery)
+    own = f'COUNT(*) AS copies FROM "{nested.SCHEMA}"."{table}" '
+    found = [q for q in lines if q.startswith("SELECT") and own in q]
     assert len(found) == 1, lines
     return found[0]
 

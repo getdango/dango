@@ -3,8 +3,10 @@
 dlt scenarios whose ``log`` table has lists inside its rows, so dlt also writes child tables:
 ``log__tags`` (a direct child of ``log``) and ``log__notes__words`` (a child of ``log__notes``).
 ``log`` is an append table, or a merge table with one of dlt's merge strategies (key ``id``).
-``scd2_versions()`` syncs one record whose value changes, for scd2 history. Real dlt pipelines into
-a real DuckDB warehouse, offline source, dlt_native sync method.
+``scd2_versions()`` syncs one record whose value changes, for scd2 history. The ``-resend``
+scenarios have no cursor, so every sync sends its ids again (``resend()``, values marked by a
+version letter), as a merge source without an incremental cursor does. Real dlt pipelines into a
+real DuckDB warehouse, offline source, dlt_native sync method.
 """
 
 from __future__ import annotations
@@ -66,6 +68,26 @@ def sync(project: Path, ids: list[int], disposition: Any = "append") -> Any:
     return sync_method(DltPipelineRunner(project), "native", NAME, _source(ids, disposition))
 
 
+def resend(project: Path, ids: list[int], version: str, disposition: Any) -> Any:
+    """Sync *ids* with no cursor (each sync sends them all again); *version* marks the values."""
+
+    @dlt.resource(name="log", write_disposition=disposition, **_key(disposition))
+    def log() -> Any:
+        for i in ids:
+            yield {
+                "id": i,
+                "v": f"l{i}{version}",
+                "tags": [f"t{i}a{version}", f"t{i}b{version}"],
+                "notes": [{"n": f"n{i}", "words": [f"w{i}x", f"w{i}y"]}],
+            }
+
+    @dlt.source(name=NAME)
+    def src() -> Any:
+        yield log
+
+    return sync_method(DltPipelineRunner(project), "native", NAME, src())
+
+
 def scd2_versions(project: Path, value: str) -> Any:
     """Sync one scd2 record (id 1) whose value is *value*, with a list inside it."""
 
@@ -103,4 +125,17 @@ def _scenario(name: str, disposition: Any) -> Scenario:
     )
 
 
+def _resend_scenario(name: str, disposition: Any) -> Scenario:
+    return Scenario(
+        name=name,
+        prepare=lambda project: resend(project, BEFORE, "a", disposition),
+        run=lambda project: resend(project, NOW, "a", disposition),
+        read=read,
+        follow=lambda project: resend(project, NOW, "b", disposition),
+    )
+
+
 SCENARIOS: dict[str, Scenario] = {name: _scenario(name, d) for name, d in DISPOSITIONS.items()}
+# Scenario name -> merge disposition, for the scenarios whose next syncs send the same ids again
+RESEND = {name.replace("-sync", "-resend"): DISPOSITIONS[name] for name in MERGE_SCENARIOS}
+SCENARIOS |= {name: _resend_scenario(name, d) for name, d in RESEND.items()}
