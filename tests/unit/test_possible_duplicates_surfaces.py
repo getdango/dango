@@ -254,3 +254,25 @@ class TestWebAndMcp:
 
         assert listed[0]["possible_duplicates"] == ["raw_ev.log"]
         assert "sometimes legitimate" in listed[0]["possible_duplicates_message"]
+
+
+class TestSavedRecord:
+    def test_saving_again_adds_and_keeps_what_was_there(self, tmp_path: Path) -> None:
+        from dango.utils.possible_duplicates import read_warning, save_warning
+
+        first = save_warning(tmp_path, NAME, "raw_ev", {"log": {"1"}})
+        save_warning(tmp_path, NAME, "raw_ev", {"log": {"1", "2"}, "audit": {"2"}})
+        saved = read_warning(tmp_path, NAME)
+
+        assert saved is not None
+        assert saved["tables"] == {"audit": ["2"], "log": ["1", "2"]}
+        assert saved["first_seen"] == first["first_seen"]
+
+    def test_saving_the_same_again_changes_nothing(self, tmp_path: Path) -> None:
+        from dango.utils.possible_duplicates import save_warning
+
+        save_warning(tmp_path, NAME, "raw_ev", {"log": {"1"}})
+        before = (tmp_path / RECORD).read_bytes()
+        save_warning(tmp_path, NAME, "raw_ev", {"log": {"1"}})
+
+        assert (tmp_path / RECORD).read_bytes() == before

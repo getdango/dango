@@ -35,11 +35,18 @@ def prepared(tmp_path: Path, name: str) -> Path:
     return project
 
 
-def kill(project: Path, name: str, table: str, step: str, where: str = "marker") -> None:
-    """Run *step* in a child that ends itself just before dlt marks *table*'s first job done."""
+def kill(
+    project: Path, name: str, table: str, step: str, where: str = "marker", workers: int = 0
+) -> None:
+    """Run *step* in a child that ends itself just before dlt marks *table*'s first job done.
+
+    *workers* > 0 sets dlt's number of load workers (one runs the jobs one after another).
+    """
     env = {**os.environ, **fc.QUIET_ENV, **fc.project_env(project)}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(fc.REPO_ROOT), env.get("PYTHONPATH")]))
     env["MARKER_KILL_WHERE"] = where
+    if workers:
+        env["LOAD__WORKERS"] = str(workers)
     command = [
         sys.executable,
         "-m",
@@ -123,8 +130,10 @@ def test_resumed_append_job_sets_the_warning(tmp_path: Path, name: str) -> None:
     [("native-incremental-plain-sync", "events"), ("dlt-replace-plain-sync", "dims")],
 )
 def test_merge_and_replace_tables_set_no_warning(tmp_path: Path, name: str, table: str) -> None:
+    # One load worker: with parallel jobs, the append table's job can be committed but not yet
+    # marked done when the kill comes, and then its rows really are written twice (and warned of).
     project = prepared(tmp_path, name)
-    kill(project, name, table, "run")
+    kill(project, name, table, "run", workers=1)
     assert follow(project, name)["status"] == "success"
     assert record(project) is None
 

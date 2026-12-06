@@ -53,6 +53,11 @@ from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
     sigterm_as_interrupt,
 )
+from dango.ingestion.possible_duplicates import (
+    WarningNotSaved,
+    apply_to_result,
+    check_before_load,
+)
 from dango.ingestion.refresh_outcome import (
     empty_result_error,
     is_unwanted_empty_result,
@@ -962,6 +967,11 @@ class DltPipelineRunner:
 
             # Calculate duration
             duration = (datetime.now(tz=timezone.utc) - start_time).total_seconds()
+            duplicates_text = apply_to_result(self.project_root, source_name, result, full_refresh)
+            if duplicates_text:
+                console.print(
+                    f"\n[yellow]{escape(duplicates_text)}[/yellow]", soft_wrap=True, highlight=False
+                )
 
             # Save sync history and log result
             result_status = result.get("status", "failed")
@@ -1804,7 +1814,7 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
-        except MergeStagingRefused as refusal:
+        except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
@@ -1823,7 +1833,7 @@ class DltPipelineRunner:
 
     def _merge_staging_refused(
         self,
-        refusal: MergeStagingRefused,
+        refusal: MergeStagingRefused | WarningNotSaved,
         pipeline: Any,
         source_name: str,
         state_backup: Path | None,
@@ -2356,7 +2366,7 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
-        except MergeStagingRefused as refusal:
+        except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
@@ -2461,7 +2471,7 @@ class DltPipelineRunner:
                             "rows_loaded": 0,
                             "uses_replace_mode": uses_replace_mode,
                         }
-                    except MergeStagingRefused as refusal:
+                    except (MergeStagingRefused, WarningNotSaved) as refusal:
                         return self._merge_staging_refused(
                             refusal,
                             pipeline,
@@ -3360,6 +3370,16 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 )
                 if refusal is not None:
                     raise MergeStagingRefused(refusal)
+                # A resumed job may write append rows a second time: save the warning first
+                check_before_load(
+                    self.project_root,
+                    source_name,
+                    pipeline,
+                    _written_dataset(pipeline),
+                    lambda: _connect_with_lock_retry(
+                        self.duckdb_path, source_name, "possible-duplicates-check"
+                    ),
+                )
 
                 _LOCK_MAX_RETRIES = 5
                 _LOCK_RETRY_WAIT = 10  # seconds
