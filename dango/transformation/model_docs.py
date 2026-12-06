@@ -11,6 +11,7 @@ import yaml
 
 from dango.config.comment_backup import keep_comment_copy
 from dango.transformation.model_common import ModelServiceError
+from dango.utils.atomic_files import write_text_atomic
 
 
 def _err(errors: list[str]) -> Exception:
@@ -85,8 +86,7 @@ def _write_yaml(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = yaml.dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True)
     keep_comment_copy(path, text)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    write_text_atomic(path, text)
 
 
 def validate_column_entries(

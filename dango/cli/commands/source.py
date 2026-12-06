@@ -16,6 +16,7 @@ from dango.config.helpers import (
     check_unreferenced_custom_sources,
     format_unreferenced_sources_warning,
 )
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.docker_hints import (
     DOCKER_UNAVAILABLE_ERROR,
     metabase_skip_reported,
@@ -233,7 +234,7 @@ def source_edit(ctx: click.Context, name: str | None) -> None:
         console.print("[yellow]Changes NOT saved.[/yellow] The original sources.yml is unchanged.")
         raise click.Abort()
 
-    sources_file.write_text(edited, encoding="utf-8", newline="\n")
+    write_text_atomic(sources_file, edited)
     console.print("[green]sources.yml updated[/green]")
 
     if name:

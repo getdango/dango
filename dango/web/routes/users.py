@@ -35,6 +35,7 @@ from dango.auth.security import (
     generate_invite_token,
     generate_temp_password,
     hash_password,
+    invite_link,
     set_password,
 )
 from dango.exceptions import UserExistsError
@@ -217,10 +218,12 @@ async def admin_create_user(
         details={"role": role.value, "created_by": user.email, "method": "invite"},
     )
     resp = UserResponse.model_validate(new_user)
-    base = str(request.base_url).rstrip("/")
     return JSONResponse(
         status_code=201,
-        content={"user": resp.model_dump(mode="json"), "invite_url": f"{base}/invite/{raw_token}"},
+        content={
+            "user": resp.model_dump(mode="json"),
+            "invite_url": invite_link(str(request.base_url), raw_token),
+        },
     )
 
 
@@ -264,8 +267,7 @@ async def admin_reinvite_user(
         ip=_get_client_ip(request),
         details={"resent_by": user.email},
     )
-    base = str(request.base_url).rstrip("/")
-    return JSONResponse(content={"invite_url": f"{base}/invite/{raw_token}"})
+    return JSONResponse(content={"invite_url": invite_link(str(request.base_url), raw_token)})
 
 
 @router.put("/api/admin/users/{user_id}/role")
