@@ -1,0 +1,26 @@
+name: WP152 Windows probe (temporary)
+
+on:
+  pull_request:
+    branches: [v1.0.15]
+    paths:
+      - ".github/workflows/wp152-windows-temp.yml"
+      - "dango/cli/commands/mcp_debug.py"
+      - "tests/unit/test_mcp_debug*.py"
+
+jobs:
+  windows:
+    name: Windows lock probe
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -c constraints.txt -e ".[dev]"
+      - name: pytest
+        env:
+          DANGO_LOG_LEVEL: ERROR
+        run: pytest tests/unit/test_mcp_debug_lock_probe.py "tests/unit/test_mcp_debug.py::TestPlatformStatus::test_platform_status_not_running" -v --tb=short -p no:randomly
