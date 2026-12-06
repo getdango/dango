@@ -184,3 +184,13 @@ def test_google_cli_unreadable_200_reply_says_so(tmp_path: Path) -> None:
     printed = _google_cli(tmp_path, post)
     assert "could not reach" not in printed
     assert "unreadable reply from Google" in printed
+
+
+def test_a_long_message_is_cut_after_the_secret_is_masked() -> None:
+    """The secret sits across the 300-character cut: cutting first would leave part of it."""
+    secret = "QZSECRETCANARY99"
+    message = "x" * 290 + secret + "y" * 400
+    text = response_error_text(_response(401, {"error": {"message": message}}), secrets=[secret])
+    shown = text.removeprefix("HTTP 401: ")
+    assert secret[:6] not in text
+    assert len(shown) <= 300 and shown.endswith("...")

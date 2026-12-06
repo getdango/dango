@@ -97,3 +97,20 @@ def test_dango_sync_notification_to_an_unreachable_webhook_logs_one_short_line(
     assert URL_SECRET not in repr(logger.mock_calls)
     printed = capsys.readouterr()
     assert "Traceback" not in printed.out + printed.err
+
+
+def test_cli_webhook_test_with_an_invalid_url_prints_one_line(tmp_path: Any) -> None:
+    """httpx raises InvalidURL (not an HTTPError) before it connects: no traceback."""
+    from click.testing import CliRunner
+
+    from dango.cli.main import cli
+    from tests.unit.test_cli_schedule_webhook import _setup_project, _write_schedules_yaml
+
+    root = _setup_project(tmp_path)
+    url = "http://host:notaport/hook"
+    _write_schedules_yaml(root, {"notifications": {"webhooks": [{"name": "team", "url": url}]}})
+    with patch("dango.cli.utils.find_project_root", return_value=root):
+        result = CliRunner().invoke(cli, ["schedule", "webhook", "test", "team"])
+    assert result.exception is None, result.exception
+    assert "Traceback" not in result.output
+    assert "Error:" in result.output and "Invalid port" in result.output

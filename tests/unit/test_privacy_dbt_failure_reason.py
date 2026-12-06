@@ -198,3 +198,25 @@ def test_a_crafted_kind_line_never_reaches_the_reason() -> None:
 def test_an_unexplained_crafted_kind_line_keeps_no_words_of_it() -> None:
     line = reason_line(None, _unexplained(f"05:23:57  {CRAFTED}\n"))
     assert "Jane" not in line and "Doe" not in line and "canary" not in line
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "05:23:57  Python model failed: ValueError: bad value py.cell.canary\n",
+        "05:23:57  Encountered an error:\nRuntime Error in model pym (models/pym.py)\n"
+        "  Python model failed: ValueError: bad value py.cell.canary\n",
+    ],
+    ids=["bare-line", "under-node-header"],
+)
+def test_an_unexplained_python_model_error_keeps_no_value(raw: str) -> None:
+    """dbt stopped before its summary: only dbt's header and a listed kind may be stored."""
+    line = reason_line(None, _unexplained(raw))
+    assert "canary" not in line and "bad value" not in line and "ValueError" not in line
+
+
+def test_an_unexplained_node_error_keeps_the_header_and_the_duckdb_kind() -> None:
+    raw = f"05:23:57  Encountered an error:\nRuntime Error in model m (m.sql)\n  {CAST_ERROR}\n"
+    assert reason_line(None, _unexplained(raw)) == (
+        "Runtime Error in model m (m.sql): Conversion Error"
+    )
