@@ -65,7 +65,7 @@ class TestTheOwnerOfTheStagingSchemaIsRefused:
         assert called == []
         assert summary["success_count"] == 0 and summary["failed_count"] == 1
         assert refusal(summary, "a") == (
-            "Source 'a' was not synced: dlt writes its merge-staging tables into raw_a_staging, "
+            "Source 'a' was not synced: dlt first loads its new rows into raw_a_staging, "
             "the schema of source 'a_staging', and empties same-named tables there. "
             "Rename one of the two sources, or set another dataset_name on one of them."
         )

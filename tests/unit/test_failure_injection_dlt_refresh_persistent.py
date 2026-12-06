@@ -1,7 +1,7 @@
 """tests/unit/test_failure_injection_dlt_refresh_persistent.py
 
-A staged dlt full refresh that hits an error which repeats on every retry, at any write, loses
-no row, and the next sync ends as it would without the error.
+A dlt full refresh (staged, or replace-only) that hits an error which repeats on every retry, at
+any write, loses no row, and the next sync ends as it would without the error.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from tests.factories.failure_injection import PERSISTENT, first_occurrences
 
 pytestmark = pytest.mark.unit
 
-CASES = [("dlt-staged-full-refresh", PERSISTENT)]
+CASES = [("dlt-staged-full-refresh", PERSISTENT), ("native-replace-full-refresh", PERSISTENT)]
 
 
 @pytest.fixture(scope="module")
