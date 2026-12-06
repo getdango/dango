@@ -318,3 +318,14 @@ def test_a_restore_stopped_before_its_copy_names_the_safety_backup(tmp_path: Pat
     text = " ".join(str(caught.value).split())
     assert "partly applied" not in text
     _safety_backup_named(server, text)
+
+
+def test_a_sleep_between_the_last_check_and_push_dbt_run_runs_nothing(tmp_path: Path) -> None:
+    """Push's dbt run writes the warehouse: its check runs in the same server command."""
+    server = _server()
+    server.fire_before = lambda command: "/dbt run " in command
+    rec = PauseAt(server)
+    with pytest.raises(CloudProvisioningError, match=FIRED):
+        _push(server, rec, tmp_path)
+    assert server.fire_before is None, "the dbt run command never ran"
+    assert server.dbt_runs == 0, "dbt run ran under the running site"

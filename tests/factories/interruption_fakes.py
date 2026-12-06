@@ -133,6 +133,7 @@ class FakeServer:
     fire_before: Callable[[str], bool] | None = None
     metabase_volume: str = ""  # host path of the Metabase volume ("" = none found)
     metabase_data: str = "live"  # "restored" once a restore copied the backup's H2 into it
+    dbt_runs: int = 0  # dbt run commands that ran (each writes the warehouse)
     _counter: int = 0
     _order: list[str] = field(default_factory=list)
 
@@ -192,6 +193,8 @@ class FakeServer:
             if guarded.group(1) in self.fired:
                 return CommandResult(stdout=f"{guarded.group(2)}\n", stderr="", exit_code=3)
             cmd = cmd[guarded.end() :]
+        if "/dbt run " in cmd:
+            self.dbt_runs += 1
         if SERVICE_GUARD_PREFIX in cmd:
             return self._guard_command(cmd)
         if "docker volume inspect" in cmd and "metabase-data" in cmd:
