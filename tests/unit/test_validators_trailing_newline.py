@@ -159,7 +159,7 @@ def test_no_anchored_validator_regexes_left() -> None:
         rel = path.relative_to(root.parent).as_posix()
         if "dlt_sources" in rel or rel in _LINE_PARSERS:
             continue
-        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if _ANCHORED.search(line):
                 offenders.append(f"{rel}:{lineno}: {line.strip()}")
     assert not offenders, "use re.fullmatch without ^/$ anchors:\n" + "\n".join(offenders)
