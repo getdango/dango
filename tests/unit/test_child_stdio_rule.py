@@ -112,6 +112,10 @@ def _launch_problems(name: str, tree: ast.Module) -> tuple[list[str], set[str]]:
             continue
         problems.append(f"{name}:{call.lineno} in {function}()")
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname and alias.name in {"subprocess", "asyncio"}:
+                    problems.append(f"{name}:{node.lineno} imports {alias.name} under another name")
         if isinstance(node, ast.ImportFrom) and node.module in LAUNCHERS:
             bare = {a.name for a in node.names} & LAUNCHERS[node.module]
             if bare:
@@ -159,6 +163,7 @@ def test_every_module_entry_point_makes_its_stdio_safe() -> None:
         ("subprocess.Popen(cmd, stdout=log)", True),
         ("subprocess.Popen(['dbt', 'run'], env=dict(os.environ))", True),
         ("from subprocess import Popen", True),
+        ("import subprocess as sp", True),
         ("subprocess.run([sys.executable, 'x.py'], env=utf8_stdio_env())", False),
         ("subprocess.run(['docker', 'ps'])", False),
         ("subprocess.run(['docker', 'stop'] + ids)", False),

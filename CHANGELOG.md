@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Syncs started from the web page or by a schedule no longer fail on Windows with a legacy code page.** On a locale such as cp1252, the background processes Dango starts could not write emoji or accented text to their log files, so a sync stopped with a `'charmap' codec can't encode character` error and was recorded as failed. Those processes (sync, web server, file watcher, notebooks, dbt and pip) now write UTF-8, which is what the log files were already read as. Run `dango stop` and `dango start` after upgrading. macOS and Linux with a UTF-8 locale see no change.
+
 - **Connecting a data source no longer breaks the OAuth list, health checks and syncs.** A connection with a stored expiry (web sign-in for Google or Facebook, or `dango oauth facebook_ads`) raised an error when it was read back: the Secrets page list came back short or empty and a sync of that source stopped. Expiry times are now stored and compared in UTC, and connections saved by 1.0.14 or earlier work without signing in again. A Google connection has no expiry date (the value saved before was the lifetime of a short-lived access token), so none is shown for it. Expiry dates are shown as UTC dates.
 
 - **Disconnecting a data source on the Secrets page no longer reports success when the credentials were not removed.** It now shows an error and records no "source disconnected" audit event.

@@ -17,6 +17,7 @@ from rich.markup import escape
 from dango.cli import console
 from dango.cli.utils import safe_confirm
 from dango.utils.redact import redact_patterns
+from dango.utils.stdio import utf8_stdio_env
 from dango.utils.tls_errors import is_certificate_error_text, print_certificate_guidance
 
 _VERSION_CACHE_TTL = 86400  # 24 hours in seconds
@@ -246,6 +247,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
     try:
         subprocess.run(
             [sys.executable, "-m", "pip", "--version"],
+            env=utf8_stdio_env(),
             capture_output=True,
             check=True,
             timeout=10,
@@ -311,6 +313,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
     try:
         pip_result = subprocess.run(
             [sys.executable, "-m", "pip", "install", f"getdango=={target_version}", "--quiet"],
+            env=utf8_stdio_env(),
             capture_output=True,
             text=True,
             timeout=300,

@@ -876,7 +876,11 @@ class ProjectValidator:
 
     def _check_dependencies(self):
         """Check if required Python packages are installed"""
-        from dango.transformation import _get_dbt_executable, installed_dbt_version
+        from dango.transformation import (
+            _dbt_telemetry_env,
+            _get_dbt_executable,
+            installed_dbt_version,
+        )
 
         required_packages = [
             ("duckdb", "DuckDB"),
@@ -914,6 +918,7 @@ class ProjectValidator:
         try:
             result = subprocess.run(
                 [_get_dbt_executable(), "--help"],
+                env=_dbt_telemetry_env(),
                 capture_output=True,
                 text=True,
                 timeout=DBT_VERSION_TIMEOUT_SECONDS,

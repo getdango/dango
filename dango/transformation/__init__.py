@@ -21,9 +21,9 @@ console = Console()
 
 
 def _dbt_telemetry_env() -> dict[str, str]:
-    """Return an env dict for the dbt subprocess, with telemetry disabled if opted out.
+    """Return an env dict for the dbt subprocess: UTF-8 output, telemetry off if opted out.
 
-    Always a complete copy of os.environ ({**os.environ}) — never mutates
+    Always a complete copy of os.environ (``utf8_stdio_env()``) — never mutates
     os.environ in place. The opt-out state comes from the dbt_telemetry key
     in ~/.dango/config.yml, written by dango/cli/commands/telemetry.py,
     machine-level like Dango's own telemetry identity. DBT_SEND_ANONYMOUS_USAGE_STATS
@@ -31,11 +31,10 @@ def _dbt_telemetry_env() -> dict[str, str]:
     is set alongside it as defense in depth, matching the community
     convention dango/telemetry.py also honors.
     """
-    import os
-
     from dango.telemetry import _read_global_config
+    from dango.utils.stdio import utf8_stdio_env
 
-    env = {**os.environ}
+    env = utf8_stdio_env()
     data = _read_global_config()
     if data.get("dbt_telemetry", True) is False:
         env["DBT_SEND_ANONYMOUS_USAGE_STATS"] = "false"

@@ -77,6 +77,7 @@ from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_ski
 from dango.utils.duckdb_lock_text import is_lock_error_text, rewrite_lock_text
 from dango.utils.error_text import redacted_error_text, rich_error_text
 from dango.utils.redact import redact_project_text
+from dango.utils.stdio import utf8_stdio_env
 from dango.utils.tls_errors import print_guidance_for_install_failure
 
 if TYPE_CHECKING:
@@ -739,6 +740,7 @@ class DltPipelineRunner:
             try:
                 install = subprocess.run(
                     [sys.executable, "-m", "pip", "install", *pip_packages],
+                    env=utf8_stdio_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     text=True,
