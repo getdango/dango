@@ -362,6 +362,12 @@ class TestWarningText:
         assert len(warnings) == 1
         assert "\n" not in warnings[0] and "break.csv" in warnings[0]
 
+    def test_a_no_break_space_in_a_file_name_shows_as_a_space(self, source: DateSource) -> None:
+        source.write("sales\u00a0march.csv", "1,03/04/2026")
+        text = source.load()["date_warnings"][0]
+
+        assert "sales march.csv" in text
+
     def test_the_example_matches_a_twelve_hour_clock(self, source: DateSource) -> None:
         source.write("a.csv", "1,03/04/2026 10:11:12 PM")
         text = source.load()["date_warnings"][0]

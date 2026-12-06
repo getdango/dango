@@ -18,13 +18,13 @@ from inquirer import themes
 from rich.console import Console
 from rich.markup import escape
 
+from dango.ingestion.csv_date_types import format_for_layout
 from dango.ingestion.csv_dates import (
     ColumnScan,
     DateSettings,
     Layout,
     column_layouts,
     format_fits,
-    format_for_layout,
     scan_file,
 )
 from dango.ingestion.interrupts import reraise_if_interrupt

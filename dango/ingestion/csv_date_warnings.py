@@ -13,12 +13,12 @@ from typing import Any
 
 import duckdb
 
+from dango.ingestion.csv_date_types import format_for_layout
 from dango.ingestion.csv_dates import (
     ColumnScan,
     DateFormatMismatch,
     DateSettings,
     declared_format,
-    format_for_layout,
     read_declared,
     scan_file,
     sql_literal,
@@ -37,7 +37,7 @@ _SWAPPABLE = re.compile(r"%([dm])([-/.])%([dm])\2%Y(.*)")
 
 def _clean(text: str) -> str:
     """*text* on one line: a name may hold a newline or another control character."""
-    return "".join(c if c.isprintable() else "?" for c in text)
+    return "".join(c if c.isprintable() else " " if c.isspace() else "?" for c in text)
 
 
 def _names(paths: list[str]) -> str:
