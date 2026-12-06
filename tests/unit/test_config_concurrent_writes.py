@@ -162,6 +162,7 @@ class TestLostUpdates:
 @pytest.mark.unit
 class TestConfigWriteLock:
     def test_a_second_holder_waits_and_the_same_thread_may_nest(self, tmp_path: Path) -> None:
+        (tmp_path / ".dango").mkdir()  # a Dango project (no lock is taken in any other folder)
         loader = ConfigLoader(tmp_path)
         order: list[str] = []
         first_has_it = threading.Event()
