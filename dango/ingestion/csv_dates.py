@@ -32,9 +32,9 @@ MAX_EARLIER_FILES = 25
 _ISO = re.compile(r"\d{4}-\d{1,2}-\d{1,2}(?:[ T].*)?")
 _LEAD = r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})"
 _TIME = r"\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?: ?[AaPp][Mm])?"
-_EXAMPLE = re.compile(r"^(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})(?:[ T](.*))?$")
-_TIME_PARTS = re.compile(r"^\d{1,2}:\d{2}(?::(\d{2}))?( ?)([AaPp][Mm])?$")
-_SWAPPABLE = re.compile(r"^%([dm])([-/.])%([dm])\2%Y(.*)$")
+_EXAMPLE = re.compile(r"(\d{1,2})([-/.])(\d{1,2})\2(\d{2,4})(?:[ T](.*))?")
+_TIME_PARTS = re.compile(r"\d{1,2}:\d{2}(?::(\d{2}))?( ?)([AaPp][Mm])?")
+_SWAPPABLE = re.compile(r"%([dm])([-/.])%([dm])\2%Y(.*)")
 
 
 class DateFormatMismatch(Exception):
@@ -71,7 +71,7 @@ class ColumnScan:
     @property
     def layout(self) -> tuple[str, int, str | None] | None:
         """``(separator, year digits, time layout)`` of the first example, or None."""
-        match = _EXAMPLE.match(self.examples[0])
+        match = _EXAMPLE.fullmatch(self.examples[0])
         if not match:
             return None
         time = None
@@ -91,7 +91,7 @@ class DateReading:
 
 
 def _time_layout(text: str) -> str | None:
-    match = _TIME_PARTS.match(text)
+    match = _TIME_PARTS.fullmatch(text)
     if not match:
         return None
     seconds, space, ampm = match[1], match[2], match[3]
@@ -329,7 +329,7 @@ def ambiguity_warnings(
 
 def _swapped(fmt: str | None) -> str | None:
     """*fmt* with day and month exchanged, or None when it has no order to exchange."""
-    match = _SWAPPABLE.match(fmt or "")
+    match = _SWAPPABLE.fullmatch(fmt or "")
     if not match or match[1] == match[3]:
         return None
     return f"%{match[3]}{match[2]}%{match[1]}{match[2]}%Y{match[4]}"
