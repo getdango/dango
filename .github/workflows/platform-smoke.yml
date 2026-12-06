@@ -189,6 +189,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/old"
           OLD_PY="$RUNNER_TEMP/old/Scripts/python.exe"
           OLD_DANGO="$RUNNER_TEMP/old/Scripts/dango.exe"
+          export PATH="$RUNNER_TEMP/old/Scripts:$PATH"
           "$OLD_PY" -m pip install -q getdango==1.0.14
           sed -i 's/^version = "1.0.14"/version = "1.0.15"/' pyproject.toml
           sed -i 's/__version__ = "1.0.14"/__version__ = "1.0.15"/' dango/__init__.py
