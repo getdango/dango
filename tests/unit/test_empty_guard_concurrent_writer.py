@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import patch
 
 import dlt
+import duckdb
 import pytest
 
 from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE, DltPipelineRunner
@@ -42,6 +43,12 @@ def seeded(tmp_path, method) -> DltPipelineRunner:
     assert first["status"] == "success", first.get("error")
     assert count(runner, NAME, "t") == 5
     return runner
+
+
+def pending_packages(pipeline_name: str) -> list[str]:
+    """Packages the pipeline has extracted or normalized but not loaded."""
+    pipeline = dlt.attach(pipeline_name=pipeline_name)
+    return [*pipeline.list_extracted_load_packages(), *pipeline.list_normalized_load_packages()]
 
 
 @contextmanager
@@ -105,6 +112,30 @@ class TestWriterFinishesBeforeTheLoad:
         assert result["status"] == "success", result.get("error")
         assert ids(runner, NAME, "t") == [7, 8]
 
+    def test_checks_after_the_load_use_the_count_taken_under_the_lock(self, tmp_path, method):
+        """A table found empty after the load fails the sync, as it does without the other writer."""
+        runner = seeded(tmp_path, method)
+        real_load = runner._load_with_lock
+
+        def load_then_empty(*args: Any, **kwargs: Any) -> Any:
+            info = real_load(*args, **kwargs)
+            con = duckdb.connect(str(runner.duckdb_path))
+            try:
+                con.execute(f'DELETE FROM "raw_{NAME}"."t"')
+            finally:
+                con.close()
+            return info
+
+        with (
+            writing_elsewhere(tmp_path, dbt_lock=True) as writer,
+            released_once_extract_starts(runner, writer),
+            patch.object(runner, "_load_with_lock", side_effect=load_then_empty),
+        ):
+            result = sync(runner, method, NAME, replace_source([{"id": 7}]))
+
+        assert result["status"] == "failed", result
+        assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+
     def test_allow_empty_replace_still_empties(self, tmp_path, method):
         runner = seeded(tmp_path, method)
         with (
@@ -137,6 +168,7 @@ class TestWriterStillThereAtTheLoad:
         # refused before dlt's load: not after the load's own lock retries (5 x 10 s)
         assert elapsed < 30
         assert count(runner, NAME, "t") == 5
+        assert pending_packages(NAME) == []  # nothing of this run is left for a later load
 
     def test_next_sync_loads_once_the_writer_is_gone(self, tmp_path, method):
         runner = seeded(tmp_path, method)

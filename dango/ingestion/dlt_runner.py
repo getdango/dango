@@ -34,11 +34,14 @@ from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError, Syn
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.empty_guard import (
+    EmptyReplaceRefused,
     disposition_name,
     mixes_replace_with_append_or_merge,
     replace_protected_tables,
+    tables_emptied,
     tables_run_can_write,
     truncate_message,
+    unknown_count_message,
     zero_rows_message,
 )
 from dango.ingestion.file_refresh import (
@@ -1669,14 +1672,7 @@ class DltPipelineRunner:
                 staged_counts = {
                     k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")
                 }
-                would_truncate: list[tuple[str, int]] = []
-                for table_name, pre_count in pre_table_counts.items():
-                    if (
-                        pre_count > 0
-                        and table_name in protected_tables
-                        and staged_counts.get(table_name, 0) == 0
-                    ):
-                        would_truncate.append((table_name, pre_count))
+                would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
                     _drop_packages_of_this_run(pipeline, packages_before)
                     self._restore_dlt_state(state_backup)
@@ -1693,9 +1689,25 @@ class DltPipelineRunner:
                         "uses_replace_mode": uses_replace_mode,
                     }
 
+            # The count above failed (another process was writing): count again under the lock
+            recounted: list[dict[str, int]] = []
+            before_load = (
+                partial(
+                    self._recount_under_lock, source, pipeline, source_name, norm_info, recounted
+                )
+                if pre_table_counts is None and uses_replace_mode and not allow_empty_replace
+                else None
+            )
+
             # Phase 3: Load (DuckDB write, UNDER LOCK)
             console.print("  ⏳ Loading data to DuckDB...")
-            load_info = self._load_with_lock(pipeline, source_name, max_lock_wait)
+            load_info = self._load_with_lock(
+                pipeline, source_name, max_lock_wait, before_load=before_load
+            )
+            if recounted:
+                # the checks below use the count taken under the lock
+                pre_table_counts = recounted[0]
+                protected_tables = replace_protected_tables(source, pipeline, pre_table_counts)
 
             # Extract load statistics
             stats = self._extract_load_stats(load_info)
@@ -1809,6 +1821,11 @@ class DltPipelineRunner:
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
 
+        except EmptyReplaceRefused as refusal:
+            return self._empty_replace_refused(
+                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+            )
+
         except Exception:
             # A package this run extracted is still waiting: keep the state that matches it.
             # Otherwise restore the state as it was before the run.
@@ -1820,6 +1837,58 @@ class DltPipelineRunner:
                 self._restore_dlt_state(state_backup)
                 self._state_outcome = "restored"
             raise
+
+    def _recount_under_lock(
+        self,
+        source: Any,
+        pipeline: Any,
+        source_name: str,
+        norm_info: Any,
+        recounted: list[dict[str, int]],
+    ) -> None:
+        """Run under the dbt lock just before a replace load whose earlier row count failed.
+
+        Counts the source's tables again and appends the counts to *recounted* (no warehouse file
+        yet: no rows). Raises `EmptyReplaceRefused`, so nothing is loaded, when the count still
+        fails (a writer that does not take the dbt lock) or when a replace-mode table with rows
+        would get none this run.
+        """
+        counts = (
+            self._get_source_table_rows(source_name, schema_name=_written_dataset(pipeline))
+            if self.duckdb_path.exists()
+            else {}
+        )
+        if counts is None:
+            raise EmptyReplaceRefused(unknown_count_message(source_name))
+        staged = {k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")}
+        protected = replace_protected_tables(source, pipeline, counts)
+        emptied = tables_emptied(counts, protected, staged)
+        if emptied:
+            raise EmptyReplaceRefused(truncate_message(source_name, emptied))
+        recounted.append(counts)
+
+    def _empty_replace_refused(
+        self,
+        refusal: EmptyReplaceRefused,
+        pipeline: Any,
+        source_name: str,
+        state_backup: Path | None,
+        packages_before: frozenset[str] | None,
+        uses_replace_mode: bool,
+    ) -> dict[str, Any]:
+        """Failed result of a replace load refused under the lock: the same as the pre-load guard."""
+        _drop_packages_of_this_run(pipeline, packages_before)
+        self._restore_dlt_state(state_backup)
+        error_msg = redacted_error_text(self.project_root, str(refusal))
+        console.print(f"  [red]❌ {self._rich_err(error_msg)}[/red]")
+        return {
+            "status": "failed",
+            "source": source_name,
+            "error": error_msg,
+            "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
 
     def _merge_staging_refused(
         self,
@@ -2203,14 +2272,7 @@ class DltPipelineRunner:
                 staged_counts = {
                     k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")
                 }
-                would_truncate: list[tuple[str, int]] = []
-                for table_name, pre_count in pre_table_counts.items():
-                    if (
-                        pre_count > 0
-                        and table_name in protected_tables
-                        and staged_counts.get(table_name, 0) == 0
-                    ):
-                        would_truncate.append((table_name, pre_count))
+                would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
                     _drop_packages_of_this_run(pipeline, packages_before)
                     self._restore_dlt_state(state_backup)
@@ -2227,9 +2289,25 @@ class DltPipelineRunner:
                         "uses_replace_mode": uses_replace_mode,
                     }
 
+            # The count above failed (another process was writing): count again under the lock
+            recounted: list[dict[str, int]] = []
+            before_load = (
+                partial(
+                    self._recount_under_lock, source, pipeline, source_name, norm_info, recounted
+                )
+                if pre_table_counts is None and uses_replace_mode and not allow_empty_replace
+                else None
+            )
+
             # Phase 3: Load (DuckDB write, UNDER LOCK)
             console.print("  ⏳ Loading data to DuckDB...")
-            load_info = self._load_with_lock(pipeline, source_name, max_lock_wait)
+            load_info = self._load_with_lock(
+                pipeline, source_name, max_lock_wait, before_load=before_load
+            )
+            if recounted:
+                # the checks below use the count taken under the lock
+                pre_table_counts = recounted[0]
+                protected_tables = replace_protected_tables(source, pipeline, pre_table_counts)
 
             # Extract load statistics
             stats = self._extract_load_stats(load_info)
@@ -2358,6 +2436,11 @@ class DltPipelineRunner:
 
         except MergeStagingRefused as refusal:
             return self._merge_staging_refused(
+                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+            )
+
+        except EmptyReplaceRefused as refusal:
+            return self._empty_replace_refused(
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
 
@@ -2989,7 +3072,8 @@ class DltPipelineRunner:
     ) -> dict[str, int] | None:
         """Get per-table row counts for a source's raw schema.
 
-        Returns dict of {table_name: row_count}, or None on error.
+        Returns dict of {table_name: row_count}, or None on error (e.g. another process holds
+        the warehouse for writing, or there is no warehouse file yet).
         Excludes dlt internal tables (_dlt_*).
         """
         import duckdb
@@ -3321,9 +3405,16 @@ Need help? Visit: https://github.com/getdango/dango/issues
 """
 
     def _load_with_lock(
-        self, pipeline: dlt.Pipeline, source_name: str, max_lock_wait: int = 300
+        self,
+        pipeline: dlt.Pipeline,
+        source_name: str,
+        max_lock_wait: int = 300,
+        before_load: Callable[[], None] | None = None,
     ) -> LoadInfo:
         """Load data under DbtLock to serialize DuckDB writes.
+
+        ``before_load`` runs first under the lock (the replace recount); what it raises stops the
+        load before anything is written.
 
         The lock is acquired only for the DuckDB write phase (pipeline.load()).
         Extraction (API calls) and normalization run outside the lock so
@@ -3348,6 +3439,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
             try:
                 lock.acquire(timeout=max_lock_wait)
                 console.print("  [dim]🔒 Lock acquired for write phase[/dim]")
+                if before_load is not None:
+                    before_load()
 
                 # dlt must not use a staging schema that holds anything but its own merge staging
                 refusal = merge_staging_refusal(
