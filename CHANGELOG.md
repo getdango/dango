@@ -162,6 +162,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Dango now keeps a copy of a file before a change drops your comments from it.** Some commands and pages rewrite a whole YAML or TOML file and do not keep its comments: for example adding or changing a source, schedule, monitor, PII override or model description, saving an OAuth credential to `.dlt/secrets.toml`, `dango seed add` (`dbt_project.yml`), and the schema update after a dbt run for marts and intermediate model YAML. The rewrite is the same as before, but a file with your own comments is first copied to `.dango/backups/comments/<time>/`, and Dango prints where (in the server log for changes made in the web interface). Files without comments, or with only the comments Dango's templates write, are not copied. The copies are ignored by git and readable only by their owner where file modes apply; Dango does not delete them. If a copy cannot be saved, the file is not changed and Dango says why. Settings Dango does not recognise are still dropped, and no copy is made for them alone. Comments already lost cannot be recovered this way.
 
+- **A webhook that cannot be reached no longer fills the `dango sync` output with error tracebacks.** Each failed delivery is now one short warning that names the webhook and the kind of error.
+- **`dango schedule webhook test` no longer crashes on a webhook address it cannot read** (for example a port that is not a number). It prints one error line, like other failed tests.
+
 ### Security
 
 - **A file source's `file_pattern` can no longer point outside its folder when set by an agent or the wizard.** `create_source` and `update_source` (and so the MCP tools) and the source wizard now refuse a `file_pattern` that is absolute, starts with a drive letter or `\\`, or contains `..`; patterns for sub-folders such as `2026-*/*.csv` still work. A pattern already saved in `sources.yml` is not changed, and an update that touches such a source reports the problem.
@@ -169,6 +172,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`.dlt/secrets.toml` is now private and saved safely.** New files are created readable by you only (mode `0600` on macOS and Linux; Windows uses the folder's permissions), an existing file is tightened the next time Dango writes it, and every write goes through a temporary file, so a crash can no longer leave it empty.
 
 - **The Metabase proxy no longer remembers cookies between requests.** Its shared HTTP client kept every cookie Metabase set, and could attach one to a later request that carried no cookie of its own, so a response cookie from one request could reach a request from another user. The client now refuses to store or send cookies; the signed-in user's own `metabase.SESSION` is still forwarded, and Metabase's cookies still reach the browser as before. The same applies to the client used for local health checks.
+
+- **Failure messages that Dango stores or sends no longer include your data.** When a dbt model failed on a value (for example a text value cast to a number), the reason saved in sync history, the scheduler's run history, the activity log and `dango.log`, and sent to webhooks and the web UI, included DuckDB's message, which quotes the value. It now names the model and the kind of error (for example `model orders (Conversion Error)`). Your terminal and dbt's own log still show dbt's full message. In the same way, when dlt refuses a row because of a schema contract or a value it cannot convert, the message now names the table, the column and the rule, without the row's values.
+
+- **Invite links now keep their token out of web server logs.** New links look like `https://<your-dango>/invite/#<token>`. The part after `#` stays in the browser, so it is not written to Dango's web log or to a proxy's access log. Links made before this release still work until they expire (72 hours).
+
+- **A failed OAuth token exchange no longer shows your app secret, tokens or the raw provider reply.** This covers `dango oauth` for Facebook and Google, and connecting a source from the Secrets page. Before, the error could show the full request address (which holds the app secret and the token) or the provider's whole reply. Now it shows the HTTP status code and the provider's error message only, with any secret hidden. If Dango cannot reach the provider, it names the type of error only.
 
 ## [1.0.14] - 2026-11-13
 
