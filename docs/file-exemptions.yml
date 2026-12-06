@@ -147,7 +147,7 @@ exemptions:
     review_by: "v1.1"
 
   - file: dango/config/schedules.py
-    lines: 699
+    lines: 707
     category: exempt
     reason: "R2-D13b: Added trigger comparison in reload_schedules() to preserve missed job state on restart."
     review_by: "v1.1"

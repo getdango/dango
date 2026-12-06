@@ -1,6 +1,6 @@
 """dango/config/source_paths.py
 
-Spelling of a file source's directory in sources.yml: forward slashes on write, backslashed ones still read.
+Spelling of project-relative paths stored in config files: forward slashes, with older spellings still read.
 """
 
 from __future__ import annotations
@@ -31,3 +31,12 @@ def read_directory(project_root: Path, directory: str) -> str:
     if os.path.exists(os.path.join(project_root, directory)):
         return directory
     return directory.replace("\\", "/")
+
+
+def local_separators_to_posix(value: str) -> str:
+    """*value* with this computer's separator written as ``/``.
+
+    For script names, which are matched as text: on Windows ``a\\b.py`` and ``a/b.py`` are the
+    same file. Elsewhere a backslash is part of a name and is kept.
+    """
+    return value.replace(os.sep, "/")
