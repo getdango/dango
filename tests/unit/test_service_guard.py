@@ -22,11 +22,14 @@ pytestmark = pytest.mark.unit
 # ---- the script the timer runs on the server ----------------------------------------------
 
 
-def _run_script(tmp_path: Path, pgrep_answers: list[str]) -> tuple[list[str], list[str]]:
+def _run_script(
+    tmp_path: Path, pgrep_answers: list[str], *, always_busy: bool = False, script: str = ""
+) -> tuple[list[str], list[str]]:
     """Run the guard script with stub ``pgrep``/``sleep``/``systemctl``.
 
     *pgrep_answers* is consumed one per ``pgrep`` call ("busy" = a step is running); once it is
-    used up every call answers "quiet".  Returns (pgrep calls, systemctl calls).
+    used up every call answers "quiet" (with *always_busy*, every call answers "busy").
+    Returns (pgrep calls, systemctl calls).
     """
     from dango.platform.cloud.service_guard import GUARD_SCRIPT
 
@@ -38,9 +41,15 @@ def _run_script(tmp_path: Path, pgrep_answers: list[str]) -> tuple[list[str], li
     stubs = {
         "pgrep": (
             f'echo "pgrep $*" >> "{log}"\n'
-            f'first=$(head -n 1 "{answers}")\n'
-            f'tail -n +2 "{answers}" > "{answers}.n"; mv "{answers}.n" "{answers}"\n'
-            '[ "$first" = busy ]\n'
+            + (
+                "exit 0\n"
+                if always_busy
+                else (
+                    f'first=$(head -n 1 "{answers}")\n'
+                    f'tail -n +2 "{answers}" > "{answers}.n"; mv "{answers}.n" "{answers}"\n'
+                    '[ "$first" = busy ]\n'
+                )
+            )
         ),
         "sleep": f'echo "sleep $*" >> "{log}"\n',
         "systemctl": f'echo "systemctl $*" >> "{log}"\n',
@@ -50,7 +59,7 @@ def _run_script(tmp_path: Path, pgrep_answers: list[str]) -> tuple[list[str], li
         path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
         path.chmod(0o755)
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
-    subprocess.run(["/bin/sh", "-c", GUARD_SCRIPT], env=env, check=True, timeout=60)
+    subprocess.run(["/bin/sh", "-c", script or GUARD_SCRIPT], env=env, check=True, timeout=60)
     lines = log.read_text(encoding="utf-8").splitlines()
     return (
         [line for line in lines if line.startswith("pgrep ")],
@@ -76,11 +85,15 @@ def test_a_step_seen_again_restarts_the_quiet_count(tmp_path: Path) -> None:
 
 
 def test_a_step_that_never_ends_gets_two_hours_then_the_site_starts(tmp_path: Path) -> None:
-    from dango.platform.cloud.service_guard import MAX_POLLS
+    from dango.platform.cloud.service_guard import GUARD_SCRIPT, MAX_POLLS
 
     assert MAX_POLLS * 15 == 2 * 60 * 60
-    pgrep, systemctl = _run_script(tmp_path, ["busy"] * (MAX_POLLS + 50))
-    assert len(pgrep) == MAX_POLLS
+    cap = f"[ $n -lt {MAX_POLLS} ]"
+    assert GUARD_SCRIPT.count(cap) == 1
+    # Run with a cap of 40 checks instead of 480 (same loop; keeps the test fast).
+    short = GUARD_SCRIPT.replace(cap, "[ $n -lt 40 ]")
+    pgrep, systemctl = _run_script(tmp_path, [], always_busy=True, script=short)
+    assert len(pgrep) == 40
     assert systemctl == ["systemctl start dango-web"]
 
 
@@ -184,7 +197,7 @@ def test_a_completed_step_rearms_new_unit_first_then_stops_the_old_one() -> None
 
     ssh = _Ssh()
     seen: list[tuple[str, str]] = []
-    clock = iter([0.0, 0.0, sg.REARM_INTERVAL + 1, sg.REARM_INTERVAL + 2])
+    clock = iter([0.0, sg.REARM_INTERVAL + 1, sg.REARM_INTERVAL + 2])
     with patch.object(sg.time, "monotonic", side_effect=lambda: next(clock)):
         guard = sg.ServiceGuard(ssh, [])
         guard.arm()

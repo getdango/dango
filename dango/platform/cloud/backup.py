@@ -65,6 +65,7 @@ from dango.platform.cloud.compose_helper import (
 from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
+from dango.platform.cloud.service_guard import ServiceGuard
 from dango.platform.compose_exec import EXIT_BUSY
 from dango.platform.docker import _legacy_path_hash
 
@@ -856,6 +857,12 @@ def create_backup(
 
     nothing_stopped = False
     start_warning: str | None = None
+    # This call starts the services again, so it arms the guard that starts them if the client
+    # dies; with restart_services=False the caller owns the restart (and its guard).
+    guard = ServiceGuard(ssh, warnings) if restart_services else None
+    if guard is not None:
+        guard.arm()
+        on_progress = guard.watch(on_progress)
     try:
         # Inside the try: an interruption after the stop must still restart the services.
         _notify(on_progress, "stop_services", "running")
@@ -900,7 +907,11 @@ def create_backup(
                 _notify(on_progress, "start_services", "running")
             finally:
                 start_warning = start_services(ssh)
+                if guard is not None:
+                    guard.disarm()
             _notify(on_progress, "start_services", "done")
+        elif guard is not None:
+            guard.disarm()  # nothing was stopped: the services are running
     if start_warning:
         warnings.append(start_warning)
 
@@ -1032,8 +1043,13 @@ def restore_from_archive(
     except BaseException:
         _remove_leftovers(ssh, [staging])
         raise
+    # From the safety backup on, the services are stopped: if this client dies, the guard
+    # starts them again on the server.
+    guard = ServiceGuard(ssh, warnings)
     try:
         _notify(on_progress, "extract_archive", "done")
+        guard.arm()
+        on_progress = guard.watch(on_progress)
 
         # Pre-restore safety backup — covers all three restore paths
         # (rollback(), _backup_restore_from_local(), and migrate.py all flow
@@ -1062,6 +1078,7 @@ def restore_from_archive(
     except ComposeStopError:
         # stop_services left the services running (or put them back): a second start would wait on
         # the helper lock again for nothing.
+        guard.disarm()
         _remove_leftovers(ssh, [staging])
         raise
     except BaseException:
@@ -1069,6 +1086,7 @@ def restore_from_archive(
         # data: put the services back and drop the copy before the interruption propagates.
         with contextlib.suppress(Exception):
             start_services(ssh)
+            guard.disarm()  # only once the services were started here
         _remove_leftovers(ssh, [staging])
         raise
 
@@ -1203,6 +1221,7 @@ def restore_from_archive(
             except Exception as exc:
                 warnings.append(f"The compose helper could not be prepared: {exc}")
             start_services(ssh)
+            guard.disarm()
             services_restarted = True
         _notify(on_progress, "start_services", "done")
 

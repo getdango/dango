@@ -92,3 +92,17 @@ def test_an_inactive_unit_is_reported_as_inactive_not_missing() -> None:
     ssh.exec_command.side_effect = answer
     web = next(s for s in _get_services(ssh) if s.name == "dango-web")
     assert web.status == "inactive"
+
+
+def test_a_unit_that_does_not_exist_is_reported_as_not_found() -> None:
+    """For a unit that does not exist, `systemctl is-active` prints "inactive" and exits 4."""
+
+    def answer(command: str, timeout: int | None = None) -> CommandResult:
+        if command.startswith("systemctl is-active caddy"):
+            return CommandResult(stdout="inactive\n", stderr="", exit_code=4)
+        return CommandResult(stdout="active\n", stderr="", exit_code=0)
+
+    ssh = MagicMock()
+    ssh.exec_command.side_effect = answer
+    caddy = next(s for s in _get_services(ssh) if s.name == "caddy")
+    assert caddy.status == "not-found"
