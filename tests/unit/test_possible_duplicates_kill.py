@@ -47,6 +47,9 @@ def kill(
     """Run *step* in a child that ends itself just before dlt marks *table*'s first job done.
 
     *workers* > 0 sets dlt's number of load workers (one runs the jobs one after another).
+    A test that checks exactly which tables are warned uses one worker. With several workers,
+    another table's job (in these scenarios, the merge table ``events``) can also be committed but
+    not yet marked done when the run is killed. Dango then rightly warns about that table too.
     *sql* picks the table's SQL merge step instead of its load file.
     """
     env = {**os.environ, **fc.QUIET_ENV, **fc.project_env(project)}
@@ -108,7 +111,7 @@ def message_queries(project: Path) -> list[str]:
 @pytest.mark.parametrize("name", ["dlt-incremental-plain-sync", "native-incremental-plain-sync"])
 def test_resumed_append_job_sets_the_warning(tmp_path: Path, name: str) -> None:
     project = prepared(tmp_path, name)
-    kill(project, name, "log", "run")
+    kill(project, name, "log", "run", workers=1)
     assert record(project) is None, "the killed run itself has nothing to warn about yet"
 
     result = follow(project, name)
@@ -168,8 +171,8 @@ def test_job_started_but_not_committed_sets_no_warning(tmp_path: Path) -> None:
 def test_warning_survives_a_second_kill_and_is_saved_once(tmp_path: Path) -> None:
     name = "native-incremental-plain-sync"
     project = prepared(tmp_path, name)
-    kill(project, name, "log", "run")
-    kill(project, name, "log", "follow")
+    kill(project, name, "log", "run", workers=1)
+    kill(project, name, "log", "follow", workers=1)
     first = record(project)
     assert first is not None, "the warning is saved before the resumed load starts"
     assert list(first["tables"]) == ["log"]
@@ -181,7 +184,7 @@ def test_warning_survives_a_second_kill_and_is_saved_once(tmp_path: Path) -> Non
 def test_warning_that_cannot_be_saved_stops_the_load(tmp_path: Path) -> None:
     name = "native-incremental-plain-sync"
     project = prepared(tmp_path, name)
-    kill(project, name, "log", "run")
+    kill(project, name, "log", "run", workers=1)
     real_replace = os.replace
 
     def full_disk(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
