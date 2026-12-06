@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from dango.utils.atomic_files import move_into_place
+
 
 def apply_private_mode(fd: int, mode: int) -> None:
     """Set *mode* on the open file *fd* where the platform supports it.
@@ -32,7 +34,8 @@ def write_private_text(path: Path, text: str) -> None:
     The text goes to a new file in the same folder (created ``0o600`` and never visible under
     another name once complete), is flushed and fsynced, and then replaces ``path`` with
     ``os.replace``: a failure at any step leaves the previous file untouched and removes the
-    temporary one. Because the replacement is a new file, an existing file with looser
+    temporary one. On Windows the swap is tried again for a moment while another program holds
+    ``path`` open (see :func:`dango.utils.atomic_files.move_into_place`). Because the replacement is a new file, an existing file with looser
     permissions ends up ``0o600``. UTF-8 with ``\\n`` line endings. On Windows POSIX mode bits
     are not enforced (see :func:`apply_private_mode`); the file keeps the ACLs inherited from
     its folder, and nothing raises because of that.
@@ -52,7 +55,7 @@ def write_private_text(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        move_into_place(temporary, path)  # tried again on Windows while the file is held open
     except BaseException:
         if not opened:
             os.close(fd)

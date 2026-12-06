@@ -84,7 +84,7 @@ def _replace(path: Path | str, content: str | bytes, allow_read_only: bool) -> N
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        _move_into_place(temporary, target)
+        move_into_place(temporary, target)
     except BaseException as exc:
         temporary.unlink(missing_ok=True)
         if isinstance(exc, OSError) and exc.errno in _DISK_FULL:
@@ -97,8 +97,12 @@ def _replace(path: Path | str, content: str | bytes, allow_read_only: bool) -> N
         raise
 
 
-def _move_into_place(temporary: Path, target: Path) -> None:
-    """``os.replace``, tried again on Windows while another program holds *target* open."""
+def move_into_place(temporary: Path, target: Path) -> None:
+    """``os.replace``, tried again on Windows while another program holds *target* open.
+
+    Also used by ``private_files.write_private_text``. Raises the last ``PermissionError``
+    when the file stays held (Windows) or at once (other platforms).
+    """
     wait = _WINDOWS_REPLACE_FIRST_WAIT
     for attempt in range(1, _WINDOWS_REPLACE_ATTEMPTS + 1):
         try:
