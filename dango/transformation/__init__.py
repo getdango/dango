@@ -132,7 +132,7 @@ def run_dbt_models(
         cmd.append("--full-refresh")
 
     try:
-        with record_dbt_child(project_root):
+        with record_dbt_child(project_root, cmd):
             result = subprocess.run(
                 cmd,
                 cwd=dbt_dir,
@@ -237,7 +237,7 @@ def run_dbt_snapshots(
         cmd.extend(["--select", select])
 
     try:
-        with record_dbt_child(project_root):
+        with record_dbt_child(project_root, cmd):
             result = subprocess.run(
                 cmd,
                 cwd=dbt_dir,
@@ -309,17 +309,11 @@ def generate_dbt_docs(project_root: Path) -> tuple[bool, str]:
     dbt_cmd = _get_dbt_executable()
 
     try:
-        with record_dbt_child(project_root):
+        cmd = [dbt_cmd, "docs", "generate", "--project-dir", str(dbt_dir)]
+        cmd += ["--profiles-dir", str(dbt_dir)]
+        with record_dbt_child(project_root, cmd):
             result = subprocess.run(
-                [
-                    dbt_cmd,
-                    "docs",
-                    "generate",
-                    "--project-dir",
-                    str(dbt_dir),
-                    "--profiles-dir",
-                    str(dbt_dir),
-                ],
+                cmd,
                 cwd=dbt_dir,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin

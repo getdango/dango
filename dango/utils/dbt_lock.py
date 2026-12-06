@@ -166,7 +166,9 @@ class DbtLock:
         pid, created = child.get("pid"), child.get("create_time")
         if not isinstance(pid, int) or not isinstance(created, (int, float)):
             return None
-        if info.get("pid") == os.getpid() or info.get("hostname") not in (None, _hostname()):
+        if pid == os.getpid() or info.get("pid") == os.getpid():
+            return None  # this process's own child, or its own note
+        if info.get("hostname") not in (None, _hostname()):
             return None
         try:
             process = psutil.Process(pid)

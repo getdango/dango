@@ -14,7 +14,7 @@ from pathlib import Path
 # that archive while it is still being written.
 _OWN_COPIES = (
     re.compile(r"pre-upgrade-\d{8}T\d{6}Z(-[0-9a-f]{6})?"),
-    re.compile(r"pre-restore-\d{8}-\d{6}-[a-z0-9_]{8}\.tar\.gz(\.part)?"),
+    re.compile(r"pre-restore-\d{8}-\d{6}-[a-z0-9_]{8}\.tar\.gz(\.\d+\.part|\.part)?"),
 )
 
 

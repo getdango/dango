@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -61,7 +62,7 @@ class _McpServer:
 
     def __init__(self, root: Path) -> None:
         env = dict(os.environ, DANGO_PROJECT_ROOT=str(root))
-        self._log = open(root / "mcp_stderr.log", "w", encoding="utf-8")  # noqa: SIM115
+        self._log = tempfile.TemporaryFile("w+", encoding="utf-8")
         self._proc = subprocess.Popen(
             [sys.executable, "-m", "dango.cli.main", "mcp", "run"],
             cwd=root,
@@ -104,7 +105,7 @@ class _McpServer:
         assert self._proc.stdout is not None
         while ids - got.keys():
             line = self._proc.stdout.readline()
-            assert line, "the MCP server closed (see mcp_stderr.log in the project)"
+            assert line, "the MCP server closed"
             reply = json.loads(line)
             if reply.get("id") in ids:
                 got[reply["id"]] = reply

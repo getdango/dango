@@ -14,6 +14,11 @@ from dango.config.comment_backup import keep_comment_copy
 from dango.ingestion.sources.kept_data import kept_data_warnings, owned_staging
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
 from dango.ingestion.sources.setup_hosts import HOST_BEARING_PARAMS, destination_host
+from dango.ingestion.sources.setup_removal_scan import (
+    _downstream_models,
+    _env_vars_matching,
+    _source_monitors,
+)
 from dango.ingestion.sources.setup_schema import (
     MCP_UNSUPPORTED_SOURCE_TYPES,
     REPLACE_MODE_SOURCE_TYPES,
@@ -184,6 +189,27 @@ def update_source(
     description: str | None = None,
     empty_sync_policy: str | None = None,
 ) -> SourceSetupResult:
+    """Update a source's settings. Reads and saves sources.yml under the config lock."""
+    from dango.config import ConfigLoader
+
+    with ConfigLoader(project_root).config_lock():
+        return _update_source_locked(
+            project_root,
+            source_name,
+            params,
+            description=description,
+            empty_sync_policy=empty_sync_policy,
+        )
+
+
+def _update_source_locked(
+    project_root: Path,
+    source_name: str,
+    params: dict[str, Any] | None = None,
+    *,
+    description: str | None = None,
+    empty_sync_policy: str | None = None,
+) -> SourceSetupResult:
     """Update a source's settings with the same validation as create_source.
 
     Existing values are never rewritten unless the caller supplies that key. Supplying a key as
@@ -319,63 +345,6 @@ def set_source_enabled(project_root: Path, source_name: str, enabled: bool) -> b
     return True
 
 
-def _env_vars_matching(project_root: Path, name: str, other_names: list[str]) -> list[str]:
-    """Names (never values) of .env vars for this source, minus longer-named sources' vars."""
-    env_file = project_root / ".env"
-    if not env_file.exists():
-        return []
-    from dango.utils.env_file import parse_env_file
-    from dango.utils.project_env import read_env_text
-
-    def token(n: str) -> str:
-        """Env var prefix for a source name."""
-        return n.upper().replace("-", "_")
-
-    def belongs(var: str, n: str) -> bool:
-        """True if var is named for source n."""
-        return var.startswith(token(n) + "_") or var == token(n)
-
-    longer = [o for o in other_names if o.startswith(f"{name}_")]
-    return [
-        k
-        for k in parse_env_file(read_env_text(env_file))
-        if belongs(k, name) and not any(belongs(k, o) for o in longer)
-    ]
-
-
-def _downstream_models(project_root: Path, name: str, other_names: list[str]) -> list[str]:
-    from dango.transformation.model_common import CUSTOM_MODEL_LAYERS, iter_model_files
-    from dango.transformation.model_sql import extract_refs
-
-    found: list[str] = []
-    for path, layer in iter_model_files(project_root):
-        if layer not in CUSTOM_MODEL_LAYERS:
-            continue
-        try:
-            refs, sources = extract_refs(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError):
-            continue  # unreadable model file: cannot be shown to depend on the source
-        if any(owned_staging(r, name, other_names) for r in refs) or any(
-            s.split(".")[0] == name for s in sources
-        ):
-            found.append(f"{layer}.{path.stem}")
-    return found
-
-
-def _source_monitors(project_root: Path, name: str, other_names: list[str]) -> list[str]:
-    """Monitors on raw_{name}.<t> or staging.stg_{name}__<x> (how add_analysis_monitors writes)."""
-    from dango.analysis.config import load_monitors_config
-
-    out: list[str] = []
-    for m in load_monitors_config(project_root).monitors:
-        schema, _, table = m.source_table.partition(".")
-        if schema == f"raw_{name}" or (
-            schema == "staging" and owned_staging(table, name, other_names)
-        ):
-            out.append(m.name)
-    return out
-
-
 def _remove_config_toml_section(
     project_root: Path, st: str, name: str, same_type: list[str], result: SourceRemovalResult
 ) -> None:
@@ -463,8 +432,13 @@ def remove_source(
         result.warnings.append(f"Could not read monitors config: {exc}")
 
     if not dry_run:
-        config.sources.sources = others
-        ConfigLoader(project_root).save_sources_config(config.sources)
+        # Only a fresh read is saved, under the lock: sources another command added or changed
+        # since the first read stay as they are.
+        loader = ConfigLoader(project_root)
+        with loader.config_lock():
+            fresh, _ = _load_with_source(project_root, source_name)
+            fresh.sources.sources = [s for s in fresh.sources.sources if s.name != source_name]
+            loader.save_sources_config(fresh.sources)
     _remove_config_toml_section(
         project_root, st, source_name, [s.name for s in others if s.type.value == st], result
     )

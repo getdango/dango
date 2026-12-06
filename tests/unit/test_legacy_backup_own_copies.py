@@ -46,6 +46,7 @@ class TestOwnCopiesAreNotReported:
     def test_an_unfinished_pre_restore_archive_is_not_reported(self, tmp_path: Path) -> None:
         backups = _backups(tmp_path)
         (backups / "pre-restore-20261201-101500-k3j_x9q2.tar.gz.part").write_bytes(b"x")
+        (backups / "pre-restore-20261201-101501-a1b2c3d4.tar.gz.4242.part").write_bytes(b"x")
         assert find_legacy_backup_artifacts(tmp_path) == []
 
 

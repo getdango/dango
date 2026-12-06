@@ -112,7 +112,46 @@ class TestDeadSyncProcess:
         assert row is not None and row["status"] != STATUS_RUNNING
 
 
+class TestRowAlreadyClosedByTheSyncProcess:
+    def test_a_row_the_child_closed_is_not_overwritten(self, tmp_path: Path) -> None:
+        from dango.platform.scheduling.history import STATUS_FAILED, record_failure
+        from dango.platform.scheduling.history_close import record_failure_if_running
+
+        db_path = _scheduler_db(tmp_path)
+        record_id = record_start(db_path, "scheduler", sources=["orders"])
+        record_failure(db_path, record_id, "its own reason")
+
+        changed = record_failure_if_running(db_path, record_id, "process ended")
+
+        row = get_execution_record(db_path, record_id)
+        assert changed is False
+        assert row is not None and row["status"] == STATUS_FAILED
+        assert row["error"] == "its own reason"
+
+    def test_a_running_row_is_closed(self, tmp_path: Path) -> None:
+        from dango.platform.scheduling.history_close import record_failure_if_running
+
+        db_path = _scheduler_db(tmp_path)
+        record_id = record_start(db_path, "scheduler", sources=["orders"])
+
+        assert record_failure_if_running(db_path, record_id, "process ended") is True
+        row = get_execution_record(db_path, record_id)
+        assert row is not None and row["status"] != STATUS_RUNNING
+
+
 class TestLeftoverStatusFiles:
+    def test_only_the_files_of_dead_syncs_are_removed(self, tmp_path: Path) -> None:
+        import os
+
+        dead = _status_file(tmp_path, "old1", phase="data_load", pid=_dead_pid())
+        alive = _status_file(tmp_path, "live1", phase="data_load", pid=os.getpid())
+        no_pid = _status_file(tmp_path, "nopid", phase="starting")
+
+        sync_process.clean_dead_status_files(tmp_path)
+
+        assert not dead.exists()
+        assert alive.exists() and no_pid.exists()
+
     def test_the_watcher_start_removes_a_dead_syncs_status_file(self, tmp_path: Path) -> None:
         dead = _status_file(tmp_path, "old1", phase="data_load", pid=_dead_pid())
         import os

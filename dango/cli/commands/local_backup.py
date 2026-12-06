@@ -16,7 +16,6 @@ import shutil
 import tarfile
 import tempfile
 import time
-import zlib
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -34,6 +33,14 @@ from dango.cli.commands.local_backup_files import (
     member_rel_path,
     replace_file,
     reset_state_for_restored_warehouse,
+)
+from dango.cli.commands.local_backup_partials import (
+    DAMAGED_ARCHIVE_ERRORS,
+    archive_error_text,
+    finished_name,
+    part_suffix,
+    remove_stale_parts,
+    stale_parts,
 )
 from dango.cli.utils import require_project_context, safe_confirm
 from dango.platform.cloud.backup import (
@@ -95,16 +102,6 @@ def _live_sidecars(project_root: Path, fpath: str) -> list[str]:
     ]
 
 
-# A cut-off .tar.gz raises EOFError (or zlib.error when damaged), not a TarError
-_DAMAGED_ARCHIVE_ERRORS = (EOFError, zlib.error)
-
-
-def _archive_error_text(exc: BaseException) -> str:
-    if isinstance(exc, _DAMAGED_ARCHIVE_ERRORS):
-        return "the archive is incomplete or damaged (was it fully copied or downloaded?)"
-    return str(exc)
-
-
 def _create_safety_backup(project_root: Path) -> Path | None:
     """Create a safety backup before restore. Returns path or None on failure.
 
@@ -118,8 +115,12 @@ def _create_safety_backup(project_root: Path) -> Path | None:
 
     try:
         backup_dir.mkdir(parents=True, exist_ok=True)
+        if gone := remove_stale_parts(backup_dir):
+            console.print(
+                f"[dim]Removed {len(gone)} unfinished copy(ies) of an interrupted restore.[/dim]"
+            )
         fd, name = tempfile.mkstemp(
-            prefix=f"pre-restore-{timestamp}-", suffix=".tar.gz.part", dir=backup_dir
+            prefix=f"pre-restore-{timestamp}-", suffix=f".tar.gz{part_suffix()}", dir=backup_dir
         )
         safety_path = Path(name)
         # dereference: tarfile would store a second (hard linked) name of a file as a link
@@ -162,7 +163,7 @@ def _create_safety_backup(project_root: Path) -> Path | None:
                     add_tree(tf, src.resolve(), dpath)
             for sidecar in carried:
                 tf.add(os.path.realpath(project_root / sidecar), arcname=sidecar)
-        finished = safety_path.with_name(safety_path.name.removesuffix(".part"))
+        finished = finished_name(safety_path)
         os.replace(safety_path, finished)
         return finished
     except (OSError, tarfile.TarError) as exc:
@@ -353,6 +354,11 @@ def backup_group(ctx: click.Context) -> None:
         reverse=True,
     )
 
+    if unfinished := stale_parts(backup_dir):
+        console.print(
+            f"[yellow]{len(unfinished)} unfinished restore copy(ies) in .dango/backups "
+            "(from an interrupted restore, safe to delete; the next restore removes them).[/yellow]"
+        )
     if not archives:
         console.print("[yellow]No backups found.[/yellow]")
         return
@@ -394,9 +400,9 @@ def backup_restore(ctx: click.Context, file: str, yes: bool) -> None:
     # Links and special files are never restored: refuse before changing anything.
     try:
         unsafe = unsafe_tar_members(archive_path)
-    except (OSError, tarfile.TarError, *_DAMAGED_ARCHIVE_ERRORS) as exc:
+    except (OSError, tarfile.TarError, *DAMAGED_ARCHIVE_ERRORS) as exc:
         console.print(
-            f"[red]Error:[/red] Cannot read backup archive: {escape(_archive_error_text(exc))}"
+            f"[red]Error:[/red] Cannot read backup archive: {escape(archive_error_text(exc))}"
         )
         raise click.Abort() from exc
     if unsafe:
@@ -463,8 +469,8 @@ def _restore_locked(project_root: Path, archive_path: Path, yes: bool) -> None:
         # Without a safety backup, a live WAL may hold the only copy of recent writes.
         keep = "" if safety_path else f".pre-restore-{time.strftime('%Y%m%d-%H%M%S')}"
         skipped = _extract_archive(archive_path, project_root, keep_wal_suffix=keep)
-    except (OSError, tarfile.TarError, *_DAMAGED_ARCHIVE_ERRORS) as exc:
-        console.print(f"[red]Error:[/red] Restore failed: {escape(_archive_error_text(exc))}")
+    except (OSError, tarfile.TarError, *DAMAGED_ARCHIVE_ERRORS) as exc:
+        console.print(f"[red]Error:[/red] Restore failed: {escape(archive_error_text(exc))}")
         if safety_path and safety_path.exists():
             # A Windows path cannot contain '"', so double quotes are always enough there.
             quoted = f'"{safety_path}"' if os.name == "nt" else shlex.quote(str(safety_path))

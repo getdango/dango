@@ -50,7 +50,8 @@ class TestSafetyBackupInProgress:
             with pytest.raises(KeyboardInterrupt):
                 _create_safety_backup(tmp_path)
 
-        assert list((tmp_path / ".dango" / "backups").glob("*.tar.gz")) == []
+        # nothing at all is left: neither an archive nor the unfinished `.part` file
+        assert list((tmp_path / ".dango" / "backups").iterdir()) == []
 
     def test_while_it_is_written_no_archive_name_exists_yet(self, tmp_path: Path) -> None:
         """A process killed outright leaves no cleanup: what it leaves must not look finished."""
@@ -80,6 +81,52 @@ class TestSafetyBackupInProgress:
         assert path is not None and path.name.endswith(".tar.gz")
         assert path.parent.joinpath(path.name).stat().st_size > 0
         assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+
+def _dead_pid() -> int:
+    import subprocess
+    import sys
+
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
+
+
+@pytest.mark.unit
+class TestUnfinishedCopiesOfAnInterruptedRestore:
+    NAME = "pre-restore-20261201-101500-k3j_x9q2.tar.gz.{pid}.part"
+
+    def _project(self, tmp_path: Path) -> Path:
+        (tmp_path / "dbt" / "models").mkdir(parents=True)
+        (tmp_path / "dbt" / "models" / "a.sql").write_text("select 1", encoding="utf-8")
+        (tmp_path / ".dango" / "backups").mkdir(parents=True)
+        return tmp_path
+
+    def test_the_listing_says_they_are_safe_to_delete(self, tmp_path: Path) -> None:
+        backups = self._project(tmp_path) / ".dango" / "backups"
+        (backups / self.NAME.format(pid=_dead_pid())).write_bytes(b"x")
+
+        result = _invoke(tmp_path, [])
+
+        assert "unfinished restore copy" in _plain(result)
+        assert "safe to delete" in _plain(result)
+
+    def test_the_next_restore_removes_only_the_dead_ones_it_named(self, tmp_path: Path) -> None:
+        import os
+
+        from dango.cli.commands.local_backup import _create_safety_backup
+
+        backups = self._project(tmp_path) / ".dango" / "backups"
+        dead = backups / self.NAME.format(pid=_dead_pid())
+        live = backups / f"pre-restore-20261201-101501-a1b2c3d4.tar.gz.{os.getpid()}.part"
+        mine_not = backups / "notes-from-the-user.part"  # not named by Dango
+        for path in (dead, live, mine_not):
+            path.write_bytes(b"x")
+
+        _create_safety_backup(tmp_path)
+
+        assert not dead.exists()
+        assert live.exists() and mine_not.exists()
 
 
 @pytest.mark.unit

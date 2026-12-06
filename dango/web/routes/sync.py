@@ -27,6 +27,7 @@ from dango.platform.scheduling.history import (
     record_failure,
     record_start,
 )
+from dango.platform.scheduling.history_close import record_failure_if_running
 from dango.utils.redact import redact_project_text
 from dango.validation import (
     parse_backfill_duration,
@@ -139,7 +140,7 @@ async def _rerun_when_free(source_name: str, project_root: Any) -> None:
             "message": f"Running the queued sync of {source_name}",
         }
     )
-    await run_sync_task(source_name, False, None, None)
+    await run_sync_task(source_name, False, None, None, rerun_if_busy=True)
 
 
 def _queue_rerun(source_name: str, project_root: Any) -> None:
@@ -168,8 +169,14 @@ async def run_sync_task(
     start_date: str | None,
     end_date: str | None,
     allow_empty_replace: bool | None = None,
+    rerun_if_busy: bool = False,
 ) -> None:
-    """Run sync task in a subprocess, polling for status and broadcasting updates."""
+    """Run sync task in a subprocess, polling for status and broadcasting updates.
+
+    With *rerun_if_busy* (a file upload asked for this sync), a plain sync that was refused because
+    the source was already syncing is run once more when that sync ends: the file may have arrived
+    after that sync listed its files. A Sources page click is not re-run: its refusal says so.
+    """
     from dango.platform.sync_process import (
         cleanup_sync_status,
         launch_sync_subprocess,
@@ -247,12 +254,13 @@ async def run_sync_task(
         if not success:
             # the process may have died before it closed its own row
             try:
-                record_failure(db_path, record_id, error_message or "Sync failed")
+                record_failure_if_running(db_path, record_id, error_message or "Sync failed")
             except Exception:
                 _logger.warning("sync_row_not_closed", source=source_name, exc_info=True)
             # a plain sync refused because the source was already syncing is run once more
             plain = not (full_refresh or start_date or end_date)
-            if plain and (result or {}).get("error_type") == ALREADY_RUNNING_ERROR_TYPE:
+            refused = (result or {}).get("error_type") == ALREADY_RUNNING_ERROR_TYPE
+            if rerun_if_busy and plain and refused:
                 _queue_rerun(source_name, project_root)
 
         # Cleanup status file

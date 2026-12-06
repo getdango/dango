@@ -54,9 +54,15 @@ def _file_callback(tmp_path: Path, debounce: int = 600):
     raise AssertionError("no file_sync target")
 
 
+def _sync_target(command: list[str]) -> str | None:
+    """The source a `dango sync` command line names, None for a sync of every source."""
+    after = command[command.index("sync") + 1 :]
+    return after[0] if after else None
+
+
 @pytest.mark.unit
 class TestBusyRerun:
-    def test_a_refused_sync_queues_one_rerun_and_says_so(self, tmp_path: Path, capsys) -> None:
+    def test_a_refused_source_is_waited_for_and_said_so(self, tmp_path: Path, capsys) -> None:
         callback = _file_callback(tmp_path)
         with (
             patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
@@ -65,34 +71,43 @@ class TestBusyRerun:
             callback({"files": ["a.csv"]})
             callback({"files": ["b.csv"]})
 
-        assert timer.call_count == 1  # coalesced: two refusals, one queued re-run
-        delay = timer.call_args.args[0]
-        assert delay > 0
-        assert "re-run" in capsys.readouterr().out.lower()
+        assert timer.call_count == 1  # coalesced: two refusals, one waiting timer
+        out = capsys.readouterr().out
+        assert "orders" in out and "synced once" in out
 
-    def test_the_queued_rerun_runs_the_sync_again(self, tmp_path: Path) -> None:
+    def test_only_the_refused_source_is_synced_again_after_its_lock_is_free(
+        self, tmp_path: Path
+    ) -> None:
+        from dango.ingestion.source_lock import source_sync_lock
+
         callback = _file_callback(tmp_path)
         with (
             patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
-        fire = timer.call_args.args[1]
+        check = timer.call_args.args[1]
 
-        with patch("subprocess.run", return_value=_done(0)) as run:
-            fire()
-        assert run.call_count == 1
-        assert run.call_args.args[0][-1] == "sync"
+        with source_sync_lock(tmp_path, "orders") as busy:  # orders is still syncing
+            assert busy is None
+            with patch("subprocess.run", return_value=_done(0)) as run, patch("threading.Timer"):
+                check()
+            assert run.call_count == 0  # nothing runs while it is locked, and no sync of "users"
 
-    def test_a_rerun_that_is_refused_again_is_queued_again(self, tmp_path: Path) -> None:
+        with patch("subprocess.run", return_value=_done(0)) as run, patch("threading.Timer") as t2:
+            check()
+        assert [_sync_target(c.args[0]) for c in run.call_args_list] == ["orders"]
+        assert t2.call_count == 0  # nothing is waiting any more: no further runs
+
+    def test_a_source_refused_again_on_its_own_run_waits_again(self, tmp_path: Path) -> None:
         callback = _file_callback(tmp_path)
         with (
             patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
-            fire = timer.call_args.args[1]
-            fire()
+            check = timer.call_args.args[1]
+            check()
         assert timer.call_count == 2
 
     def test_another_failure_is_not_queued(self, tmp_path: Path) -> None:
@@ -104,15 +119,20 @@ class TestBusyRerun:
             callback({"files": ["a.csv"]})
         assert timer.call_count == 0
 
-    def test_a_successful_sync_cancels_the_queued_rerun(self, tmp_path: Path) -> None:
+    def test_a_later_sync_that_was_not_refused_drops_the_wait(self, tmp_path: Path) -> None:
         callback = _file_callback(tmp_path)
         with (
             patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
-        queued = timer.return_value
+        waiting = timer.return_value
 
         with patch("subprocess.run", return_value=_done(0)):
             callback({"files": ["c.csv"]})
-        queued.cancel.assert_called()
+        waiting.cancel.assert_called()
+
+    def test_the_refused_names_are_read_from_the_printed_reason(self) -> None:
+        printed = " ".join(BUSY_OUTPUT.split())
+        assert watcher_runner._refused_sources(printed) == ["orders"]
+        assert watcher_runner._refused_sources("Sync failed: bad credentials") == []
