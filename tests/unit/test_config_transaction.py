@@ -246,6 +246,55 @@ class TestSourceEditDoesNotDropAConcurrentChange:
         assert list(sources_yml.parent.glob("sources.yml.edited-*")) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="the fake editor is a shell script")
+class TestSourceEditHoldsTheLockWhileSaving:
+    def test_a_source_added_between_the_check_and_the_save_is_kept(
+        self, project: Path, tmp_path: Path
+    ) -> None:
+        """The check "unchanged since the editor opened" and the save are one transaction."""
+        import dango.config.transaction as transaction
+
+        editor = _fake_editor(tmp_path, project, other_writer_adds=None)
+        second = SecondWriter(project, "agent_src")
+        real_write = transaction.write_config_text
+        saved: list[str] = []
+
+        def second_writer_then_write(*args: Any, **kwargs: Any) -> None:
+            second.start_and_wait_a_moment()  # just before the user's edit is saved
+            real_write(*args, **kwargs)
+            saved.append(args[1].read_text(encoding="utf-8"))
+
+        with patch.object(transaction, "write_config_text", second_writer_then_write):
+            result = _source_edit(project, editor)
+        second.finish()
+
+        sources_yml = project / ".dango" / "sources.yml"
+        assert result.exit_code == 0, result.output
+        assert len(saved) == 1 and "# user note" in saved[0]  # the edit was saved ...
+        assert "agent_src" in _source_names(project)  # ... and the other writer's source is kept
+        assert list(sources_yml.parent.glob("sources.yml.edited-*")) == []
+
+
+class TestApplySourceRegistersBeforeItWritesDefaults:
+    def test_a_removal_between_the_steps_keeps_the_type_section(self, project: Path) -> None:
+        """Remove the old GA4 source at the moment the new one is being saved."""
+        from dango.ingestion.sources import setup_service
+
+        create_source(project, "google_analytics", "ga_old", {"property_id": "1"})
+        real_append = setup_service.append_source
+
+        def remove_old_then_append(root: Path, config: dict[str, Any]) -> None:
+            remove_source(root, "ga_old", force=True)
+            real_append(root, config)
+
+        with patch.object(setup_service, "append_source", remove_old_then_append):
+            create_source(project, "google_analytics", "ga_new", {"property_id": "2"})
+
+        sections = tomlkit.parse((project / ".dlt" / "config.toml").read_text("utf-8"))["sources"]
+        assert _source_names(project) == {"sa", "sb", "ga_new"}
+        assert "google_analytics" in sections
+
+
 class TestProjectRenameHoldsTheLock:
     def test_a_source_added_during_the_rename_read_is_kept(self, project: Path) -> None:
         from dango.cli.main import cli
