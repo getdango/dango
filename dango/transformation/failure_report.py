@@ -40,6 +40,13 @@ _KIND_HEADER_RE = re.compile(
     r"^(?:Compilation|Parsing|Runtime|Database|Dependency) Error(?: in .*)?$"
 )
 _FIX_PREFIX = "Suggested fix:"
+# A DuckDB message starts with its kind ("Conversion Error: Could not convert string '<cell>' ...").
+# The text after the kind can quote a row's values, so stored and sent text keeps only the kind.
+_DB_KIND_RE = re.compile(r"^([A-Za-z][A-Za-z-]*(?: [A-Za-z-]+){0,3} Error):")
+_WHOLE_KINDS = frozenset({"IO Error"})
+_NODE_RE = re.compile(
+    r"^(?:Failure|(?:(Database|Runtime|Compilation) Error)) in (?!test\b)(\w+) ([^\s(]+)"
+)
 
 
 @dataclass(frozen=True)
@@ -115,15 +122,60 @@ def _suggested_fix(text: str) -> list[str]:
     return []
 
 
+def _without_values(line: str) -> str:
+    """*line*, or only its DuckDB error kind when it is a DuckDB message (which can quote values).
+
+    An ``IO Error`` is kept whole: it names a file and the operating system's reason (a held
+    warehouse lock, a full disk), never a row's values, and it tells the user what to do.
+    """
+    kind = _DB_KIND_RE.match(line)
+    if kind is None or kind.group(1) in _WHOLE_KINDS:
+        return line
+    return kind.group(1)
+
+
+def _failed_nodes(output: str) -> list[str]:
+    """``<type> <name> (<error kind>)`` for each failed model, seed, snapshot or hook block.
+
+    Only dbt's header (node type and name) and the DuckDB kind of the first message line are read.
+    """
+    lines = output.splitlines()
+    start = next((i for i, ln in enumerate(lines) if "Completed with" in ln), None)
+    if start is None:
+        return []
+    nodes: list[list[str]] = []  # [label, dbt kind, DuckDB kind]
+    for line in lines[start + 1 :]:
+        body = _unstamped(line).strip()
+        if body.startswith("Done."):
+            break
+        node = _NODE_RE.match(body) if _HEADER_RE.match(body) else None
+        if node:
+            label = f"{node.group(2)} {node.group(3)}"
+            dbt_kind = f"{node.group(1)} Error" if node.group(1) else ""
+            if nodes and nodes[-1][0] == label:  # `Runtime Error in model x` under `Failure in`
+                nodes[-1][1] = nodes[-1][1] or dbt_kind
+            else:
+                nodes.append([label, dbt_kind, ""])
+            continue
+        db_kind = _DB_KIND_RE.match(body)
+        if nodes and db_kind and not nodes[-1][2]:
+            nodes[-1][2] = db_kind.group(1)
+    # no "name: kind" shape: a name like `x_token` would read as a secret to redact
+    return [f"{label} ({db or dbt or 'error'})" for label, dbt, db in nodes[:_DETAIL_BLOCKS]]
+
+
 def _first_cause(text: str) -> str:
-    """The first line of dbt's output that names an error, with its message line if it has one."""
+    """The first line of dbt's output that names an error, with its message line if it has one.
+
+    A DuckDB message (the line itself or the message under a kind header) is cut to its kind.
+    """
     lines = [_unstamped(ln).strip() for ln in text.splitlines()]
     for i, line in enumerate(lines):
         if _KIND_HEADER_RE.match(line):
-            message = next((ln for ln in lines[i + 1 :] if ln), "")
+            message = _without_values(next((ln for ln in lines[i + 1 :] if ln), ""))
             return f"{line}: {message}" if message else line
         if _CAUSE_RE.search(line):
-            return line
+            return _without_values(line)
     return ""
 
 
@@ -142,16 +194,18 @@ def describe_failure(project_root: Path | None, dbt_output: str) -> FailureText:
 
 
 def reason_line(project_root: Path | None, dbt_output: str, limit: int = REASON_LOG_CHARS) -> str:
-    """One short plain line saying why a ``run_dbt_models`` build failed (for logs).
+    """One short plain line saying why a ``run_dbt_models`` build failed (stored, sent and logged).
 
-    The known reason (notes and dbt's error message); otherwise the first line of dbt's output that
-    names an error. Redacted first, then cut to ``limit``; never contains a newline.
+    The known reason: the notes plus each failed node's name and error kind, never DuckDB's message
+    (it can quote a row's values; the terminal and dbt's own log keep it). Otherwise the first line
+    of dbt's output that names an error, a DuckDB message cut to its kind. Redacted first, then cut
+    to ``limit``; never contains a newline.
     """
     redacted = _ANSI_RE.sub("", redacted_error_text(project_root, dbt_output))
     notes = notes_in(redacted)
     details = _error_details(redacted)
     if _is_explained(notes, details):
-        parts = [*notes, *details]
+        parts = [*notes, *_failed_nodes(redacted)]
     else:
         parts = [_first_cause(redacted) or (notes[0] if notes else "dbt exited with an error")]
     return _one_line("; ".join(parts), limit)

@@ -14,6 +14,7 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 
 from dango.oauth import OAuthManager
+from dango.oauth.exchange_error import facebook_exchange_error
 from dango.oauth.storage import OAuthCredential, OAuthStorage
 
 console = Console()
@@ -761,7 +762,8 @@ class FacebookOAuthProvider(BaseOAuthProvider):
                 return None
 
         except requests.exceptions.RequestException as e:
-            console.print(f"[red]✗ Token exchange failed: {e}[/red]")
-            if hasattr(e.response, "text"):
-                console.print(f"[red]Response: {e.response.text}[/red]")
+            # requests' error text holds the request URL, which carries the app secret and the
+            # token: print the status code and Facebook's own message only
+            reason = facebook_exchange_error(e, secrets=(app_secret, short_token))
+            console.print(f"[red]✗ Token exchange failed: {escape(reason)}[/red]")
             return None

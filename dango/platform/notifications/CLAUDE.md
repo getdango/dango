@@ -9,7 +9,7 @@ Webhook notification infrastructure for sync event notifications. Sends configur
 | File | Purpose | Key Functions/Classes |
 |------|---------|----------------------|
 | `__init__.py` (28 lines) | Re-exports public API from `webhook.py` | `WebhookSender`, `WebhookConfig`, `NotificationConfig`, `EventType`, `EventCategory`, `WebhookPayload`, `load_notification_config`, `should_notify` |
-| `webhook.py` (377 lines) | Event types, config models, event filtering, async sender with retry | `WebhookSender`, `WebhookConfig`, `NotificationConfig`, `EventType`, `EventCategory`, `WebhookPayload`, `EVENT_TO_CATEGORY`, `load_notification_config`, `should_notify` |
+| `webhook.py` (377 lines) | Event types, config models, event filtering, async sender with retry. A failed delivery logs one warning with the webhook name and `error_type` only (no traceback: with locals shown it could print the webhook URL, which is the secret for Slack and Discord) | `WebhookSender`, `WebhookConfig`, `NotificationConfig`, `EventType`, `EventCategory`, `WebhookPayload`, `EVENT_TO_CATEGORY`, `load_notification_config`, `should_notify` |
 | `slack.py` (145 lines) | Slack Block Kit formatter for webhook payloads | `format_slack_message` |
 
 ## Key Conventions
