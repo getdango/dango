@@ -238,3 +238,83 @@ def test_a_backup_that_stopped_nothing_leaves_no_guard(tmp_path: Path) -> None:
         _backup(server, PauseAt(server), tmp_path)
     assert any("systemd-run" in c for c in server.commands), "the guard was never armed"
     assert not server.guard_pending()
+
+
+# ---- restore: the check and the copy are one server command; the stop names the safety backup
+
+
+def _restores_warehouse(command: str) -> bool:
+    """The restore's file copy (the same test the fake uses to mark the warehouse restored)."""
+    return (
+        "runuser" in command
+        and " cp " in command
+        and "/srv/dango/project/data/warehouse.duckdb" in command
+    )
+
+
+def _restores_metabase(command: str) -> bool:
+    return "Refusing to write through a symlink" in command
+
+
+def _safety_backup_named(server: FakeServer, text: str) -> str:
+    """The safety backup the message names; it must be a complete archive on the server."""
+    named = [p for p in server.complete_archives() if p != ARCHIVE and p in text]
+    assert len(named) == 1, f"the message does not name the safety backup: {text}"
+    assert f"dango remote rollback --backup {named[0]}" in text
+    return named[0]
+
+
+@pytest.mark.parametrize(("name", "operation"), [("restore", _restore), ("rollback", _rollback)])
+def test_a_sleep_between_the_last_check_and_the_file_copy_copies_nothing(
+    tmp_path: Path, name: str, operation: Operation
+) -> None:
+    """The guard fires in the moment between the client's last check and its copy command."""
+    server = _server()
+    server.fire_before = _restores_warehouse
+    with pytest.raises(CloudProvisioningError, match=FIRED) as caught:
+        operation(server, PauseAt(server), tmp_path)
+    assert server.fire_before is None, "the copy command never ran"
+    assert server.live_data == "live", f"{name} copied the backup over the running site"
+    text = " ".join(str(caught.value).split())
+    assert "made no further changes" in text
+    assert "partly applied" not in text
+    _safety_backup_named(server, text)
+
+
+def test_a_sleep_between_the_last_check_and_the_metabase_copy_copies_nothing(
+    tmp_path: Path,
+) -> None:
+    server = _server()
+    server.metabase_volume = "/var/lib/docker/volumes/dango-x_metabase-data/_data"
+    server.fire_before = _restores_metabase
+    with pytest.raises(CloudProvisioningError, match=FIRED) as caught:
+        _restore(server, PauseAt(server), tmp_path)
+    assert server.fire_before is None, "the Metabase copy command never ran"
+    assert server.metabase_data == "live", "Metabase's file was replaced under the running site"
+    assert server.live_data == "restored"
+    text = " ".join(str(caught.value).split())
+    assert "partly applied" in text
+    assert "made no further changes" not in text
+    _safety_backup_named(server, text)
+
+
+def test_a_restore_stopped_after_its_file_copy_says_it_may_be_partly_applied(
+    tmp_path: Path,
+) -> None:
+    server = _server()
+    with pytest.raises(CloudProvisioningError, match=FIRED) as caught:
+        _restore(server, PauseAt(server, ("restore_files", "done")), tmp_path)
+    text = " ".join(str(caught.value).split())
+    assert "partly applied" in text
+    assert "made no further changes" not in text
+    _safety_backup_named(server, text)
+
+
+def test_a_restore_stopped_before_its_copy_names_the_safety_backup(tmp_path: Path) -> None:
+    """A plain `dango remote rollback` skips safety backups, so the message must name it."""
+    server = _server()
+    with pytest.raises(CloudProvisioningError, match=FIRED) as caught:
+        _restore(server, PauseAt(server, ("stop_services", "done")), tmp_path)
+    text = " ".join(str(caught.value).split())
+    assert "partly applied" not in text
+    _safety_backup_named(server, text)

@@ -129,6 +129,10 @@ class FakeServer:
     fired: set[str] = field(default_factory=set)  # runs whose guard started the site
     fire_after: str | None = None  # the guard fires once a command containing this has run
     busy_step: bool = False  # a Dango step started by an earlier client still runs
+    #: The guard fires just before the first command this matches runs (a sleep right before it).
+    fire_before: Callable[[str], bool] | None = None
+    metabase_volume: str = ""  # host path of the Metabase volume ("" = none found)
+    metabase_data: str = "live"  # "restored" once a restore copied the backup's H2 into it
     _counter: int = 0
     _order: list[str] = field(default_factory=list)
 
@@ -149,6 +153,9 @@ class FakeServer:
             self.lost = rule.when == "before" or self.lost
         if hit and rule is not None and rule.when == "before":
             raise Killed(f"killed before: {rule.pattern}")
+        if self.fire_before is not None and self.fire_before(command):
+            self.fire_before = None
+            self.fire_guards()
         partial = hit and rule is not None and rule.when == "partial"
         result = self._apply(command, partial=partial)
         if self.fire_after is not None and self.fire_after in command:
@@ -180,8 +187,19 @@ class FakeServer:
         for pattern in self.fail_patterns:
             if pattern in cmd:
                 return self._fail("injected failure")
+        guarded = re.match(r"if \[ -e \S*-fired-(\w+) \]; then echo (\S+); exit \d+; fi; ", cmd)
+        if guarded:  # the marker check inside the same command as the change it guards
+            if guarded.group(1) in self.fired:
+                return CommandResult(stdout=f"{guarded.group(2)}\n", stderr="", exit_code=3)
+            cmd = cmd[guarded.end() :]
         if SERVICE_GUARD_PREFIX in cmd:
             return self._guard_command(cmd)
+        if "docker volume inspect" in cmd and "metabase-data" in cmd:
+            return self._ok(f"{self.metabase_volume}\n" if self.metabase_volume else "")
+        if self.metabase_volume and "Refusing to write through a symlink" in cmd:
+            if f"{self.metabase_volume}/metabase.db.mv.db" in cmd:
+                self.metabase_data = "restored"
+            return self._ok()
         if cmd.startswith("for p in $(pgrep -f "):  # a Dango step outside dango-web?
             return self._ok() if self.busy_step else self._fail()
         if cmd.startswith("cat ") and cmd.endswith(".json 2>/dev/null"):
@@ -316,7 +334,8 @@ class FakeServer:
             self.live_data = "restored"
             return self._ok()
         if cmd.startswith("test -f ") and "/metabase/" in cmd:
-            return self._fail()  # the archive holds no Metabase database
+            # The archive holds a Metabase database only when the server has a volume for it.
+            return self._ok() if self.metabase_volume else self._fail()
         return self._ok()
 
     def _guard_command(self, cmd: str) -> CommandResult:
