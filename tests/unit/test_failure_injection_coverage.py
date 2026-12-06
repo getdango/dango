@@ -52,9 +52,6 @@ NOT_REACHED = {
     "dango.cli.commands.local_backup._checkpoint_database": (
         "runs only when the warehouse has a live WAL file; the scenarios close DuckDB cleanly"
     ),
-    "dango.cli.commands.local_backup._create_safety_backup": (
-        "its only delete removes the safety archive it was writing when that write failed"
-    ),
     "dango.ingestion.csv_loader._empty_replace_block": (
         "undoes this run's added columns when every file is gone and the schema had changed"
     ),

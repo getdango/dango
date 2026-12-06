@@ -425,6 +425,15 @@ def _run_coalesced_dbt(project_root: Path) -> bool:
     if not pending:
         return True
 
+    # Loaded data the models do not show yet. Marked before dbt starts: a process killed from
+    # here on has already consumed the list, and the marks are what is left of it.
+    try:
+        from dango.utils.dbt_status import mark_source_models_stale
+
+        mark_source_models_stale(project_root, pending)
+    except Exception:
+        logger.debug("mark_stale_before_coalesced_dbt", exc_info=True)
+
     from dango.exceptions import DbtLockError
     from dango.transformation.docs_locked import generate_dbt_docs_locked
     from dango.utils.activity_log import log_activity as log_activity_fn
@@ -560,6 +569,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
     source_names = list(sources)
 
     record_id: int | None = None
+    sync_id: str | None = None
 
     try:
         resolved = _resolve_sources(project_root, source_names)
@@ -884,6 +894,14 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
             error="Job timed out",
             duration_seconds=elapsed,
         )
+
+    except (KeyboardInterrupt, SystemExit):
+        # A stop signal passes the handlers above: close what this run opened, then let it go on
+        log_activity(project_root, "warning", f"schedule:{schedule_name}", "Sync stopped")
+        _try_finish_record(project_root, schedule_name, record_id, "record_cancellation")
+        if sync_id is not None:
+            cleanup_sync_status(project_root, sync_id=sync_id)
+        raise
 
     except JobCancelledError:
         elapsed = time.monotonic() - t0

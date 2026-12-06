@@ -26,6 +26,9 @@ from dango.utils.safe_names import contained_child
 
 logger = get_logger(__name__)
 
+# The words of the refusal text that name this cause, for code that only sees a sync's printed output
+ALREADY_RUNNING_PHRASE = "a sync of this source is already running"
+
 # error_type of a source that was not synced because a sync of it was already running
 ALREADY_RUNNING_ERROR_TYPE = "already_running"
 
@@ -113,7 +116,7 @@ def _already_running_message(source_name: str, holder_path: Path) -> str:
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return (
-        f"Source '{source_name}' was not synced: a sync of this source is already running{who}. "
+        f"Source '{source_name}' was not synced: {ALREADY_RUNNING_PHRASE}{who}. "
         "Nothing was loaded or changed. Run it again when that sync has finished. If that process "
         "is stuck, ending it releases the source."
     )

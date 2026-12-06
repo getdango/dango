@@ -218,7 +218,12 @@ async def upload_csv_to_source(
         # Only trigger sync if explicitly requested (for batch upload optimization)
         if trigger_sync and background_tasks:
             background_tasks.add_task(
-                run_sync_task, source_name, full_refresh=False, start_date=None, end_date=None
+                run_sync_task,
+                source_name,
+                full_refresh=False,
+                start_date=None,
+                end_date=None,
+                rerun_if_busy=True,
             )
             logger.info(f"Triggered immediate sync for source '{source_name}'")
 

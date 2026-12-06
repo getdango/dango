@@ -25,6 +25,7 @@ from dango.cli.commands.schedule import (
     _SLUG_RE,
     _load_schedules_yaml,
     _save_schedules_yaml,
+    _schedules_lock,
     webhook,
 )
 from dango.cli.utils import safe_confirm
@@ -113,6 +114,7 @@ def webhook_add(ctx: click.Context) -> None:
     # Prompt for event toggles only when no notification settings exist yet
     # (i.e., first webhook being added). Subsequent webhooks inherit existing settings.
     has_event_settings = "on_success" in notifications or "on_failure" in notifications
+    event_settings: dict[str, bool] = {}
     if not has_event_settings:
         event_answers = inquirer.prompt(
             [
@@ -126,18 +128,29 @@ def webhook_add(ctx: click.Context) -> None:
         )
         if event_answers is None:
             return
-        notifications["on_success"] = "success" in event_answers["events"]
-        notifications["on_failure"] = "failure" in event_answers["events"]
-        notifications["on_stale"] = "stale" in event_answers["events"]
+        event_settings = {
+            "on_success": "success" in event_answers["events"],
+            "on_failure": "failure" in event_answers["events"],
+            "on_stale": "stale" in event_answers["events"],
+        }
 
     entry: dict[str, str] = {
         "name": answers["name"],
         "url": answers["url"],
         "format": answers["format"],
     }
-    webhooks.append(entry)
-
-    _save_schedules_yaml(project_root, data)
+    # Read again under the lock: another command may have saved since the prompts began
+    with _schedules_lock(project_root):
+        data = _load_schedules_yaml(project_root)
+        notifications = data.setdefault("notifications", {})
+        webhooks = notifications.setdefault("webhooks", [])
+        if any(wh.get("name") == entry["name"] for wh in webhooks):
+            console.print(f"[red]Error:[/red] Webhook '{entry['name']}' already exists.")
+            raise SystemExit(1)
+        for key, value in event_settings.items():
+            notifications.setdefault(key, value)
+        webhooks.append(entry)
+        _save_schedules_yaml(project_root, data)
     console.print(f"[green]Webhook '{answers['name']}' added.[/green]")
 
 
@@ -174,8 +187,16 @@ def webhook_remove(ctx: click.Context, name: str, yes: bool) -> None:
             console.print("[dim]Cancelled.[/dim]")
             return
 
-    webhooks.pop(found_idx)
-    _save_schedules_yaml(project_root, data)
+    # Read again under the lock: another command may have saved since the question
+    with _schedules_lock(project_root):
+        data = _load_schedules_yaml(project_root)
+        webhooks = data.get("notifications", {}).get("webhooks", [])
+        index = next((i for i, wh in enumerate(webhooks) if wh.get("name") == name), None)
+        if index is None:
+            console.print(f"[red]Error:[/red] Webhook '{name}' not found.")
+            raise SystemExit(1)
+        webhooks.pop(index)
+        _save_schedules_yaml(project_root, data)
     console.print(f"[green]Webhook '{name}' removed.[/green]")
 
 
