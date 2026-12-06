@@ -212,7 +212,10 @@ EXCLUDED_PATHS: dict[str, str] = {
     ".dango/secrets": "per-machine secrets",
     ".dango/ssh": "per-machine SSH keys",
     ".dango/known_hosts": "per-machine SSH host keys",
-    ".dango/state": "runtime state (locks, deploy state), rebuilt on start",
+    ".dango/state": (
+        "runtime state (locks, deploy state), rebuilt on start; also the possible-duplicates "
+        "warnings, which are not rebuilt: a restore does not bring them back"
+    ),
     ".dango/history": "sync history, rebuilt by later syncs",
     ".dango/dbt_model_status.json": "runtime status, rebuilt by the next dbt run",
     ".dango/logs/scripts": "script run logs",

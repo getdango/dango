@@ -1520,6 +1520,10 @@ def status(ctx: click.Context) -> None:
         except Exception:
             logger.debug("oauth_token_display_failed", exc_info=True)
 
+        from .source_duplicates import print_duplicate_warnings
+
+        print_duplicate_warnings(project_root)
+
         # Print quick start commands
         any_running = fastapi_status["running"] or bool(docker_statuses)
         if not any_running:
