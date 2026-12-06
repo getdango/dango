@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -31,11 +31,7 @@ from dango.platform.cloud.ssh import CommandResult, SSHManager
 from tests.factories.backup_shell import ShellSSH, run_spaces_restore
 from tests.factories.sync_holder import syncing_elsewhere, wait_for
 
-pytestmark = [
-    pytest.mark.unit,
-    # The server is Linux; the generated shell needs bash.
-    pytest.mark.skipif(sys.platform == "win32", reason="server shell"),
-]
+pytestmark = pytest.mark.unit
 
 NAME = "ev"
 TOP = "backup-20260101-000000"
@@ -105,7 +101,7 @@ def _patched(tmp_path: Path, project: Path, **hooks: Any) -> Iterator[SimpleName
 
 
 def _ssh_restore(ssh: ShellSSH, archive: Path) -> backup.RestoreResult:
-    return backup.restore_from_archive(ssh, str(archive))  # type: ignore[arg-type]
+    return backup.restore_from_archive(cast(Any, ssh), str(archive))
 
 
 def _staging_left(tmp_path: Path) -> list[Path]:
@@ -212,7 +208,7 @@ def test_every_failing_exit_releases_the_sources(
     tmp_path: Path, server: tuple[Path, Path], hooks: dict[str, Any], error: type[BaseException]
 ) -> None:
     project, archive = server
-    ssh = ShellSSH(tmp_path / "shim", fail_cp_match=None if hooks else "warehouse")
+    ssh = ShellSSH(tmp_path / "shim", fail_cp_match=None if hooks else "data/.")
     with _patched(tmp_path, project, **hooks), pytest.raises(error):
         _ssh_restore(ssh, archive)
     assert not _busy(project)
@@ -314,13 +310,13 @@ def test_a_spaces_restore_holds_the_locks_until_the_copy_ends(
     project, _archive = server
     seen: dict[str, bool] = {}
 
-    class Events(list):  # type: ignore[type-arg]
+    class Events(list[str]):
         def append(self, event: str) -> None:
             if event == "start":
                 seen["start"] = _busy(project)
             elif event == "stop":
                 seen["stop"] = _busy(project)
-            elif " cp " in event and "warehouse" in event:
+            elif " cp " in event and "/data/." in event:
                 seen["copy"] = _busy(project)
             super().append(event)
 
@@ -336,7 +332,7 @@ def test_a_failed_spaces_restore_releases_the_locks(
 ) -> None:
     project, _archive = server
     with pytest.raises(CloudProvisioningError):
-        run_spaces_restore(tmp_path, project, TOP, fail_cp_match="warehouse")
+        run_spaces_restore(tmp_path, project, TOP, fail_cp_match="data/.")
     assert not _busy(project)
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import stat
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
@@ -96,12 +97,44 @@ def _open_lock_file(path: Path) -> int:
         return os.open(path, os.O_RDONLY | _NOFOLLOW)
 
 
+def _give_to_project_user(fd: int, state_dir: Path) -> None:
+    """Run as root, hand what root made for a lock to the owner of ``.dango/state``.
+
+    A lock folder or file left to root keeps the server's service user from locking its syncs.
+    POSIX only, best effort: never a reason not to lock.
+    """
+    geteuid, fchown = getattr(os, "geteuid", None), getattr(os, "fchown", None)
+    if geteuid is None or fchown is None or geteuid() != 0:
+        return
+    try:
+        owner, made = os.stat(state_dir), os.fstat(fd)
+        # one link only: never hand over a file that also lives somewhere else
+        single = stat.S_ISDIR(made.st_mode) or made.st_nlink == 1
+        if made.st_uid == 0 and owner.st_uid != 0 and single:
+            fchown(fd, owner.st_uid, owner.st_gid)
+    except OSError as exc:
+        logger.debug("source_sync_lock_owner_not_set", error_type=type(exc).__name__)
+
+
+def _give_folder_to_project_user(lock_dir: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+    try:
+        fd = os.open(lock_dir, flags)
+    except OSError:  # Windows cannot open a folder, and has no owner to set
+        return
+    try:
+        _give_to_project_user(fd, lock_dir.parent)
+    finally:
+        os.close(fd)
+
+
 def _write_holder(path: Path, operation: str) -> None:
     """Note who holds the lock, for the message of whoever is refused (best effort)."""
     started = datetime.now(tz=timezone.utc).isoformat()
     holder = {"pid": os.getpid(), "started_at": started, "operation": operation}
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o666)
+        _give_to_project_user(fd, path.parent.parent)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(holder, handle)
     except OSError as exc:
@@ -159,10 +192,12 @@ def source_sync_lock(
         try:
             lock_dir = _lock_dir(project_root)
             lock_dir.mkdir(parents=True, exist_ok=True)
+            _give_folder_to_project_user(lock_dir)
             lock_path = contained_child(lock_dir, f"source_{source_name}.lock", "source name")
             holder_path = lock_path.with_suffix(".holder.json")
             fd = _open_lock_file(lock_path)
             _held.add(fd)
+            _give_to_project_user(fd, lock_dir.parent)
             if _try_lock(fd):
                 locked = True
                 _write_holder(holder_path, operation)
