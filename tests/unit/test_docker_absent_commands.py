@@ -6,9 +6,13 @@ an OS-correct actionable failure where it is required.
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
 import re
 import subprocess
+import sys
+import sysconfig
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -51,10 +55,27 @@ def project(fresh_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 @pytest.fixture
 def no_docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A PATH without a docker binary: the real subprocess raises FileNotFoundError."""
+    """A PATH without a docker binary: the real subprocess raises FileNotFoundError.
+
+    The interpreter's scripts folder stays on PATH so dbt is still found: on Windows it is
+    not the folder of python.exe (windows-latest: ``...\\x64\\Scripts``). Windows also finds a
+    program in System32 whatever PATH says, and windows-latest has ``docker.exe`` there, so on
+    Windows starting docker or docker-compose fails the way a missing program does.
+    """
     empty = tmp_path / "empty-bin"
     empty.mkdir()
-    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(empty), sysconfig.get_path("scripts")]))
+    if sys.platform == "win32":
+        real_execute_child = subprocess.Popen._execute_child
+
+        def execute_child(self: subprocess.Popen[Any], args: Any, *rest: Any) -> Any:
+            program = args[0] if isinstance(args, (list, tuple)) else str(args).split()[0]
+            name = Path(str(program)).name.lower().removesuffix(".exe")
+            if name in {"docker", "docker-compose"}:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(program))
+            return real_execute_child(self, args, *rest)
+
+        monkeypatch.setattr(subprocess.Popen, "_execute_child", execute_child)
 
 
 def _invoke(argv: list[str]) -> tuple[int, str]:
