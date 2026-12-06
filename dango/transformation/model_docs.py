@@ -12,6 +12,7 @@ import yaml
 from dango.config.comment_backup import keep_comment_copy
 from dango.config.transaction import config_transaction, write_config_text
 from dango.transformation.model_common import ModelServiceError
+from dango.utils.atomic_files import write_bytes_atomic
 
 
 def _err(errors: list[str]) -> Exception:
@@ -202,33 +203,52 @@ class DocsMemo:
     A failed ``update_model`` / ``remove_model`` must not write the whole docs file back: the
     file holds every model of the layer, and another call may have saved its own entry in
     the meantime (``dbt parse`` runs for seconds, outside the config lock).
+
+    ``note_written()`` (called under the lock, right after the change) records what this call
+    left in the file. ``restore()`` then
+    - leaves the model's entry alone if it no longer matches that (another call changed it),
+    - writes the original bytes back when the file still matches it exactly (comments and
+      formatting come back), and
+    - otherwise puts back this model's entry only.
     """
 
     def __init__(self, project_root: Path, layer: str, model_name: str) -> None:
         self.project_root = project_root
         self.model_name = model_name
+        self._noted = False
+        self._written_entry: dict[str, Any] | None = None
+        self._written_data: dict[str, Any] | None = None
         with config_transaction(project_root):
             self.path = resolve_docs_path(project_root, layer, model_name)
             self.file_existed = self.path.exists()
-            entry = None
-            if self.file_existed:
-                entry = next(
-                    (
-                        m
-                        for m in _model_entries(_load_yaml(self.path))
-                        if m.get("name") == model_name
-                    ),
-                    None,
-                )
-            self.entry = copy.deepcopy(entry)
+            self.raw = self.path.read_bytes() if self.file_existed else None
+            self.entry = self._entry_in(_load_yaml(self.path)) if self.file_existed else None
 
-    def restore(self) -> None:
-        """Put this model's entry back as it was; leave every other entry as it is now."""
+    def _entry_in(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        found = next((m for m in _model_entries(data) if m.get("name") == self.model_name), None)
+        return copy.deepcopy(found)
+
+    def note_written(self) -> None:
+        """Remember what the file holds now (call under the config lock, after the change)."""
+        self._noted = True
+        self._written_data = _load_yaml(self.path) if self.path.exists() else None
+        self._written_entry = self._entry_in(self._written_data) if self._written_data else None
+
+    def restore(self) -> bool:
+        """Undo this call's change to the docs; False if another call changed the entry since."""
         with config_transaction(self.project_root):
             exists = self.path.exists()
+            current = _load_yaml(self.path) if exists else None
+            if self._noted:
+                if (self._entry_in(current) if current else None) != self._written_entry:
+                    return False  # another call changed this model's entry: it is theirs now
+                if current == self._written_data and self.raw is not None:
+                    if not exists or self.path.read_bytes() != self.raw:
+                        write_bytes_atomic(self.path, self.raw)  # nobody else wrote: as it was
+                    return True
             if not exists and self.entry is None:
-                return
-            data = _load_yaml(self.path) if exists else {"version": 2, "models": []}
+                return True
+            data = current if current is not None else {"version": 2, "models": []}
             original = copy.deepcopy(data)
             models = data.get("models")
             models = models if isinstance(models, list) else []
@@ -251,3 +271,4 @@ class DocsMemo:
                 self.path.unlink()
             elif data != original or not exists:
                 _write_yaml(self.path, data)
+            return True
