@@ -31,6 +31,7 @@ class TestFilesKeepParallelChanges:
     def test_env_template(self, tmp_path: Path) -> None:
         from dango.cli import env_helpers
 
+        (tmp_path / ".dango").mkdir()  # a Dango project
         env = tmp_path / ".env"
         env.write_text("EXISTING=1\n", encoding="utf-8")
         second = SecondWriter(

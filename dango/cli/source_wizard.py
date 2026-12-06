@@ -271,10 +271,6 @@ class SourceWizard:
                     # All inputs collected, break out of state machine
                     break
 
-            # Step 6: Write default_config to .dlt/config.toml (for stability across upgrades)
-            if metadata.get("default_config"):
-                self._write_config_template(source_type, metadata)
-
             # Step 6a: Provision geo_targets seed for Google Ads
             if source_type == "google_ads":
                 self._provision_geo_targets(source_name)
@@ -333,6 +329,12 @@ class SourceWizard:
             # Step 9: Only save source config if validation passed or no secrets required
             self._save_source(source_config)
             console.print(f"\n[green]✅ Saved '{source_name}' to sources.yml[/green]")
+
+            # Step 9a: Write default_config to .dlt/config.toml (for stability across upgrades).
+            # After the source is saved, so a removal of another source of this type that runs
+            # meanwhile sees it and keeps the type's section.
+            if metadata.get("default_config"):
+                self._write_config_template(source_type, metadata)
 
             # Step 9b: Show setup guide + secrets.toml template for
             # sources with credentials in secrets.toml (not .env).

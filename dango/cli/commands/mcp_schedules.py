@@ -408,23 +408,25 @@ def set_schedule_enabled(schedule_name: str, enabled: bool) -> dict[str, Any]:
             if idx is None:
                 return _not_found(schedule_name)
             old = schedules[idx]
-            if old.enabled == enabled:
-                return {
-                    "status": "unchanged",
-                    "schedule": _schedule_dict(old),
-                    **_activate(project_root, schedule_name),
-                }
-            new = _rebuild(old, enabled=enabled)
-            schedules[idx] = new
+            unchanged = old.enabled == enabled
             warnings: list[str] = []
-            if enabled:
-                err, warnings = _save_validated(project_root, schedules, schedule_name)
-                if err:
-                    return {"error": err}
-            else:
-                save_schedules_config(project_root, SchedulesConfig(schedules=schedules))
+            if not unchanged:
+                new = _rebuild(old, enabled=enabled)
+                schedules[idx] = new
+                if enabled:
+                    err, warnings = _save_validated(project_root, schedules, schedule_name)
+                    if err:
+                        return {"error": err}
+                else:
+                    save_schedules_config(project_root, SchedulesConfig(schedules=schedules))
     except (ValidationError, ValueError, ConfigError) as e:
         return {"error": _fmt_error(e)}
+    if unchanged:  # the request to the running server is made after the lock is let go
+        return {
+            "status": "unchanged",
+            "schedule": _schedule_dict(old),
+            **_activate(project_root, schedule_name),
+        }
     return _success(project_root, "enabled" if enabled else "disabled", new, warnings)
 
 

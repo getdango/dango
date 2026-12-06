@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from dango.config.comment_backup import keep_comment_copy
+from dango.config.transaction import config_transaction, write_config_text
 from dango.ingestion.sources.kept_data import kept_data_warnings, owned_staging
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
 from dango.ingestion.sources.setup_hosts import HOST_BEARING_PARAMS, destination_host
@@ -369,9 +369,7 @@ def _remove_config_toml_section(
         del sources_section[st]
         if not sources_section:
             del doc["sources"]
-        text = tomlkit.dumps(doc)
-        keep_comment_copy(config_toml, text)
-        config_toml.write_text(text, encoding="utf-8", newline="\n")
+        write_config_text(project_root, config_toml, tomlkit.dumps(doc))
     except Exception as exc:
         result.config_toml_section_removed = False
         result.warnings.append(f"Could not clean up .dlt/config.toml: {exc}")
@@ -431,17 +429,21 @@ def remove_source(
     except Exception as exc:
         result.warnings.append(f"Could not read monitors config: {exc}")
 
-    if not dry_run:
-        # Only a fresh read is saved, under the lock: sources another command added or changed
-        # since the first read stay as they are.
+    if dry_run:
+        _remove_config_toml_section(
+            project_root, st, source_name, [s.name for s in others if s.type.value == st], result
+        )
+    else:
+        # One transaction: the sources.yml entry, and whether [sources.<type>] in config.toml is
+        # still used, both decided from a fresh read (sources another command added or changed
+        # since the first read stay as they are).
         loader = ConfigLoader(project_root)
-        with loader.config_lock():
+        with config_transaction(project_root):
             fresh, _ = _load_with_source(project_root, source_name)
             fresh.sources.sources = [s for s in fresh.sources.sources if s.name != source_name]
             loader.save_sources_config(fresh.sources)
-    _remove_config_toml_section(
-        project_root, st, source_name, [s.name for s in others if s.type.value == st], result
-    )
+            same_type = [s.name for s in fresh.sources.sources if s.type.value == st]
+            _remove_config_toml_section(project_root, st, source_name, same_type, result)
     if not dry_run:
         from dango.ingestion.pipeline_cleanup import clear_state_of_removed_source
 
@@ -460,11 +462,12 @@ def remove_source(
                 from dango.analysis.config import load_monitors_config, save_monitors_config
                 from dango.analysis.models import MonitorsConfig
 
-                cfg = load_monitors_config(project_root)
-                kept = [m for m in cfg.monitors if m.name not in result.monitors_removed]
-                save_monitors_config(
-                    project_root, MonitorsConfig(enabled=cfg.enabled, monitors=kept)
-                )
+                with config_transaction(project_root):
+                    cfg = load_monitors_config(project_root)
+                    kept = [m for m in cfg.monitors if m.name not in result.monitors_removed]
+                    save_monitors_config(
+                        project_root, MonitorsConfig(enabled=cfg.enabled, monitors=kept)
+                    )
             except Exception as exc:
                 result.monitors_removed = []
                 result.warnings.append(f"Could not update monitors.yml: {exc}")

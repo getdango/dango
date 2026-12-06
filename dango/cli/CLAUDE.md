@@ -13,7 +13,7 @@ Click-based command-line interface for all Dango operations — project init, so
 | **commands/** | | |
 | `commands/__init__.py` (4 lines) | Package marker | — |
 | `commands/project.py` (307 lines) | `init`, `rename`, `info` | `init()`, `rename()`, `info()` |
-| `commands/source.py` (~1160 lines) | `source` group (`add`, `list`, `remove`, `edit`, `inspect-state`) + `sync` | `source`, `sync()`, `source_inspect_state()` |
+| `commands/source.py` (~1160 lines) | `source` group (`add`, `list`, `remove`, `edit` (saves under the config lock only if sources.yml is unchanged since the editor opened; otherwise writes the edit to `sources.yml.edited-<time>`), `inspect-state`) + `sync` | `source`, `sync()`, `source_inspect_state()` |
 | `commands/platform.py` (1136 lines) | `start`, `stop`, `status`. A failed `start` stops only what the same run started (see `helpers/start_guard.py`). A busy web port where `lsof`/`ps` cannot run (Windows) aborts `start` without stopping anything: only `web.pid` with a matching process start time is reported as this project's running server | `start()`, `stop()`, `status()` |
 | `commands/auth.py` (666 lines) | `auth` group (13 subcommands: enable, disable, add-user, list-users, reset-password, deactivate-user, reactivate-user, delete-user, status, unlock, change-role, audit, recover) | `auth`, `auth_enable()`, `auth_add_user()`, `auth_change_role()`, `auth_status()`, etc. |
 | `commands/cleanup.py` (388 lines) | `cleanup` command — remove old log archives, dbt artifacts, Python cache | `cleanup()` |

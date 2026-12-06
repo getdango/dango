@@ -5,19 +5,17 @@ Handles loading and validation of YAML configuration files.
 
 from __future__ import annotations
 
-import os
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 import yaml
 from pydantic import ValidationError
 
+from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import format_structured_error
-from dango.utils.file_lock import exclusive_file_lock
 
-from .comment_backup import CommentCopyError, keep_comment_copy
+from .comment_backup import CommentCopyError
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
 from .models import (
     CloudConfig,
@@ -141,48 +139,31 @@ class ConfigLoader:
             ) from e
 
     def config_lock(self) -> AbstractContextManager[bool]:
-        """Hold the project's configuration lock (``.dango/state/config.lock``).
+        """Hold the project's configuration lock; see ``dango.config.transaction``.
 
         Wrap a read-modify-write of a config file in it, so another process's change made in
         between is not saved over. ``save_yaml`` takes it too; one thread may nest the two.
         """
-        return exclusive_file_lock(self.dango_dir / "state" / "config.lock")
+        return config_transaction(self.project_root)
 
     def save_yaml(self, data: dict[str, Any], file_path: Path) -> None:
         """
         Save dict as YAML file atomically.
 
-        Uses a uniquely named temp file + atomic rename, under the config lock, so two writers
-        never share a temp file and a failed write never damages the file. A file whose
-        comments the rewrite would drop is copied first (see ``comment_backup``).
+        Written by ``write_config_text``: a uniquely named temp file and an atomic rename under
+        the config lock, so two writers never share a temp file and a failed write never damages
+        the file. A file whose comments the rewrite would drop is copied first.
 
         Args:
             data: Data to save
             file_path: Output file path
         """
-        # Ensure parent directory exists
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-
-        temp_path = file_path.with_name(f".{file_path.name}.{uuid4().hex}.tmp")
-
         try:
             text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
-            with self.config_lock():
-                keep_comment_copy(file_path, text)
-                with open(temp_path, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(text)
-
-                # Atomic rename (overwrites destination, also on Windows)
-                os.replace(temp_path, file_path)
-
+            write_config_text(self.project_root, file_path, text)
         except CommentCopyError:
             raise
         except Exception as e:
-            # Clean up temp file if it exists
-            try:
-                temp_path.unlink(missing_ok=True)
-            except Exception:  # noqa: BLE001
-                pass
             raise ConfigError(f"Error writing {file_path}: {e}") from e
 
     def load_project_context(self) -> ProjectContext:

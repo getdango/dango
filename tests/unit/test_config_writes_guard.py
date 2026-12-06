@@ -76,6 +76,10 @@ ALLOWED: dict[tuple[str, str], str] = {
         "ConfigLoader.save_cloud_config",
     ): "cloud.yml: written by the deploy commands, one at a time",
     ("transformation/model_docs.py", "remove_model_docs"): "dbt model docs",
+    (
+        "oauth/storage.py",
+        "OAuthStorage._save_secrets",
+    ): "inside config_transaction; the writer is write_private_text, which tests replace here",
     # files that are not read-modify-written by two commands at once
     (
         "cli/init.py",

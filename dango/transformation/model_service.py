@@ -433,11 +433,13 @@ def remove_model(
             try:
                 from dango.analysis.config import load_monitors_config, save_monitors_config
                 from dango.analysis.models import MonitorsConfig
+                from dango.config.transaction import config_transaction
 
-                cfg = load_monitors_config(project_root)
-                kept = [m for m in cfg.monitors if m.name not in monitors]
-                # MonitorsConfig is frozen — create a new instance
-                save_monitors_config(project_root, MonitorsConfig(monitors=kept))
+                with config_transaction(project_root):
+                    cfg = load_monitors_config(project_root)
+                    kept = [m for m in cfg.monitors if m.name not in monitors]
+                    # MonitorsConfig is frozen — create a new instance
+                    save_monitors_config(project_root, MonitorsConfig(monitors=kept))
             except CommentCopyError as exc:
                 result.warnings.append(f"Could not update monitors.yml: {exc}")
             except Exception:  # noqa: BLE001

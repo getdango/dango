@@ -9,7 +9,7 @@ from typing import Any
 import toml
 from rich.console import Console
 
-from dango.config.comment_backup import keep_comment_copy
+from dango.config.transaction import config_transaction, write_config_text
 from dango.error_format import format_structured_error
 from dango.exceptions import ConfigError
 from dango.utils.private_files import write_private_text
@@ -253,22 +253,15 @@ truncate_staging_dataset = true
             secrets: Dictionary of secrets to save
             merge: If True, merge with existing secrets. If False, overwrite completely.
         """
-        # Ensure .dlt directory exists
-        self.dlt_dir.mkdir(exist_ok=True)
-
-        # Load existing secrets if merging
-        if merge and self.secrets_file.exists():
-            existing_secrets = self.load_secrets()
-            # Deep merge
-            merged = self._deep_merge(existing_secrets, secrets)
-        else:
-            merged = secrets
-
-        # Write to file
-        text = toml.dumps(merged)
-        keep_comment_copy(self.secrets_file, text)
-        with open(self.secrets_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        # Read, merge and write with no other change in between
+        with config_transaction(self.project_root):
+            if merge and self.secrets_file.exists():
+                merged = self._deep_merge(self.load_secrets(), secrets)
+            else:
+                merged = secrets
+            write_config_text(
+                self.project_root, self.secrets_file, toml.dumps(merged), private=True
+            )
 
         console.print("[green]✓[/green] Saved credentials to .dlt/secrets.toml")
 
@@ -280,22 +273,13 @@ truncate_staging_dataset = true
             config: Dictionary of config to save
             merge: If True, merge with existing config. If False, overwrite completely.
         """
-        # Ensure .dlt directory exists
-        self.dlt_dir.mkdir(exist_ok=True)
-
-        # Load existing config if merging
-        if merge and self.config_file.exists():
-            existing_config = self.load_config()
-            # Deep merge
-            merged = self._deep_merge(existing_config, config)
-        else:
-            merged = config
-
-        # Write to file
-        text = toml.dumps(merged)
-        keep_comment_copy(self.config_file, text)
-        with open(self.config_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        # Read, merge and write with no other change in between
+        with config_transaction(self.project_root):
+            if merge and self.config_file.exists():
+                merged = self._deep_merge(self.load_config(), config)
+            else:
+                merged = config
+            write_config_text(self.project_root, self.config_file, toml.dumps(merged))
 
         console.print("[green]✓[/green] Saved config to .dlt/config.toml")
 

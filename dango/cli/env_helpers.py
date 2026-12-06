@@ -6,18 +6,34 @@ Utilities for creating, validating, and managing .env files for credentials.
 import os
 import platform
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
-from uuid import uuid4
 
 import click
 from rich.console import Console
 
+from dango.config.transaction import config_transaction, write_config_text
 from dango.utils.project_env import read_env_text
 
 console = Console()
 
 
 def create_env_template(
+    env_file: Path, env_vars: list[dict[str, str]], backup: bool = True
+) -> None:
+    """Create or update .env with templates for the variables, under the config lock.
+
+    Reads the file, adds what is missing and writes it back with no other change in between
+    (see ``_create_env_template`` for what is written).
+    """
+    # A folder that is not a Dango project has no other Dango writer to wait for (and no lock
+    # file is created in it).
+    guard = config_transaction if (env_file.parent / ".dango").is_dir() else None
+    with guard(env_file.parent) if guard else nullcontext():
+        _create_env_template(env_file, env_vars, backup)
+
+
+def _create_env_template(
     env_file: Path, env_vars: list[dict[str, str]], backup: bool = True
 ) -> None:
     """
@@ -93,28 +109,14 @@ def create_env_template(
             new_content.append(f"{var_name}=")
             new_content.append("")  # Blank line
 
-    # Atomic write: temp file + rename
+    # Atomic write, owner-only: .env holds credentials
     if new_content or not env_file.exists():
-        temp_file = env_file.with_name(f"{env_file.name}.{uuid4().hex}.tmp")
+        text = ("\n".join(existing_lines) if existing_lines else "") + (
+            "\n".join(new_content) if new_content else ""
+        )
         try:
-            # Write combined content to temp file, owner-only from creation: .env holds credentials
-            fd = os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-                if existing_lines:
-                    f.write("\n".join(existing_lines))
-                if new_content:
-                    f.write("\n".join(new_content))
-
-            # Atomic rename
-            temp_file.replace(env_file)
-
+            write_config_text(env_file.parent, env_file, text, private=True, comment_copy=False)
         except Exception as e:
-            # Clean up temp file and restore original if it existed
-            try:
-                if temp_file.exists():
-                    temp_file.unlink()
-            except Exception:  # noqa: BLE001
-                pass
             raise Exception(f"Failed to update .env file: {e}") from e
 
 
