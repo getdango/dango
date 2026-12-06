@@ -13,6 +13,8 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 
+from dango.utils.atomic_files import write_text_atomic
+
 console = Console()
 
 
@@ -64,8 +66,7 @@ class OAuthHelper:
         new_lines.append(f"{key}={value}\n")
 
         # Write back to .env
-        with open(self.env_file, "w", encoding="utf-8", newline="\n") as f:
-            f.writelines(new_lines)
+        write_text_atomic(self.env_file, "".join(new_lines))
 
         console.print(f"[green]✓[/green] Saved {key} to .env")
 
