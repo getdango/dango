@@ -7,6 +7,7 @@ update notice.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -66,7 +67,7 @@ def _invoke_upgrade(root: Path, latest: str | None, current: str = "1.0.14") -> 
     ):
         result = CliRunner().invoke(cli, ["upgrade", "--yes"])
     assert pypi.call_count == 1
-    return result.output
+    return re.sub(r"\x1b\[[0-9;]*m", "", result.output)
 
 
 @pytest.mark.unit

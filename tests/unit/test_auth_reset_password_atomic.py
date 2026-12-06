@@ -107,6 +107,7 @@ class TestWebResetIsAllOrNothing:
                 f"/api/admin/users/{target.id}/reset-password", headers=_auth_headers()
             )
         assert resp.status_code == 500
+        assert "Nothing was changed" in resp.json()["message"]
         assert _TEMP not in resp.text
         assert "temp_password" not in resp.text
         assert "injected" not in resp.text
