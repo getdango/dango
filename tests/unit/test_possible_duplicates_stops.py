@@ -106,3 +106,19 @@ def test_stop_while_dlt_lists_its_packages_goes_through(tmp_path: Path) -> None:
     pipeline = SimpleNamespace(_get_load_storage=stopped)
     with pytest.raises(SyncTimeoutError):
         check_before_load(tmp_path, NAME, pipeline, DS, lambda: None)
+
+
+def test_stop_while_the_warning_is_saved_goes_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dango.ingestion.possible_duplicates as pd
+
+    def stopped(*args: Any, **kwargs: Any) -> Any:
+        raise SyncTimeoutError("Sync exceeded 1 minute timeout")
+
+    resumed = pd.ResumedJobs({"log": {"1"}}, {}, {}, set())
+    monkeypatch.setattr(pd, "resumed_jobs", lambda pipeline: resumed)
+    monkeypatch.setattr(pd, "_committed", lambda *args: True)
+    monkeypatch.setattr(pd, "save_warning", stopped)
+    with pytest.raises(SyncTimeoutError):
+        pd.check_before_load(tmp_path, NAME, None, DS, lambda: _Stopping(KeyboardInterrupt()))

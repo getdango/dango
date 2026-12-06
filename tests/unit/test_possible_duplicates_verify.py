@@ -249,3 +249,26 @@ def test_upsert_table_keeps_its_whole_query_when_another_table_leaves(
     after = saved(tmp_path)
     assert after is not None and after["tables"] == {"twice": ["1"]}
     assert after["whole"] == ["twice"]
+
+
+def test_table_that_is_upsert_now_moves_to_whole_and_stays(tmp_path: Path, con: Any) -> None:
+    from dango.ingestion.possible_duplicates import verify_after_load
+    from dango.utils.possible_duplicates import save_warning
+
+    save_warning(tmp_path, NAME, DS, {"once": {"1"}, "twice": {"1"}}, verify={"once", "twice"})
+    verify_after_load(tmp_path, NAME, lambda: _Unclosed(con), upsert={"once", "other"})
+
+    after = saved(tmp_path)
+    assert after is not None and after["tables"] == {"once": ["1"], "twice": ["1"]}
+    assert after["whole"] == ["once"] and after["verify"] == ["twice"]
+
+
+def test_nothing_is_checked_when_the_strategies_are_not_known(tmp_path: Path, con: Any) -> None:
+    from dango.ingestion.possible_duplicates import verify_after_load
+    from dango.utils.possible_duplicates import save_warning
+
+    save_warning(tmp_path, NAME, DS, {"once": {"1"}}, verify={"once"})
+    verify_after_load(tmp_path, NAME, lambda: _Unclosed(con), upsert=None)
+
+    after = saved(tmp_path)
+    assert after is not None and after["tables"] == {"once": ["1"]}

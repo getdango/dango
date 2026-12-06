@@ -69,3 +69,35 @@ def test_upsert_warning_stays_over_later_syncs(tmp_path: Path, table: str) -> No
     with fc.in_project(project):
         assert nested.resend(project, nested.NOW, "c", disposition)["status"] == "success"
     assert table in warned_exactly_where_doubled(project)
+
+
+def merge(strategy: str) -> dict[str, str]:
+    return {"disposition": "merge", "strategy": strategy}
+
+
+# (strategy when killed, killed table): cases whose doubles reach the final table
+SWITCHED = [("delete-insert", "log"), ("insert-only", "log"), ("insert-only", "log__tags")]
+
+
+@pytest.mark.parametrize(("first", "table"), SWITCHED)
+def test_table_switched_to_upsert_stays_warned_for_good(
+    tmp_path: Path, first: str, table: str
+) -> None:
+    name = f"native-nested-{first}-resend"
+    project = prepared(tmp_path, name)
+    kill(project, name, table, "run", workers=1)
+    with fc.in_project(project):
+        assert nested.resend(project, [], "b", merge(first))["status"] == "success"
+    assert table in warned_exactly_where_doubled(project)
+
+    # The user switches the table to upsert; the next sync sends the same ids again
+    with fc.in_project(project):
+        assert nested.resend(project, nested.NOW, "c", merge("upsert"))["status"] == "success"
+    assert table in warned_exactly_where_doubled(project)
+    saved = record(project)
+    assert table in saved["whole"] and table not in saved["verify"]
+
+    # Switched back, a sync that touches no ids must not bring the narrowed query back
+    with fc.in_project(project):
+        assert nested.resend(project, [], "d", merge(first))["status"] == "success"
+    assert table in warned_exactly_where_doubled(project)
