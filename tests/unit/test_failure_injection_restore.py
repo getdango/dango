@@ -27,6 +27,10 @@ CASES = [
     ("local-restore-file-source", INTERRUPT),
     ("local-restore-file-source", KILL),
     ("local-restore-file-source", PERSISTENT),
+    ("local-restore", EXCEPTION),
+    ("local-restore", INTERRUPT),
+    ("local-restore", KILL),
+    ("local-restore", PERSISTENT),
 ]
 
 
