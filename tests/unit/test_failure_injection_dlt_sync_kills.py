@@ -16,7 +16,7 @@ from tests.factories.failure_injection import KILL, kill_points
 
 pytestmark = pytest.mark.unit
 
-CASES = [("dlt-incremental-plain-sync", KILL)]
+CASES = [("dlt-incremental-plain-sync", KILL), ("native-incremental-plain-sync", KILL)]
 
 
 @pytest.fixture(scope="module")

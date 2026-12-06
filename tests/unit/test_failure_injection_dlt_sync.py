@@ -21,6 +21,8 @@ CASES = [
     ("dlt-incremental-plain-sync", INTERRUPT),
     ("native-incremental-plain-sync", INTERRUPT),
     ("dlt-replace-plain-sync", EXCEPTION),
+    ("dlt-replace-plain-sync", INTERRUPT),
+    ("native-replace-plain-sync", EXCEPTION),
     ("native-replace-plain-sync", INTERRUPT),
 ]
 

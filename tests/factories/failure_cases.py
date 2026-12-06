@@ -286,7 +286,9 @@ def run_case(
         if not fired:
             outcome.problems.append(f"the point was not reached ({status})")
             return outcome
-        after = scenario.read(project)
+        after = read_live(scenario, project, outcome)
+        if after is None:
+            return outcome
         backups = scenario.backup_rows(project) if scenario.backup_rows else Counter()
         outcome.problems += check_after_run(scenario, refs, after, status == "success", backups)
         if backups:
@@ -302,8 +304,21 @@ def run_case(
             except Exception as exc:  # the next sync failing is itself a finding
                 outcome.problems.append(f"next sync raised {type(exc).__name__}: {exc}")
                 return outcome
-            outcome.problems += check_after_follow(refs, scenario.read(project))
+            followed = read_live(scenario, project, outcome, "next sync: ")
+            if followed is not None:
+                outcome.problems += check_after_follow(refs, followed)
     return outcome
+
+
+def read_live(scenario: Scenario, project: Path, outcome: Outcome, when: str = "") -> Any:
+    """The live rows, or None (and a problem on *outcome*) when they cannot be read at all."""
+    try:
+        return scenario.read(project)
+    except Exception as exc:  # a missing or broken warehouse loses every row
+        outcome.problems.append(
+            f"{when}live table unreadable ({type(exc).__name__}: {exc}): every row lost"
+        )
+        return None
 
 
 def scenario_failures(
