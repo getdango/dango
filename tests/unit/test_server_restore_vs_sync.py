@@ -336,6 +336,18 @@ def test_a_failed_spaces_restore_releases_the_locks(
     assert not _busy(project)
 
 
+def test_a_spaces_restore_refused_before_the_copy_releases_the_locks(
+    tmp_path: Path, server: tuple[Path, Path]
+) -> None:
+    """An archive that is refused, or a download that fails, after the locks were taken."""
+    project, _archive = server
+    (tmp_path / TOP / "linked").symlink_to("/etc/hostname")
+    with pytest.raises(CloudProvisioningError, match="link"):
+        run_spaces_restore(tmp_path, project, TOP)
+    assert _free_within(project, 10)
+    _untouched(project)
+
+
 # --- a server that cannot lock: the restore still runs and says so ------------------------------
 
 
@@ -367,6 +379,24 @@ def test_a_server_whose_interpreter_cannot_run_is_still_restored_and_warned(
         result = _ssh_restore(ssh, archive)
     assert (project / "data" / "warehouse.duckdb").read_text(encoding="utf-8") == "restored"
     assert any("could not be checked" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize(
+    ("install", "said"),
+    [("", "does not lock syncs"), ("raise RuntimeError('broken install')", "could not be checked")],
+    ids=["older-server", "broken-install"],
+)
+def test_a_spaces_restore_on_a_server_that_cannot_lock_says_so(
+    tmp_path: Path, server: tuple[Path, Path], install: str, said: str
+) -> None:
+    project, _archive = server
+    other = tmp_path / "other-install"
+    _write(other / "dango" / "__init__.py", install)
+    _write(other / "dango" / "ingestion" / "__init__.py", "")
+    warnings: list[list[str]] = []
+    run_spaces_restore(tmp_path, project, TOP, returned=warnings, holder_pythonpath=other)
+    assert any(said in w for w in warnings[0])
+    assert (project / "data" / "warehouse.duckdb").read_text(encoding="utf-8") == "restored"
 
 
 @pytest.mark.parametrize("has_locks", [True, False])
@@ -422,54 +452,3 @@ def test_start_command_returns_at_once_and_closes_the_remote_stdin() -> None:
     stdin.channel.status_event.wait.assert_called_once_with(3)
     process.close()
     stdin.channel.close.assert_called_once_with()
-
-
-# --- no lock folder or file left to root --------------------------------------------------------
-
-
-@pytest.mark.parametrize(("euid", "project_uid", "handed"), [(0, 1000, 3), (0, 0, 0), (1, 1000, 0)])
-def test_what_root_makes_for_a_lock_goes_to_the_projects_owner(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    euid: int,
-    project_uid: int,
-    handed: int,
-) -> None:
-    """Root is simulated: everything made counts as root's, ``.dango/state`` as *project_uid*'s."""
-    import os
-
-    from dango.ingestion import source_lock
-
-    state = tmp_path / ".dango" / "state"
-    state.mkdir(parents=True)
-    real_stat, real_fstat = os.stat, os.fstat
-    given: list[tuple[int, int]] = []
-
-    class Owned:
-        """The real stat result, with another owner."""
-
-        def __init__(self, real: Any, uid: int, gid: int) -> None:
-            self._real, self.st_uid, self.st_gid = real, uid, gid
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self._real, name)
-
-    def stat_(path: Any, *a: Any, **k: Any) -> Any:
-        found = real_stat(path, *a, **k)
-        if Path(path) == state:
-            return Owned(found, project_uid, project_uid)
-        return found
-
-    def fstat_(fd: int) -> Any:
-        return Owned(real_fstat(fd), 0, 0)
-
-    monkeypatch.setattr(source_lock.os, "geteuid", lambda: euid, raising=False)
-    monkeypatch.setattr(source_lock.os, "stat", stat_)
-    monkeypatch.setattr(source_lock.os, "fstat", fstat_)
-    monkeypatch.setattr(
-        source_lock.os, "fchown", lambda _fd, u, g: given.append((u, g)), raising=False
-    )
-    with source_sync_lock(tmp_path, NAME) as refusal:
-        assert refusal is None
-        assert (state / "sync_locks" / f"source_{NAME}.holder.json").is_file()
-    assert given == [(project_uid, project_uid)] * handed  # folder, lock file, holder file

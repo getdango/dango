@@ -89,22 +89,41 @@ def _unlock(fd: int) -> None:
         pass
 
 
-def _open_lock_file(path: Path) -> int:
+def _open_lock_file(path: Path, dir_fd: int | None = None) -> int:
+    """Open (and make) the lock file, inside the folder *dir_fd* when there is one."""
+    target = path if dir_fd is None else path.name
     try:
-        return os.open(path, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o666)
+        return os.open(target, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o666, dir_fd=dir_fd)
     except PermissionError:
         # made by another user of the project (a sync run with sudo): reading is enough to lock
-        return os.open(path, os.O_RDONLY | _NOFOLLOW)
+        return os.open(target, os.O_RDONLY | _NOFOLLOW, dir_fd=dir_fd)
+
+
+def _open_lock_dir(lock_dir: Path) -> int | None:
+    """Run as root, the lock folder opened without following a link; None for anyone else.
+
+    Root hands over only what it made inside this folder. If the folder is a link (the project's
+    owner can make it one, pointing anywhere), nothing is handed over.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or geteuid() != 0 or os.open not in os.supports_dir_fd:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+    try:
+        return os.open(lock_dir, flags)
+    except OSError:
+        return None
 
 
 def _give_to_project_user(fd: int, state_dir: Path) -> None:
-    """Run as root, hand what root made for a lock to the owner of ``.dango/state``.
+    """Hand what root made for a lock to the owner of ``.dango/state``.
 
     A lock folder or file left to root keeps the server's service user from locking its syncs.
-    POSIX only, best effort: never a reason not to lock.
+    Call it only for a folder from ``_open_lock_dir`` and a file opened inside that folder.
+    Best effort: never a reason not to lock.
     """
-    geteuid, fchown = getattr(os, "geteuid", None), getattr(os, "fchown", None)
-    if geteuid is None or fchown is None or geteuid() != 0:
+    fchown = getattr(os, "fchown", None)
+    if fchown is None:
         return
     try:
         owner, made = os.stat(state_dir), os.fstat(fd)
@@ -116,25 +135,17 @@ def _give_to_project_user(fd: int, state_dir: Path) -> None:
         logger.debug("source_sync_lock_owner_not_set", error_type=type(exc).__name__)
 
 
-def _give_folder_to_project_user(lock_dir: Path) -> None:
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
-    try:
-        fd = os.open(lock_dir, flags)
-    except OSError:  # Windows cannot open a folder, and has no owner to set
-        return
-    try:
-        _give_to_project_user(fd, lock_dir.parent)
-    finally:
-        os.close(fd)
-
-
-def _write_holder(path: Path, operation: str) -> None:
+def _write_holder(path: Path, operation: str, dir_fd: int | None = None) -> None:
     """Note who holds the lock, for the message of whoever is refused (best effort)."""
     started = datetime.now(tz=timezone.utc).isoformat()
     holder = {"pid": os.getpid(), "started_at": started, "operation": operation}
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o666)
-        _give_to_project_user(fd, path.parent.parent)
+        target = path if dir_fd is None else path.name
+        fd = os.open(
+            target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o666, dir_fd=dir_fd
+        )
+        if dir_fd is not None:
+            _give_to_project_user(fd, path.parent.parent)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(holder, handle)
     except OSError as exc:
@@ -185,6 +196,7 @@ def source_sync_lock(
     *operation* is what the caller is doing: a sync, or a restore (``every_source_sync_lock``).
     """
     fd: int | None = None
+    dir_fd: int | None = None
     holder_path: Path | None = None
     refusal: str | None = None
     locked = False
@@ -192,15 +204,18 @@ def source_sync_lock(
         try:
             lock_dir = _lock_dir(project_root)
             lock_dir.mkdir(parents=True, exist_ok=True)
-            _give_folder_to_project_user(lock_dir)
+            dir_fd = _open_lock_dir(lock_dir)  # root only
+            if dir_fd is not None:
+                _give_to_project_user(dir_fd, lock_dir.parent)
             lock_path = contained_child(lock_dir, f"source_{source_name}.lock", "source name")
             holder_path = lock_path.with_suffix(".holder.json")
-            fd = _open_lock_file(lock_path)
+            fd = _open_lock_file(lock_path, dir_fd)
             _held.add(fd)
-            _give_to_project_user(fd, lock_dir.parent)
+            if dir_fd is not None:
+                _give_to_project_user(fd, lock_dir.parent)
             if _try_lock(fd):
                 locked = True
-                _write_holder(holder_path, operation)
+                _write_holder(holder_path, operation, dir_fd)
             else:
                 message = _restore_refused_message
                 if operation == _SYNC:
@@ -210,8 +225,13 @@ def source_sync_lock(
             logger.warning(
                 "source_sync_lock_unavailable", source=source_name, error_type=type(exc).__name__
             )
+        if dir_fd is not None:  # only the hand-over needed it
+            os.close(dir_fd)
+            dir_fd = None
         yield refusal
     finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
         if fd is not None and fd in _held:  # not in a forked child, which closed it already
             _held.discard(fd)
             if locked and operation == _RESTORE and holder_path is not None:

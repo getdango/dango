@@ -274,6 +274,7 @@ def run_spaces_restore(
     events: list[str] | None = None,
     stop_error: Exception | None = None,
     returned: list[list[str]] | None = None,
+    holder_pythonpath: Path | None = None,
 ) -> tuple[Path, list[str]]:
     """Run ``restore_from_spaces`` for an archive built from ``tmp_path/top``.
 
@@ -282,7 +283,8 @@ def run_spaces_restore(
     real under :func:`shim_env` (only the final project ``chown`` is skipped).
     Returns the shim dir (for :func:`cp_log`) and the event list: ``stop``/``start``
     for the services, ``run: <cmd>`` for ``_run_local`` and ``sh: <cmd>`` for
-    ``subprocess.run``.  Pass *events* to keep them when the restore raises; *returned* collects the warnings it returns.
+    ``subprocess.run``.  Pass *events* to keep them when the restore raises; *returned* collects the warnings it returns;
+    *holder_pythonpath* is what the lock holder can import (default: this checkout).
     """
     import tarfile
     from unittest.mock import patch
@@ -343,8 +345,7 @@ def run_spaces_restore(
         # `runuser` needs root: the same holder script runs as this user, on this interpreter.
         patch(
             f"{sb}._sync_lock_holder_argv",
-            side_effect=lambda: _holder_argv(project),
-            create=True,
+            side_effect=lambda: _holder_argv(project, holder_pythonpath or REPO_ROOT),
         ),
     ):
         outcome = scheduled_backup.restore_from_spaces({}, f"backups/{top}.tar.gz")
@@ -353,10 +354,10 @@ def run_spaces_restore(
     return shim_dir, events
 
 
-def _holder_argv(project: Path) -> list[str]:
+def _holder_argv(project: Path, pythonpath: Path) -> list[str]:
     from dango.platform.cloud.restore_source_locks import HOLDER_SCRIPT
 
-    python = ["env", f"PYTHONPATH={REPO_ROOT}", sys.executable]
+    python = ["env", f"PYTHONPATH={pythonpath}", sys.executable]
     return [*python, "-c", HOLDER_SCRIPT, str(project)]
 
 
