@@ -5,6 +5,7 @@ A deploy lock left by a dead push from this same computer is taken over without 
 
 from __future__ import annotations
 
+import importlib
 import json
 import subprocess
 import sys
@@ -243,6 +244,8 @@ def test_other_push_failures_still_mention_rollback(tmp_path: Path) -> None:
 def test_mcp_push_lock_refusal_does_not_send_the_agent_to_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Load `remote` first, as the CLI does: imported on its own, remote_mgmt hits an import cycle.
+    importlib.import_module("dango.cli.commands.remote")
     from dango.cli.commands import mcp_remote
     from dango.platform.cloud.deployer import DeployLockHeldError
     from tests.unit.test_mcp_remote import CFG, FakeSSH, _git

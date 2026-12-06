@@ -85,18 +85,35 @@ def fired_check_cmd(marker: str) -> str:
     return f"if [ -e {shlex.quote(marker)} ]; then echo {FIRED_WORD}; fi"
 
 
-FIRED_MESSAGE = (
+def fired_in(result: object) -> bool:
+    """True when a command's output starts with FIRED_WORD (see ``ServiceGuard.guarded``)."""
+    stdout = getattr(result, "stdout", "")
+    lines = stdout.splitlines() if isinstance(stdout, str) else []
+    return bool(lines) and lines[0].strip() == FIRED_WORD
+
+
+_PAUSED = (
     "The server started the site again while this command was paused (for example, while the "
-    "computer was asleep), so Dango stopped here and made no further changes. Steps before the "
-    "pause may have finished. Check the site with `dango remote status`, then run the command again."
+    "computer was asleep), so Dango stopped here"
+)
+_NEXT = "Check the site with `dango remote status`, then run the command again."
+FIRED_MESSAGE = (
+    f"{_PAUSED} and made no further changes. Steps before the pause may have finished. {_NEXT}"
+)
+FIRED_PARTLY_APPLIED_MESSAGE = (
+    f"{_PAUSED}. The restore may be only partly applied (for example, the project files "
+    f"restored but not Metabase). {_NEXT}"
 )
 
 
 class ServiceGuardFiredError(CloudProvisioningError):
     """The guard started the site while this (paused) client was still running its steps."""
 
-    def __init__(self, extra: str = "") -> None:
-        super().__init__(f"{FIRED_MESSAGE} {extra}".strip())
+    def __init__(self, extra: str = "", *, partly_applied: bool = False) -> None:
+        self.extra = extra
+        self.partly_applied = partly_applied
+        lead = FIRED_PARTLY_APPLIED_MESSAGE if partly_applied else FIRED_MESSAGE
+        super().__init__(f"{lead} {extra}".strip())
 
 
 def fired_path(run_id: str) -> str:
@@ -178,14 +195,23 @@ class ServiceGuard:
         if self._fired():  # every later checkpoint raises again, even if this one is caught
             raise ServiceGuardFiredError
 
+    def guarded(self, command: str) -> str:
+        """*command* with this run's marker check in front, in the same server command.
+
+        If the guard has fired, it prints FIRED_WORD and exits before *command* runs: no gap
+        between the check and the change (test the result with ``fired_in``).
+        """
+        return (
+            f"if [ -e {shlex.quote(self.marker)} ]; then echo {FIRED_WORD}; exit 3; fi; {command}"
+        )
+
     def _fired(self) -> bool:
         try:
             result = self._ssh.exec_command(fired_check_cmd(self.marker), timeout=30)
         except Exception:
             _logger.warning("service_guard_command_failed", exc_info=True)
             return False  # cannot tell; a lost connection fails the next step anyway
-        stdout = result.stdout if isinstance(result.stdout, str) else ""
-        return stdout.strip() == FIRED_WORD
+        return fired_in(result)
 
     def rearm(self) -> None:
         """Restart the window (rate-limited): arm a new unit first, then stop the old one.

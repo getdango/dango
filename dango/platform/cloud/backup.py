@@ -65,7 +65,7 @@ from dango.platform.cloud.compose_helper import (
 from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
-from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError
+from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError, fired_in
 from dango.platform.compose_exec import EXIT_BUSY
 from dango.platform.docker import _legacy_path_hash
 
@@ -425,6 +425,33 @@ def _run_checked(ssh: SSHManager, command: str, *, step: str, timeout: int = 120
             f"{result.stderr.strip() or result.stdout.strip()}"
         )
     return result.stdout
+
+
+def _run_guarded(
+    ssh: SSHManager, guard: ServiceGuard, command: str, *, step: str, timeout: int
+) -> None:
+    """Run *command* only if the restart guard has not fired, checked in the same command."""
+    result = ssh.exec_command(guard.guarded(command), timeout=timeout)
+    if fired_in(result):
+        raise ServiceGuardFiredError
+    if not result.success:
+        raise CloudProvisioningError(
+            f"Backup step '{step}' failed (exit {result.exit_code}): "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+
+
+def _restore_stopped(
+    exc: ServiceGuardFiredError, safety_path: str | None, *, partly_applied: bool
+) -> ServiceGuardFiredError:
+    """The stop error of a restore, naming its safety backup (`rollback` skips those)."""
+    extra = exc.extra
+    if safety_path:
+        extra = (
+            f"{extra} Your data from before the restore is kept in {safety_path}; "
+            f"`dango remote rollback --backup {safety_path}` puts it back."
+        ).strip()
+    return ServiceGuardFiredError(extra, partly_applied=partly_applied or exc.partly_applied)
 
 
 def _notify(callback: Callable[[str, str], None] | None, step: str, status: str) -> None:
@@ -1053,6 +1080,7 @@ def restore_from_archive(
     # From the safety backup on, the services are stopped: if this client dies, the guard
     # starts them again on the server.
     guard = ServiceGuard(ssh, warnings)
+    safety_path: str | None = None  # named when a restart stops this restore
     try:
         _notify(on_progress, "extract_archive", "done")
         guard.arm()
@@ -1073,6 +1101,7 @@ def restore_from_archive(
                 on_progress=guard.watch(None),  # its steps are checkpoints too
             )
             warnings.append(f"Pre-restore safety backup created: {safety.archive_path}")
+            safety_path = safety.archive_path
             safety_ok = True
         except ServiceGuardFiredError:
             raise
@@ -1091,17 +1120,20 @@ def restore_from_archive(
         guard.disarm()
         _remove_leftovers(ssh, [staging])
         raise
-    except BaseException:
+    except BaseException as exc:
         # The safety backup stopped the services and the extracted archive holds project
         # data: put the services back and drop the copy before the interruption propagates.
         with contextlib.suppress(Exception):
             start_services(ssh)
             guard.disarm()  # only once the services were started here
         _remove_leftovers(ssh, [staging])
+        if isinstance(exc, ServiceGuardFiredError):
+            raise _restore_stopped(exc, safety_path, partly_applied=False) from None
         raise
 
     services_restarted = False
     copies_started = False
+    files_copied = False  # the project files were copied: a stop now leaves a partial restore
     private_dir = ""
     kept_dir = ""
     moved_aside: list[str] = []
@@ -1172,8 +1204,10 @@ def restore_from_archive(
                 )
             for dpath in BACKUP_DIRS:
                 restore_cmds.append(restore_backup_dir_cmd(staging, PROJECT_DIR, dpath, kept_dir))
-            guard.checkpoint()  # last check before files are copied over the project
-            _run_checked(ssh, " && ".join(restore_cmds), step="restore_files", timeout=300)
+            guard.checkpoint()
+            # The last check runs in the copy's own command: a sleep just before it changes nothing.
+            _run_guarded(ssh, guard, " && ".join(restore_cmds), step="restore_files", timeout=300)
+            files_copied = True
             if ssh.exec_command(f"test -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')}").success:
                 warnings.append(DUPLICATE_ROWS_WARNING)
             for kept_path in moved_aside:
@@ -1188,7 +1222,7 @@ def restore_from_archive(
                     for h2 in ("metabase.db.mv.db", "metabase.db.trace.db")
                 ]
                 h2_cmds.append(clear_metabase_lock_state_cmd(PROJECT_DIR))
-                _run_checked(ssh, " && ".join(h2_cmds), step="restore_metabase", timeout=300)
+                _run_guarded(ssh, guard, " && ".join(h2_cmds), step="restore_metabase", timeout=300)
             elif has_h2:
                 warnings.append("Metabase Docker volume not found — H2 restore skipped")
             _notify(on_progress, "restore_metabase", "done")
@@ -1200,7 +1234,7 @@ def restore_from_archive(
 
             runner_reapply.reapply(ssh, warnings)
             _notify(on_progress, "fix_ownership", "done")
-        except BaseException:
+        except BaseException as exc:
             if copies_started:
                 # A failed copy leaves a partial, root-owned restore; give it back
                 # to the service user before services restart on it.
@@ -1217,6 +1251,8 @@ def restore_from_archive(
                     warnings.append(f"Runner permissions not re-applied: {reapply_exc}")
                 for note in warnings[seen:]:
                     _logger.warning("runner_permissions_not_reapplied", detail=note)
+            if isinstance(exc, ServiceGuardFiredError):
+                raise _restore_stopped(exc, safety_path, partly_applied=files_copied) from None
             raise
         finally:
             _remove_leftovers(ssh, [p for p in (staging, private_dir, kept_dir) if p])
