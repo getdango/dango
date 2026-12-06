@@ -7309,9 +7309,9 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "114     row = conn.execute(\n115         f\"SELECT count(*) FILTER (WHERE {bad}) FROM \"\n116         f\"(SELECT * FROM {_read(path, True)} LIMIT {SAMPLE_ROWS})\"\n117     ).fetchone()\n",
-      "col_offset": 8,
-      "end_col_offset": 66,
+      "code": "254     )\n255     row = conn.execute(f\"SELECT {hits} FROM {source}\").fetchone() or ()\n256     return {i for i, count in enumerate(row) if count}\n",
+      "col_offset": 23,
+      "end_col_offset": 53,
       "filename": "dango/ingestion/csv_dates.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -7320,50 +7320,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 115,
+      "line_number": 255,
       "line_range": [
-        115,
-        116
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
-      "test_id": "B608",
-      "test_name": "hardcoded_sql_expressions"
-    },
-    {
-      "code": "266         )\n267         row = conn.execute(f\"SELECT {hits} FROM {source}\").fetchone() or ()\n268         found |= {start + i for i, count in enumerate(row) if count}\n",
-      "col_offset": 27,
-      "end_col_offset": 57,
-      "filename": "dango/ingestion/csv_dates.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 89,
-        "link": "https://cwe.mitre.org/data/definitions/89.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 267,
-      "line_range": [
-        267
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
-      "test_id": "B608",
-      "test_name": "hardcoded_sql_expressions"
-    },
-    {
-      "code": "292             ]\n293         row = conn.execute(f\"SELECT {', '.join(parts)} FROM {source}\").fetchone() or ()\n294         wanted |= {start + i for i in range(len(batch)) if row[2 * i + 1]}\n",
-      "col_offset": 27,
-      "end_col_offset": 69,
-      "filename": "dango/ingestion/csv_dates.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 89,
-        "link": "https://cwe.mitre.org/data/definitions/89.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 293,
-      "line_range": [
-        293
+        255
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
