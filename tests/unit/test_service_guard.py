@@ -371,6 +371,22 @@ def test_only_the_word_counts_as_fired_not_a_bare_success() -> None:
     guard.watch(None)("restore_files", "running")  # no ServiceGuardFiredError
 
 
+@pytest.mark.parametrize(
+    ("stdout", "fired"),
+    [
+        ("dango-guard-fired\n", True),
+        ("dango-guard-fired\nmore output\n", True),
+        ("", False),
+        ("copied 3 files\n", False),  # a copy's own output is not the answer word
+        ("copied\ndango-guard-fired\n", False),  # the word counts only on the first line
+    ],
+)
+def test_only_the_word_on_the_first_line_means_fired(stdout: str, fired: bool) -> None:
+    from dango.platform.cloud.service_guard import fired_in
+
+    assert fired_in(CommandResult(stdout=stdout, stderr="", exit_code=3)) is fired
+
+
 def test_a_lost_connection_while_arming_is_a_warning_not_an_error() -> None:
     from dango.platform.cloud.service_guard import ServiceGuard
 

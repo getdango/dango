@@ -310,11 +310,14 @@ def test_a_restore_stopped_after_its_file_copy_says_it_may_be_partly_applied(
     _safety_backup_named(server, text)
 
 
-def test_a_restore_stopped_before_its_copy_names_the_safety_backup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("at", [("pre_restore_backup", "done"), ("stop_services", "done")])
+def test_a_restore_stopped_before_its_copy_names_the_safety_backup(
+    tmp_path: Path, at: tuple[str, str]
+) -> None:
     """A plain `dango remote rollback` skips safety backups, so the message must name it."""
     server = _server()
     with pytest.raises(CloudProvisioningError, match=FIRED) as caught:
-        _restore(server, PauseAt(server, ("stop_services", "done")), tmp_path)
+        _restore(server, PauseAt(server, at), tmp_path)
     text = " ".join(str(caught.value).split())
     assert "partly applied" not in text
     _safety_backup_named(server, text)
