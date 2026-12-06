@@ -1673,7 +1673,12 @@ class DltPipelineRunner:
                     destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
-                put_back_resource_state(pipeline, kept_state)
+                try:
+                    put_back_resource_state(pipeline, kept_state)
+                except Exception:
+                    # Stop before anything loads; put the state back as it was.
+                    self._restore_dlt_state(state_backup)
+                    raise
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
@@ -2211,7 +2216,12 @@ class DltPipelineRunner:
                     destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
-                put_back_resource_state(pipeline, kept_state)
+                try:
+                    put_back_resource_state(pipeline, kept_state)
+                except Exception:
+                    # Stop before anything loads; put the state back as it was.
+                    self._restore_dlt_state(state_backup)
+                    raise
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)

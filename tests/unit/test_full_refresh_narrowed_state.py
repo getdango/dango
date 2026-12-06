@@ -109,6 +109,24 @@ class TestANarrowedReplaceRefresh:
         assert sync(runner, method, NAME, two_resources(5, only="b"))["status"] == "success"
         assert ids_of(runner, "b") == [1, 2, 3, 4, 5]
 
+    def test_the_state_backup_comes_back_when_the_kept_positions_cannot_be_written(
+        self, tmp_path: Any, method: str
+    ) -> None:
+        runner = DltPipelineRunner(tmp_path)
+        assert sync(runner, method, NAME, two_resources(3))["status"] == "success"
+
+        with (
+            patch(
+                "dango.ingestion.dlt_runner.put_back_resource_state", side_effect=OSError("full")
+            ),
+            pytest.raises(OSError, match="full"),
+        ):
+            sync(runner, method, NAME, two_resources(5, only="a"), full_refresh=True)
+
+        assert position("b") == 3
+        assert sync(runner, method, NAME, two_resources(5, only="b"))["status"] == "success"
+        assert ids_of(runner, "b") == [1, 2, 3, 4, 5]
+
     def test_a_refresh_of_every_resource_starts_all_over(self, tmp_path: Any, method: str) -> None:
         runner = DltPipelineRunner(tmp_path)
 

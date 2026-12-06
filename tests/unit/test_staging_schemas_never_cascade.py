@@ -17,7 +17,11 @@ from dlt.destinations.impl.duckdb.duck import DuckDbClient
 from dlt.destinations.job_client_impl import SqlJobClientBase
 
 from dango.ingestion.dlt_runner import DltPipelineRunner
-from dango.ingestion.staging_cleanup import drop_merge_staging_schemas
+from dango.ingestion.staging_cleanup import (
+    drop_merge_staging_schemas,
+    drop_refresh_staging_schemas,
+    staged_refresh_content_refusal,
+)
 from tests.factories.custom_dataset_projects import ids_in, tables_by_schema, warehouse
 from tests.factories.dlt_state_projects import isolate_home, project
 from tests.factories.full_refresh_runs import METHODS, entry_of, error_of, source_of, sync_all
@@ -319,6 +323,49 @@ class TestTheFullRefreshCleanup:
         message = error_of(summary, "a")
         assert "was not fully refreshed" in message and "events" in message
         assert tables_by_schema(root) == before
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_a_cleanup_that_stops_partway_leaves_a_schema_the_next_refresh_can_clear(
+    tmp_path: Path, method: str
+) -> None:
+    """`_dlt_version` goes last: while it stays, what is left is still known to be dlt's."""
+    root = project(tmp_path, "p", entry_of(method, "a"))
+    source = source_of(method, "a")
+    sync_all(root, [source], disposition="merge")
+    interrupted_refresh(root, method)
+    assert len(tables_by_schema(root)[STAGING]) >= 3  # _dlt_version and two more
+
+    class _Fails:
+        """A connection whose second table drop fails."""
+
+        def __init__(self, connection: Any) -> None:
+            self.connection, self.drops = connection, 0
+
+        def execute(self, query: str, *args: Any) -> Any:
+            if query.startswith("DROP TABLE"):
+                self.drops += 1
+                if self.drops == 2:
+                    raise duckdb.IOException("disk full")
+            return self.connection.execute(query, *args)
+
+    con = duckdb.connect(str(warehouse(root)))
+    try:
+        with pytest.raises(duckdb.IOException):
+            drop_refresh_staging_schemas(_Fails(con), [STAGING])
+        left = con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = ?", [STAGING]
+        ).fetchall()
+        assert "_dlt_version" in {name for (name,) in left}
+        assert staged_refresh_content_refusal(con, "a", [STAGING]) is None
+    finally:
+        con.close()
+
+    summary = sync_all(root, [source], rows={"a": 8}, full_refresh=True, disposition="merge")
+
+    assert summary["failed_count"] == 0, summary["failed_sources"]
+    assert ids_in(root, "raw_a") == upto(8)
+    assert tables_by_schema(root).get(STAGING, []) == []
 
 
 @pytest.mark.parametrize("method", METHODS)

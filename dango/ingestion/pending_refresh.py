@@ -57,33 +57,43 @@ def _waiting_resources(pipeline: Any) -> set[tuple[str, str]]:
 def unreloaded_rows_refusal(pipeline: Any, source: Any, source_name: str) -> str | None:
     """Why *source_name* must not be fully refreshed now, or None.
 
-    Refuses only on what can be read: if dlt cannot say what is waiting, the refresh runs as before.
+    Rows are this source's own only when they come from its own dlt source; a resource of the same
+    name in another dlt source (a shared pipeline_name) is not reloaded by this refresh. Refuses
+    only on what can be read: if dlt cannot say what is waiting, the refresh runs as before.
     """
     try:
         selected = set(source.selected_resources)
+        mine = source.schema.name
         waiting = [
-            (origin, name) for origin, name in _waiting_resources(pipeline) if name not in selected
+            (origin, name)
+            for origin, name in _waiting_resources(pipeline)
+            if origin != mine or name not in selected
         ]
-        others = sorted({origin for origin, _name in waiting if origin != source.schema.name})
     except Exception as exc:
         logger.debug("pending_packages_unreadable", error_type=type(exc).__name__)
         return None
     if not waiting:
         return None
+    own = sorted({name for origin, name in waiting if origin == mine})
+    others = sorted({origin for origin, _name in waiting if origin != mine})
     lost = sorted({name for _origin, name in waiting})
     message = (
         f"Source '{source_name}' was not fully refreshed: rows from an earlier failed sync are "
-        f"still waiting to load for {', '.join(lost)}, which this full refresh does not reload and "
-        f"would discard. Nothing was changed. Run `dango sync {source_name}` without "
-        "--full-refresh so they load, then run the full refresh again. A full refresh that "
-        f"includes {', '.join(lost)} also works."
+        f"still waiting to load for {', '.join(lost)}, which this full refresh "
+        f"{'does not reload and ' if own else ''}would discard. Nothing was changed."
     )
+    if own:
+        message += (
+            f" Run `dango sync {source_name}` without --full-refresh so they load, then run the "
+            f"full refresh again. A full refresh that includes {', '.join(own)} also works."
+        )
     if others:
         # a shared pipeline_name: a sync of this source would load them into this source's schema
         message += (
-            f" These rows were extracted by the dlt source {', '.join(others)}: if another source in "
+            f" Rows were extracted by the dlt source {', '.join(others)}: if another source in "
             "sources.yml uses the same pipeline_name, sync that source instead, so they load into "
-            "its own schema."
+            "its own schema, then run the full refresh again. If there is none, "
+            f"`dango sync {source_name}` loads them."
         )
     return message
 

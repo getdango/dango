@@ -207,6 +207,50 @@ def test_rows_of_another_source_on_the_same_pipeline_name_name_that_source(tmp_p
     assert again["status"] == "success", again.get("error")
 
 
+def shop(dlt_name: str, count: int) -> Any:
+    """An append `orders` and a replace `refunds` in a dlt source called `dlt_name`."""
+
+    @dlt.resource(name="orders", write_disposition="append")
+    def orders(id: Any = dlt.sources.incremental("id", initial_value=0)) -> Any:
+        yield from [{"id": i} for i in range(1, count + 1)]
+
+    @dlt.resource(name="refunds", write_disposition="replace")
+    def refunds() -> Any:
+        yield from [{"id": i} for i in range(1, count + 1)]
+
+    @dlt.source(name=dlt_name)
+    def _src() -> Any:
+        return [orders, refunds]
+
+    return _src()
+
+
+def test_rows_of_another_source_with_the_same_resource_names_are_not_discarded(
+    tmp_path: Any,
+) -> None:
+    """Two copies of one connector on one pipeline_name: its `orders` are not this source's."""
+    runner = DltPipelineRunner(tmp_path)
+    shared = {"pipeline_name": "shared"}
+    assert sync(runner, "native", "first", shop("shop_a", 3), native=shared)["status"] == "success"
+    assert sync(runner, "native", "second", shop("shop_b", 3), native=shared)["status"] == "success"
+    with (
+        patch.object(DltPipelineRunner, "_load_with_lock", side_effect=RuntimeError("broke")),
+        pytest.raises(RuntimeError, match="broke"),
+    ):
+        sync(runner, "native", "second", shop("shop_b", 5), native=shared)
+
+    refused = sync(runner, "native", "first", shop("shop_a", 5), native=shared, full_refresh=True)
+
+    assert refused["status"] == "failed" and REFUSAL in refused["error"]
+    assert "for orders, refunds," in refused["error"]
+    assert "extracted by the dlt source shop_b" in refused["error"]
+    assert "sync that source instead" in refused["error"]
+    assert "A full refresh that includes" not in refused["error"]  # it would not load them
+    assert dlt.attach("shared").has_pending_data
+    assert sync(runner, "native", "second", shop("shop_b", 5), native=shared)["status"] == "success"
+    assert ids(runner, "second", "orders") == [1, 2, 3, 4, 5]
+
+
 @pytest.mark.parametrize("method", METHODS)
 def test_a_plain_sync_is_never_refused(tmp_path: Any, method: str) -> None:
     runner = DltPipelineRunner(tmp_path)
