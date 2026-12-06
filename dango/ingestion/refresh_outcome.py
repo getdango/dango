@@ -247,7 +247,7 @@ def _swap_refused_reason(
 
     Another table's foreign key to the live table blocks the drop; a UNIQUE index the new rows
     break blocks creating it again, and so does an index on a column the new files no longer
-    have. Otherwise DuckDB's own reason is given.
+    have. Otherwise only the type of DuckDB's error is named (its text can quote row values).
     """
     schema, name = refresh.target_schema, refresh.source_name
 
@@ -278,20 +278,22 @@ def _swap_refused_reason(
             "Use a DuckDB client, or the duckdb Python package installed with Dango, on "
             "data/warehouse.duckdb. " + " ".join(steps) + " Then run the refresh again."
         )
+    # DuckDB's own text is never shown: it can quote values from the new rows (an index on an
+    # expression, a duplicate key), so only the error type is named.
     elif refresh.failing_index and isinstance(exc, duckdb.ConstraintException):
         how = (
             f"The new rows break the unique index {refresh.failing_index} on it "
-            f"({str(exc).splitlines()[0]}). Fix the file(s), or drop the index with DROP INDEX "
+            f"(DuckDB {type(exc).__name__}). Fix the file(s), or drop the index with DROP INDEX "
             f"{_named(refresh.failing_index)}, then run the refresh again."
         )
     elif refresh.failing_index:
         how = (
             f"The index {refresh.failing_index} on it could not be created again on the new "
-            f"table (DuckDB: {str(exc).splitlines()[0]}). Fix the file(s), or drop the index "
+            f"table (DuckDB {type(exc).__name__}). Fix the file(s), or drop the index "
             f"with DROP INDEX {_named(refresh.failing_index)}, then run the refresh again."
         )
     else:
-        how = f"DuckDB: {str(exc).splitlines()[0]}"
+        how = f"DuckDB reported an error ({type(exc).__name__}) while swapping in the new table."
     return (
         f"Source '{name}' was not fully refreshed: the new table could not replace "
         f"{schema}.{name}, so the previous data was not changed. {how}"

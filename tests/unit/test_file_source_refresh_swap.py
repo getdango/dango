@@ -196,6 +196,29 @@ def test_an_index_on_a_column_the_new_files_lack_refuses_without_calling_it_uniq
     _no_leftovers(runner)
 
 
+def test_a_failed_index_never_shows_the_values_in_the_new_rows(kind, uploads, runner, capsys):
+    secret = "SYNTH-SECRET-7Q"  # a made-up value: DuckDB quotes it in its own error text
+    write_good(uploads / "a.csv", ["1,n10", "2,n20"])
+    write_good(uploads / "b.csv", ["3,n30", "4,n40"])
+    src = make_source(kind, uploads)
+    assert run_method(runner, src)["status"] == "success"
+    _sql(runner, f"CREATE INDEX by_number ON {LIVE}((CAST(substr(item, 2) AS INTEGER)))")
+    before = _metadata(runner)
+    write_good(uploads / "b.csv", ["3,n30", f"4,n{secret}"])
+    bump_mtime(uploads / "b.csv")
+
+    result = _full(runner, src)
+
+    shown = capsys.readouterr().out + result["error"]
+    assert result["status"] == "failed"
+    assert "by_number" in result["error"]
+    assert "DROP INDEX" in result["error"]
+    assert secret not in shown
+    assert _metadata(runner) == before
+    assert _indexes(runner) == ["by_number"]
+    _no_leftovers(runner)
+
+
 def test_a_foreign_key_to_the_table_refuses_and_changes_nothing(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
     _sql(

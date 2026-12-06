@@ -241,5 +241,6 @@ def test_a_swap_that_fails_for_another_reason_says_what_duckdb_said(
     result = _full(runner, src, allow=False)
 
     _assert_not_replaced(result, runner, before)
-    assert "disk is full" in result["error"]
+    assert "IOException" in result["error"]
+    assert "disk is full" not in result["error"]  # DuckDB's own text can quote row values
     assert "DROP" not in result["error"]
