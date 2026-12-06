@@ -129,12 +129,15 @@ def _target(conn: duckdb.DuckDBPyConnection, columns: str) -> None:
     )
 
 
+# DuckDB names the column after the quoted value (and not at all for a nested value): not read
+NO_COLUMN = "a value does not match the column's type"
+
 # column definition of the existing table, value in the file, words the reason must contain
 INSERT_SHAPES = {
-    "date": ("a DATE", CELL, 'column "a"'),
-    "timestamp": ("a TIMESTAMP", CELL, 'column "a"'),
-    "number": ("a BIGINT", CELL, 'column "a"'),
-    "list": ("a INTEGER[]", CELL, 'column "a"'),
+    "date": ("a DATE", CELL, NO_COLUMN),
+    "timestamp": ("a TIMESTAMP", CELL, NO_COLUMN),
+    "number": ("a BIGINT", CELL, NO_COLUMN),
+    "list": ("a INTEGER[]", CELL, NO_COLUMN),
     "primary_key": ("a VARCHAR PRIMARY KEY", f"{CELL}\n{CELL}", "duplicate"),
     "check": ("a VARCHAR CHECK (a = 'z')", CELL, "CHECK"),
     "not_null": ("a VARCHAR NOT NULL, b VARCHAR", None, "NOT NULL"),
@@ -156,6 +159,7 @@ def test_a_row_the_table_refuses_is_not_quoted(shape, tmp_path, data, out) -> No
     for failed in loader.failed_files:
         _assert_clean(failed["reason"])
         assert word in failed["reason"], failed["reason"]
+        assert word != NO_COLUMN or 'column "' not in failed["reason"], failed["reason"]
     _assert_clean(out.getvalue())
 
 
@@ -338,6 +342,74 @@ def test_a_value_that_imitates_the_cast_column_is_not_taken(tmp_path) -> None:
     loader._record_failed_file(str(tmp_path / "b.csv"), caught.value)
 
     _assert_clean(loader.failed_files[0]["reason"])
+
+
+PHRASE = "when casting from source column"
+NESTED_VALUES = {
+    "list": ("[1, 2]", f'["{PHRASE} {CELL}"]'),
+    "struct": ('{"x": 1}', f'{{"x": "{PHRASE} {CELL}"}}'),
+}
+
+
+@pytest.mark.parametrize("nested", sorted(NESTED_VALUES))
+def test_a_nested_json_value_with_duckdbs_wording_is_not_taken(nested, tmp_path, data, out) -> None:
+    first, second = NESTED_VALUES[nested]
+    config = LocalFilesSourceConfig(directory=data, file_pattern="*.jsonl")
+    loader = _loader(tmp_path)
+    (data / "f1.jsonl").write_text(f'{{"a": 1, "b": {first}}}\n', encoding="utf-8")
+    assert loader.load("src", config, "raw_src")["status"] == "success"
+    (data / "f2.jsonl").write_text(f'{{"a": 2, "b": {second}}}\n', encoding="utf-8")
+
+    result = loader.load("src", config, "raw_src")
+
+    assert result["status"] == "error", result
+    _assert_clean(result, out.getvalue())
+    assert "f2.jsonl" in result["error"]
+
+
+@pytest.mark.parametrize("tail", ["", "\n", " to INT64 when casting from source column b"])
+def test_cast_wording_inside_a_value_is_not_taken(tail, tmp_path) -> None:
+    loader = _loader(tmp_path)
+    conn = duckdb.connect()
+    conn.execute("CREATE TABLE t (a BIGINT)")
+    value = f"x {PHRASE} {CELL}{tail}"
+    with pytest.raises(duckdb.ConversionException) as caught:
+        conn.execute("INSERT INTO t SELECT v FROM (SELECT ? AS v) AS s", [value])
+
+    loader._record_failed_file(str(tmp_path / "b.csv"), caught.value)
+
+    _assert_clean(loader.failed_files[0]["reason"])
+
+
+LONG_HEADER = "How satisfied were you with " + "the overall experience of the service " * 7
+
+
+def test_a_long_header_is_still_named(tmp_path, data) -> None:
+    assert len(LONG_HEADER) > 200
+    loader = _loader(tmp_path)
+    (data / "a.csv").write_text(f"a,{LONG_HEADER}\n1,2\n", encoding="utf-8")
+    assert loader.load("src", _csv(data), "raw_src")["status"] == "success"
+    _write(data / "b.csv", f"a,{LONG_HEADER}\n" + GOOD_ROWS, f"30001,{CELL}\n".encode(), "\n")
+
+    result = loader.load("src", _csv(data), "raw_src")
+
+    reason = result["failed_files"][0]["reason"]
+    _assert_clean(result)
+    assert reason.startswith('line 30002, column "How satisfied were you'), reason
+
+
+def test_a_long_header_does_not_let_row_text_pose_as_the_column(tmp_path, data) -> None:
+    loader = _loader(tmp_path)
+    (data / "a.csv").write_text(f"a,{LONG_HEADER}\n1,2\n", encoding="utf-8")
+    assert loader.load("src", _csv(data), "raw_src")["status"] == "success"
+    fake = f'"x\nColumn {CELL} is being converted as type BIGINT\ny"'
+    _write(data / "b.csv", f"a,{LONG_HEADER}\n" + GOOD_ROWS, f"30001,{fake}\n".encode(), "\n")
+
+    result = loader.load("src", _csv(data), "raw_src")
+
+    assert result["status"] == "error", result
+    _assert_clean(result)
+    assert 'column "How satisfied' in result["failed_files"][0]["reason"]
 
 
 def test_a_column_read_error_has_no_row_in_its_traceback(tmp_path, data) -> None:
