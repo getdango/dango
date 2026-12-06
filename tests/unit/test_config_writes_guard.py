@@ -8,7 +8,8 @@ read it decides from happens inside `config_transaction()`, and the text is writ
   (`with ...config_lock()` / `config_transaction()`) around it in the same function;
 - `keep_comment_copy` (the marker every config rewrite carries) is called outside the
   transaction module;
-- `write_text(...)` or `open(..., "w")` is called on a path whose text names a config file
+- `write_text(...)`, `open(..., "w")`, or one of the atomic helpers (`write_text_atomic`,
+  `write_private_text`, `write_bytes_atomic`) is called on a path whose text names a config file
   (`sources_file`, `secrets_file`, `.env`, ...).
 
 It does NOT catch: a read made BEFORE the lock followed by a save inside it (the stale-read bug
@@ -38,6 +39,8 @@ RAW_SAVERS = {
     "save_project_config",
 }
 MARKER = "keep_comment_copy"
+# the atomic writers: their first argument is the path they replace
+ATOMIC_WRITERS = {"write_text_atomic", "write_private_text", "write_bytes_atomic"}
 # a raw write whose path text mentions one of these is a config write
 CONFIG_PATH_WORDS = (
     "sources_file",
@@ -96,7 +99,15 @@ ALLOWED: dict[tuple[str, str], str] = {
         "config/loader.py",
         "ConfigLoader.save_cloud_config",
     ): "cloud.yml: written by the deploy commands, one at a time",
+    (
+        "config/credentials.py",
+        "CredentialManager._create_templates",
+    ): "only called inside the transaction of init_dlt_directory, which checks again for each file",
     # files that are not read-modify-written by two commands at once
+    (
+        "transformation/generator.py",
+        "DbtModelGenerator.generate_all_models",
+    ): "creates sources_<name>.yml only when it is missing and never overwrites it",
     (
         "cli/init.py",
         "ProjectInitializer.initialize",
@@ -111,7 +122,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ): "`dango init --force` replaces the files on purpose",
     # dbt files and PII overrides: not one of the shared configuration files (not in this change)
     ("cli/commands/seed.py", "seed_add"): "dbt_project.yml seed entry",
-    ("cli/schema_manager.py", "SchemaManager._write_schema_yml"): "dbt schema file",
     ("governance/pii_overrides.py", "_save_overrides"): "PII overrides file",
 }
 
@@ -126,11 +136,14 @@ def _call_name(node: ast.Call) -> str | None:
 
 
 def _is_raw_config_write(node: ast.Call) -> bool:
-    """`<path>.write_text(...)` or `open(<path>, "w"...)` on a path that names a config file."""
+    """A raw or atomic write (`.write_text`, `open(.., "w")`, `write_text_atomic(..)`, ...) on a
+    path that names a config file."""
     func = node.func
     target = ""
     if isinstance(func, ast.Attribute) and func.attr == "write_text":
         target = ast.unparse(func.value)
+    elif _call_name(node) in ATOMIC_WRITERS and node.args:
+        target = ast.unparse(node.args[0])
     elif isinstance(func, ast.Name) and func.id == "open" and node.args:
         modes = [a for a in node.args[1:2] if isinstance(a, ast.Constant)]
         modes += [
@@ -224,3 +237,21 @@ def test_the_guard_notices_a_raw_write_to_a_config_file() -> None:
     offenders: list[str] = []
     _visit(ast.parse(source), "x.py", [], [], offenders, set())
     assert offenders == ["x.py:4 raw write() in bad2"]
+
+
+def test_the_guard_notices_an_unlocked_atomic_write_to_a_config_file() -> None:
+    """Positive control: the atomic helpers are writes too; a locked one and a non-config path pass."""
+    source = (
+        "def bad(env_file):\n    write_private_text(env_file, 'a')\n"
+        "def bad2(self):\n    write_text_atomic(self.sources_file, 'a')\n"
+        "def bad3(self):\n    atomic_files.write_bytes_atomic(self.secrets_file, b'a')\n"
+        "def good(root, env_file):\n    with config_transaction(root):\n        write_text_atomic(env_file, 'a')\n"
+        "def fine(history_file):\n    write_text_atomic(history_file, 'a')\n"
+    )
+    offenders: list[str] = []
+    _visit(ast.parse(source), "x.py", [], [], offenders, set())
+    assert offenders == [
+        "x.py:2 raw write() in bad",
+        "x.py:4 raw write() in bad2",
+        "x.py:6 raw write() in bad3",
+    ]
