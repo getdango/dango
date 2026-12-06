@@ -1,0 +1,160 @@
+"""tests/unit/test_empty_guard_concurrent_writer.py
+
+A replace sync that starts while another process writes to the warehouse never empties a table: real
+dlt, real DuckDB and a real second process, through `_run_dlt_native_source` and `_run_dlt_source`.
+"""
+
+from __future__ import annotations
+
+import time
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import patch
+
+import dlt
+import pytest
+
+from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE, DltPipelineRunner
+from tests.factories.duckdb_holder import Writer, writing_elsewhere
+from tests.factories.empty_guard_runs import METHODS, count, ids, resource, sync
+
+NAME = "rep"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_dlt_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "dlt_data"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+def replace_source(rows: list[dict[str, Any]]) -> Any:
+    @dlt.source(name="single")
+    def _src():
+        yield resource("t", rows, "replace")
+
+    return _src()
+
+
+def seeded(tmp_path, method) -> DltPipelineRunner:
+    """A runner whose first sync loaded 5 rows into the replace table `t`."""
+    runner = DltPipelineRunner(tmp_path)
+    first = sync(runner, method, NAME, replace_source([{"id": i} for i in range(1, 6)]))
+    assert first["status"] == "success", first.get("error")
+    assert count(runner, NAME, "t") == 5
+    return runner
+
+
+@contextmanager
+def counts_seen(runner: DltPipelineRunner):
+    """Record every per-table row count the runner reads (None: it could not read one)."""
+    seen: list[dict[str, int] | None] = []
+    original = runner._get_source_table_rows
+
+    def spy(*args: Any, **kwargs: Any) -> dict[str, int] | None:
+        result = original(*args, **kwargs)
+        seen.append(result)
+        return result
+
+    with patch.object(runner, "_get_source_table_rows", side_effect=spy):
+        yield seen
+
+
+@contextmanager
+def released_once_extract_starts(runner: DltPipelineRunner, writer: Writer):
+    """The other process finishes as soon as the sync starts extracting (after its first count)."""
+    original = runner._run_extract_with_retry
+
+    def extract(*args: Any, **kwargs: Any) -> Any:
+        writer.release()
+        return original(*args, **kwargs)
+
+    with patch.object(runner, "_run_extract_with_retry", side_effect=extract):
+        yield
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", METHODS)
+class TestWriterFinishesBeforeTheLoad:
+    """The usual case: a dbt run or another source's load holds the dbt lock when the sync starts."""
+
+    def test_empty_result_is_refused_and_rows_kept(self, tmp_path, method):
+        runner = seeded(tmp_path, method)
+        with (
+            writing_elsewhere(tmp_path, dbt_lock=True) as writer,
+            counts_seen(runner) as seen,
+            released_once_extract_starts(runner, writer),
+        ):
+            result = sync(runner, method, NAME, replace_source([]))
+
+        assert seen and seen[0] is None  # the count before extract could not be read
+        assert result["status"] == "failed", result
+        assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+        assert "t: 5 rows" in result["error"]
+        assert count(runner, NAME, "t") == 5
+
+    def test_rows_still_load(self, tmp_path, method):
+        runner = seeded(tmp_path, method)
+        with (
+            writing_elsewhere(tmp_path, dbt_lock=True) as writer,
+            counts_seen(runner) as seen,
+            released_once_extract_starts(runner, writer),
+        ):
+            result = sync(runner, method, NAME, replace_source([{"id": 7}, {"id": 8}]))
+
+        assert seen and seen[0] is None
+        assert result["status"] == "success", result.get("error")
+        assert ids(runner, NAME, "t") == [7, 8]
+
+    def test_allow_empty_replace_still_empties(self, tmp_path, method):
+        runner = seeded(tmp_path, method)
+        with (
+            writing_elsewhere(tmp_path, dbt_lock=True) as writer,
+            released_once_extract_starts(runner, writer),
+        ):
+            result = sync(runner, method, NAME, replace_source([]), allow_empty_replace=True)
+
+        assert result["status"] == "success", result.get("error")
+        assert count(runner, NAME, "t") == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", METHODS)
+class TestWriterStillThereAtTheLoad:
+    """A writer that does not take the dbt lock is still there when the sync holds it."""
+
+    @pytest.mark.parametrize("rows", [[], [{"id": 7}]], ids=["empty", "with-rows"])
+    def test_refused_at_once_with_rows_kept(self, tmp_path, method, rows):
+        runner = seeded(tmp_path, method)
+        with writing_elsewhere(tmp_path, dbt_lock=False):
+            started = time.monotonic()
+            result = sync(runner, method, NAME, replace_source(rows))
+            elapsed = time.monotonic() - started
+
+        assert result["status"] == "failed", result
+        assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+        assert "could not read how many rows" in result["error"].lower()
+        assert "again" in result["error"]
+        # refused before dlt's load: not after the load's own lock retries (5 x 10 s)
+        assert elapsed < 30
+        assert count(runner, NAME, "t") == 5
+
+    def test_next_sync_loads_once_the_writer_is_gone(self, tmp_path, method):
+        runner = seeded(tmp_path, method)
+        with writing_elsewhere(tmp_path, dbt_lock=False):
+            refused = sync(runner, method, NAME, replace_source([{"id": 7}]))
+        assert refused["status"] == "failed", refused
+
+        result = sync(runner, method, NAME, replace_source([{"id": 7}]))
+        assert result["status"] == "success", result.get("error")
+        assert ids(runner, NAME, "t") == [7]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", METHODS)
+def test_first_sync_without_a_warehouse_file_loads(tmp_path, method):
+    """No warehouse file yet: nothing to protect, so the first sync is not refused."""
+    runner = DltPipelineRunner(tmp_path)
+    assert not runner.duckdb_path.exists()
+    result = sync(runner, method, NAME, replace_source([{"id": 1}]))
+    assert result["status"] == "success", result.get("error")
+    assert ids(runner, NAME, "t") == [1]
