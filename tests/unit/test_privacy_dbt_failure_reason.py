@@ -171,3 +171,30 @@ def test_dbt_after_a_file_delete_stores_no_value(tmp_path: Path) -> None:
     for sink, text in {"activity log": activity, "history": history}.items():
         assert CANARY not in text, f"the cell value reached the {sink}"
     assert CANARY not in json.dumps([c.args for c in broadcast.call_args_list], default=str)
+
+
+CRAFTED = "Jane Doe Error: py.cell.canary"
+
+
+def test_a_crafted_kind_line_never_reaches_the_reason() -> None:
+    """A Python model whose first message line is not a DuckDB kind, then a value shaped like one."""
+    output = (
+        "dbt build failed\n\ndango: failed models, seeds, snapshots or hooks (1): pym\n"
+        "Full output:\n"
+        "05:23:54  Completed with 1 error, 0 partial successes, and 0 warnings:\n"
+        "05:23:54  \n"
+        "05:23:54  Failure in model pym (models/pym.py)\n"
+        "05:23:54    Runtime Error in model pym (models/pym.py)\n"
+        "  Python model failed: ValueError: bad 'x\n"
+        f"  {CRAFTED}'\n"
+        "05:23:54  \n"
+        "05:23:54  Done. PASS=0 WARN=0 ERROR=1 SKIP=0 NO-OP=0 TOTAL=1\n"
+    )
+    line = reason_line(None, output)
+    assert "pym" in line
+    assert "Jane" not in line and "Doe" not in line and "canary" not in line
+
+
+def test_an_unexplained_crafted_kind_line_keeps_no_words_of_it() -> None:
+    line = reason_line(None, _unexplained(f"05:23:57  {CRAFTED}\n"))
+    assert "Jane" not in line and "Doe" not in line and "canary" not in line

@@ -11,12 +11,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import quote, quote_plus
 
 import pytest
 import requests
 from rich.console import Console
 
 from dango.oauth import web_flow
+from dango.oauth.exchange_error import response_error_text
 from dango.oauth.providers import GoogleOAuthProvider
 from dango.oauth.web_flow import OAuthFlowError
 
@@ -148,3 +150,37 @@ def test_web_facebook_failure_log_holds_status_and_error_only(failing_call: int)
     logged = str(logger.mock_calls)
     _clean(logged)
     assert "400" in logged and "Bad secret" in logged
+
+
+ODD_SECRET = "APPSEC+R/ET=1x"
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        ODD_SECRET,
+        quote(ODD_SECRET, safe=""),
+        quote_plus(ODD_SECRET),
+        ODD_SECRET.lower(),
+        ODD_SECRET.upper(),
+        quote(ODD_SECRET, safe="").lower(),
+    ],
+    ids=["plain", "quote", "quote-plus", "lower", "upper", "quote-lower"],
+)
+def test_an_echoed_secret_is_masked_in_any_encoding_or_case(echo: str) -> None:
+    text = response_error_text(
+        _response(401, {"error": {"message": f"Bad secret {echo} here"}}), secrets=[ODD_SECRET]
+    )
+    assert echo not in text and "APPSEC" not in text.upper()
+    assert text.startswith("HTTP 401: Bad secret") and text.endswith("here")
+
+
+def test_google_cli_unreadable_200_reply_says_so(tmp_path: Path) -> None:
+    def post(*args: Any, **kwargs: Any) -> requests.Response:
+        response = _response(200, {})
+        response._content = b"<html>not json</html>"
+        return response
+
+    printed = _google_cli(tmp_path, post)
+    assert "could not reach" not in printed
+    assert "unreadable reply from Google" in printed

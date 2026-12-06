@@ -145,3 +145,11 @@ def test_invite_info_is_reachable_before_login(tmp_path: Path) -> None:
     middleware = AuthMiddleware(app=None, project_root=tmp_path)
     assert middleware._is_public_route("/api/auth/invite-info")
     assert middleware._is_public_route("/invite/")
+
+
+def test_fragment_page_asks_for_the_invite_once(tmp_path: Path) -> None:
+    """Alpine calls ``init()`` on its own; an ``x-init="init()"`` too would post the token twice."""
+    client, _ = _logged_client(_make_db(tmp_path))
+    text = client.get("/invite/").text
+    assert 'x-data="inviteForm()"' in text
+    assert 'x-init="init()"' not in text

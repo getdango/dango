@@ -63,3 +63,37 @@ def test_failed_delivery_logs_the_error_type_only(error: Exception) -> None:
         assert "exc_info" not in call.kwargs, call
         assert URL_SECRET not in repr(call), call
     assert any(c.kwargs.get("error_type") == type(error).__name__ for c in warnings)
+
+
+def _closed_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_dango_sync_notification_to_an_unreachable_webhook_logs_one_short_line(
+    tmp_path: Any, capsys: Any
+) -> None:
+    """The path ``dango sync`` takes: real config file, real httpx, a closed loopback port."""
+    from dango.utils import post_sync
+
+    url = f"http://127.0.0.1:{_closed_port()}/{URL_SECRET}"
+    (tmp_path / ".dango").mkdir()
+    (tmp_path / ".dango" / "schedules.yml").write_text(
+        f"notifications:\n  on_failure: true\n  webhooks:\n  - name: team\n    url: {url}\n",
+        encoding="utf-8",
+    )
+    logger = MagicMock()
+    with patch.object(post_sync, "logger", logger):
+        post_sync._send_sync_notification(
+            tmp_path, ["people"], {"failed_count": 1, "failed_sources": [{"name": "people"}]}
+        )
+    warnings = logger.warning.call_args_list
+    assert [c.args[0] for c in warnings] == ["webhook_delivery_error"], warnings
+    assert "exc_info" not in warnings[0].kwargs
+    assert warnings[0].kwargs.get("error_type") == "ConnectError"
+    assert URL_SECRET not in repr(logger.mock_calls)
+    printed = capsys.readouterr()
+    assert "Traceback" not in printed.out + printed.err
