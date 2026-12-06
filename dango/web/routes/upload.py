@@ -28,6 +28,7 @@ from fastapi import (
 from dango.auth.audit import AuditEvent, log_auth_event
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
+from dango.config.source_paths import read_directory
 from dango.validation import sanitize_path_component, validate_source_name
 from dango.web.helpers import (
     append_log_entry,
@@ -140,7 +141,7 @@ async def upload_csv_to_source(
         # Get directory from source config
         config_key = "local_files" if source_type == "local_files" else "csv"
         file_config = source_config.get(config_key, {})
-        directory = file_config.get("directory", "data")
+        directory = read_directory(project_root, file_config.get("directory", "data"))
 
         # Resolve directory path (could be relative or absolute)
         data_dir = Path(directory)
@@ -282,7 +283,7 @@ async def get_csv_files(
 
         config_key = "local_files" if source_type == "local_files" else "csv"
         file_config = source_config.get(config_key, {})
-        directory = file_config.get("directory", "data")
+        directory = read_directory(project_root, file_config.get("directory", "data"))
         file_pattern = file_config.get(
             "file_pattern", "*" if source_type == "local_files" else "*.csv"
         )
@@ -458,7 +459,7 @@ async def delete_csv_file(
         file_pattern = source_dir_config.get("file_pattern", default_pattern)
 
         # Resolve source directory relative to project root
-        source_dir = project_root / source_directory
+        source_dir = project_root / read_directory(project_root, source_directory)
         source_dir = source_dir.resolve()
 
         try:

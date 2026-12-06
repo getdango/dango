@@ -38,6 +38,7 @@ from typing import Any
 
 from dango.exceptions import CloudError, CloudSSHError
 from dango.logging import get_logger
+from dango.utils.private_files import apply_private_mode, keep_private_copy
 
 _logger = get_logger(__name__)
 
@@ -425,6 +426,11 @@ class SSHManager:
         written to ``key_path + ".pub"`` in OpenSSH format.  Parent
         directories are created automatically.
 
+        A non-empty private key already at ``key_path`` is copied to
+        ``backups/ssh-keys/`` beside it first; if that copy fails the key is
+        not touched.  On Windows POSIX mode bits are not enforced: the key is
+        protected only by the ACLs it inherits from its folder.
+
         Returns:
             The public key string (OpenSSH format, one line).
 
@@ -461,11 +467,16 @@ class SSHManager:
 
             self.key_path.parent.mkdir(parents=True, exist_ok=True)
 
+            kept = keep_private_copy(self.key_path)
+            if kept is not None:
+                _logger.info("ssh_previous_key_kept", path=str(kept))
+
             # Write with atomically correct permissions — avoids the TOCTOU
             # race between write_bytes() (0o644) and a subsequent chmod(0o600).
-            fd = os.open(str(self.key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+            fd = os.open(str(self.key_path), flags, 0o600)
             try:
-                os.fchmod(fd, 0o600)  # override umask
+                apply_private_mode(fd, 0o600)  # override umask
                 os.write(fd, private_pem)
             finally:
                 os.close(fd)

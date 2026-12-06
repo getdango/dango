@@ -10,7 +10,17 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from .source_paths import portable_directory
 
 
 class DeduplicationStrategy(str, Enum):
@@ -148,6 +158,11 @@ class CSVSourceConfig(BaseModel):
         default=None,
         description="Optional notes about how to regenerate this CSV data (e.g., script to run, export steps)",
     )
+
+    @field_serializer("directory", when_used="json")
+    def _write_portable_directory(self, value: Path) -> str:
+        """Store a relative directory with ``/`` so the file reads the same on every computer."""
+        return portable_directory(value)
 
 
 class LocalFilesSourceConfig(CSVSourceConfig):

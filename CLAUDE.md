@@ -360,7 +360,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `platform/scheduling/jobs.py` | 1654 | — (module-level job functions) |
 | `utils/db_health.py` | 654 | — (R5-N5: unified orphan detection from cli/db_helpers.py) |
 | `utils/post_sync.py` | 864 | — (post-sync hooks + sync notification) |
-| `config/schedules.py` | 699 | — (R2-D13b: trigger comparison in reload) |
+| `config/schedules.py` | 707 | — (R2-D13b: trigger comparison in reload) |
 | `web/routes/schedules.py` | 721 | — (schedule read-only, history, trigger, notifications) |
 | `web/routes/notebooks.py` | 702 | — (notebook management API + heartbeat lock expiry + WS notify) |
 | `web/routes/upload.py` | 778 | — (extracted from app.py by TASK-085) |
@@ -371,8 +371,8 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `cli/commands/remote_mgmt.py` | 645 | — (remote status/logs/ssh/query + deployment history) |
 | `platform/cloud/deployer.py` | 761 | — (push deploy workflow + deploy lock + journal) |
 | `cli/validate.py` | 1182 | — |
-| `config/models.py` | 662 | — (Pydantic config models) |
-| `cli/commands/deploy.py` | 1071 | — (deploy group with DO + BYOS routing, destroy command) |
+| `config/models.py` | 738 | — (Pydantic config models) |
+| `cli/commands/deploy.py` | 1073 | — (deploy group with DO + BYOS routing, destroy command) |
 | `cli/commands/deploy_wizard.py` | 1322 | — (interactive deploy wizard + BYOS) |
 | `transformation/generator.py` | 849 | — |
 | `web/routes/catalog.py` | 564 | — (data catalog: columns, profiling, lineage, impact, models, search, raw table discovery, per-source stats) |
