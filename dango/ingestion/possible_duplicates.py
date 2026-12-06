@@ -5,9 +5,9 @@ changes or deletes a row.
 
 dlt marks a load job done only after the job's rows are committed. If the process is killed between
 that commit and the "done" marker, dlt keeps the job as started and the next sync runs it again. For
-an append table that writes the same rows a second time. Merge tables load through a staging table,
-and replace tables are replaced by the next load, so they end up right. Dango cannot tell those
-copies from rows the source really sent twice, so it only warns.
+an append table, and for the child tables dlt makes from lists inside its rows, that writes the same
+rows a second time. Only those tables are checked; merge and replace tables are not. Dango cannot
+tell the copies from rows the source really sent twice, so it only warns.
 
 ``check_before_load()`` runs under the write lock, just before dlt loads. It looks for started jobs
 of append tables and their child tables (dlt's nested tables, made from lists inside rows), in

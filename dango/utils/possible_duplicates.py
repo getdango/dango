@@ -40,8 +40,11 @@ def _parse(source_name: str, text: str) -> dict[str, Any]:
         if not isinstance(tables, dict):
             raise TypeError("tables")
         parents = data.get("parents") or {}
-        if not isinstance(parents, dict):
-            raise TypeError("parents")
+        if not isinstance(parents, dict) or not all(
+            isinstance(up, list) and up and all(isinstance(p, str) for p in up)
+            for up in parents.values()
+        ):
+            raise TypeError("parents")  # each child table: a non-empty list of table names
         return {
             "source": source_name,
             "dataset": str(data["dataset"]),
