@@ -702,6 +702,12 @@ class DltPipelineRunner:
         if env_error is not None:
             return self._env_file_failure(source_name, env_error, full_refresh, start_time)
 
+        from dango.utils.restore_marker import unfinished_restore_refusal
+
+        restore_refusal = unfinished_restore_refusal(self.project_root)
+        if restore_refusal is not None:
+            return self.refuse_source(source_name, restore_refusal, full_refresh)
+
         # Check pip dependencies before sync
         deps_ok, missing_deps = self._check_dependencies(source_type.value)
         if not deps_ok:

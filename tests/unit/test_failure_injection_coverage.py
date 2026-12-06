@@ -11,7 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.factories import failure_dlt_scenarios, failure_file_scenarios
+from tests.factories import (
+    failure_dlt_scenarios,
+    failure_file_scenarios,
+    failure_restore_scenarios,
+)
 from tests.factories.failure_cases import in_project, references, reset
 from tests.factories.failure_coverage import reached_site, write_sites
 from tests.factories.failure_injection import EXCEPTION, INTERRUPT, Injector, run_injected
@@ -75,15 +79,14 @@ NOT_REACHED = {
     "dango.ingestion.staging_cleanup._drop_if_merge_staging": (
         "end of run_sync; drops only empty schemas or dlt's own merge staging"
     ),
-    "dango.platform.cloud.restore_pipeline_state.set_aside_pipeline_state": (
-        "reached only by restoring a project that has dlt pipeline state; not in this suite"
-    ),
 }
 
 #: Code that only a failure reaches: (scenario module, scenario, point key part, failure).
 FAILURE_PROBES = (
     (failure_file_scenarios, "csv-full-refresh", "_load_new_file|sql:INSERT INTO", INTERRUPT),
     (failure_dlt_scenarios, "dlt-incremental-plain-sync", "_load_with_lock|step:load", EXCEPTION),
+    # the warehouse is not replaced, so the state moved aside before it is put back
+    (failure_restore_scenarios, "local-restore", "replace_file|file:replace", EXCEPTION),
 )
 
 
