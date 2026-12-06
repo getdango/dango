@@ -176,3 +176,13 @@ class TestLockStatusWindowsPath:
         assert result["held"] is False
         assert fake.calls == []
         assert not (tmp_path / ".dango" / "state" / "dbt.lock").exists()
+
+    def test_probe_does_not_truncate_the_lock_file(
+        self, tmp_path: Path, windows_probe: Any
+    ) -> None:
+        windows_probe(_FakeMsvcrt())
+        project = self._project(tmp_path)
+        lock = project / ".dango" / "state" / "dbt.lock"
+        lock.write_bytes(b"keep")
+        assert mcp_debug._lock_status(project)["held"] is False
+        assert lock.read_bytes() == b"keep"
