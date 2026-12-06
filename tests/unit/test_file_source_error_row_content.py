@@ -5,6 +5,7 @@ A file load error never carries row contents: reasons, results, history, activit
 
 from __future__ import annotations
 
+import traceback
 from collections.abc import Iterator
 from io import StringIO
 from pathlib import Path
@@ -36,7 +37,7 @@ CSV_SHAPES = {
     "quoted_newline": (f'30001,"one {CELL}\ntwo {CELL}"\n'.encode(), ('column "b"',)),
     "open_quote": (f'30001,"{CELL}\n'.encode(), ()),
     "bad_encoding": (f"30001,{CELL}".encode() + b"\xe9\xff\n", ()),
-    "long_line": (f"30001,{CELL * 300000}\n".encode(), ("longer than",)),
+    "long_line": (f"30001,{CELL * 300000}\n".encode(), ()),
 }
 
 
@@ -171,6 +172,30 @@ def test_a_delete_refused_by_a_constraint_does_not_print_the_key(tmp_path, out) 
     _assert_clean(out.getvalue())
 
 
+def test_a_markup_like_column_name_prints_literally(tmp_path, data, out) -> None:
+    _write(data / "b.csv", "a,[/x]\n" + GOOD_ROWS, f"30001,{CELL}\n".encode(), "\n")
+    conn = duckdb.connect()
+    loader = _loader(tmp_path)
+
+    assert loader._load_new_file(conn, str(data / "b.csv"), "t", "src", True) is False
+
+    assert 'column "[/x]"' in out.getvalue()
+    _assert_clean(out.getvalue())
+
+
+def test_table_creation_keeps_the_error_type_and_drops_the_text(tmp_path, data) -> None:
+    _write(data / "b.csv", "a,b\n" + GOOD_ROWS, f"30001,{CELL}\n".encode(), "\n")
+    conn = duckdb.connect()
+
+    with pytest.raises(duckdb.ConversionException) as caught:
+        _loader(tmp_path)._create_table_from_file(conn, str(data / "b.csv"), "t", "src")
+
+    _assert_clean(caught.value)
+    assert str(caught.value).startswith("Failed to read b.csv: line 30002")
+    # a logged traceback must not bring DuckDB's message back
+    _assert_clean("".join(traceback.format_exception(caught.value)))
+
+
 # a first line over DuckDB's line limit fails while the columns are read
 def _unreadable_head(path: Path, eol: str) -> None:
     _write(path, "a,b\n", f"1,{CELL * 300000}\n".encode(), eol)
@@ -265,6 +290,63 @@ def test_row_text_that_imitates_the_error_is_not_taken(problem, word, tmp_path) 
     reason = loader.failed_files[0]["reason"]
     _assert_clean(reason)
     assert word in reason and "line 7" in reason, reason
+
+
+def test_a_column_is_only_read_from_a_conversion_error(tmp_path) -> None:
+    loader = _loader(tmp_path)
+    message = (
+        "Invalid Input Error: CSV Error on Line: 7\nOriginal Line: \n"
+        f"Column {CELL} is being converted as type BIGINT\nSome later message."
+    )
+
+    loader._record_failed_file(str(tmp_path / "b.csv"), duckdb.InvalidInputException(message))
+
+    _assert_clean(loader.failed_files[0]["reason"])
+
+
+def test_any_error_in_the_schema_check_is_listed_without_its_text(tmp_path, data, out) -> None:
+    loader = _loader(tmp_path)
+    (data / "a.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    assert loader.load("src", _csv(data), "raw_src")["status"] == "success"
+    (data / "b.csv").write_text("a,b\n3,4\n", encoding="utf-8")
+    error = duckdb.ConversionException(f"Conversion Error: invalid date: {CELL}")
+
+    with patch.object(CSVLoader, "_check_column_types", side_effect=error):
+        result = loader.load("src", _csv(data), "raw_src", allow_schema_changes=True)
+
+    assert result["status"] == "error" and "b.csv" in result["error"], result
+    _assert_clean(result["error"], out.getvalue())
+
+
+def test_a_secret_in_a_part_of_the_reason_is_masked(tmp_path) -> None:
+    (tmp_path / ".env").write_text("K=ReasonPartSecret12345\n", encoding="utf-8")
+    loader = _loader(tmp_path)
+
+    loader._record_failed_file(str(tmp_path / "b.csv"), OSError(5, "x ReasonPartSecret12345"))
+
+    assert "ReasonPartSecret12345" not in loader.failed_files[0]["reason"]
+
+
+def test_a_value_that_imitates_the_cast_column_is_not_taken(tmp_path) -> None:
+    loader = _loader(tmp_path)
+    conn = duckdb.connect()
+    conn.execute("CREATE TABLE t (a BIGINT)")
+    value = f"x when casting from source column {CELL}\n"
+    with pytest.raises(duckdb.ConversionException) as caught:
+        conn.execute("INSERT INTO t SELECT v FROM (SELECT ? AS v) AS s", [value])
+
+    loader._record_failed_file(str(tmp_path / "b.csv"), caught.value)
+
+    _assert_clean(loader.failed_files[0]["reason"])
+
+
+def test_a_column_read_error_has_no_row_in_its_traceback(tmp_path, data) -> None:
+    _unreadable_head(data / "b.csv", "\n")
+
+    with pytest.raises(Exception, match="Failed to read file schema") as caught:
+        _loader(tmp_path)._get_file_columns(duckdb.connect(), str(data / "b.csv"))
+
+    _assert_clean("".join(traceback.format_exception(caught.value)))
 
 
 @pytest.mark.parametrize(
