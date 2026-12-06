@@ -3,7 +3,7 @@
 Provider-specific OAuth flows for data sources.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode
 
@@ -578,7 +578,9 @@ class FacebookOAuthProvider(BaseOAuthProvider):
                             if new_token:
                                 # Update credentials with new token and expiry
                                 existing_cred.credentials["access_token"] = new_token
-                                existing_cred.expires_at = datetime.now() + timedelta(days=60)
+                                existing_cred.expires_at = datetime.now(
+                                    tz=timezone.utc
+                                ) + timedelta(days=60)
                                 existing_cred.created_at = datetime.now()
 
                                 if self.oauth_storage.save(existing_cred):
@@ -689,7 +691,7 @@ class FacebookOAuthProvider(BaseOAuthProvider):
 
             # Create OAuth credential with metadata
             # Store app_id and app_secret to enable auto-extend in future
-            expires_at = datetime.now() + timedelta(days=60)
+            expires_at = datetime.now(tz=timezone.utc) + timedelta(days=60)
             oauth_cred = OAuthCredential(
                 source_type="facebook_ads",
                 provider="facebook_ads",
