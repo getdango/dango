@@ -59,6 +59,7 @@ from dango.ingestion.possible_duplicates import (
     WarningNotSaved,
     apply_to_result,
     check_before_load,
+    verify_after_load,
 )
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
@@ -3258,7 +3259,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 )
                 if refusal is not None:
                     raise MergeStagingRefused(refusal)
-                # A resumed job may write append rows a second time: save the warning first
+                # A resumed job may write rows a second time: save the warning first
                 check_before_load(
                     self.project_root,
                     source_name,
@@ -3278,6 +3279,15 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         if (run_load := getattr(self, "_run_load", None)) is not None:
                             run_load.loaded(load_info)
                         _prune_loaded_packages(pipeline)
+                        if not load_info.has_failed_jobs:
+                            # Merge tables of the warning whose rows are not stored twice leave it
+                            verify_after_load(
+                                self.project_root,
+                                source_name,
+                                lambda: _connect_with_lock_retry(
+                                    self.duckdb_path, source_name, "possible-duplicates-check"
+                                ),
+                            )
                         return load_info
                     except PipelineStepFailed as _exc:
                         # pipeline.load() always wraps step exceptions in

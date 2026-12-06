@@ -5,8 +5,11 @@ and the message. Detection is in ``dango/ingestion/possible_duplicates.py``.
 
 One JSON file per source in ``.dango/state/possible_duplicates/<source>.json``, replaced atomically.
 It names the dataset, the tables and the dlt load ids whose rows may be there twice, and for a
-child table (dlt's nested table) its parent tables up to the root table. It stays until
-``dango source clear-duplicate-warning <source>`` or a successful full refresh of the source.
+child table (dlt's nested table) its parent tables up to the root table. ``verify`` lists the merge
+tables among them: after a later successful load, Dango runs the table's query from the message and
+removes the table when it finds no row stored twice (``remove_tables``). Append tables are never
+removed that way. The rest stays until ``dango source clear-duplicate-warning <source>`` or a
+successful full refresh of the source.
 A file that cannot be read still counts as a warning (with the tables unknown). Level 0.
 Local code: runs on Windows, macOS and Linux.
 """
@@ -45,11 +48,15 @@ def _parse(source_name: str, text: str) -> dict[str, Any]:
             for up in parents.values()
         ):
             raise TypeError("parents")  # each child table: a non-empty list of table names
+        verify = data.get("verify") or []
+        if not isinstance(verify, list) or not all(isinstance(t, str) for t in verify):
+            raise TypeError("verify")
         return {
             "source": source_name,
             "dataset": str(data["dataset"]),
             "tables": {str(t): sorted(str(i) for i in ids) for t, ids in tables.items()},
             "parents": {str(t): [str(p) for p in up] for t, up in parents.items() if t in tables},
+            "verify": sorted(t for t in set(verify) if t in tables),
             "first_seen": data.get("first_seen"),
         }
     except Exception as exc:
@@ -59,6 +66,7 @@ def _parse(source_name: str, text: str) -> dict[str, Any]:
             "dataset": "",
             "tables": {},
             "parents": {},
+            "verify": [],
             "first_seen": None,
         }
 
@@ -92,10 +100,13 @@ def save_warning(
     dataset: str,
     found: dict[str, set[str]],
     parents: dict[str, list[str]] | None = None,
+    verify: set[str] | None = None,
 ) -> dict[str, Any]:
     """Add *found* (``{table: {load_id}}``) to the source's warning; what was there stays.
 
     *parents* names, for each child table, its parent tables, nearest first, up to the root.
+    *verify* names the tables of *found* that a later load may check and remove (merge tables). A
+    table stays checkable only while every save that named it said so.
 
     Raises:
         OSError: the file could not be written (the old one, if any, is unchanged).
@@ -105,7 +116,12 @@ def save_warning(
     path = _record_path(project_root, source_name)
     old = read_warning(project_root, source_name) or {}
     tables = {t: set(ids) for t, ids in (old.get("tables") or {}).items()}
+    checkable = set(old.get("verify") or [])
     for table, ids in found.items():
+        if table in (verify or set()) and (table not in tables or table in checkable):
+            checkable.add(table)
+        else:
+            checkable.discard(table)
         tables.setdefault(table, set()).update(ids)
     lineages = {**(old.get("parents") or {}), **(parents or {})}
     record = {
@@ -115,10 +131,41 @@ def save_warning(
         "first_seen": old.get("first_seen") or datetime.now(tz=timezone.utc).isoformat(),
         "tables": {t: sorted(ids) for t, ids in sorted(tables.items())},
         "parents": {t: up for t, up in sorted(lineages.items()) if t in tables},
+        "verify": sorted(checkable),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     write_private_text(path, json.dumps(record, indent=2) + "\n")
     return _parse(source_name, path.read_text(encoding="utf-8"))
+
+
+def remove_tables(project_root: Path, source_name: str, tables: set[str]) -> None:
+    """Remove *tables* from the warning, if they are in its ``verify`` list; no table left: no file.
+
+    Raises:
+        OSError: the file could not be written or removed (it is unchanged).
+    """
+    from dango.utils.private_files import write_private_text
+
+    warning = read_warning(project_root, source_name)
+    if warning is None:
+        return
+    gone = tables & set(warning["verify"])
+    if not gone:
+        return
+    left = {t: ids for t, ids in warning["tables"].items() if t not in gone}
+    if not left:
+        clear_warning(project_root, source_name)
+        return
+    record = {
+        "version": _VERSION,
+        "source": source_name,
+        "dataset": warning["dataset"],
+        "first_seen": warning["first_seen"],
+        "tables": left,
+        "parents": {t: up for t, up in warning["parents"].items() if t in left},
+        "verify": [t for t in warning["verify"] if t in left],
+    }
+    write_private_text(_record_path(project_root, source_name), json.dumps(record, indent=2) + "\n")
 
 
 def clear_warning(project_root: Path, source_name: str) -> bool:

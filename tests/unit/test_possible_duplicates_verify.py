@@ -119,6 +119,16 @@ def test_table_once_saved_as_append_is_never_checked(tmp_path: Path) -> None:
     assert warning is not None and warning["verify"] == ["events"]
 
 
+def test_table_saved_again_as_append_is_no_longer_checked(tmp_path: Path) -> None:
+    from dango.utils.possible_duplicates import read_warning, save_warning
+
+    save_warning(tmp_path, NAME, DS, {"events": {"1"}}, verify={"events"})
+    save_warning(tmp_path, NAME, DS, {"events": {"2"}})
+    warning = read_warning(tmp_path, NAME)
+
+    assert warning is not None and warning["verify"] == []
+
+
 @pytest.mark.parametrize("value", ["events", [1]])
 def test_bad_verify_list_counts_as_a_record_that_cannot_be_read(tmp_path: Path, value: Any) -> None:
     from dango.utils.possible_duplicates import read_warning
@@ -130,3 +140,53 @@ def test_bad_verify_list_counts_as_a_record_that_cannot_be_read(tmp_path: Path, 
     warning = read_warning(tmp_path, NAME)
 
     assert warning is not None and warning["tables"] == {}
+
+
+def test_remove_tables_leaves_append_tables(tmp_path: Path) -> None:
+    from dango.utils.possible_duplicates import remove_tables, save_warning
+
+    save_warning(tmp_path, NAME, DS, {"log": {"1"}})
+    save_warning(tmp_path, NAME, DS, {"events": {"1"}}, verify={"events"})
+    remove_tables(tmp_path, NAME, {"log", "events"})
+
+    after = saved(tmp_path)
+    assert after is not None and after["tables"] == {"log": ["1"]} and after["verify"] == []
+
+
+STAGING = "raw_ev_staging"
+
+
+@pytest.fixture
+def staging(con: Any) -> Any:
+    con.execute(f"CREATE SCHEMA {STAGING}")
+    con.execute(f"CREATE TABLE {STAGING}.log (_dlt_id VARCHAR, _dlt_load_id VARCHAR)")
+    con.execute(f"CREATE TABLE {STAGING}.log__tags (_dlt_id VARCHAR, _dlt_parent_id VARCHAR)")
+    return con
+
+
+def staged(con: Any, table: str, parents: list[str]) -> bool:
+    from dango.ingestion.possible_duplicates import _staging_has_rows
+
+    return _staging_has_rows(con, {STAGING}, table, {"2"}, parents)
+
+
+def test_staging_rows_of_another_load_do_not_count(staging: Any) -> None:
+    staging.execute(f"INSERT INTO {STAGING}.log VALUES ('a', '1')")
+    assert not staged(staging, "log", [])
+    staging.execute(f"INSERT INTO {STAGING}.log VALUES ('b', '2')")
+    assert staged(staging, "log", [])
+
+
+def test_any_staging_row_of_a_child_table_counts(staging: Any) -> None:
+    assert not staged(staging, "log__tags", ["log"])
+    staging.execute(f"INSERT INTO {STAGING}.log__tags VALUES ('t', 'a')")
+    assert staged(staging, "log__tags", ["log"])
+
+
+def test_missing_staging_table_does_not_count(staging: Any) -> None:
+    assert not staged(staging, "other", [])
+
+
+def test_staging_table_that_cannot_be_read_counts(staging: Any) -> None:
+    staging.execute(f"CREATE TABLE {STAGING}.odd (_dlt_id VARCHAR)")  # no _dlt_load_id column
+    assert staged(staging, "odd", [])

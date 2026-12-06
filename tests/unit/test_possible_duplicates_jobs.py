@@ -1,6 +1,6 @@
 """tests/unit/test_possible_duplicates_jobs.py
 
-Which started load jobs count as possibly loading rows twice: append tables and their child tables.
+Which started load jobs count as possibly loading rows twice: append and merge tables, and children.
 """
 
 from __future__ import annotations
@@ -28,8 +28,15 @@ def schema() -> Schema:
     return s
 
 
-def job(table: str) -> str:
-    return f"/load/normalized/1/started_jobs/{table}.abc123.0.insert_values.gz"
+def job(table: str, file_format: str = "insert_values") -> str:
+    return f"/load/normalized/1/started_jobs/{table}.abc123.0.{file_format}"
+
+
+@pytest.fixture(autouse=True)
+def staging_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dango.ingestion.staging_cleanup as staging_cleanup
+
+    monkeypatch.setattr(staging_cleanup, "staging_dataset_name", lambda p, i: f"raw_x_staging_{i}")
 
 
 class Packages:
@@ -56,46 +63,75 @@ def pipeline(started: dict[str, list[str]], marked: dict[str, list[str]] | None 
     return SimpleNamespace(_get_load_storage=lambda: storage)
 
 
-def test_only_unmarked_append_jobs_count() -> None:
-    from dango.ingestion.possible_duplicates import resumed_append_jobs
+def test_only_unmarked_append_and_merge_jobs_count() -> None:
+    from dango.ingestion.possible_duplicates import resumed_jobs
 
     tables = ["log", "log__items", "log__items__tags", "events", "events__lines", "dims"]
     tables += ["_dlt_pipeline_state", "_dlt_loads"]
-    found = resumed_append_jobs(pipeline({"1": [job(t) for t in tables]}))
+    found = resumed_jobs(pipeline({"1": [job(t) for t in tables]}))
 
-    assert found.tables == {"log": {"1"}, "log__items": {"1"}, "log__items__tags": {"1"}}
+    assert found.tables == {
+        "log": {"1"},
+        "log__items": {"1"},
+        "log__items__tags": {"1"},
+        "events": {"1"},
+        "events__lines": {"1"},
+    }
     # Each child table with its parent tables, nearest first, up to the root table
-    assert found.parents == {"log__items": ["log"], "log__items__tags": ["log__items", "log"]}
+    assert found.parents == {
+        "log__items": ["log"],
+        "log__items__tags": ["log__items", "log"],
+        "events__lines": ["events"],
+    }
+    # Merge tables (a child table has its root table's disposition), with dlt's staging schema
+    assert found.merge == {"events": {"raw_x_staging_1"}, "events__lines": {"raw_x_staging_1"}}
+
+
+def test_sql_merge_step_does_not_count() -> None:
+    from dango.ingestion.possible_duplicates import resumed_jobs
+
+    found = resumed_jobs(pipeline({"1": [job("events", "sql")]}))
+
+    assert found.tables == {} and found.merge == {}
+
+
+def test_merge_table_in_several_packages_names_each_staging_schema() -> None:
+    from dango.ingestion.possible_duplicates import resumed_jobs
+
+    found = resumed_jobs(pipeline({"1": [job("events")], "2": [job("events")]}))
+
+    assert found.tables == {"events": {"1", "2"}}
+    assert found.merge == {"events": {"raw_x_staging_1", "raw_x_staging_2"}}
 
 
 def test_child_job_alone_counts_with_its_parents() -> None:
-    from dango.ingestion.possible_duplicates import resumed_append_jobs
+    from dango.ingestion.possible_duplicates import resumed_jobs
 
-    found = resumed_append_jobs(pipeline({"1": [job("log__items__tags")]}))
+    found = resumed_jobs(pipeline({"1": [job("log__items__tags")]}))
 
     assert found.tables == {"log__items__tags": {"1"}}
     assert found.parents == {"log__items__tags": ["log__items", "log"]}
 
 
 def test_job_with_a_done_marker_does_not_count() -> None:
-    from dango.ingestion.possible_duplicates import resumed_append_jobs
+    from dango.ingestion.possible_duplicates import resumed_jobs
 
     name = job("log").rsplit("/", 1)[1]
-    found = resumed_append_jobs(pipeline({"1": [job("log")]}, {"1": [name]}))
+    found = resumed_jobs(pipeline({"1": [job("log")]}, {"1": [name]}))
 
     assert found.tables == {}
 
 
 def test_jobs_of_several_packages_are_all_named() -> None:
-    from dango.ingestion.possible_duplicates import resumed_append_jobs
+    from dango.ingestion.possible_duplicates import resumed_jobs
 
-    found = resumed_append_jobs(pipeline({"1": [job("log")], "2": [job("log")], "3": []}))
+    found = resumed_jobs(pipeline({"1": [job("log")], "2": [job("log")], "3": []}))
 
     assert found.tables == {"log": {"1", "2"}}
 
 
 def test_no_load_storage_yet() -> None:
-    from dango.ingestion.possible_duplicates import resumed_append_jobs
+    from dango.ingestion.possible_duplicates import resumed_jobs
 
     storage = SimpleNamespace(is_storage_ready=lambda: False)
-    assert resumed_append_jobs(SimpleNamespace(_get_load_storage=lambda: storage)).tables == {}
+    assert resumed_jobs(SimpleNamespace(_get_load_storage=lambda: storage)).tables == {}
