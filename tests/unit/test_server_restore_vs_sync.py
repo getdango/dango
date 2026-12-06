@@ -445,15 +445,23 @@ def test_what_root_makes_for_a_lock_goes_to_the_projects_owner(
     real_stat, real_fstat = os.stat, os.fstat
     given: list[tuple[int, int]] = []
 
+    class Owned:
+        """The real stat result, with another owner."""
+
+        def __init__(self, real: Any, uid: int, gid: int) -> None:
+            self._real, self.st_uid, self.st_gid = real, uid, gid
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
     def stat_(path: Any, *a: Any, **k: Any) -> Any:
         found = real_stat(path, *a, **k)
         if Path(path) == state:
-            return SimpleNamespace(st_uid=project_uid, st_gid=project_uid, st_mode=found.st_mode)
+            return Owned(found, project_uid, project_uid)
         return found
 
     def fstat_(fd: int) -> Any:
-        found = real_fstat(fd)
-        return SimpleNamespace(st_uid=0, st_mode=found.st_mode, st_nlink=found.st_nlink)
+        return Owned(real_fstat(fd), 0, 0)
 
     monkeypatch.setattr(source_lock.os, "geteuid", lambda: euid, raising=False)
     monkeypatch.setattr(source_lock.os, "stat", stat_)
