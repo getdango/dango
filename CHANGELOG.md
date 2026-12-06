@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cleaning up staging schemas no longer drops them with `CASCADE`.** After a sync, and around a `--full-refresh`, Dango removed dlt's temporary schemas together with everything in them, including a table you had put there, and any table elsewhere that used a sequence from them. It now drops dlt's own tables one by one and then the schema, and keeps what dlt did not make. If a sync's staging schema holds anything else, or something elsewhere depends on it, the whole schema is left in place. A `--full-refresh` whose leftover staging schema holds a table dlt did not make is refused with nothing changed. If dlt's record of a staging schema cannot be read, everything in it is kept.
+
+- **A `--full-refresh` that does not reload every resource no longer discards rows still waiting to load.** When an earlier sync failed after extracting, those rows wait for the next sync, and the resource's incremental position has already moved past them. A full refresh that did not include that resource (for example after narrowing `resources:`) discarded the rows. It is now refused with nothing changed: run `dango sync <source>` first so they load, or include the resource in the refresh. Rows another source on the same `pipeline_name` left waiting also refuse the refresh, whatever their resource names; the message says to sync that source.
+
+- **A `--full-refresh` of only the replace resources of a source no longer forgets where the other resources had got to.** It dropped the whole pipeline state, so the next sync loaded the rows of an append or merge resource you had left out a second time. The saved position of a resource of the source that the refresh does not run is now kept. If the source itself no longer defines the resource (for example because its settings only list what to load), its position is still dropped.
+
+- **`dango validate` warns when two sources use the same dlt `pipeline_name`.** They share saved positions and rows waiting to load. Syncs are not blocked.
+
 - **Connecting a data source no longer breaks the OAuth list, health checks and syncs.** A connection with a stored expiry (web sign-in for Google or Facebook, or `dango oauth facebook_ads`) raised an error when it was read back: the Secrets page list came back short or empty and a sync of that source stopped. Expiry times are now stored and compared in UTC, and connections saved by 1.0.14 or earlier work without signing in again. A Google connection has no expiry date (the value saved before was the lifetime of a short-lived access token), so none is shown for it. Expiry dates are shown as UTC dates.
 
 - **Disconnecting a data source on the Secrets page no longer reports success when the credentials were not removed.** It now shows an error and records no "source disconnected" audit event.
