@@ -116,6 +116,7 @@ def test_resumed_append_job_sets_the_warning(tmp_path: Path, name: str) -> None:
     # The ready-made query in the message is read-only and finds exactly the doubled rows
     queries = message_queries(project)
     assert len(queries) == 1 and f'"{scenarios.SCHEMA}"."log"' in queries[0]
+    assert saved.get("parents", {}) == {}, "a root table has no parent tables"
     assert "_dlt_id" in queries[0]
     con = duckdb.connect(str(project / "data" / "warehouse.duckdb"), read_only=True)
     try:
@@ -185,6 +186,7 @@ def test_warning_that_cannot_be_saved_stops_the_load(tmp_path: Path) -> None:
 
     assert result["status"] == "failed"
     assert "did not load anything" in result["error"]
+    assert f"dango sync {scenarios.NAME} --full-refresh" in result["error"]
     assert record(project) is None
     assert log_rows(project) == LOG_ONCE, "no row may be written twice without a saved warning"
 

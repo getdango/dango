@@ -45,14 +45,26 @@ def native_config() -> DataSource:
     )
 
 
-def run_source(project: Path, outcome: dict[str, Any], full_refresh: bool) -> tuple[Any, str]:
+def registry_config() -> DataSource:
+    return DataSource(name=NAME, type=SourceType.CHESS)
+
+
+def run_source(
+    project: Path,
+    outcome: dict[str, Any] | None,
+    full_refresh: bool,
+    raising: BaseException | None = None,
+    config: DataSource | None = None,
+) -> tuple[Any, str]:
+    """Run ``run_source`` with the sync itself replaced: it returns *outcome* or raises *raising*."""
     runner = DltPipelineRunner(project)
+    sync = {"side_effect": raising} if raising is not None else {"return_value": outcome}
     with (
         patch.object(runner, "_check_dependencies", return_value=(True, [])),
-        patch.object(runner, "_run_dlt_native_source", return_value=outcome),
+        patch.object(runner, "_run_with_timeout", **sync),
         patch("dango.ingestion.dlt_runner.console") as printed,
     ):
-        result = runner.run_source(native_config(), full_refresh=full_refresh)
+        result = runner.run_source(config or native_config(), full_refresh=full_refresh)
     output = "\n".join(str(c.args[0]) for c in printed.print.call_args_list if c.args)
     return result, output
 
@@ -94,6 +106,30 @@ class TestSyncOutputAndHistory:
 
         assert (tmp_path / RECORD).exists()
         assert result["possible_duplicates"] == ["raw_ev.log"]
+
+    @pytest.mark.parametrize("config", [native_config, registry_config])
+    def test_timed_out_sync_shows_and_records_it(self, tmp_path: Path, config: Any) -> None:
+        from dango.exceptions import SyncTimeoutError
+
+        save_record(tmp_path)
+        result, output = run_source(
+            tmp_path, None, False, raising=SyncTimeoutError("took too long"), config=config()
+        )
+
+        assert result["status"] == "failed"
+        assert result["possible_duplicates"] == ["raw_ev.log"]
+        assert "clear-duplicate-warning ev" in output
+        assert history(tmp_path)[-1]["possible_duplicates"]["tables"] == ["raw_ev.log"]
+
+    def test_sync_that_raised_shows_and_records_it(self, tmp_path: Path) -> None:
+        save_record(tmp_path)
+        result, output = run_source(tmp_path, None, True, raising=RuntimeError("boom"))
+
+        assert result["status"] == "failed"
+        assert result["possible_duplicates"] == ["raw_ev.log"]
+        assert "clear-duplicate-warning ev" in output
+        assert history(tmp_path)[-1]["possible_duplicates"]["tables"] == ["raw_ev.log"]
+        assert (tmp_path / RECORD).exists(), "a failed full refresh keeps the warning"
 
     def test_no_warning_no_field(self, tmp_path: Path) -> None:
         result, output = run_source(tmp_path, dict(SUCCESS), full_refresh=False)
@@ -267,6 +303,47 @@ class TestSavedRecord:
         assert saved is not None
         assert saved["tables"] == {"audit": ["2"], "log": ["1", "2"]}
         assert saved["first_seen"] == first["first_seen"]
+
+    def test_child_tables_keep_their_parent_tables(self, tmp_path: Path) -> None:
+        from dango.utils.possible_duplicates import read_warning, save_warning
+
+        save_warning(tmp_path, NAME, "raw_ev", {"log__tags": {"1"}}, {"log__tags": ["log"]})
+        save_warning(
+            tmp_path,
+            NAME,
+            "raw_ev",
+            {"log": {"2"}, "log__n__w": {"2"}},
+            {"log__n__w": ["log__n", "log"]},
+        )
+        saved = read_warning(tmp_path, NAME)
+
+        assert saved is not None
+        assert saved["tables"] == {"log": ["2"], "log__n__w": ["2"], "log__tags": ["1"]}
+        assert saved["parents"] == {"log__n__w": ["log__n", "log"], "log__tags": ["log"]}
+
+    def test_message_has_a_query_for_each_kind_of_table(self) -> None:
+        from dango.utils.possible_duplicates import warning_text
+
+        text = warning_text(
+            {
+                "source": NAME,
+                "dataset": "raw_ev",
+                "tables": {"log": ["1"], "log__n__w": ["1"], "log__tags": ["1"]},
+                "parents": {"log__n__w": ["log__n", "log"], "log__tags": ["log"]},
+            }
+        )
+        queries = sorted(line.strip() for line in text.splitlines() if "SELECT" in line)
+
+        prefix = "SELECT _dlt_id, COUNT(*) AS copies FROM "
+        end = " GROUP BY _dlt_id HAVING COUNT(*) > 1;"
+        assert queries == [
+            f'{prefix}"raw_ev"."log" WHERE _dlt_load_id IN (\'1\'){end}',
+            f'{prefix}"raw_ev"."log__n__w"{end}',
+            f'{prefix}"raw_ev"."log__tags" WHERE _dlt_parent_id IN (SELECT _dlt_id FROM '
+            f'"raw_ev"."log" WHERE _dlt_load_id IN (\'1\')){end}',
+        ]
+        assert "If a query returns no rows, nothing in that table was stored twice." in text
+        assert "holds the lists found inside the rows of 'log'" in text
 
     def test_saving_the_same_again_changes_nothing(self, tmp_path: Path) -> None:
         from dango.utils.possible_duplicates import save_warning

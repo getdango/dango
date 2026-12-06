@@ -21,6 +21,7 @@ from unittest.mock import patch
 from dlt.common.storages.load_package import PackageStorage
 
 from tests.factories import failure_dlt_scenarios as scenarios
+from tests.factories import nested_log_scenarios as nested
 from tests.factories.failure_injection import KILL_EXIT_CODE
 
 
@@ -44,7 +45,7 @@ def main(argv: list[str]) -> int:
             os._exit(KILL_EXIT_CODE)
         return moved
 
-    scenario = scenarios.SCENARIOS[name]
+    scenario = {**scenarios.SCENARIOS, **nested.SCENARIOS}[name]
     operation = scenario.run if step == "run" else scenario.follow
     assert operation is not None
     with (
