@@ -777,6 +777,7 @@ These run in CI but don't block merging (tracked for future enforcement):
 - Orphan file detection
 - Pinned dependency check
 - `Test (Windows, Python 3.12)`: the whole of `tests/unit` on `windows-latest` (the other test jobs run on Linux)
+- Tests that cannot apply to Windows are listed, with the reason, in `tests/windows_exclusions.yml`; `DANGO_ALL_TESTS=1` runs them anyway. Do not add a test there only because it fails.
 
 ### New file requirements
 
