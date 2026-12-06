@@ -59,6 +59,7 @@ from dango.ingestion.possible_duplicates import (
     WarningNotSaved,
     apply_to_result,
     check_before_load,
+    upsert_tables,
     verify_after_load,
 )
 from dango.ingestion.refresh_outcome import settle_full_refresh
@@ -3293,6 +3294,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                                 lambda: _connect_with_lock_retry(
                                     self.duckdb_path, source_name, "possible-duplicates-check"
                                 ),
+                                upsert_tables(pipeline),
                             )
                         return load_info
                     except PipelineStepFailed as _exc:

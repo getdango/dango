@@ -27,8 +27,10 @@ cannot be saved it raises ``WarningNotSaved`` and nothing loads.
 the warning it runs that table's query from the message on the table itself and removes the table
 from the warning when no row is stored twice. A table it cannot check stays. Upsert tables are
 never checked this way: dlt's upsert gives both copies of a row the newer load id and parent id
-when the source sends that key again, so their query checks the whole table instead. Append and
-upsert tables are only removed by the clear command or a full refresh.
+when the source sends that key again, so their query checks the whole table instead. A table that
+is upsert in the pipeline's current schema (``upsert_tables()``; the user may have switched it since
+the warning was saved) is moved for good to the whole-table list before anything is checked. Append
+and upsert tables are only removed by the clear command or a full refresh.
 A sync timeout or an interrupt during either check is raised as it came, as in the rest of the load.
 ``apply_to_result()`` runs after each source sync: a successful full refresh clears the warning;
 otherwise an active warning is added to the result and its message returned for printing. The saved
@@ -40,7 +42,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -64,6 +66,7 @@ __all__ = [
     "check_before_load",
     "read_warning",
     "resumed_jobs",
+    "upsert_tables",
     "verify_after_load",
     "warning_text",
 ]
@@ -278,6 +281,7 @@ def check_before_load(
             project_root, source_name, dataset, found, parents, set(resumed.merge), resumed.whole
         )
     except Exception as exc:
+        _raise_if_stopped(exc)
         raise WarningNotSaved(
             f"Some rows of an earlier, interrupted load of '{source_name}' are already in the "
             "warehouse, and loading it again may write them a second time. Dango could not save "
@@ -299,15 +303,43 @@ def _no_rows_twice(connection: Any, warning: dict[str, Any], table: str) -> bool
         return False
 
 
-def verify_after_load(project_root: Path, source_name: str, connect: Callable[[], Any]) -> None:
+def upsert_tables(pipeline: Any) -> set[str] | None:
+    """The tables that are upsert in *pipeline*'s current schema (a child table: its root's), or
+    None when that cannot be read."""
+    from dlt.common.schema.utils import get_merge_strategy
+
+    try:
+        tables = pipeline.default_schema.tables
+        return {t for t in tables if get_merge_strategy(tables, t) == "upsert"}
+    except Exception as exc:
+        _raise_if_stopped(exc)
+        logger.warning("possible_duplicates_strategy_unreadable: %s", type(exc).__name__)
+        return None
+
+
+def verify_after_load(
+    project_root: Path,
+    source_name: str,
+    connect: Callable[[], Any],
+    upsert: Collection[str] | None = (),
+) -> None:
     """After a successful load: remove each merge table whose rows are no longer stored twice.
 
-    Anything that goes wrong keeps the warning as it is. Raises only a sync timeout or an
-    interrupt.
+    *upsert* names the tables that are upsert now (None: not known, so nothing is checked). Such a
+    table is moved for good to the whole-table list and saved before anything is checked. Anything
+    that goes wrong keeps the warning as it is. Raises only a sync timeout or an interrupt.
     """
     try:
         warning = read_warning(project_root, source_name)
-        if warning is None or not warning["verify"]:
+        if warning is None or not warning["verify"] or upsert is None:
+            return
+        moved = set(warning["verify"]) & set(upsert)
+        if moved:
+            found = {t: set(warning["tables"][t]) for t in moved}
+            warning = save_warning(
+                project_root, source_name, warning["dataset"], found, whole=moved
+            )
+        if not warning["verify"]:
             return
         connection = connect()
         try:

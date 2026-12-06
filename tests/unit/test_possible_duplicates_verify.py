@@ -272,3 +272,11 @@ def test_nothing_is_checked_when_the_strategies_are_not_known(tmp_path: Path, co
 
     after = saved(tmp_path)
     assert after is not None and after["tables"] == {"once": ["1"]}
+
+
+def test_strategies_that_cannot_be_read_are_not_known() -> None:
+    from types import SimpleNamespace
+
+    from dango.ingestion.possible_duplicates import upsert_tables
+
+    assert upsert_tables(SimpleNamespace()) is None

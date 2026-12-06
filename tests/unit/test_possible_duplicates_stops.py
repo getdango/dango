@@ -122,3 +122,15 @@ def test_stop_while_the_warning_is_saved_goes_through(
     monkeypatch.setattr(pd, "save_warning", stopped)
     with pytest.raises(SyncTimeoutError):
         pd.check_before_load(tmp_path, NAME, None, DS, lambda: _Stopping(KeyboardInterrupt()))
+
+
+def test_stop_while_the_strategies_are_read_goes_through() -> None:
+    from dango.ingestion.possible_duplicates import upsert_tables
+
+    class Stopped:
+        @property
+        def default_schema(self) -> Any:
+            raise SyncTimeoutError("Sync exceeded 1 minute timeout")
+
+    with pytest.raises(SyncTimeoutError):
+        upsert_tables(Stopped())
