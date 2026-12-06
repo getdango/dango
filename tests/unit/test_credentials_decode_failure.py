@@ -180,7 +180,7 @@ def test_remote_auth_timeout_script_names_its_encoding(tmp_path: Path) -> None:
     project.write_bytes("project:\n  name: café\n".encode())
     env = {**os.environ, "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0", "LC_ALL": "C"}
     subprocess.run(
-        [sys.executable, "-c", script.replace("/srv/dango/project", str(tmp_path))],
+        [sys.executable, "-c", script.replace("/srv/dango/project", tmp_path.as_posix())],
         check=True,
         cwd=tmp_path,
         env={**env, "PYTHONPATH": os.pathsep.join(sys.path)},

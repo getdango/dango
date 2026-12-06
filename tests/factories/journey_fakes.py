@@ -1,7 +1,7 @@
 """tests/factories/journey_fakes.py
 
 Fake `dango` and `docker` executables plus a runner for scripts/first_user_journey.py tests.
-POSIX-only helpers (they signal processes with os.kill); the journey tests are not in the
+POSIX-only helpers (shell-script fakes); the journey tests are not in the
 Windows unit subset.
 """
 
@@ -17,6 +17,8 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+import psutil
 
 from tests.factories.journey_fake_dango import FAKE_DANGO
 
@@ -204,12 +206,11 @@ def run_journey(
 
 
 def pid_alive(pid: int) -> bool:
-    """True when a process with this pid exists."""
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    """True when a process with this pid exists.
+
+    Not ``os.kill(pid, 0)``: on Windows signal 0 is ``CTRL_C_EVENT``, which interrupts pytest.
+    """
+    return psutil.pid_exists(pid)
 
 
 def tracked_pids(tmp_path: Path) -> list[int]:

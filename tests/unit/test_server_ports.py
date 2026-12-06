@@ -310,7 +310,7 @@ class TestFollowUp:
         for path in root.rglob("*.py"):
             if path.name in {"file_sync.py", "server_ports.py"}:
                 continue
-            for n, line in enumerate(path.read_text().splitlines(), 1):
+            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if "project.yml" in line and ("upload_file" in line or "write_remote_file" in line):
                     offenders.append(f"{path.relative_to(root)}:{n}")
         assert offenders == []
@@ -343,14 +343,14 @@ class TestAuthTimeoutStillApplies:
         """The server-side edit runs after the upload and keeps the standard ports."""
         normalized, _ = normalize_server_ports(CUSTOM)
         (tmp_path / ".dango").mkdir()
-        (tmp_path / ".dango" / "project.yml").write_text(normalized)
+        (tmp_path / ".dango" / "project.yml").write_text(normalized, encoding="utf-8")
         script = _build_auth_timeout_script()
         ast.parse(script)
-        script = script.replace("/srv/dango/project", str(tmp_path))
+        script = script.replace("/srv/dango/project", tmp_path.as_posix())
 
         subprocess.run([sys.executable, "-c", script], check=True, cwd=tmp_path)
 
-        data = yaml.safe_load((tmp_path / ".dango" / "project.yml").read_text())
+        data = yaml.safe_load((tmp_path / ".dango" / "project.yml").read_text(encoding="utf-8"))
         assert data["auth"]["session_max_days"] == 30
         assert data["auth"]["idle_timeout_minutes"] == 60
         assert data["platform"]["port"] == 8800

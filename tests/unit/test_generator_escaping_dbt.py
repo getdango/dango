@@ -10,7 +10,7 @@ import json
 import os
 import re
 import subprocess
-import sys
+import sysconfig
 from pathlib import Path
 
 import duckdb
@@ -32,11 +32,12 @@ def _write_dbt_project(tmp_path: Path) -> Path:
     dbt_dir = tmp_path / "dbt"
     (dbt_dir / "models" / "staging").mkdir(parents=True)
     (dbt_dir / "dbt_project.yml").write_text(
-        "name: t\nversion: '1.0.0'\nprofile: t\nmodel-paths: [models]\n"
+        "name: t\nversion: '1.0.0'\nprofile: t\nmodel-paths: [models]\n", encoding="utf-8"
     )
     (dbt_dir / "profiles.yml").write_text(
         "t:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
-        f"      path: {tmp_path / 'w.duckdb'}\n"
+        f"      path: {tmp_path / 'w.duckdb'}\n",
+        encoding="utf-8",
     )
     return dbt_dir
 
@@ -48,7 +49,7 @@ def _run_dbt(dbt_dir: Path, tmp_path: Path, *args: str) -> subprocess.CompletedP
         HOME=str(tmp_path / "home"),
         DBT_SEND_ANONYMOUS_USAGE_STATS="False",
     )
-    dbt = Path(sys.executable).parent / "dbt"
+    dbt = Path(sysconfig.get_path("scripts")) / "dbt"
     return subprocess.run(
         [str(dbt), *args, "--project-dir", str(dbt_dir), "--profiles-dir", str(dbt_dir)],
         capture_output=True,
@@ -78,13 +79,15 @@ class TestGenericTestsOnKeywordColumns:
         source = _source()
         cols = [{"name": c, "tests": ["not_null"], "description": f"{c} column"} for c in columns]
         (staging / "sources_payments.yml").write_text(
-            gen.generate_sources_yml(source, "raw_payments", [{"name": "t", "columns": cols}])
+            gen.generate_sources_yml(source, "raw_payments", [{"name": "t", "columns": cols}]),
+            encoding="utf-8",
         )
         (staging / "stg_payments.yml").write_text(
             gen.generate_staging_schema_yml(
                 source,
                 [{"name": "stg_payments__t", "description": "d", "columns": cols}],
-            )
+            ),
+            encoding="utf-8",
         )
         (staging / "stg_payments__t.sql").write_text(
             gen.generate_staging_model(
@@ -92,7 +95,8 @@ class TestGenericTestsOnKeywordColumns:
                 "t",
                 schema_name="raw_payments",
                 staging_columns=[{"name": c, "type": "VARCHAR"} for c in columns],
-            )
+            ),
+            encoding="utf-8",
         )
         result = _run_dbt(dbt_dir, tmp_path, "build")
         assert result.returncode == 0, result.stdout + result.stderr
@@ -115,7 +119,8 @@ class TestGenericTestsOnKeywordColumns:
         staging_dir = tmp_path / "dbt" / "models" / "staging"
         staging_dir.mkdir(parents=True)
         (staging_dir / "stg_shop.yml").write_text(
-            yaml.dump({"models": [{"name": "stg_shop__o", "columns": [{"name": "order"}]}]})
+            yaml.dump({"models": [{"name": "stg_shop__o", "columns": [{"name": "order"}]}]}),
+            encoding="utf-8",
         )
         record_current(tmp_path, staging_dir / "stg_shop.yml")
         mock_conn = MagicMock()
@@ -124,7 +129,9 @@ class TestGenericTestsOnKeywordColumns:
         mock_conn.__exit__ = MagicMock(return_value=False)
         with patch("dango.utils.post_sync.connect", return_value=mock_conn):
             _enrich_staging_tests(tmp_path, ["shop"])
-        col = yaml.safe_load((staging_dir / "stg_shop.yml").read_text())["models"][0]["columns"][0]
+        col = yaml.safe_load((staging_dir / "stg_shop.yml").read_text(encoding="utf-8"))["models"][
+            0
+        ]["columns"][0]
         assert col["tests"] == [{"not_null": {"config": {"severity": "warn"}}}]
         assert col["quote"] is True
 
@@ -148,11 +155,15 @@ class TestSnapshotTemplateEscaping:
         )
         dbt_dir = _write_dbt_project(tmp_path)
         (dbt_dir / "snapshots").mkdir()
-        (dbt_dir / "snapshots" / "snap_t.sql").write_text(rendered)
-        (dbt_dir / "models" / "staging" / "s.yml").write_text(_source_yml_for(tmp_path, hostile))
+        (dbt_dir / "snapshots" / "snap_t.sql").write_text(rendered, encoding="utf-8")
+        (dbt_dir / "models" / "staging" / "s.yml").write_text(
+            _source_yml_for(tmp_path, hostile), encoding="utf-8"
+        )
         result = _run_dbt(dbt_dir, tmp_path, "parse")
         assert result.returncode == 0, result.stdout + result.stderr
-        assert CANARY_VALUE not in (dbt_dir / "target" / "manifest.json").read_text()
+        assert CANARY_VALUE not in (dbt_dir / "target" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
 
 
 @pytest.mark.unit
@@ -198,16 +209,17 @@ class TestControlCharacters:
             "raw_payments",
             [{"name": weird, "columns": [{"name": weird, "description": weird, "tests": []}]}],
         )
-        (staging / "sources_payments.yml").write_text(text)
+        (staging / "sources_payments.yml").write_text(text, encoding="utf-8")
         (staging / "stg_payments.yml").write_text(
             gen.generate_staging_schema_yml(
                 _source(),
                 [{"name": "stg_payments__x", "description": weird, "columns": [{"name": weird}]}],
-            )
+            ),
+            encoding="utf-8",
         )
         result = _run_dbt(dbt_dir, tmp_path, "parse")
         assert result.returncode == 0, result.stdout + result.stderr
-        manifest = json.loads((dbt_dir / "target" / "manifest.json").read_text())
+        manifest = json.loads((dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8"))
         assert weird in {s["name"] for s in manifest["sources"].values()}
 
     def test_fallback_keywords_cover_duckdb_keywords(self) -> None:

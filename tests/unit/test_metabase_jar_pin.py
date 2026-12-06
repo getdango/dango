@@ -15,11 +15,15 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
-from dango.platform.cloud import server_compose as sc
-from dango.platform.cloud.server_compose import Layout
+import dango
+
+if TYPE_CHECKING:
+    from dango.platform.cloud.server_compose import Layout
+
 
 pytestmark = pytest.mark.unit
 
@@ -28,7 +32,7 @@ DEFAULT_DIGEST = "4cc9c801ac616e4b5093c4906cb59f6e8f819f620c65d94ca4469ed87034a2
 CUSTOM = "v0.99.1"
 DIGEST_A = "ab" * 32
 DIGEST_B = "cd" * 32
-TEMPLATE = Path(sc.__file__).parents[2] / "templates"
+TEMPLATE = Path(dango.__file__).parent / "templates"
 ARGS = ["3000", "8081"]
 
 
@@ -40,6 +44,8 @@ class Server:
     """A temp server tree with a rendered-before state that failures must leave untouched."""
 
     def __init__(self, tmp: Path) -> None:
+        from dango.platform.cloud.server_compose import Layout
+
         self.srv = tmp / "srv"
         for rel in ("compose/build", "metabase", "project/data", "project/dbt/target"):
             (self.srv / rel).mkdir(parents=True)
@@ -76,6 +82,8 @@ class Server:
         self.pin_path.chmod(mode)
 
     def render(self, version: str, layout: Layout | None = None) -> int:
+        from dango.platform.cloud import server_compose as sc
+
         return sc.main([*ARGS, version, "my-project"], layout or self.layout)
 
     def assert_untouched(self) -> None:
@@ -88,6 +96,8 @@ class Server:
 
 @pytest.fixture
 def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Server:
+    from dango.platform.cloud import server_compose as sc
+
     monkeypatch.setattr(sc, "check_container_ids", lambda: None)
     return Server(tmp_path)
 
@@ -322,6 +332,8 @@ def test_pin_module_reads_nothing_from_the_project_or_environment(
 def test_checksum_template_drift_is_refused(
     server: Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dango.platform.cloud import server_compose as sc
+
     pkg = tmp_path / "pkg"
     shutil.copytree(TEMPLATE, pkg / "templates")
     recipe = pkg / "templates/Dockerfile.metabase"
@@ -347,6 +359,8 @@ def test_packaged_recipe_checks_the_jar_before_any_later_use() -> None:
 def test_wrong_digest_in_the_run_check_alone_is_drift(
     server: Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dango.platform.cloud import server_compose as sc
+
     pkg = tmp_path / "pkg"
     shutil.copytree(TEMPLATE, pkg / "templates")
     recipe = pkg / "templates/Dockerfile.metabase"
