@@ -6,6 +6,7 @@ dlt, real DuckDB and a real second process, through `_run_dlt_native_source` and
 
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any
@@ -190,3 +191,75 @@ def test_first_sync_without_a_warehouse_file_loads(tmp_path, method):
     result = sync(runner, method, NAME, replace_source([{"id": 1}]))
     assert result["status"] == "success", result.get("error")
     assert ids(runner, NAME, "t") == [1]
+
+
+def cursor_source(upto: int) -> Any:
+    """A replace table `t` with an incremental cursor on `u` (rows 1..upto)."""
+
+    @dlt.resource(name="t", write_disposition="replace")
+    def t(u=dlt.sources.incremental("u")):
+        yield from [{"id": i, "u": i} for i in range(1, upto + 1)]
+
+    @dlt.source(name="single")
+    def _src():
+        return t
+
+    return _src()
+
+
+def cursor_of(pipeline_name: str) -> Any:
+    """The last value of the `u` cursor in the pipeline's saved state."""
+    state = dlt.attach(pipeline_name=pipeline_name).state
+    return state["sources"]["single"]["resources"]["t"]["incremental"]["u"]["last_value"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", METHODS)
+def test_refusal_puts_the_cursor_back(tmp_path, method):
+    """A refused sync must not leave the cursor moved on: the next sync would skip those rows."""
+    runner = DltPipelineRunner(tmp_path)
+    first = sync(runner, method, NAME, cursor_source(5))
+    assert first["status"] == "success", first.get("error")
+    assert cursor_of(NAME) == 5
+
+    with writing_elsewhere(tmp_path, dbt_lock=False):
+        refused = sync(runner, method, NAME, cursor_source(9))
+
+    assert refused["status"] == "failed", refused
+    assert refused["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+    assert cursor_of(NAME) == 5
+    assert count(runner, NAME, "t") == 5
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("rows", [[], [{"id": 7}]], ids=["empty", "with-rows"])
+def test_writer_finishes_while_the_sync_waits_for_the_lock(tmp_path, method, rows):
+    """The count must happen after the lock is taken, not while the sync is still waiting for it."""
+    runner = seeded(tmp_path, method)
+    real_load = runner._load_with_lock
+    timers: list[threading.Timer] = []
+
+    with writing_elsewhere(tmp_path, dbt_lock=True) as writer:
+
+        def load_once_the_writer_leaves(*args: Any, **kwargs: Any) -> Any:
+            # the writer still holds the dbt lock here and leaves about 2 s later
+            timer = threading.Timer(2.0, writer.release)
+            timers.append(timer)
+            timer.start()
+            return real_load(*args, **kwargs)
+
+        with patch.object(runner, "_load_with_lock", side_effect=load_once_the_writer_leaves):
+            result = sync(runner, method, NAME, replace_source(rows))
+        for timer in timers:
+            timer.join()
+
+    assert timers, "the sync never reached the load"
+    if rows:
+        assert result["status"] == "success", result.get("error")
+        assert ids(runner, NAME, "t") == [7]
+    else:
+        assert result["status"] == "failed", result
+        assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+        assert "t: 5 rows" in result["error"]
+        assert count(runner, NAME, "t") == 5
