@@ -278,7 +278,7 @@ class ProjectValidator:
                     f"Dataset: {escape(name)}",
                     "warn",
                     f"Source '{escape(name)}' loads into the schema {escape(schema)}, which dlt "
-                    f"also loads the new rows of source '{escape(other)}' into first. "
+                    f"also uses for the merge-staging tables of source '{escape(other)}'. "
                     f"dlt empties same-named tables there after every sync of '{escape(other)}', "
                     f"so `dango sync` refuses to sync '{escape(other)}' until one of the two "
                     "sources is renamed (or given another dataset_name).",
