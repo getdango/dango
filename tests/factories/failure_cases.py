@@ -239,6 +239,7 @@ def _run_in_child(scenario_ref: str, project: Path, point: Point) -> tuple[bool,
     """Run the operation in a new process that kills itself at *point*."""
     env = {**os.environ, **QUIET_ENV, **project_env(project)}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
+    env["PYTHONUTF8"] = "1"  # the child prints emoji; a Windows pipe would use the ANSI code page
     command = [
         sys.executable,
         "-m",

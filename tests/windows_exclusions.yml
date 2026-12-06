@@ -314,6 +314,10 @@ tests:
     - test_helper_does_not_return_before_a_term_ignoring_workload_exits
     - test_signal_in_the_gap_before_the_pid_is_recorded_stops_the_workload
     - test_signal_while_the_workload_runs_exits_with_a_signal_status_not_1
+    tests/unit/test_compose_helper_lifetime.py:
+    - test_lock_is_held_until_the_workload_is_gone_after_term
+    - test_rendered_entrypoint_chowns_the_metabase_volume_before_dropping_privileges
+    - test_workload_is_killed_when_the_budget_expires
     tests/unit/test_compose_helper_lock.py:
     - test_a_waiting_helper_gives_up_and_leaves_no_process
     - test_busy_lock_exits_75_after_the_bounded_wait
@@ -401,6 +405,26 @@ tests:
     - test_server_render_runs_the_docs_server_as_a_fixed_unprivileged_id
     - test_server_render_uses_absolute_long_bind_syntax_and_nothing_else
     - test_unquotable_names_are_refused
+    tests/unit/test_metabase_jar_pin.py:
+    - test_admin_pin_update_changes_rendered_checksum
+    - test_checksum_template_drift_is_refused
+    - test_custom_metabase_version_uses_root_pin
+    - test_custom_version_without_matching_pin_preserves_build_files
+    - test_default_metabase_jar_uses_pinned_checksum
+    - test_default_version_ignores_a_custom_pin_file
+    - test_existing_custom_version_requires_admin_pin
+    - test_pin_custom_refuses_bad_input
+    - test_pin_custom_refuses_unsafe_directory_and_pin_path
+    - test_pin_custom_writes_one_private_record_without_leftovers
+    - test_pin_in_a_group_writable_directory_is_rejected
+    - test_pin_main_accepts_exactly_pin_custom
+    - test_pin_module_reads_nothing_from_the_project_or_environment
+    - test_pin_owned_by_another_user_is_rejected
+    - test_rendered_recipe_binds_every_remote_add_to_the_pinned_digest
+    - test_unsafe_metabase_pin_file_type_is_rejected
+    - test_unsafe_metabase_pin_is_rejected
+    - test_unsafe_metabase_pin_mode_is_rejected
+    - test_wrong_digest_in_the_run_check_alone_is_drift
     tests/unit/test_metabase_pin_fallback.py:
     - test_pin_error_survives_compose_exec
     tests/unit/test_metabase_pin_round2.py:
@@ -487,6 +511,31 @@ tests:
     - TestLinkedDataDirIsOpenedOnce::test_a_linked_directory_owned_by_the_service_user_is_backed_up
     - TestLinkedDataDirIsOpenedOnce::test_ownership_is_checked_on_the_opened_directory
     - TestLinkedDataDirIsOpenedOnce::test_parent_of_the_target_swapped_after_the_check
+    tests/unit/test_restore_followups.py:
+    - test_scheduled_staging_refuses_untrusted_srv_root
+    tests/unit/test_restore_leftover_mounts.py:
+    - test_a_private_directory_that_failed_setup_is_not_removed_through_a_mount
+    - test_scheduled_backup_staging_with_a_mount_is_kept
+    - test_scheduled_restore_keeps_a_mounted_leftover_and_succeeds
+    - test_scheduled_restore_refused_early_keeps_a_mounted_staging
+    tests/unit/test_root_compose_scheduled.py:
+    - TestHelperArchive::test_busy_stop_never_restarts_anything
+    - TestHelperEnabledCheck::test_marker_check_failing_means_legacy
+    - TestHelperEnabledCheck::test_requires_root_owned_non_writable_parents
+    - TestHelperStopStart::test_busy_first_stop_aborts_with_nothing_stopped
+    - TestHelperStopStart::test_busy_second_stop_restarts_dango_web_first
+    - TestHelperStopStart::test_each_helper_call_is_bounded
+    - TestHelperStopStart::test_failed_stop_is_a_failure_and_restarts
+    - TestHelperStopStart::test_helper_is_called_directly_not_through_sudo
+    - TestHelperStopStart::test_hung_call_is_terminated_then_killed
+    - TestHelperStopStart::test_interrupted_second_stop_still_starts_dango_web
+    - TestHelperStopStart::test_start_runs_dango_web_before_the_helper
+    - TestHelperStopStart::test_stop_order_metabase_web_metabase
+    - TestHelperStopStart::test_timed_out_first_stop_runs_the_restart_path
+    - TestLegacyUnchanged::test_service_commands
+    - TestLegacyUnchanged::test_volume_lookup
+    - TestVolumePath::test_failed_lookup_is_none
+    - TestVolumePath::test_uses_the_helper_verb
     tests/unit/test_scheduled_backup.py:
     - TestArchiveCleanup::test_local_archive_deleted_after_spaces_upload
     - TestBackupLock::test_acquire_lock_success
@@ -520,6 +569,14 @@ tests:
     - TestSpacesReuseMarker::test_marker_file_written_after_check_spaces_reuse
     - TestVerifyUpload::test_size_match
     - TestVerifyUpload::test_size_mismatch
+    tests/unit/test_scheduled_backup_quoting.py:
+    - TestScheduledBackupCommandsExecuted::test_hostile_name_arrives_as_one_value_and_runs_nothing
+    - TestScheduledBackupComposeQuoting::test_scheduled_backup_hostile_project_name_is_one_value
+    - TestScheduledBackupComposeQuoting::test_scheduled_backup_passes_compose_project_in_env
+    - TestScheduledBackupRestoreQuoting::test_restore_commands_survive_single_quote_in_key
+    - TestScheduledBackupVolumePathQuoting::test_backup_side_copy_survives_quote_in_volume_path
+    - TestScheduledBackupVolumePathQuoting::test_scheduled_backup_volume_path_quoting
+    - TestScheduledBackupVolumePathQuoting::test_spaces_restore_clears_metabase_lock_markers
     tests/unit/test_scheduled_restore_auth_read.py:
     - test_oversized_staged_auth_is_still_refused
     - test_staged_auth_is_read_only_as_the_service_user
