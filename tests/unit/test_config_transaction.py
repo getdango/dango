@@ -23,17 +23,17 @@ import tomlkit
 import yaml
 from click.testing import CliRunner
 
+from dango.config.exceptions import ConfigError
 from dango.config.helpers import save_config
 from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource
 from dango.config.schedules import load_schedules_config
 from dango.ingestion.sources.setup_lifecycle import remove_source, update_source
+from dango.ingestion.sources.setup_schema import SourceSetupError
 from dango.ingestion.sources.setup_service import append_source, create_source
+from tests.unit.config_race_helpers import GIVE_THE_OTHER_WRITER, SecondWriter
 
 pytestmark = pytest.mark.unit
-
-# how long a test lets the second writer run while the first one is between its read and its save
-_GIVE_THE_OTHER_WRITER = 0.7
 
 
 def _local(name: str) -> DataSource:
@@ -61,26 +61,6 @@ def _add_local_source(root: Path, name: str) -> None:
     )
 
 
-class _SecondWriter:
-    """Adds a source from another thread, the way a parallel tool call would."""
-
-    def __init__(self, root: Path, name: str = "late") -> None:
-        self._thread = threading.Thread(target=_add_local_source, args=(root, name))
-        self._started = False
-
-    def start_and_wait_a_moment(self) -> bool:
-        """Start once; True if it finished while the caller still holds what it holds."""
-        if not self._started:
-            self._started = True
-            self._thread.start()
-            self._thread.join(timeout=_GIVE_THE_OTHER_WRITER)
-        return not self._thread.is_alive()
-
-    def finish(self) -> None:
-        if self._started:
-            self._thread.join(timeout=30)
-
-
 class TestConfigTomlSurvivesParallelSourceSetup:
     def test_parallel_creates_keep_both_config_toml_sections(self, project: Path) -> None:
         """Two source types created at once: both keep their [sources.<type>] section."""
@@ -92,7 +72,7 @@ class TestConfigTomlSurvivesParallelSourceSetup:
         def make(source_type: str, name: str, params: dict[str, Any]) -> None:
             try:
                 create_source(project, source_type, name, params)
-            except Exception as exc:  # noqa: BLE001 - the test reports it
+            except (SourceSetupError, ConfigError, OSError) as exc:
                 errors.append(repr(exc)[:200])
 
         bad: list[int] = []
@@ -126,7 +106,7 @@ class TestConfigTomlSurvivesParallelSourceSetup:
         def run(func: Any, *args: Any, **kwargs: Any) -> None:
             try:
                 func(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - the test reports it
+            except (SourceSetupError, ConfigError, OSError) as exc:
                 errors.append(repr(exc)[:160])
 
         bad: list[int] = []
@@ -186,7 +166,7 @@ class TestUpdateSourceKeepsAConcurrentCreate:
         from dango.ingestion.sources import setup_lifecycle
 
         real = setup_lifecycle._load_with_source
-        second = _SecondWriter(project)
+        second = SecondWriter(project)
 
         def read_then_second_writer_runs(root: Path, name: str) -> Any:
             result = real(root, name)
@@ -270,7 +250,7 @@ class TestProjectRenameHoldsTheLock:
     def test_a_source_added_during_the_rename_read_is_kept(self, project: Path) -> None:
         from dango.cli.main import cli
 
-        second = _SecondWriter(project)
+        second = SecondWriter(project)
         real_load = ConfigLoader.load_config
         reads: list[int] = []
 
@@ -343,7 +323,7 @@ class TestMcpScheduleToolsHoldTheLock:
             if not started:
                 started.append(1)
                 thread.start()
-                thread.join(timeout=_GIVE_THE_OTHER_WRITER)
+                thread.join(timeout=GIVE_THE_OTHER_WRITER)
             return loaded
 
         monkeypatch.setattr(schedules_module, "load_schedules_config", load_then_second_writer)
