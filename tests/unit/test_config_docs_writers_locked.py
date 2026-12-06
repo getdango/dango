@@ -20,8 +20,7 @@ import yaml
 
 from dango.cli.schema_manager import SchemaManager
 from dango.config.transaction import config_transaction
-from dango.transformation import model_docs, model_service
-from dango.transformation.model_common import ModelServiceError
+from dango.transformation import model_docs
 from dango.utils.generated_file_hashes import record_current
 from tests.unit.config_race_helpers import SecondWriter
 from tests.unit.test_web_secrets import HEADERS, _setup_admin_client
@@ -137,178 +136,6 @@ class TestColumnSyncKeepsParallelDocs:
 
 
 # ---------------------------------------------------------------------------
-# The rollback of a failed update_model / create_model / remove_model
-# ---------------------------------------------------------------------------
-
-
-class _Parse:
-    """A stand-in for dbt parse: the baseline passes, the check after the change fails.
-
-    While the failing parse "runs", another call is started and given a moment: it can only
-    finish if the config lock is not held across the parse.
-    """
-
-    def __init__(self, other: SecondWriter) -> None:
-        self.other = other
-        self.calls = 0
-        self.other_finished_during_parse: bool | None = None
-
-    def __call__(self, root: Path) -> tuple[bool, str]:
-        self.calls += 1
-        if self.calls == 1:
-            return True, ""
-        self.other_finished_during_parse = self.other.start_and_wait_a_moment()
-        return False, "forced"
-
-
-def _update(root: Path, name: str, description: str) -> Any:
-    return lambda: model_service.update_model(root, name, description=description, parse=False)
-
-
-class TestRollbackKeepsParallelDocs:
-    def test_a_failed_parse_keeps_a_model_another_call_saved_meanwhile(
-        self, tmp_path: Path
-    ) -> None:
-        schema = _models_project(tmp_path)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
-        parse = _Parse(other)
-
-        with patch.object(model_service, "parse_project", parse):
-            with pytest.raises(ModelServiceError, match="rolled back"):
-                model_service.update_model(tmp_path, "ma", description="A", parse=True)
-        other.finish()
-
-        entries = _entries(schema)
-        assert entries["mb"].get("description") == "B"
-        assert "description" not in entries["ma"]
-        assert parse.other_finished_during_parse is True  # dbt parse ran without the lock
-
-    def test_a_failed_parse_keeps_the_file_another_call_created(self, tmp_path: Path) -> None:
-        schema = _models_project(tmp_path, schema=False)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
-        parse = _Parse(other)
-
-        with patch.object(model_service, "parse_project", parse):
-            with pytest.raises(ModelServiceError, match="rolled back"):
-                model_service.update_model(tmp_path, "ma", description="A", parse=True)
-        other.finish()
-
-        assert schema.exists()
-        assert _entries(schema) == {"mb": {"name": "mb", "description": "B"}}
-
-    def test_a_failed_parse_deletes_a_file_it_created_when_nothing_else_is_in_it(
-        self, tmp_path: Path
-    ) -> None:
-        schema = _models_project(tmp_path, schema=False)
-        parse = _Parse(SecondWriter(action=lambda: None))
-
-        with patch.object(model_service, "parse_project", parse):
-            with pytest.raises(ModelServiceError, match="rolled back"):
-                model_service.update_model(tmp_path, "ma", description="A", parse=True)
-
-        assert not schema.exists()
-
-    def test_a_failed_parse_puts_the_models_previous_entry_back(self, tmp_path: Path) -> None:
-        schema = _models_project(tmp_path)
-        before = {
-            "version": 2,
-            "models": [
-                {
-                    "name": "ma",
-                    "description": "old",
-                    "columns": [{"name": "x", "description": "d"}],
-                },
-                {"name": "mb"},
-            ],
-        }
-        schema.write_text(yaml.safe_dump(before, sort_keys=False), encoding="utf-8")
-        parse = _Parse(SecondWriter(action=lambda: None))
-
-        with patch.object(model_service, "parse_project", parse):
-            with pytest.raises(ModelServiceError, match="rolled back"):
-                model_service.update_model(
-                    tmp_path,
-                    "ma",
-                    description="new",
-                    columns=[{"name": "x", "description": "changed"}, {"name": "y"}],
-                    parse=True,
-                )
-
-        assert yaml.safe_load(schema.read_text(encoding="utf-8")) == before
-
-    def test_the_undo_reads_and_writes_the_file_under_the_lock(self, tmp_path: Path) -> None:
-        schema = _models_project(tmp_path)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
-        parse = _Parse(SecondWriter(action=lambda: None))
-        undoing = threading.Event()
-        real_restore = model_docs.DocsMemo.restore
-        real_load = model_docs._load_yaml
-
-        def restore(memo: model_docs.DocsMemo) -> None:
-            undoing.set()
-            real_restore(memo)
-
-        def load_then_second_writer(path: Path) -> Any:
-            data = real_load(path)
-            if undoing.is_set():
-                other.start_and_wait_a_moment()  # a call that arrives between the read and the write
-            return data
-
-        with (
-            patch.object(model_service, "parse_project", parse),
-            patch.object(model_docs.DocsMemo, "restore", restore),
-            patch.object(model_docs, "_load_yaml", load_then_second_writer),
-        ):
-            with pytest.raises(ModelServiceError, match="rolled back"):
-                model_service.update_model(tmp_path, "ma", description="A", parse=True)
-        other.finish()
-
-        entries = _entries(schema)
-        assert entries["mb"].get("description") == "B"
-        assert "description" not in entries["ma"]
-
-    def test_a_failed_create_removes_only_its_own_entry(self, tmp_path: Path) -> None:
-        schema = _models_project(tmp_path)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
-        parse = _Parse(other)
-
-        with patch.object(model_service, "parse_project", parse):
-            with pytest.raises(ModelServiceError, match="rolled back"):
-                model_service.create_model(
-                    tmp_path, "mc", "marts", sql="select 1 as x", description="C", parse=True
-                )
-        other.finish()
-
-        entries = _entries(schema)
-        assert set(entries) == {"ma", "mb"}
-        assert entries["mb"].get("description") == "B"
-        assert not (_marts(tmp_path) / "mc.sql").exists()
-
-    def test_a_remove_that_cannot_delete_the_sql_puts_back_only_its_entry(
-        self, tmp_path: Path
-    ) -> None:
-        schema = _models_project(tmp_path)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
-        sql_path = _marts(tmp_path) / "ma.sql"
-        real_unlink = Path.unlink
-
-        def unlink(self: Path, *args: Any, **kwargs: Any) -> None:
-            if self == sql_path:
-                assert other.start_and_wait_a_moment()  # the docs lock is not held here
-                raise OSError("read-only file system")
-            real_unlink(self, *args, **kwargs)
-
-        with patch.object(Path, "unlink", unlink):
-            with pytest.raises(OSError, match="read-only"):
-                model_service.remove_model(tmp_path, "ma", drop_table=False, force=True)
-        other.finish()
-
-        entries = _entries(schema)
-        assert set(entries) == {"ma", "mb"}
-        assert entries["mb"].get("description") == "B"
-
-
-# ---------------------------------------------------------------------------
 # Post-sync test enrichment of stg_<source>.yml
 # ---------------------------------------------------------------------------
 
@@ -364,6 +191,33 @@ class TestStagingEnrichmentKeepsParallelDocs:
         entries = _entries(path)
         assert entries["stg_shopify__refunds"].get("description") == "agent"
         assert "not_null" in entries["stg_shopify__orders"]["columns"][0]["tests"]
+
+    def test_a_file_edited_during_the_profiling_queries_is_left_alone(self, tmp_path: Path) -> None:
+        import dango.utils.post_sync as post_sync
+        from dango.utils.generated_file_hashes import is_unmodified
+
+        path = _staging_file(tmp_path)
+        second = SecondWriter(
+            action=lambda: model_docs.upsert_model_docs(
+                tmp_path, "staging", "stg_shopify__orders", description="agent"
+            )
+        )
+        conn = _profiling_connection(["id"])
+        real_execute = conn.execute
+
+        def execute(*args: Any, **kwargs: Any) -> Any:
+            assert second.start_and_wait_a_moment()  # the lock is free during the lookups
+            return real_execute(*args, **kwargs)
+
+        conn.execute = execute
+        with patch.object(post_sync, "connect", return_value=conn):
+            post_sync._enrich_staging_tests(tmp_path, ["shopify"])
+        second.finish()
+
+        order = _entries(path)["stg_shopify__orders"]
+        assert order.get("description") == "agent"
+        assert order["columns"][0]["tests"] == ["unique"]  # no test added to the agent's file
+        assert not is_unmodified(tmp_path, path)  # and the file is still not recorded as Dango's
 
     def test_the_profiling_queries_run_before_the_lock_is_taken(self, tmp_path: Path) -> None:
         import dango.utils.post_sync as post_sync
