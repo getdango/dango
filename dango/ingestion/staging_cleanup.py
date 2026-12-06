@@ -267,8 +267,8 @@ class MergeStagingRefused(Exception):
     """A load that must not run; the message is what the user is told."""
 
 
-def _clients_of_waiting_packages(pipeline: Any) -> Iterator[tuple[Any, Any]]:
-    """``(schema, destination client)`` for every package of *pipeline* waiting to be loaded.
+def _clients_of_waiting_packages(pipeline: Any) -> Iterator[tuple[str, Any, Any]]:
+    """``(load id, schema, destination client)`` for every package of *pipeline* waiting to load.
 
     Settings are resolved as `pipeline.load()` resolves them, per-pipeline ones included.
     """
@@ -279,7 +279,7 @@ def _clients_of_waiting_packages(pipeline: Any) -> Iterator[tuple[Any, Any]]:
         schema = pipeline._get_load_storage().normalized_packages.load_schema(load_id)
         context = ConfigSectionContext(pipeline_name=pipeline.pipeline_name, sections=("load",))
         with inject_section(context):
-            yield schema, pipeline._get_destination_clients(schema)[0]
+            yield load_id, schema, pipeline._get_destination_clients(schema)[0]
 
 
 def _staging_schemas_of_load(pipeline: Any) -> list[str]:
@@ -291,7 +291,7 @@ def _staging_schemas_of_load(pipeline: Any) -> list[str]:
     from dlt.common.schema.utils import has_table_seen_data
 
     found: list[str] = []
-    for schema, client in _clients_of_waiting_packages(pipeline):
+    for _, schema, client in _clients_of_waiting_packages(pipeline):
         if any(
             has_table_seen_data(schema.tables[table])
             and client.should_load_data_to_staging_dataset(table)
@@ -308,12 +308,19 @@ def ensure_staging_tables(pipeline: Any) -> None:
     straight into the live table. dlt skips the set-up of a package that a load already started,
     and skips the staging schema when it already records the same schema version (a staging
     schema 1.0.14 used for merge tables and did not clean up). In both cases the load would fail
-    on a missing replace staging table on every try. Call it under the dbt lock, after
-    `merge_staging_refusal`: it only adds tables, and only to a schema that check allowed.
-    """
-    from dlt.common.schema.utils import has_table_seen_data
+    on a missing replace staging table on every try.
 
-    for schema, client in _clients_of_waiting_packages(pipeline):
+    For a package 1.0.14 started, a replace table whose job already finished has its rows in the
+    live table, which 1.0.14 emptied when the package started: so the live table holds exactly
+    what the package loaded. Its new staging table is made as a copy of the live table, in one
+    statement, because dlt copies every table of the chain from staging into the live table at
+    the end. Call it under the dbt lock, after `merge_staging_refusal`: it only adds tables, and
+    only to a schema that check allowed.
+    """
+    from dlt.common.schema.utils import get_write_disposition, has_table_seen_data
+
+    storage = pipeline._get_load_storage()
+    for load_id, schema, client in _clients_of_waiting_packages(pipeline):
         # as `_staging_schemas_of_load`: dlt makes no staging table for a table without data yet
         tables = [
             table
@@ -323,8 +330,25 @@ def ensure_staging_tables(pipeline: Any) -> None:
         ]
         if not tables:
             continue
+        finished: set[str] = set()
+        if storage.begin_schema_update(load_id) is None:  # dlt already set this package up
+            jobs = storage.normalized_packages.get_load_package_jobs(load_id)
+            finished = {job.table_name for job in jobs["completed_jobs"]}
+        refill = [
+            table
+            for table in tables
+            if table in finished and get_write_disposition(schema.tables, table) == "replace"
+        ]
+        live = {table: client.sql_client.make_qualified_table_name(table) for table in refill}
         with client, client.with_staging_dataset():
             client.initialize_storage()
+            missing = {name for name, columns in client.get_storage_tables(refill) if not columns}
+            for table in refill:
+                if table in missing:
+                    staged = client.sql_client.make_qualified_table_name(table)
+                    client.sql_client.execute_sql(
+                        f"CREATE TABLE {staged} AS SELECT * FROM {live[table]}"
+                    )
             # forced: compare with the tables really there, even when the version is recorded
             client.update_stored_schema(
                 only_tables=[*tables, schema.version_table_name], force=True
@@ -383,8 +407,8 @@ def staging_collision_refusals(project_root: Path, given: Iterable[DataSource]) 
     """Why a source of *given* must not sync, by source name (empty: every source may sync).
 
     A source whose dlt staging schema is claimed by another configured source (enabled or not) or by
-    another source of this sync is refused: dlt writes its merge-staging tables there and empties the
-    same-named tables of the claimant after every sync. The claimant itself is not refused. When the
+    another source of this sync is refused: dlt first loads its new rows there (merge and replace
+    tables) and empties the same-named tables of the claimant after every sync. The claimant itself is not refused. When the
     configuration cannot be read, only the sources of this sync are compared.
     """
     listed = list(given)
@@ -401,7 +425,7 @@ def staging_collision_refusals(project_root: Path, given: Iterable[DataSource]) 
             claims.setdefault(owner, {}).setdefault(schema, []).append(claimant)
     return {
         owner: (
-            f"Source '{owner}' was not synced: dlt writes its merge-staging tables into "
+            f"Source '{owner}' was not synced: dlt first loads its new rows into "
             + " and into ".join(
                 f"{schema}, the schema of {_names(sorted(names))}"
                 for schema, names in sorted(by_schema.items())
