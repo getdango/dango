@@ -95,6 +95,9 @@ _DUCKDB_KINDS = frozenset(
     )
 )
 _GENERIC_KIND = "Error"
+# A failure dbt reports for one node while it ran against data: its message can quote a value
+_DATA_HEADER_RE = re.compile(r"^(?:Runtime|Database) Error in ")
+_UNKNOWN_CAUSE = "dbt error (the full message is in the terminal output and dbt's log)"
 _WHOLE_KINDS = frozenset({"IO Error"})
 _NODE_RE = re.compile(
     r"^(?:Failure|(?:(Database|Runtime|Compilation) Error)) in (?!test\b)(\w+) ([^\s(]+)"
@@ -225,18 +228,36 @@ def _failed_nodes(output: str) -> list[str]:
     return [f"{label} ({db or dbt or 'error'})" for label, dbt, db in nodes[:_DETAIL_BLOCKS]]
 
 
+def _stored_kind(line: str) -> str:
+    """Only what a fixed list allows from a line that may quote data: dbt's node header, a DuckDB
+    kind on the list (an ``IO Error`` line whole), or "" for anything else."""
+    if _NODE_RE.match(line):
+        return line
+    kind = _known_kind(line)
+    if kind in _WHOLE_KINDS:
+        return line
+    return kind or ""
+
+
 def _first_cause(text: str) -> str:
     """The first line of dbt's output that names an error, with its message line if it has one.
 
-    A DuckDB message (the line itself or the message under a kind header) is cut to its kind.
+    A project-level error (parse, profile, packages, connection: no data was read) keeps its
+    message, a DuckDB message cut to its kind. A node that failed while running against data
+    (``Runtime Error in model x``, ``Database Error in model x``) and a bare error line keep only
+    dbt's header and a DuckDB kind on the fixed list: a Python model's error can quote a value.
     """
     lines = [_unstamped(ln).strip() for ln in text.splitlines()]
     for i, line in enumerate(lines):
         if _KIND_HEADER_RE.match(line):
-            message = _without_values(next((ln for ln in lines[i + 1 :] if ln), ""))
+            message = next((ln for ln in lines[i + 1 :] if ln), "")
+            if _DATA_HEADER_RE.match(line):
+                message = _stored_kind(message)
+            else:
+                message = _without_values(message)
             return f"{line}: {message}" if message else line
         if _CAUSE_RE.search(line):
-            return _without_values(line)
+            return _stored_kind(line) or _UNKNOWN_CAUSE
     return ""
 
 
