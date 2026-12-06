@@ -84,7 +84,7 @@ Click-based command-line interface for all Dango operations — project init, so
 | `db_helpers.py` (11 lines) | Re-exports from `utils/db_health.py` for backwards compatibility | `build_schema_table_mapping()`, `is_table_configured()` |
 | `env_helpers.py` (328 lines) | `.env` file management (atomic write via owner-only `.env.<hex>.tmp`, git-ignored by `.env*.tmp`) | `create_env_template()`, `validate_env_file()`, `guide_env_setup()` |
 | `oauth.py` (439 lines) | OAuth CLI flows | `authenticate_facebook()`, `authenticate_google()`, `check_token_expiry()` |
-| `schema_manager.py` | dbt `schema.yml` auto-generation; `update_model_schemas()` returns the models whose file could not be saved (full disk, read-only file; each file unchanged) | `update_model_schemas()` |
+| `schema_manager.py` | dbt `schema.yml` auto-generation; `update_model_schemas()` returns the models whose file could not be saved (full disk, read-only file; each file unchanged); each model's file is read, changed and written under `config_transaction` (the DuckDB lookup comes first), because the MCP doc tools write the same file | `update_model_schemas()` |
 | `helpers/__init__.py` (6 lines) | Package marker | — |
 | `helpers/port_manager.py` (49 lines) | Port checking | `check_port_in_use()` |
 | `helpers/process_manager.py` (345 lines) | FastAPI server process management. `web.pid` is written as soon as the server process is created (and removed again, only if it still names that process, when it exits at once). It raises `ServerAlreadyRunningError` when `web.pid` names a live server. Without a PID file the port fallback of `stop_fastapi_server()` needs `lsof`/`ps`, so it finds nothing on Windows | `start_fastapi_server()` |

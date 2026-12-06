@@ -23,9 +23,9 @@ from dango.transformation.model_common import (
     stems,
 )
 from dango.transformation.model_docs import (
+    DocsMemo,
     locate_model_docs,
     remove_model_docs,
-    resolve_docs_path,
     upsert_model_docs,
     validate_column_entries,
 )
@@ -135,8 +135,8 @@ def _apply(
     snap = _Snapshot()
     snap.take(sql_path)
     docs_wanted = description is not None or bool(columns)
-    if docs_wanted:
-        snap.take(resolve_docs_path(project_root, layer, name))
+    # Only this model's entry is put back on failure: the file holds the other models too
+    docs_memo = DocsMemo(project_root, layer, name) if docs_wanted else None
     try:
         if content is not None:
             sql_path.parent.mkdir(parents=True, exist_ok=True)
@@ -150,6 +150,8 @@ def _apply(
                 result.files_changed.append(docs_rel)
     except BaseException:
         snap.restore()
+        if docs_memo is not None:
+            docs_memo.restore()
         raise
 
     if not parse:
@@ -162,6 +164,8 @@ def _apply(
     result.parse_ok = ok
     if not ok:
         snap.restore()
+        if docs_memo is not None:
+            docs_memo.restore()
         raise ModelServiceError(
             [f"dbt parse failed after this change; it was rolled back. Output tail: {out[-4000:]}"]
         )
@@ -421,14 +425,13 @@ def remove_model(
     try:
         # Docs first: if their comments cannot be copied, nothing has been removed yet.
         # If the SQL file then cannot be deleted, the docs file is put back.
-        snap = _Snapshot()
-        if docs_path:
-            snap.take(docs_path)
+        docs_memo = DocsMemo(project_root, layer, model_name) if docs_path else None
         remove_model_docs(project_root, layer, model_name)
         try:
             sql_path.unlink()
         except OSError:
-            snap.restore()
+            if docs_memo is not None:
+                docs_memo.restore()
             raise
         if monitors:
             try:

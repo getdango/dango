@@ -194,3 +194,60 @@ def remove_model_docs(project_root: Path, layer: str, model_name: str) -> str | 
         else:
             _write_yaml(path, data)
         return rel
+
+
+class DocsMemo:
+    """One model's docs entry as it was before a change, so only that entry can be put back.
+
+    A failed ``update_model`` / ``remove_model`` must not write the whole docs file back: the
+    file holds every model of the layer, and another call may have saved its own entry in
+    the meantime (``dbt parse`` runs for seconds, outside the config lock).
+    """
+
+    def __init__(self, project_root: Path, layer: str, model_name: str) -> None:
+        self.project_root = project_root
+        self.model_name = model_name
+        with config_transaction(project_root):
+            self.path = resolve_docs_path(project_root, layer, model_name)
+            self.file_existed = self.path.exists()
+            entry = None
+            if self.file_existed:
+                entry = next(
+                    (
+                        m
+                        for m in _model_entries(_load_yaml(self.path))
+                        if m.get("name") == model_name
+                    ),
+                    None,
+                )
+            self.entry = copy.deepcopy(entry)
+
+    def restore(self) -> None:
+        """Put this model's entry back as it was; leave every other entry as it is now."""
+        with config_transaction(self.project_root):
+            exists = self.path.exists()
+            if not exists and self.entry is None:
+                return
+            data = _load_yaml(self.path) if exists else {"version": 2, "models": []}
+            original = copy.deepcopy(data)
+            models = data.get("models")
+            models = models if isinstance(models, list) else []
+            kept = [
+                m for m in models if not (isinstance(m, dict) and m.get("name") == self.model_name)
+            ]
+            if self.entry is not None:
+                position = next(
+                    (
+                        i
+                        for i, m in enumerate(models)
+                        if isinstance(m, dict) and m.get("name") == self.model_name
+                    ),
+                    len(kept),
+                )
+                kept.insert(min(position, len(kept)), copy.deepcopy(self.entry))
+            data["models"] = kept
+            if not self.file_existed and not kept and set(data) <= {"version", "models"}:
+                keep_comment_copy(self.path, "")  # the file is new and nothing else is in it
+                self.path.unlink()
+            elif data != original or not exists:
+                _write_yaml(self.path, data)

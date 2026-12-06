@@ -55,7 +55,6 @@ SENSITIVE_ARTIFACT_GITIGNORE_PATTERNS = (
     ".dlt/.encryption_key",
     ".env*.backup",
     ".env*.tmp",
-    ".dlt/secrets.toml.*.tmp",
     ".dlt/*.tmp",
 )
 

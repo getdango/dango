@@ -366,7 +366,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `web/routes/upload.py` | 778 | — (extracted from app.py by TASK-085) |
 | `oauth/providers.py` | 762 | — |
 | `platform/cloud/ssh.py` | 910 | — (SSH key mgmt, TOFU, exec/SFTP) |
-| `cli/commands/source.py` | 1139 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |
+| `cli/commands/source.py` | 1271 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |
 | `cli/commands/remote.py` | 760 | — (remote group + push/rollback/firewall/domain) |
 | `cli/commands/remote_mgmt.py` | 645 | — (remote status/logs/ssh/query + deployment history) |
 | `platform/cloud/deployer.py` | 761 | — (push deploy workflow + deploy lock + journal) |

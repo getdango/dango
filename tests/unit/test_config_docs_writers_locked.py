@@ -236,6 +236,37 @@ class TestRollbackKeepsParallelDocs:
 
         assert yaml.safe_load(schema.read_text(encoding="utf-8")) == before
 
+    def test_the_undo_reads_and_writes_the_file_under_the_lock(self, tmp_path: Path) -> None:
+        schema = _models_project(tmp_path)
+        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
+        parse = _Parse(SecondWriter(action=lambda: None))
+        undoing = threading.Event()
+        real_restore = model_docs.DocsMemo.restore
+        real_load = model_docs._load_yaml
+
+        def restore(memo: model_docs.DocsMemo) -> None:
+            undoing.set()
+            real_restore(memo)
+
+        def load_then_second_writer(path: Path) -> Any:
+            data = real_load(path)
+            if undoing.is_set():
+                other.start_and_wait_a_moment()  # a call that arrives between the read and the write
+            return data
+
+        with (
+            patch.object(model_service, "parse_project", parse),
+            patch.object(model_docs.DocsMemo, "restore", restore),
+            patch.object(model_docs, "_load_yaml", load_then_second_writer),
+        ):
+            with pytest.raises(ModelServiceError, match="rolled back"):
+                model_service.update_model(tmp_path, "ma", description="A", parse=True)
+        other.finish()
+
+        entries = _entries(schema)
+        assert entries["mb"].get("description") == "B"
+        assert "description" not in entries["ma"]
+
     def test_a_failed_create_removes_only_its_own_entry(self, tmp_path: Path) -> None:
         schema = _models_project(tmp_path)
         other = SecondWriter(action=_update(tmp_path, "mb", "B"))
