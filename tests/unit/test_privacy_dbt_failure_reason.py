@@ -229,3 +229,70 @@ def test_dangos_own_timeout_sentence_is_still_stored() -> None:
         what_failed="dbt build timed out after 5 minutes", causes=["a"], suggested_fix="b"
     )
     assert reason_line(None, timeout) == "dbt build timed out after 5 minutes"
+
+
+HOOK_CANARY = "ZQHOOKCANARY7"
+
+
+def _explained(note: str, block: str) -> str:
+    """run_dbt_models' output for a build whose summary names the failed nodes."""
+    return (
+        f"dbt build failed\n\ndango: failed models, seeds, snapshots or hooks (1): {note}\n"
+        f"Full output:\n14:43:31  Completed with 1 error, 0 partial successes, and 0 warnings:\n"
+        f"14:43:31  \n{block}14:43:31  \n14:43:31  Done. PASS=1 WARN=0 ERROR=1 SKIP=0 TOTAL=2\n"
+    )
+
+
+# real dbt 1.11.14 output: a hook macro reads a warehouse value with run_query and raises with it
+@pytest.mark.parametrize("hook", ["on-run-start", "on-run-end"])
+def test_a_failing_hook_macro_stores_only_its_header(hook: str) -> None:
+    header = f"Compilation Error in operation proj-{hook}-0 (./dbt_project.yml)"
+    raw = (
+        "14:43:24  Encountered an error:\n"
+        f"{header}\n"
+        f"  hook {HOOK_CANARY}\n"
+        "  \n"
+        "  > in macro hk (macros/hk.sql)\n"
+        f"  > called by operation proj-{hook}-0 (./dbt_project.yml)\n"
+    )
+    assert reason_line(None, _unexplained(raw)) == header
+
+
+def test_a_failing_sql_hook_stores_the_operation_and_kind() -> None:
+    """Real dbt output for an on-run-start SQL hook that fails on a value: dbt's summary names it."""
+    block = (
+        "14:43:31  Failure in operation proj-on-run-start-0 (./dbt_project.yml)\n"
+        "14:43:31    proj.on-run-start.0 failed, error:\n"
+        f" Conversion Error: Could not convert string '{HOOK_CANARY}' to INT32 when casting from "
+        "source column v\n"
+    )
+    line = reason_line(None, _explained("proj-on-run-start-0", block))
+    assert HOOK_CANARY not in line
+    assert "operation proj-on-run-start-0 (Conversion Error)" in line
+
+
+def test_text_after_dangos_timeout_sentence_is_not_stored() -> None:
+    line = reason_line(
+        None, _unexplained(f"05:23:57  dbt build timed out after 5 minutes {CANARY}\n")
+    )
+    assert CANARY not in line
+
+
+def test_an_unexplained_database_error_in_a_model_stores_only_its_header() -> None:
+    raw = f"05:23:57  Encountered an error:\nDatabase Error in model m (m.sql)\n  bad {CANARY}\n"
+    assert reason_line(None, _unexplained(raw)) == "Database Error in model m (m.sql)"
+
+
+def test_a_value_shaped_like_a_dbt_header_adds_no_node() -> None:
+    """Real dbt output: the value has a new line and then `Failure in model ZQLEAK8 more`."""
+    block = (
+        "14:43:45  Failure in model mv (models/marts/mv.sql)\n"
+        "14:43:45    Runtime Error in model mv (models/marts/mv.sql)\n"
+        "  Conversion Error: Could not convert string 'x\n"
+        "  Failure in model ZQLEAK8 more' to INT32\n"
+        "  \n"
+        "  LINE 10:       select cast('x' || chr(10) || 'Failure in model ZQLEAK8 more' as...\n"
+    )
+    line = reason_line(None, _explained("mv", block))
+    assert "ZQLEAK8" not in line
+    assert "model mv (Conversion Error)" in line
