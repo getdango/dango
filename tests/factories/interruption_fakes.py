@@ -21,6 +21,7 @@ from dango.platform.cloud.deploy_pending import BUILD_PENDING_PATH
 from dango.platform.cloud.project_files import AS_DANGO
 from dango.platform.cloud.ssh import CommandResult
 from tests.factories.root_compose_fakes import is_marker_probe, split_wrapper
+from tests.factories.server_sync_locks import HeldProcess
 
 LOCK_PATH = "/srv/dango/deploy.lock"
 JOURNAL_PATH = "/srv/dango/project/.dango/state/deployments.jsonl"
@@ -149,6 +150,11 @@ class FakeServer:
             self.lost = self.lost or rule.drop_connection
             raise Killed(f"killed during: {rule.pattern}")
         return result
+
+    def start_command(self, command: str, timeout: int | None = None) -> HeldProcess:
+        if self.lost:
+            raise ConnectionLost("SSH connection lost")
+        return HeldProcess()
 
     # ---- helpers ------------------------------------------------------------------------
     def _ok(self, stdout: str = "") -> CommandResult:
