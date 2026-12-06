@@ -261,7 +261,7 @@ class TestSavedRecord:
         from dango.utils.possible_duplicates import read_warning, save_warning
 
         first = save_warning(tmp_path, NAME, "raw_ev", {"log": {"1"}})
-        save_warning(tmp_path, NAME, "raw_ev", {"log": {"1", "2"}, "audit": {"2"}})
+        save_warning(tmp_path, NAME, "raw_ev", {"log": {"2"}, "audit": {"2"}})
         saved = read_warning(tmp_path, NAME)
 
         assert saved is not None

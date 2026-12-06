@@ -21,6 +21,8 @@ def schema() -> Schema:
     s.update_table(new_table("log__items", parent_table_name="log"))
     s.update_table(new_table("events", write_disposition="merge"))
     s.update_table(new_table("dims", write_disposition="replace"))
+    # dlt's own state table is a root append table too: its rows are dlt's, never warned of
+    s.update_table(new_table("_dlt_pipeline_state", write_disposition="append"))
     return s
 
 
