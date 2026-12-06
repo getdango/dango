@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
 import tarfile
@@ -21,6 +22,7 @@ from click.testing import CliRunner
 from dango.cli.commands.local_backup import _create_safety_backup
 from dango.cli.main import cli
 from dango.platform.cloud import backup
+from dango.utils.link_safe_read import is_link, read_text_refusing_links
 
 pytestmark = pytest.mark.unit
 
@@ -169,3 +171,30 @@ def test_a_config_swapped_before_it_is_opened_is_refused(tmp_path: Path, windows
     with patch.object(os, "open", swapped_open):
         with pytest.raises(ValueError, match="invalid Metabase config"):
             backup._sanitized_metabase_yaml(source)
+
+
+@pytest.mark.parametrize(
+    ("mode", "attributes", "tag", "expected"),
+    [
+        (stat.S_IFREG, 0, 0, False),
+        (stat.S_IFLNK, 0, 0, True),
+        (stat.S_IFDIR, 0x400, 0xA0000003, True),  # junction
+        (stat.S_IFREG, 0x400, 0xA000000C, True),  # symbolic link
+        (stat.S_IFREG, 0x400, 0, True),  # reparse point of unknown kind
+        (stat.S_IFREG, 0x400, 0x9000001A, False),  # cloud-sync placeholder
+    ],
+)
+def test_which_reparse_points_count_as_links(
+    mode: int, attributes: int, tag: int, expected: bool
+) -> None:
+    info: Any = SimpleNamespace(st_mode=mode, st_file_attributes=attributes, st_reparse_tag=tag)
+
+    assert is_link(info) is expected
+
+
+def test_the_whole_file_is_read_past_a_control_z(tmp_path: Path) -> None:
+    """Windows text mode would stop at Ctrl-Z; the sanitiser must see the whole file."""
+    source = tmp_path / "file.txt"
+    source.write_bytes(b"before\x1aafter")
+
+    assert read_text_refusing_links(source, 100) == "before\x1aafter"
