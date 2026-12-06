@@ -98,6 +98,10 @@ _GENERIC_KIND = "Error"
 # A failure dbt reports for one node while it ran against data: its message can quote a value
 _DATA_HEADER_RE = re.compile(r"^(?:Runtime|Database) Error in ")
 _UNKNOWN_CAUSE = "dbt error (the full message is in the terminal output and dbt's log)"
+# Dango's own fixed sentence when it stops dbt (`run_dbt_models`, `run_dbt_snapshots`, `dbt parse`)
+_OWN_TIMEOUT_RE = re.compile(
+    r"^dbt (?:build|snapshot|parse) timed out after \d+ (?:minutes|seconds)$"
+)
 _WHOLE_KINDS = frozenset({"IO Error"})
 _NODE_RE = re.compile(
     r"^(?:Failure|(?:(Database|Runtime|Compilation) Error)) in (?!test\b)(\w+) ([^\s(]+)"
@@ -229,9 +233,9 @@ def _failed_nodes(output: str) -> list[str]:
 
 
 def _stored_kind(line: str) -> str:
-    """Only what a fixed list allows from a line that may quote data: dbt's node header, a DuckDB
-    kind on the list (an ``IO Error`` line whole), or "" for anything else."""
-    if _NODE_RE.match(line):
+    """Only what a fixed list allows from a line that may quote data: dbt's node header, Dango's own
+    timeout sentence, a DuckDB kind on the list (an ``IO Error`` line whole), or "" otherwise."""
+    if _NODE_RE.match(line) or _OWN_TIMEOUT_RE.match(line):
         return line
     kind = _known_kind(line)
     if kind in _WHOLE_KINDS:

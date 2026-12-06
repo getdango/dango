@@ -220,3 +220,12 @@ def test_an_unexplained_node_error_keeps_the_header_and_the_duckdb_kind() -> Non
     assert reason_line(None, _unexplained(raw)) == (
         "Runtime Error in model m (m.sql): Conversion Error"
     )
+
+
+def test_dangos_own_timeout_sentence_is_still_stored() -> None:
+    from dango.error_format import format_structured_error
+
+    timeout = format_structured_error(
+        what_failed="dbt build timed out after 5 minutes", causes=["a"], suggested_fix="b"
+    )
+    assert reason_line(None, timeout) == "dbt build timed out after 5 minutes"
