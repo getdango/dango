@@ -34,6 +34,7 @@ from dango.platform.cloud.project_files import (
     write_project_file,
 )
 from dango.platform.cloud.ssh import CommandResult
+from dango.utils.atomic_files import write_bytes_atomic
 
 _logger = get_logger(__name__)
 
@@ -108,7 +109,7 @@ class _ResourceTracker:
             if self.cloud_yml_before is None:
                 self.cloud_yml.unlink(missing_ok=True)
             else:
-                self.cloud_yml.write_bytes(self.cloud_yml_before)
+                write_bytes_atomic(self.cloud_yml, self.cloud_yml_before)
         except OSError as exc:
             errors.append(f"{self.cloud_yml}: could not restore ({exc}); edit or delete it")
 

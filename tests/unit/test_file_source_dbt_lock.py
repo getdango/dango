@@ -155,7 +155,7 @@ def test_lock_covers_full_refresh_preparation_load_and_cleanup(
     cleanup: list[bool] = []
 
     def connect(duckdb_path, source_name, operation, project_root=None):
-        if operation.endswith("backup-cleanup"):
+        if operation.endswith("full-refresh-swap"):
             cleanup.append(_lock_is_free(tmp_path))
         return real_connect(duckdb_path, source_name, operation, project_root)
 
@@ -167,19 +167,19 @@ def test_lock_covers_full_refresh_preparation_load_and_cleanup(
     assert cleanup == [False]
 
 
-def test_lock_is_held_while_an_empty_refresh_is_restored(kind, tmp_path, uploads, runner, probes):
+def test_lock_is_held_while_an_empty_refresh_is_dropped(kind, tmp_path, uploads, runner, probes):
     src = _seed(kind, tmp_path, uploads, runner)
     _write(uploads / "a.csv", [])
     _write(uploads / "b.csv", [])
-    probes(dlt_runner, "restore_refresh_backup", "restore")
+    probes(dlt_runner, "drop_build", "drop")
 
     assert _sync(runner, src, full_refresh=True)["status"] == "failed"
 
-    probes.assert_busy_at("restore")
+    probes.assert_busy_at("drop")
     assert _rows(runner) == ORIGINAL
 
 
-def test_lock_is_held_while_an_aborted_refresh_is_restored(
+def test_lock_is_held_while_an_aborted_refresh_is_dropped(
     kind, tmp_path, uploads, runner, probes, monkeypatch
 ):
     src = _seed(kind, tmp_path, uploads, runner)
@@ -187,12 +187,12 @@ def test_lock_is_held_while_an_aborted_refresh_is_restored(
     def interrupted(self, **kwargs):
         raise KeyboardInterrupt
 
-    probes(file_refresh, "restore_refresh_backup", "restore")
+    probes(file_refresh, "drop_build", "drop")
     monkeypatch.setattr(CSVLoader, "load", interrupted)
 
     assert _sync(runner, src, full_refresh=True)["status"] == "interrupted"
 
-    probes.assert_busy_at("restore")
+    probes.assert_busy_at("drop")
     assert _rows(runner) == ORIGINAL
 
 

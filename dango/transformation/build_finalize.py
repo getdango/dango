@@ -113,6 +113,8 @@ def finalize_dbt_build(
     Returns {"model_status": "updated"|"error", "schema_sync": "updated"|"skipped"|"error",
              "metabase": "refreshed"|"not_running"|"skipped",
              "metabase_schema_synced": bool}  # only meaningful when metabase == "refreshed"
+    plus "schema_sync_unsaved": [model names] when some schema.yml files could not be saved
+    (full disk, read-only file); schema_sync is then "error" and those files are unchanged.
     """
     out: dict[str, Any] = {
         "model_status": "updated",
@@ -124,7 +126,8 @@ def finalize_dbt_build(
     try:
         from dango.utils.dbt_status import update_model_status
 
-        update_model_status(project_root)
+        if not update_model_status(project_root):
+            out["model_status"] = "error"  # not saved; the file keeps the previous results
     except Exception:  # noqa: BLE001
         logger.warning("model_status_update_failed", exc_info=True)
         out["model_status"] = "error"
@@ -137,8 +140,10 @@ def finalize_dbt_build(
 
         models = _collect_model_names(project_root)
         if models:
-            update_model_schemas(project_root, models)
-            out["schema_sync"] = "updated"
+            unsaved = update_model_schemas(project_root, models)
+            out["schema_sync"] = "error" if unsaved else "updated"
+            if unsaved:
+                out["schema_sync_unsaved"] = unsaved
     except Exception:  # noqa: BLE001
         logger.warning("schema_sync_failed", exc_info=True)
         out["schema_sync"] = "error"

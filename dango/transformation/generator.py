@@ -14,10 +14,12 @@ import jinja2
 
 from dango.config.models import DataSource
 from dango.transformation.sources_file import (
+    Listing,
     SchemaFiles,
     apply_registry_descriptions,
     list_new_tables,
 )
+from dango.utils.atomic_files import is_blank_file, write_text_atomic
 from dango.utils.dbt_escaping import (
     comment_text,
     jinja_string_literal,
@@ -134,8 +136,10 @@ class DbtModelGenerator:
         Returns:
             True if file has auto-generated marker, False otherwise
         """
-        if not model_path.exists():
-            return True  # Non-existent file can be generated
+        if not model_path.exists() or is_blank_file(model_path):
+            # A missing file can be generated; an empty one is damaged (an interrupted write
+            # in an earlier version), not edited by the user.
+            return True
 
         try:
             content = model_path.read_text(encoding="utf-8")
@@ -367,9 +371,7 @@ class DbtModelGenerator:
         if not seed_dest.exists():
             seeds_dir.mkdir(parents=True, exist_ok=True)
             seed_src = self.templates_dir / "seeds" / "geo_targets.csv"
-            seed_dest.write_text(
-                seed_src.read_text(encoding="utf-8"), encoding="utf-8", newline="\n"
-            )
+            write_text_atomic(seed_dest, seed_src.read_text(encoding="utf-8"))
             provisioned.append("geo_targets.csv")
 
         # 2. Create staging join model from template (only once its source table exists)
@@ -386,7 +388,7 @@ class DbtModelGenerator:
             self.staging_dir.mkdir(parents=True, exist_ok=True)
             template = (self.templates_dir / "stg_geo_names.sql").read_text(encoding="utf-8")
             model_sql = template.replace("__SOURCE_NAME__", source_name)
-            model_dest.write_text(model_sql, encoding="utf-8", newline="\n")
+            write_text_atomic(model_dest, model_sql)
             provisioned.append(f"stg_{source_name}__geo_names.sql")
 
         return provisioned
@@ -666,23 +668,27 @@ class DbtModelGenerator:
                 # sources_<name>.yml comes first: a model must not read an unlisted table.
                 sources_file = self.staging_dir / f"sources_{source.name}.yml"
                 by_name = {table["name"]: table for table in found}
+                # An empty sources file is damaged (an interrupted write), not the user's
+                sources_absent = not sources_file.exists() or is_blank_file(sources_file)
 
                 render = partial(self._render_sources_yml, source, schema_name, by_name)
-                listing = list_new_tables(
-                    self._schema_files,
-                    source.name,
-                    sources_file,
-                    list(by_name),
-                    render if generate_schema_yml else None,
+                listing = (
+                    Listing()
+                    if sources_absent
+                    else list_new_tables(
+                        self._schema_files,
+                        source.name,
+                        sources_file,
+                        list(by_name),
+                        render if generate_schema_yml else None,
+                    )
                 )
                 # Only write the whole file if it doesn't exist (never overwrite it)
-                if generate_schema_yml and by_name and not sources_file.exists():
+                if generate_schema_yml and by_name and sources_absent:
                     elsewhere = self._schema_files.tables(source.name)
                     names = [name for name in by_name if name not in elsewhere]
                     if names:
-                        sources_yml = render(names)
-                        with open(sources_file, "w", encoding="utf-8", newline="\n") as f:
-                            f.write(sources_yml)
+                        write_text_atomic(sources_file, render(names))
                         record_current(self.project_root, sources_file, ignore_line_endings=True)
                         self._schema_files.add(source.name, names)
 
@@ -785,8 +791,7 @@ class DbtModelGenerator:
                             write_needed = False
 
                     if write_needed:
-                        with open(model_file, "w", encoding="utf-8", newline="\n") as f:
-                            f.write(model_sql)
+                        write_text_atomic(model_file, model_sql)
 
                     generated_models.append(
                         {
@@ -827,10 +832,10 @@ class DbtModelGenerator:
                         source, staging_models_for_yml
                     )
                     staging_schema_file = self.staging_dir / f"stg_{source.name}.yml"
-                    # Only write if file doesn't exist (don't overwrite user customizations)
-                    if not staging_schema_file.exists():
-                        with open(staging_schema_file, "w", encoding="utf-8", newline="\n") as f:
-                            f.write(staging_schema_yml)
+                    # Only write if the file doesn't exist (don't overwrite user customizations);
+                    # an empty one is damaged, not customized
+                    if not staging_schema_file.exists() or is_blank_file(staging_schema_file):
+                        write_text_atomic(staging_schema_file, staging_schema_yml)
                         # Later post-sync enrichment may change the file only while it is
                         # still exactly these bytes.
                         record_current(self.project_root, staging_schema_file)

@@ -39,7 +39,11 @@ def pipeline_names(project_root: Path) -> list[str] | None:
     ]
 
 
-def set_aside_pipeline_state(names: list[str], extra_root: Path | None = None) -> list[Path]:
+def set_aside_pipeline_state(
+    names: list[str],
+    extra_root: Path | None = None,
+    journal: list[tuple[Path, Path]] | None = None,
+) -> list[Path]:
     """Move the local dlt state of pipelines *names* aside, next to themselves.
 
     dlt keeps it in ``<DLT_DATA_DIR or ~>/.dlt/pipelines/<name>``, a directory shared by
@@ -51,7 +55,8 @@ def set_aside_pipeline_state(names: list[str], extra_root: Path | None = None) -
     ``<name>.pre-restore-<stamp>`` (numbered if taken).
     *extra_root* is a second pipelines directory handled the same way (the server's web
     service keeps its state in the project's ``.dlt/pipelines``, whatever the caller's
-    environment).  Returns the new locations.
+    environment).  Each ``(old, new)`` pair is added to *journal* before its rename, so a caller
+    interrupted here can still tell what moved.  Returns the new locations.
     """
     from dango.ingestion.dlt_runner import _dlt_pipelines_dir
 
@@ -72,6 +77,8 @@ def set_aside_pipeline_state(names: list[str], extra_root: Path | None = None) -
             while kept.exists() or kept.is_symlink():
                 n += 1
                 kept = root / f"{name}.pre-restore-{stamp}-{n}"
+            if journal is not None:
+                journal.append((live, kept))
             live.replace(kept)
             moved.append(kept)
     return moved

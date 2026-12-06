@@ -32,7 +32,7 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 | `templates/change_password.html` | First-login password change (forced by `must_change_password` flag) | — |
 | `templates/admin_users.html` | Admin user management page — invite, edit roles, deactivate | Alpine.js with modal dialogs |
 | `templates/account.html` | User account settings — change password, sessions, API keys, 2FA | Alpine.js `accountPage()` component |
-| `templates/invite.html` | Invite acceptance page — set password for invited users | — |
+| `templates/invite.html` | Invite acceptance page — set password for invited users. For a link with the token after `#` it reads `location.hash` and checks it with `POST /api/auth/invite-info` before showing the form | — |
 | `templates/secrets.html` | Secrets management page (env vars + OAuth credentials) | — |
 | `templates/telemetry.html` | Telemetry settings page (4-provider toggle table, 1.0.8-U) | Alpine.js `telemetryPage()` component |
 | `routes/__init__.py` | Package marker | — |
@@ -47,7 +47,7 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 | `routes/dbt.py` | `/api/dbt/models`, `/api/dbt/models/{name}/run` + dbt docs proxy (`/manifest.json`, `/catalog.json`, `/dbt-docs/*`) | `run_dbt_model_task()` |
 | `routes/upload.py` | CSV upload/list/delete + background `run_dbt_after_delete()` | `run_dbt_after_delete()` |
 | `routes/websocket.py` | `ConnectionManager`, `ws_manager` singleton, `/ws` endpoint (auth in middleware; slot reserved before `accept()`, capped at `MAX_WS_CONNECTIONS` total and `MAX_WS_CONNECTIONS_PER_IDENTITY` per user, close 1013; a connection authenticated by a session or API key re-checks that credential every `WS_REVALIDATE_INTERVAL_SECONDS` and at once on `ws_manager.request_recheck(user_id)`, called by the logout, password, session, API key and user-admin handlers, and is closed with 1008 when it is no longer valid; a failing check keeps the connection) | `ConnectionManager`, `ws_manager`, `WS_REVALIDATE_INTERVAL_SECONDS` |
-| `routes/ui.py` | `/`, `/sources`, `/models`, `/health`, `/logs`, `/api`, `/api/docs`, `/api/redoc`, `/login`, `/account`, `/admin/users`, `/invite/{token}` | `templates`, `_render_template()` |
+| `routes/ui.py` | `/`, `/sources`, `/models`, `/health`, `/logs`, `/api`, `/api/docs`, `/api/redoc`, `/login`, `/account`, `/admin/users`, `/invite/` (token in the fragment), `/invite/{token}` (older links), `POST /api/auth/invite-info` (email of a pending invite token; the token is posted so it is in no URL) | `templates`, `_render_template()` |
 | `routes/metabase_proxy.py` | All Metabase proxy routes + SSO session state | `proxy_to_metabase()`, `get_metabase_session()` |
 | `routes/metabase_cookies.py` | Reads the `metabase.SESSION` Set-Cookie (value, expiry) from a Metabase response; used to keep a local sign-in-off manual Metabase login in the browser's own cookie | `upstream_session_cookie()` |
 | `routes/secrets.py` | Secrets and OAuth credential management (admin-only, .env + .dlt/secrets.toml CRUD); an unreadable `.env` (not UTF-8) answers 422 through the `DangoError` handler with a fixed message and no server path. OAuth disconnect answers 500 without an audit event when `OAuthStorage.delete()` returns False. OAuth failures are logged with `error_type` only, never `exc_info` (the message can quote `secrets.toml` or a token) | `router` |

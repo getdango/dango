@@ -171,7 +171,7 @@ def auth_add_user(
         else:
             from datetime import timedelta
 
-            from dango.auth.security import generate_invite_token
+            from dango.auth.security import generate_invite_token, invite_link
 
             raw_token, token_hash = generate_invite_token()
             user = User(
@@ -182,7 +182,7 @@ def auth_add_user(
                 invite_expires_at=datetime.now(timezone.utc) + timedelta(hours=72),
             )
             create_user(db_path, user)
-            invite_url = f"{base_url.rstrip('/')}/invite/{raw_token}"
+            invite_url = invite_link(base_url, raw_token)
             console.print(f"\n[green]User created:[/green] {user.email}")
             console.print(f"[bold]Invite link:[/bold] {invite_url}")
             console.print("[dim]Link expires in 72 hours. Share it securely.[/dim]\n")

@@ -2,6 +2,7 @@
 
 Per-table scoping for the empty-replace guard: which tables of a source the guard protects, and the
 wording of the failure messages. Pure helpers, no I/O; the checks themselves stay in dlt_runner.py.
+A check that runs under the dbt lock refuses a load by raising `EmptyReplaceRefused`.
 """
 
 from __future__ import annotations
@@ -202,6 +203,31 @@ def mixes_replace_with_append_or_merge(source: Any) -> bool:
         return False
     values = set(shape.selected.values())
     return "replace" in values and bool(values & {"append", "merge"})
+
+
+class EmptyReplaceRefused(Exception):
+    """A replace load refused under the dbt lock, before dlt writes anything (the message says why)."""
+
+
+def tables_emptied(
+    pre_counts: Mapping[str, int], protected: set[str], staged: Mapping[str, int]
+) -> list[tuple[str, int]]:
+    """``(table, rows)`` of each protected table that has rows now and would get none this run."""
+    return [
+        (name, rows)
+        for name, rows in pre_counts.items()
+        if rows > 0 and name in protected and staged.get(name, 0) == 0
+    ]
+
+
+def unknown_count_message(source_name: str) -> str:
+    """Failure text when the rows a replace load would rewrite could not be counted."""
+    return (
+        f"Could not read how many rows {source_name} already has in the warehouse, so nothing was "
+        f"loaded: a replace sync could otherwise empty its tables. Another process is probably "
+        f"writing to the warehouse (a sync, dbt run, notebook, web server or MCP session). Run the "
+        f"sync again when it has finished; `dango status` shows what is running."
+    )
 
 
 def truncate_message(source_name: str, truncated: list[tuple[str, int]]) -> str:

@@ -5,9 +5,12 @@ Shared sync history management for both CLI and Web UI.
 
 import json
 import logging
+import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.redact import redact_error_fields
 
 logger = logging.getLogger(__name__)
@@ -20,16 +23,41 @@ def get_sync_history_file(project_root: Path, source_name: str) -> Path:
     return history_dir / f"{source_name}.json"
 
 
+def _read_history_for_update(history_file: Path) -> list[Any]:
+    """The saved entries, or an empty list to start a new history.
+
+    A file that holds nothing (an interrupted write in an earlier version) starts a new history.
+    A file that cannot be read as a list of entries is copied aside first
+    (``<source>.json.unreadable-<time>``), so nothing in it is lost and later saves still work.
+    """
+    if not history_file.exists():
+        return []
+    raw = history_file.read_bytes()
+    if not raw.strip():
+        return []
+    try:
+        history = json.loads(raw.decode("utf-8"))
+    except ValueError:  # bad JSON or bad UTF-8
+        history = None
+    if isinstance(history, list):
+        return history
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    kept = history_file.with_name(f"{history_file.name}.unreadable-{stamp}")
+    shutil.copyfile(history_file, kept)
+    logger.warning(
+        "Sync history for %s could not be read; kept it as %s and started a new one",
+        history_file.stem,
+        kept.name,
+    )
+    return []
+
+
 def save_sync_history_entry(project_root: Path, source_name: str, entry: dict[str, Any]) -> None:
     """Save a sync history entry for a source"""
     history_file = get_sync_history_file(project_root, source_name)
 
     try:
-        # Load existing history
-        history = []
-        if history_file.exists():
-            with open(history_file, encoding="utf-8") as f:
-                history = json.load(f)
+        history = _read_history_for_update(history_file)
 
         # Add new entry (error text can carry a source credential: redact it once, here)
         history.append(redact_error_fields(project_root, entry, source_name))
@@ -39,8 +67,7 @@ def save_sync_history_entry(project_root: Path, source_name: str, entry: dict[st
             history = history[-100:]
 
         # Save back
-        with open(history_file, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(history, f, indent=2)
+        write_text_atomic(history_file, json.dumps(history, indent=2))
 
     except Exception as e:
         logger.warning("Failed to save sync history for %s: %s", source_name, e)
@@ -86,8 +113,7 @@ def update_last_sync_entry(project_root: Path, source_name: str, updates: dict[s
             history = json.load(f)
         if history:
             history[-1].update(redact_error_fields(project_root, updates, source_name))
-            with open(history_file, "w", encoding="utf-8", newline="\n") as f:
-                json.dump(history, f, indent=2)
+            write_text_atomic(history_file, json.dumps(history, indent=2))
     except Exception as e:
         logger.warning("Failed to update sync history for %s: %s", source_name, e)
 

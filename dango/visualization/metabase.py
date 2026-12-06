@@ -24,6 +24,7 @@ from dango.security.metabase_credentials import (
     MetabaseCredentialStore,
     MetabaseCredentialStoreError,
 )
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR
 from dango.visualization.metabase_connection_lock import apply_lock_catchup, locked_duckdb_details
 
@@ -1982,7 +1983,7 @@ def set_metabase_telemetry(
         try:
             state_file = project_root / ".dango" / "metabase_telemetry_state"
             state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text("true" if enabled else "false", encoding="utf-8", newline="\n")
+            write_text_atomic(state_file, "true" if enabled else "false")
         except Exception:
             logger.warning(
                 "Metabase telemetry set to %s via API, but failed to write "
