@@ -5,6 +5,7 @@ A paused client (a laptop that slept) stops once the server has started the site
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -323,12 +324,27 @@ def test_a_restore_stopped_before_its_copy_names_the_safety_backup(
     _safety_backup_named(server, text)
 
 
-def test_a_sleep_between_the_last_check_and_push_dbt_run_runs_nothing(tmp_path: Path) -> None:
+def _macro_sync(*args: Any, **kwargs: Any) -> Any:
+    """The test push's sync, but a macro changed: push runs a full `dbt run`."""
+    return dataclasses.replace(_fake_sync(*args, **kwargs), has_macro_changes=True)
+
+
+@pytest.mark.parametrize("full_rebuild", [False, True], ids=["selected-models", "full-rebuild"])
+def test_a_sleep_between_the_last_check_and_push_dbt_run_runs_nothing(
+    tmp_path: Path, full_rebuild: bool
+) -> None:
     """Push's dbt run writes the warehouse: its check runs in the same server command."""
     server = _server()
     server.fire_before = lambda command: "/dbt run " in command
     rec = PauseAt(server)
-    with pytest.raises(CloudProvisioningError, match=FIRED):
+    sync = _macro_sync if full_rebuild else _fake_sync
+    with (
+        patch("dango.platform.cloud.file_sync.sync_project_files", side_effect=sync),
+        pytest.raises(CloudProvisioningError, match=FIRED),
+    ):
         _push(server, rec, tmp_path)
+    dbt_run = [c for c in server.commands if "/dbt run " in c]
+    assert len(dbt_run) == 1
+    assert ("--select" not in dbt_run[0]) is full_rebuild, "the wrong dbt run branch ran"
     assert server.fire_before is None, "the dbt run command never ran"
     assert server.dbt_runs == 0, "dbt run ran under the running site"
