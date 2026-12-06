@@ -36,15 +36,23 @@ def prepared(tmp_path: Path, name: str) -> Path:
 
 
 def kill(
-    project: Path, name: str, table: str, step: str, where: str = "marker", workers: int = 0
+    project: Path,
+    name: str,
+    table: str,
+    step: str,
+    where: str = "marker",
+    workers: int = 0,
+    sql: bool = False,
 ) -> None:
     """Run *step* in a child that ends itself just before dlt marks *table*'s first job done.
 
     *workers* > 0 sets dlt's number of load workers (one runs the jobs one after another).
+    *sql* picks the table's SQL merge step instead of its load file.
     """
     env = {**os.environ, **fc.QUIET_ENV, **fc.project_env(project)}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(fc.REPO_ROOT), env.get("PYTHONPATH")]))
     env["MARKER_KILL_WHERE"] = where
+    env["MARKER_KILL_FORMAT"] = "sql" if sql else ""
     if workers:
         env["LOAD__WORKERS"] = str(workers)
     command = [

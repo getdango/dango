@@ -7,7 +7,8 @@ Usage: python -m tests.factories.marker_kill_child <scenario> <project> <table> 
 ``KILL_EXIT_CODE`` (no cleanup runs, as with SIGKILL) just before dlt writes the "done" marker of the
 first job of <table>: the job's rows are committed, but dlt still lists the job as started. With
 ``MARKER_KILL_WHERE=started`` it exits as soon as that job is listed as started, before it writes
-anything. It exits 0 if the step ended without reaching the point.
+anything. With ``MARKER_KILL_FORMAT=sql`` the job is <table>'s SQL follow-up job (a merge table's
+merge step) instead of its first load file. It exits 0 if the step ended without reaching the point.
 """
 
 from __future__ import annotations
@@ -28,11 +29,13 @@ from tests.factories.failure_injection import KILL_EXIT_CODE
 def main(argv: list[str]) -> int:
     name, project, table, step = argv
     started = os.environ.get("MARKER_KILL_WHERE") == "started"
+    sql_job = os.environ.get("MARKER_KILL_FORMAT") == "sql"
     real_marker = PackageStorage.save_pending_transition
     real_start = PackageStorage.start_job
 
     def is_target(file_name: str) -> bool:
-        return os.path.basename(file_name).startswith(f"{table}.")
+        base = os.path.basename(file_name)
+        return base.startswith(f"{table}.") and base.endswith(".sql") == sql_job
 
     def before_marker(self: Any, load_id: str, file_name: str, *args: Any, **kwargs: Any) -> Any:
         if not started and is_target(file_name):
