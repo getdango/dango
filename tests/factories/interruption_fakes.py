@@ -25,6 +25,8 @@ from tests.factories.root_compose_fakes import is_marker_probe, split_wrapper
 LOCK_PATH = "/srv/dango/deploy.lock"
 JOURNAL_PATH = "/srv/dango/project/.dango/state/deployments.jsonl"
 BACKUP_DIR = "/srv/dango/backups/deploy"
+#: Unit-name prefix of the server-side restart guard (transient systemd timers).
+SERVICE_GUARD_PREFIX = "dango-service-guard"
 
 Event = tuple[str, str]
 
@@ -123,6 +125,7 @@ class FakeServer:
     commands: list[str] = field(default_factory=list)
     kill: KillRule | None = None
     fail_patterns: list[str] = field(default_factory=list)
+    guards: set[str] = field(default_factory=set)  # armed restart-guard units
     _counter: int = 0
     _order: list[str] = field(default_factory=list)
 
@@ -171,6 +174,8 @@ class FakeServer:
         for pattern in self.fail_patterns:
             if pattern in cmd:
                 return self._fail("injected failure")
+        if SERVICE_GUARD_PREFIX in cmd:
+            return self._guard_command(cmd)
         if cmd.startswith("cat ") and cmd.endswith(".json 2>/dev/null"):
             path = shlex.split(cmd)[1]
             return self._ok(self.manifests[path]) if path in self.manifests else self._fail()
@@ -305,6 +310,28 @@ class FakeServer:
         if cmd.startswith("test -f ") and "/metabase/" in cmd:
             return self._fail()  # the archive holds no Metabase database
         return self._ok()
+
+    def _guard_command(self, cmd: str) -> CommandResult:
+        """Arm (``systemd-run --unit=``), stop (one unit or ``prefix-*``) or list guard units."""
+        if cmd.startswith("systemd-run "):
+            unit = re.search(r"--unit=(\S+)", cmd)
+            assert unit, cmd
+            self.guards.add(unit.group(1))
+            return self._ok()
+        if cmd.startswith("systemctl stop "):
+            for name in re.findall(r"'([^']+)\.(?:timer|service)'", cmd):
+                if name.endswith("*"):
+                    self.guards = {g for g in self.guards if not g.startswith(name[:-1])}
+                else:
+                    self.guards.discard(name)
+            return self._ok()
+        if cmd.startswith("systemctl list-units"):
+            return self._ok() if self.guards else self._fail()
+        return self._ok()
+
+    def guard_pending(self) -> bool:
+        """True when a restart guard is armed: the server starts dango-web by itself later."""
+        return bool(self.guards)
 
     def _age(self, path: str) -> int:
         return self.age_minutes.get(path, 10**6 if path in self.stale else 0)
