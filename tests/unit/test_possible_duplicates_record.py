@@ -5,6 +5,7 @@ The saved possible-duplicates warning: adding to it, saving it again, and its me
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -76,3 +77,36 @@ class TestSavedRecord:
         save_warning(tmp_path, NAME, "raw_ev", {"log": {"1"}})
 
         assert (tmp_path / RECORD).read_bytes() == before
+
+
+BAD_PARENTS = [{"log__tags": []}, {"log__tags": "log"}, {"log__tags": [1]}, ["log"]]
+
+
+@pytest.mark.parametrize("parents", BAD_PARENTS)
+def test_bad_parent_tables_count_as_a_record_that_cannot_be_read(
+    tmp_path: Path, parents: object
+) -> None:
+    from dango.utils.possible_duplicates import read_warning, warning_text
+
+    path = tmp_path / RECORD
+    path.parent.mkdir(parents=True)
+    record = {"dataset": "raw_ev", "tables": {"log__tags": ["1"]}, "parents": parents}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    warning = read_warning(tmp_path, NAME)
+
+    assert warning is not None and warning["tables"] == {}
+    assert "cannot be read" in warning_text(warning)
+
+
+def test_bad_parent_tables_do_not_break_a_sync_or_its_history(tmp_path: Path) -> None:
+    from tests.unit.test_possible_duplicates_surfaces import SUCCESS, history, run_source
+
+    path = tmp_path / RECORD
+    path.parent.mkdir(parents=True)
+    record = {"dataset": "raw_ev", "tables": {"log__tags": ["1"]}, "parents": {"log__tags": []}}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    result, output = run_source(tmp_path, dict(SUCCESS), full_refresh=False)
+
+    assert result["status"] == "success"
+    assert "cannot be read" in output
+    assert "cannot be read" in history(tmp_path)[-1]["possible_duplicates"]["message"]
