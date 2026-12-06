@@ -183,6 +183,7 @@ jobs:
         env:
           PYTHON_KEYRING_BACKEND: keyring.backends.fail.Keyring
           PYTHONIOENCODING: utf-8
+          PYTHONUTF8: "1"
         run: |
           set -x
           python -m venv "$RUNNER_TEMP/old"
