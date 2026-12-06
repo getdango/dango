@@ -95,8 +95,10 @@ _DUCKDB_KINDS = frozenset(
     )
 )
 _GENERIC_KIND = "Error"
-# A failure dbt reports for one node while it ran against data: its message can quote a value
-_DATA_HEADER_RE = re.compile(r"^(?:Runtime|Database) Error in ")
+# A failure dbt reports for one node while it ran against data: its message can quote a value.
+# Hooks (`on-run-start`, `on-run-end`) are compiled during the run, so a hook macro can read
+# data with run_query and raise with it: their `Compilation Error in operation` counts too.
+_DATA_HEADER_RE = re.compile(r"^(?:(?:Runtime|Database) Error in |Compilation Error in operation )")
 _UNKNOWN_CAUSE = "dbt error (the full message is in the terminal output and dbt's log)"
 # Dango's own fixed sentence when it stops dbt (`run_dbt_models`, `run_dbt_snapshots`, `dbt parse`)
 _OWN_TIMEOUT_RE = re.compile(
@@ -205,7 +207,9 @@ def _without_values(line: str) -> str:
 def _failed_nodes(output: str) -> list[str]:
     """``<type> <name> (<error kind>)`` for each failed model, seed, snapshot or hook block.
 
-    Only dbt's header (node type and name) and a DuckDB kind from the fixed list are read.
+    Only dbt's header (node type and name) and a DuckDB kind from the fixed list are read. A header
+    counts only on a line dbt stamped with its time: the message lines under it are not stamped, so
+    a value that holds "Failure in model x" on a line of its own cannot add a node.
     """
     lines = output.splitlines()
     start = next((i for i, ln in enumerate(lines) if "Completed with" in ln), None)
@@ -213,10 +217,12 @@ def _failed_nodes(output: str) -> list[str]:
         return []
     nodes: list[list[str]] = []  # [label, dbt kind, DuckDB kind]
     for line in lines[start + 1 :]:
-        body = _unstamped(line).strip()
+        unstamped = _unstamped(line)
+        body = unstamped.strip()
         if body.startswith("Done."):
             break
-        node = _NODE_RE.match(body) if _HEADER_RE.match(body) else None
+        stamped = unstamped != line
+        node = _NODE_RE.match(body) if stamped and _HEADER_RE.match(body) else None
         if node:
             label = f"{node.group(2)} {node.group(3)}"
             dbt_kind = f"{node.group(1)} Error" if node.group(1) else ""
