@@ -25,6 +25,7 @@ from rich.markup import escape
 
 from dango.config.loader import ConfigLoader
 from dango.config.models import (
+    CSVSourceConfig,
     DataSource,
     PlatformSettings,
     SourceType,
@@ -42,10 +43,11 @@ from dango.ingestion.empty_guard import (
     zero_rows_message,
 )
 from dango.ingestion.file_refresh import (
-    RefreshState,
+    FileRefresh,
     begin_full_refresh,
+    drop_build,
     finish_aborted_refresh,
-    restore_refresh_backup,
+    forget_build,
     run_in_write_window,
 )
 from dango.ingestion.interrupts import (
@@ -58,11 +60,7 @@ from dango.ingestion.possible_duplicates import (
     apply_to_result,
     check_before_load,
 )
-from dango.ingestion.refresh_outcome import (
-    empty_result_error,
-    is_unwanted_empty_result,
-    settle_refresh_backup,
-)
+from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
@@ -1142,66 +1140,102 @@ class DltPipelineRunner:
         """The CSV sync itself; the caller holds the dbt lock."""
         if not source_config.csv:  # checked by the caller; narrows the type
             raise ValueError(f"CSV config missing for source: {source_config.name}")
+        return self._run_file_source_locked(
+            source_config, source_config.csv, "csv", full_refresh, allow_empty_replace
+        )
 
-        target_schema = f"raw_{source_config.name}"
+    def _run_file_source_locked(
+        self,
+        source_config: DataSource,
+        file_config: CSVSourceConfig,
+        label: str,
+        full_refresh: bool,
+        allow_empty_replace: bool,
+    ) -> dict[str, Any]:
+        """A csv / local_files sync; the caller holds the dbt lock.
 
-        # Capture pre-refresh row count for empty replace protection
-        pre_refresh_rows = self._get_csv_table_rows(source_config.name)
+        A full refresh loads the files into a build table and swaps it in only when it may replace
+        the live table (``file_refresh`` / ``refresh_outcome``); the live table and its file
+        records are untouched until then, and the build is dropped when it is not swapped in.
+        """
+        name = source_config.name
+        target_schema = f"raw_{name}"
 
-        # Duplicate file names are refused; check before a full refresh drops anything
+        # Read before the window's handler, as every sync did: an interrupt here propagates
+        pre_refresh_rows = self._get_csv_table_rows(name)
+
+        # Duplicate file names are refused; check before a full refresh builds anything
         dup_err = (
-            check_duplicate_filenames(self.project_root, source_config.csv)
-            if full_refresh
-            else None
+            check_duplicate_filenames(self.project_root, file_config) if full_refresh else None
         )
         if dup_err:
-            return {
-                **dup_err,
-                "source": source_config.name,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
+            return {**dup_err, "source": name, "rows_loaded": 0, "uses_replace_mode": True}
 
-        # Full refresh: back up (or drop) the existing table; put back if the refresh does not finish
-        refresh = RefreshState()
+        refresh: FileRefresh | None = None
+        # Not when the table exists in a dataset another source loads into as well
+        guard = partial(self._shared_table_refusal, name, target_schema, {name}, True)
         loader = CSVLoader(self.project_root, self.duckdb_path)
         try:
             if full_refresh:
-                # Not when the table exists in a dataset another source loads into as well
-                refused = begin_full_refresh(
-                    refresh,
+                prepared = begin_full_refresh(
+                    project_root=self.project_root,
                     duckdb_path=self.duckdb_path,
-                    source_name=source_config.name,
+                    source_name=name,
                     target_schema=target_schema,
-                    label="csv",
+                    label=label,
                     pre_refresh_rows=pre_refresh_rows,
-                    allow_empty_replace=allow_empty_replace,
-                    rich_err=self._rich_err,
-                    guard=partial(
-                        self._shared_table_refusal,
-                        source_config.name,
-                        target_schema,
-                        {source_config.name},
-                        True,
-                    ),
+                    guard=guard,
                 )
-                if refused is not None:
-                    return refused
+                if isinstance(prepared, dict):
+                    return prepared
+                refresh = prepared
             result = loader.load(
-                source_name=source_config.name,
-                config=source_config.csv,
+                source_name=name,
+                config=file_config,
                 target_schema=target_schema,
                 allow_schema_changes=getattr(self, "allow_schema_changes", False),
                 allow_empty_replace=allow_empty_replace,
+                table_name=refresh.build_name if refresh else None,
+                record_as=refresh.build_name if refresh else None,
             )
+            merged = {
+                **result,
+                "status": result.get("status", "success"),
+                "source": name,
+                "rows_loaded": result.get("total_rows", 0),
+                "files_processed": result.get("new", 0) + result.get("updated", 0),
+                "uses_replace_mode": True,  # file sources always replace by file
+            }
+            replacement: dict[str, Any] | None = None
+            if (
+                refresh is not None
+                and result.get("error_type") != EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+            ):
+                swapped, replacement = settle_full_refresh(
+                    refresh,
+                    merged,
+                    duckdb_path=self.duckdb_path,
+                    label=label,
+                    allow_empty_replace=allow_empty_replace,
+                    guard=guard,
+                )
+                if not swapped:
+                    drop_build(
+                        refresh,
+                        project_root=self.project_root,
+                        duckdb_path=self.duckdb_path,
+                        label=label,
+                    )
+                else:
+                    forget_build(self.project_root, name, refresh.build_name)
         except BaseException as exc:
             aborted = finish_aborted_refresh(
                 exc,
                 refresh,
+                project_root=self.project_root,
                 duckdb_path=self.duckdb_path,
-                source_name=source_config.name,
-                target_schema=target_schema,
-                label="csv",
+                source_name=name,
+                label=label,
             )
             if aborted is not None:
                 return aborted
@@ -1209,57 +1243,23 @@ class DltPipelineRunner:
 
         if result.get("error_type") == EMPTY_REPLACE_PROTECTION_ERROR_TYPE:
             # Loader refused to empty the table (all files gone); nothing was changed.
+            if refresh is not None:
+                drop_build(
+                    refresh,
+                    project_root=self.project_root,
+                    duckdb_path=self.duckdb_path,
+                    label=label,
+                )
             return {
                 "status": "failed",
-                "source": source_config.name,
+                "source": name,
                 "error": result["error"],
                 "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
                 "rows_loaded": 0,
                 "uses_replace_mode": True,
             }
-
-        merged = {
-            **result,
-            "status": result.get("status", "success"),
-            "source": source_config.name,
-            "rows_loaded": result.get("total_rows", 0),
-            "files_processed": result.get("new", 0) + result.get("updated", 0),
-            "uses_replace_mode": True,  # CSV sources always do full refresh
-        }
-
-        # Empty replace protection: no files, or files read as empty and that was not asked for
-        if refresh.has_backup and is_unwanted_empty_result(merged, allow_empty_replace):
-            restore_refresh_backup(
-                self.duckdb_path,
-                source_config.name,
-                target_schema,
-                refresh.metadata_backup,
-                "csv-empty-replace-restore",
-                refresh.backup_name,
-            )
-            error_msg = empty_result_error(refresh, merged, allow_empty_replace)
-            console.print(f"  [red]❌ {error_msg}[/red]")
-            return {
-                "status": "failed",
-                "source": source_config.name,
-                "error": error_msg,
-                "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        # Drop the backup, or put it back unless the new table can replace the previous one
-        kept = settle_refresh_backup(
-            refresh,
-            merged,
-            duckdb_path=self.duckdb_path,
-            source_name=source_config.name,
-            target_schema=target_schema,
-            label="csv",
-            allow_empty_replace=allow_empty_replace,
-        )
-        if kept is not None:
-            return kept
+        if replacement is not None:
+            return replacement
 
         # No files found, no data loaded, no deletions → error
         if (
@@ -1312,136 +1312,13 @@ class DltPipelineRunner:
         """The local files sync itself; the caller holds the dbt lock."""
         if not source_config.local_files:  # checked by the caller; narrows the type
             raise ValueError(f"local_files config missing for source: {source_config.name}")
-
-        target_schema = f"raw_{source_config.name}"
-
-        # Capture pre-refresh row count for empty replace protection
-        pre_refresh_rows = self._get_csv_table_rows(source_config.name)
-
-        # Duplicate file names are refused; check before a full refresh drops anything
-        dup_err = (
-            check_duplicate_filenames(self.project_root, source_config.local_files)
-            if full_refresh
-            else None
+        return self._run_file_source_locked(
+            source_config,
+            source_config.local_files,
+            "local-files",
+            full_refresh,
+            allow_empty_replace,
         )
-        if dup_err:
-            return {
-                **dup_err,
-                "source": source_config.name,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        # Full refresh: back up (or drop) the existing table; put back if the refresh does not finish
-        refresh = RefreshState()
-        loader = CSVLoader(self.project_root, self.duckdb_path)
-        try:
-            if full_refresh:
-                # Not when the table exists in a dataset another source loads into as well
-                refused = begin_full_refresh(
-                    refresh,
-                    duckdb_path=self.duckdb_path,
-                    source_name=source_config.name,
-                    target_schema=target_schema,
-                    label="local-files",
-                    pre_refresh_rows=pre_refresh_rows,
-                    allow_empty_replace=allow_empty_replace,
-                    rich_err=self._rich_err,
-                    guard=partial(
-                        self._shared_table_refusal,
-                        source_config.name,
-                        target_schema,
-                        {source_config.name},
-                        True,
-                    ),
-                )
-                if refused is not None:
-                    return refused
-            result = loader.load(
-                source_name=source_config.name,
-                config=source_config.local_files,
-                target_schema=target_schema,
-                allow_schema_changes=getattr(self, "allow_schema_changes", False),
-                allow_empty_replace=allow_empty_replace,
-            )
-        except BaseException as exc:
-            aborted = finish_aborted_refresh(
-                exc,
-                refresh,
-                duckdb_path=self.duckdb_path,
-                source_name=source_config.name,
-                target_schema=target_schema,
-                label="local-files",
-            )
-            if aborted is not None:
-                return aborted
-            raise
-
-        if result.get("error_type") == EMPTY_REPLACE_PROTECTION_ERROR_TYPE:
-            # Loader refused to empty the table (all files gone); nothing was changed.
-            return {
-                "status": "failed",
-                "source": source_config.name,
-                "error": result["error"],
-                "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        merged = {
-            **result,
-            "status": result.get("status", "success"),
-            "source": source_config.name,
-            "rows_loaded": result.get("total_rows", 0),
-            "files_processed": result.get("new", 0) + result.get("updated", 0),
-            "uses_replace_mode": True,  # Local file sources always do full refresh
-        }
-
-        # Empty replace protection: no files, or files read as empty and that was not asked for
-        if refresh.has_backup and is_unwanted_empty_result(merged, allow_empty_replace):
-            restore_refresh_backup(
-                self.duckdb_path,
-                source_config.name,
-                target_schema,
-                refresh.metadata_backup,
-                "local-files-empty-replace-restore",
-                refresh.backup_name,
-            )
-            error_msg = empty_result_error(refresh, merged, allow_empty_replace)
-            console.print(f"  [red]❌ {error_msg}[/red]")
-            return {
-                "status": "failed",
-                "source": source_config.name,
-                "error": error_msg,
-                "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        # Drop the backup, or put it back unless the new table can replace the previous one
-        kept = settle_refresh_backup(
-            refresh,
-            merged,
-            duckdb_path=self.duckdb_path,
-            source_name=source_config.name,
-            target_schema=target_schema,
-            label="local-files",
-            allow_empty_replace=allow_empty_replace,
-        )
-        if kept is not None:
-            return kept
-
-        # No files found, no data loaded, no deletions → error
-        if (
-            merged["status"] == "success"
-            and merged["rows_loaded"] == 0
-            and merged["files_processed"] == 0
-            and merged.get("deleted", 0) == 0
-        ):
-            merged["status"] = "error"
-            merged["error"] = "No files found to load"
-
-        return merged
 
     def _run_dlt_native_source(
         self,
