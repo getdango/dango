@@ -30,6 +30,8 @@ from tests.factories.failure_injection import (
     InjectedFailure,
     Injector,
     Point,
+    _shape,
+    first_and_batch_occurrences,
 )
 
 pytestmark = pytest.mark.unit
@@ -134,6 +136,33 @@ def test_a_persistent_failure_comes_back_on_a_retry(mode: str, second_fails: boo
             injector.reach("k", "sql", False, "retry", InjectedFailure)
     else:
         injector.reach("k", "sql", False, "retry", InjectedFailure)
+
+
+def test_a_batch_gets_the_same_key_whatever_its_statement_order() -> None:
+    """dlt sends its CREATE TABLE statements as one batch, and their order is not fixed.
+
+    The key must not depend on that order, or a point recorded in one run is not found in the next.
+    """
+    data = 'CREATE TABLE "s"."log" ("id" BIGINT, "_dlt_load_id" VARCHAR)'
+    dlt_table = 'CREATE TABLE IF NOT EXISTS "s"."_dlt_version" ("version" BIGINT)'
+    assert _shape(f"{data};\n{dlt_table};") == _shape(f"{dlt_table};\n{data};")
+    # a single statement keeps the key it had
+    assert _shape('DELETE FROM "s"."t" WHERE 1=1;') == "DELETE FROM ?.?"
+    assert _shape("COMMIT") == "COMMIT"
+
+
+def test_every_occurrence_of_a_batch_is_chosen() -> None:
+    """Two batches with the same kinds of statement share a key; each is still a case of its own."""
+    batch = "s.f|sql:CREATE TABLE ?.? + CREATE TABLE IF"
+    single = "s.f|sql:INSERT INTO ?.?"
+    points = [
+        Point(batch, 1, "sql", False, "first batch"),
+        Point(single, 1, "sql", False, "insert"),
+        Point(batch, 2, "sql", False, "second batch"),
+        Point(single, 2, "sql", False, "insert again"),
+    ]
+    chosen = [p.label() for p in first_and_batch_occurrences(points)]
+    assert chosen == [f"{batch}#1", f"{single}#1", f"{batch}#2"]
 
 
 def test_a_warehouse_that_cannot_be_read_counts_as_every_row_lost(tmp_path: Path) -> None:
