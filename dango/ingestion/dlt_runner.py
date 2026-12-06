@@ -3099,7 +3099,8 @@ class DltPipelineRunner:
 
         Returns dict of {table_name: row_count}, or None on error (e.g. another process holds
         the warehouse for writing, or there is no warehouse file yet).
-        Excludes dlt internal tables (_dlt_*).
+        Excludes dlt internal tables (_dlt_*) and views: dlt writes only base tables, and a
+        hand-made view that cannot be read must not make the count fail.
         """
         import duckdb
 
@@ -3110,7 +3111,8 @@ class DltPipelineRunner:
             try:
                 tables = conn.execute(
                     "SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = ? AND table_name NOT LIKE '\\_dlt\\_%' ESCAPE '\\'",
+                    "WHERE table_schema = ? AND table_type = 'BASE TABLE' "
+                    "AND table_name NOT LIKE '\\_dlt\\_%' ESCAPE '\\'",
                     [schema],
                 ).fetchall()
                 table_counts: dict[str, int] = {}
