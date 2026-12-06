@@ -73,6 +73,7 @@ from dango.ingestion.staging_cleanup import (
     staging_schemas_to_drop,
 )
 from dango.ingestion.status_codes import has_status_code
+from dango.utils.dlt_data_error_text import error_text
 from dango.utils.dlt_error_text import rewrite_dlt_advice
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_skipped
 from dango.utils.duckdb_lock_text import is_lock_error_text, rewrite_lock_text
@@ -476,7 +477,7 @@ class DltPipelineRunner:
 
     def _failure_text(self, error: object, source_name: str) -> str:
         """Stored text of a failed source; dlt's raw advice (if any) goes to the debug log once."""
-        redacted = redact_project_text(self.project_root, str(error))
+        redacted = redact_project_text(self.project_root, error_text(error))
         text = rewrite_dlt_advice(redacted, source_name)
         if text != redacted:
             _logging.getLogger(__name__).debug(
