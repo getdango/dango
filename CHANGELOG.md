@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Error messages for a file that fails to load now describe the problem without quoting the file.** For a `csv` or `local_files` source, a file that cannot be read or inserted is reported by file name, line number, column name where known, and the kind of problem (for example wrong number of columns, a value that does not convert to the column's type, or a file that is not UTF-8), in the terminal, sync logs, sync history, the activity log, the web UI, MCP results and scheduled-sync notifications. DuckDB's own message, which includes text from the file, is no longer passed on; open the file at the reported line to see the value. Messages already stored by earlier syncs and sync logs already written are not rewritten.
+
 - **Connecting a data source no longer breaks the OAuth list, health checks and syncs.** A connection with a stored expiry (web sign-in for Google or Facebook, or `dango oauth facebook_ads`) raised an error when it was read back: the Secrets page list came back short or empty and a sync of that source stopped. Expiry times are now stored and compared in UTC, and connections saved by 1.0.14 or earlier work without signing in again. A Google connection has no expiry date (the value saved before was the lifetime of a short-lived access token), so none is shown for it. Expiry dates are shown as UTC dates.
 
 - **Disconnecting a data source on the Secrets page no longer reports success when the credentials were not removed.** It now shows an error and records no "source disconnected" audit event.
