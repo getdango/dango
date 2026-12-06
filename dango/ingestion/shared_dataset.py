@@ -185,8 +185,9 @@ def shared_pipeline_warnings(sources: Iterable[DataSource]) -> list[tuple[str, s
                 f"Sources '{first}' and '{second}' use the same dlt pipeline name '{pipeline}', so "
                 "they share saved positions and rows waiting to load. Give each its own "
                 "pipeline_name. A source whose pipeline name changes starts without its saved "
-                "position: sync both successfully first, then run `dango sync <source> "
-                "--full-refresh` for the renamed one, if it can return its full history.",
+                "position, so a plain sync would load its rows a second time: sync both "
+                "successfully first, then run `dango sync <source> --full-refresh` for the renamed "
+                "one before any other sync of it, if it can return its full history.",
             )
         )
     return found

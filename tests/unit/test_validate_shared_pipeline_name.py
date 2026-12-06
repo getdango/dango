@@ -53,6 +53,7 @@ def test_sources_on_one_pipeline_name_are_warned_about(
     assert warning.status == "warn"  # does not fail the validation
     assert "'x' and 'y' use the same dlt pipeline name" in warning.message
     assert "--full-refresh" in warning.message
+    assert "before any other sync" in warning.message
 
 
 @pytest.mark.parametrize(
