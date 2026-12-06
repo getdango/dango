@@ -176,42 +176,6 @@ jobs:
             tests/unit/test_sync_source_lock.py \
             tests/unit/test_local_restore_hard_links.py
 
-      # TEMPORARY (removed before review): upgrade a 1.0.14 project on Windows with pip.
-      - name: TEMPORARY pip upgrade from 1.0.14
-        id: temp_pip_upgrade
-        if: ${{ matrix.os == 'windows-latest' && !cancelled() }}
-        env:
-          PYTHON_KEYRING_BACKEND: keyring.backends.fail.Keyring
-          PYTHONIOENCODING: utf-8
-          PYTHONUTF8: "1"
-        run: |
-          set -x
-          python -m venv "$RUNNER_TEMP/old"
-          OLD_PY="$RUNNER_TEMP/old/Scripts/python.exe"
-          OLD_DANGO="$RUNNER_TEMP/old/Scripts/dango.exe"
-          export PATH="$RUNNER_TEMP/old/Scripts:$PATH"
-          "$OLD_PY" -m pip install -q getdango==1.0.14
-          sed -i 's/^version = "1.0.14"/version = "1.0.15"/' pyproject.toml
-          sed -i 's/__version__ = "1.0.14"/__version__ = "1.0.15"/' dango/__init__.py
-          python -m pip wheel -q --no-deps -w "$RUNNER_TEMP/next" .
-          git checkout -- pyproject.toml dango/__init__.py
-          mkdir -p "$RUNNER_TEMP/oldproj"
-          cd "$RUNNER_TEMP/oldproj"
-          "$OLD_DANGO" init --skip-wizard > init.log 2>&1 || { tail -n 30 init.log; exit 1; }
-          printf 'url: http://localhost:3000\nadmin:\n  email: a@example.com\n  password: throwaway-value\n' > .dango/metabase.yml
-          rc=0; "$OLD_DANGO" upgrade --version 1.0.13 --yes > old.log 2>&1 || rc=$?
-          echo "1.0.14 dango upgrade exit code: $rc"; tail -n 4 old.log
-          "$OLD_PY" -m pip install -U getdango --find-links "$(cygpath -w "$RUNNER_TEMP/next")"
-          "$OLD_DANGO" --version
-          "$OLD_PY" -m pip check
-          "$OLD_DANGO" migrate status
-          "$OLD_DANGO" migrate run
-          rc=0; "$OLD_PY" -m dango.cli.main upgrade --version 1.0.14 --yes > new.log 2>&1 || rc=$?
-          echo "new dango upgrade exit code: $rc"; tail -n 12 new.log
-          copy=$(ls -d .dango/backups/pre-upgrade-* | tail -n 1)
-          cat "$copy/metabase.yml"
-          ! grep -q throwaway-value "$copy/metabase.yml"
-
       # The journey keeps file encodings at the platform default on purpose so encoding defects
       # surface; the dango children's console output is UTF-8 (PYTHONIOENCODING), as in a terminal.
       - name: First-user journey (init, source, sync, count, dbt, web, restart, second sync)
