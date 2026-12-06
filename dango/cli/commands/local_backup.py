@@ -399,21 +399,28 @@ def backup_restore(ctx: click.Context, file: str, yes: bool) -> None:
         raise click.Abort()
 
     from dango.exceptions import DbtLockError
+    from dango.ingestion.source_lock import every_source_sync_lock
     from dango.utils.dbt_lock import dbt_lock
 
-    try:
-        with dbt_lock(project_root, source="cli", operation="restore", timeout=5):
-            _restore_locked(project_root, archive_path, yes)
-    except DbtLockError as exc:
-        console.print(
-            "[red]Error:[/red] A sync or dbt run is in progress for this project. "
-            f"{escape(stop_first)}"
-        )
-        raise click.Abort() from exc
+    # A sync holds its source's lock while it fetches, long before it takes the dbt lock. Taken
+    # first, so that a refused restore never gets in the way of a running sync's load.
+    with every_source_sync_lock(project_root) as busy:
+        if busy is not None:
+            console.print(f"[red]Error:[/red] {escape(busy)}")
+            raise click.Abort()
+        try:
+            with dbt_lock(project_root, source="cli", operation="restore", timeout=5):
+                _restore_locked(project_root, archive_path, yes)
+        except DbtLockError as exc:
+            console.print(
+                "[red]Error:[/red] A sync or dbt run is in progress for this project. "
+                f"{escape(stop_first)}"
+            )
+            raise click.Abort() from exc
 
 
 def _restore_locked(project_root: Path, archive_path: Path, yes: bool) -> None:
-    """Confirm, take a safety backup and extract *archive_path* (caller holds the dbt lock)."""
+    """Confirm, take a safety backup and extract *archive_path* (caller holds the locks)."""
     if not yes:
         if not safe_confirm(
             f"This will restore project data from '{archive_path.name}'. "

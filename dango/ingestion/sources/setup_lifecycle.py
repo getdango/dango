@@ -29,6 +29,7 @@ from dango.ingestion.sources.setup_schema import (
 )
 from dango.ingestion.sources.setup_service import _dotenv_has, prepare_source_directory
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 
 logger = get_logger(__name__)
 
@@ -400,7 +401,7 @@ def _remove_config_toml_section(
             del doc["sources"]
         text = tomlkit.dumps(doc)
         keep_comment_copy(config_toml, text)
-        config_toml.write_text(text, encoding="utf-8", newline="\n")
+        write_text_atomic(config_toml, text)
     except Exception as exc:
         result.config_toml_section_removed = False
         result.warnings.append(f"Could not clean up .dlt/config.toml: {exc}")

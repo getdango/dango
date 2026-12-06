@@ -17,6 +17,7 @@ from dango.security.metabase_config import (
     load_metabase_admin_credentials,
     resolve_metabase_url,
 )
+from dango.utils.atomic_files import write_text_atomic
 from dango.visualization.collection_repair import (
     CollectionApiError,
     RepairResult,
@@ -449,8 +450,7 @@ class DashboardManager:
             "exported_from": self.metabase_url,
         }
 
-        with open(self.state_file, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(state, f, indent=2)
+        write_text_atomic(self.state_file, json.dumps(state, indent=2))
 
     def _create_card_from_yaml(
         self, card_data: dict[str, Any], collection_id: int | None = None
@@ -847,8 +847,7 @@ class DashboardManager:
 
                 # Write file
                 try:
-                    with open(filepath, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(content)
+                    write_text_atomic(filepath, content)
 
                     summary["exported_dashboards"].append(
                         {
@@ -900,8 +899,7 @@ class DashboardManager:
 
                 # Write file
                 try:
-                    with open(filepath, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(content)
+                    write_text_atomic(filepath, content)
 
                     summary[summary_key].append(
                         {
@@ -931,8 +929,7 @@ class DashboardManager:
 
                 # Write file
                 try:
-                    with open(filepath, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(content)
+                    write_text_atomic(filepath, content)
 
                     summary["exported_timelines"].append(
                         {
@@ -959,8 +956,10 @@ class DashboardManager:
                     for c in collections_to_export
                 ]
             }
-            with open(collections_file, "w", encoding="utf-8", newline="\n") as f:
-                f.write(yaml.safe_dump(collections_data, default_flow_style=False, sort_keys=False))
+            write_text_atomic(
+                collections_file,
+                yaml.safe_dump(collections_data, default_flow_style=False, sort_keys=False),
+            )
         except Exception as e:
             summary["errors"].append(f"Failed to write collections.yml: {e}")
 
