@@ -329,10 +329,12 @@ def remote_push(
     """
     from rich.status import Status
 
+    from dango.cli.utils import require_push_platform
     from dango.exceptions import CloudError
     from dango.platform.cloud.deployer import push_deploy
     from dango.utils.git_info import check_git_guardrails, collect_git_info
 
+    require_push_platform()  # native Windows: refuse before anything is read or sent
     cloud_cfg, project_root = _require_cloud_deployment(ctx)
 
     # Git guard rails

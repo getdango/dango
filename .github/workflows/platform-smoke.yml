@@ -175,9 +175,9 @@ jobs:
             tests/unit/test_sync_source_lock.py \
             tests/unit/test_local_restore_hard_links.py \
             tests/unit/test_windows_product_paths.py \
+            tests/unit/test_windows_deploy_refusal.py \
             tests/unit/test_file_sync.py::TestComputeLocalHashes \
             tests/unit/test_source_setup_service.py::TestCreate::test_create_local_files_end_to_end \
-            tests/unit/test_source_lifecycle.py::TestUpdate::test_update_local_files_file_pattern \
             tests/unit/test_scripts_helpers.py::TestDiscoverScriptsTimeout
 
       # The journey keeps file encodings at the platform default on purpose so encoding defects

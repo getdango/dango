@@ -416,6 +416,9 @@ def remote_push(dry_run: bool = True, confirm: bool = False) -> dict[str, Any]:
             )
         }
     try:
+        from dango.platform.cloud.rsync_transport import require_push_supported
+
+        require_push_supported()  # native Windows: refuse before anything is read or sent
         project_root = _get_project_root()
         cloud_cfg = _cloud(project_root)
         if cloud_cfg is None:
