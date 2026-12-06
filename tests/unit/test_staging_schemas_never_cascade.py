@@ -107,6 +107,19 @@ def statements_run() -> Iterator[list[str]]:
         yield seen
 
 
+# `_dlt_version` holding no schema record that can be read
+UNREADABLE = {
+    "no_schema_column": "CREATE OR REPLACE TABLE {s}._dlt_version AS SELECT 1 AS version",
+    "not_json": "UPDATE {s}._dlt_version SET schema = 'not a record'",
+    "no_rows": "DELETE FROM {s}._dlt_version",
+}
+
+
+def schema_names(root: Path) -> set[str]:
+    """Every schema of the warehouse, the empty ones included."""
+    return {row[0] for row in execute(root, "SELECT schema_name FROM information_schema.schemata")}
+
+
 @pytest.mark.parametrize("method", METHODS)
 class TestTheEndOfSyncCleanup:
     def test_it_drops_dlts_own_staging_without_cascade(self, tmp_path: Path, method: str) -> None:
@@ -196,6 +209,22 @@ def test_a_drop_that_is_refused_leaves_every_table_of_the_schema(tmp_path: Path)
     assert tables_by_schema(root)[MERGE] == before
 
 
+@pytest.mark.parametrize("record", list(UNREADABLE))
+def test_a_schema_whose_record_cannot_be_read_is_kept(tmp_path: Path, record: str) -> None:
+    root = project(tmp_path, "p", entry_of("dlt_native", "a"))
+    interrupted_merge_load(root, "dlt_native")
+    execute(root, UNREADABLE[record].format(s=MERGE))
+    before = tables_by_schema(root)[MERGE]
+
+    con = duckdb.connect(str(warehouse(root)))
+    try:
+        assert drop_merge_staging_schemas(con, [MERGE]) == []
+    finally:
+        con.close()
+
+    assert tables_by_schema(root)[MERGE] == before
+
+
 @pytest.mark.parametrize("method", METHODS)
 class TestTheFullRefreshCleanup:
     def test_it_drops_dlts_own_staging_without_cascade(self, tmp_path: Path, method: str) -> None:
@@ -273,3 +302,47 @@ class TestTheFullRefreshCleanup:
         assert ids_in(root, "raw_a") == upto(8)
         assert tables_by_schema(root).get(STAGING, []) == []
         counter_still_works(root, STAGING)
+
+    @pytest.mark.parametrize("record", list(UNREADABLE))
+    def test_a_leftover_whose_record_cannot_be_read_refuses_the_refresh(
+        self, tmp_path: Path, method: str, record: str
+    ) -> None:
+        root = project(tmp_path, "p", entry_of(method, "a"))
+        source = source_of(method, "a")
+        sync_all(root, [source], disposition="merge")
+        interrupted_refresh(root, method)
+        execute(root, UNREADABLE[record].format(s=STAGING))
+        before = tables_by_schema(root)
+
+        summary = sync_all(root, [source], rows={"a": 8}, full_refresh=True, disposition="merge")
+
+        message = error_of(summary, "a")
+        assert "was not fully refreshed" in message and "events" in message
+        assert tables_by_schema(root) == before
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize(
+    "disposition,full_refresh,dropped",
+    [
+        ("merge", True, True),
+        ("append", True, True),
+        ("merge", False, False),
+        ("replace", True, False),
+    ],
+    ids=["merge-refresh", "append-refresh", "plain-sync", "replace-refresh"],
+)
+def test_only_a_staged_full_refresh_drops_the_refresh_staging_schemas(
+    tmp_path: Path, method: str, disposition: str, full_refresh: bool, dropped: bool
+) -> None:
+    root = project(tmp_path, "p", entry_of(method, "a"))
+    source = source_of(method, "a")
+    sync_all(root, [source], disposition=disposition)
+    execute(root, f"CREATE SCHEMA {STAGING}", f"CREATE SCHEMA {INTERNAL}")
+
+    summary = sync_all(
+        root, [source], rows={"a": 6}, full_refresh=full_refresh, disposition=disposition
+    )
+
+    assert summary["failed_count"] == 0, summary["failed_sources"]
+    assert schema_names(root) & {STAGING, INTERNAL} == (set() if dropped else {STAGING, INTERNAL})

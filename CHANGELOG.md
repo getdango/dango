@@ -36,9 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The staging cleanup at the end of a sync no longer runs during another sync's load.** It now holds the warehouse write lock and the sync lock of each source it cleans up. A source that another sync has started in the meantime keeps its staging schema, and nothing is cleaned up while another write holds the warehouse lock (the sync does not wait for it). The next successful sync cleans up what was left.
 
-- **Cleaning up staging schemas no longer drops them with `CASCADE`.** After a sync, and around a `--full-refresh`, Dango removed dlt's temporary schemas together with everything in them, including a table you had put there, and any table elsewhere that used a sequence from them. It now drops dlt's own tables one by one and then the schema, and keeps what dlt did not make. If a sync's staging schema holds anything else, or something elsewhere depends on it, the whole schema is left in place. A `--full-refresh` whose leftover staging schema holds a table dlt did not make is refused with nothing changed.
+- **Cleaning up staging schemas no longer drops them with `CASCADE`.** After a sync, and around a `--full-refresh`, Dango removed dlt's temporary schemas together with everything in them, including a table you had put there, and any table elsewhere that used a sequence from them. It now drops dlt's own tables one by one and then the schema, and keeps what dlt did not make. If a sync's staging schema holds anything else, or something elsewhere depends on it, the whole schema is left in place. A `--full-refresh` whose leftover staging schema holds a table dlt did not make is refused with nothing changed. If dlt's record of a staging schema cannot be read, everything in it is kept.
 
 - **A `--full-refresh` that does not reload every resource no longer discards rows still waiting to load.** When an earlier sync failed after extracting, those rows wait for the next sync, and the resource's incremental position has already moved past them. A full refresh that did not include that resource (for example after narrowing `resources:`) discarded the rows. It is now refused with nothing changed: run `dango sync <source>` first so they load, or include the resource in the refresh.
+
+- **A `--full-refresh` of only the replace resources of a source no longer forgets where the other resources had got to.** It dropped the whole pipeline state, so the next sync loaded the rows of an append or merge resource you had left out a second time. The saved position of a resource of the source that the refresh does not run is now kept. If the source itself no longer defines the resource (for example because its settings only list what to load), its position is still dropped.
+
+- **`dango validate` warns when two sources use the same dlt `pipeline_name`.** They share saved positions and rows waiting to load. Syncs are not blocked.
 
 - **Connecting a data source no longer breaks the OAuth list, health checks and syncs.** A connection with a stored expiry (web sign-in for Google or Facebook, or `dango oauth facebook_ads`) raised an error when it was read back: the Secrets page list came back short or empty and a sync of that source stopped. Expiry times are now stored and compared in UTC, and connections saved by 1.0.14 or earlier work without signing in again. A Google connection has no expiry date (the value saved before was the lifetime of a short-lived access token), so none is shown for it. Expiry dates are shown as UTC dates.
 
@@ -49,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Errors about an unreadable `.dlt/secrets.toml` or `config.toml` no longer include the parser's message,** which can quote lines of the file. They give the line and column for a file that is not valid TOML, and the Secrets page's connection routes log only the type of an error.
 
 - **A Facebook web sign-in that returns no access token is no longer saved or reported as connected.** Any connection already stored is left as it was.
+
 
 - **The web sign-in for a data source no longer says it connected when the credentials were not saved.** If `.dlt/secrets.toml` could not be read or written, the Secrets page reported success although nothing had been stored. It now says the credentials could not be saved and what to check, and no "source connected" audit event is recorded.
 

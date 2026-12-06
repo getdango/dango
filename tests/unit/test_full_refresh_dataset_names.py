@@ -16,6 +16,7 @@ import duckdb
 import pytest
 
 from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE, DltPipelineRunner
+from tests.factories.dlt_state_projects import record_tables
 from tests.factories.empty_guard_runs import sync
 from tests.factories.refresh_cursor_runs import events, source
 
@@ -159,8 +160,8 @@ class TestStagedRefreshOfAnyDatasetName:
             ):
                 con.execute(f'CREATE SCHEMA "{leftover}"')
                 con.execute(f'CREATE TABLE "{leftover}"."events" AS SELECT 999 AS id')
-                # dlt writes this table with the others; without it the schema is not a leftover
-                con.execute(f'CREATE TABLE "{leftover}"."_dlt_version" AS SELECT 1 AS version')
+                # dlt writes its record with the tables; without it the schema is not a leftover
+                record_tables(con, leftover)
         finally:
             con.close()
 

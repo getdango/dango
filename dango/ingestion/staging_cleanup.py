@@ -10,8 +10,9 @@ a configured source loads into is never dropped: a source called `a_staging` wri
 same-named tables there after every sync of `a`, so `a` is not synced while that source exists.
 
 No schema is dropped with CASCADE. Tables are dropped one by one and then the schema, which DuckDB
-refuses while anything else is in it or depends on it. A table dlt's record of the schema does not
-name was not made by dlt and is kept. Local code: runs on Windows, macOS and Linux.
+refuses while anything else is in it or depends on it. Only a table dlt's record of the schema
+names is taken to be dlt's: without a record that can be read, everything is kept. Local code: runs
+on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -136,15 +137,14 @@ def _recorded_tables(connection: Any, schema: str) -> set[str] | None:
 
 
 def _not_dlts(connection: Any, schema: str, tables: list[str]) -> list[str]:
-    """Those of *tables* (all the tables and views of *schema*) that dlt did not make.
+    """Those of *tables* (all the tables and views of *schema*) not shown to be dlt's.
 
-    Without `_dlt_version` that is all of them. With one that holds no record that can be read,
-    none can be told apart, and none is counted.
+    Without a `_dlt_version` that holds a record that can be read, that is all of them.
     """
     if _DLT_VERSION_TABLE not in {table.lower() for table in tables}:
         return tables
     recorded = _recorded_tables(connection, schema)
-    return [] if recorded is None else [t for t in tables if t.lower() not in recorded]
+    return tables if recorded is None else [t for t in tables if t.lower() not in recorded]
 
 
 def _drop_tables(connection: Any, schema: str, tables: Iterable[str]) -> None:

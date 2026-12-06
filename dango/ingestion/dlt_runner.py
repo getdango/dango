@@ -53,7 +53,11 @@ from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
     sigterm_as_interrupt,
 )
-from dango.ingestion.pending_refresh import unreloaded_rows_refusal
+from dango.ingestion.pending_refresh import (
+    put_back_resource_state,
+    unreloaded_resource_state,
+    unreloaded_rows_refusal,
+)
 from dango.ingestion.refresh_outcome import (
     empty_result_error,
     is_unwanted_empty_result,
@@ -1645,6 +1649,7 @@ class DltPipelineRunner:
                 )
             else:
                 console.print("  🔄 Full refresh: dropping pipeline state")
+                kept_state = unreloaded_resource_state(pipeline, source)
                 try:
                     pipeline.drop()
                 except Exception as e:
@@ -1668,6 +1673,7 @@ class DltPipelineRunner:
                     destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
+                put_back_resource_state(pipeline, kept_state)
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
@@ -2178,6 +2184,7 @@ class DltPipelineRunner:
                 )
             else:
                 console.print("  🔄 Full refresh: dropping pipeline state")
+                kept_state = unreloaded_resource_state(pipeline, source)
                 try:
                     pipeline.drop()
                 except Exception as e:
@@ -2204,6 +2211,7 @@ class DltPipelineRunner:
                     destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
+                put_back_resource_state(pipeline, kept_state)
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
