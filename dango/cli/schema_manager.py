@@ -34,20 +34,27 @@ class SchemaManager:
         self.dbt_dir = project_root / "dbt"
         self.models_dir = self.dbt_dir / "models"
 
-    def update_schemas_for_models(self, model_names: list[str]) -> None:
+    def update_schemas_for_models(self, model_names: list[str]) -> list[str]:
         """
         Update schema.yml files for list of models
 
         Args:
             model_names: List of model names that were run
+
+        Returns:
+            The models whose schema.yml could not be saved (full disk, read-only file, ...).
+            Each of those files is unchanged.
         """
+        unsaved: list[str] = []
         # Filter to only intermediate/marts models
         for model_name in model_names:
             # Determine layer from manifest or file location
             layer = self._get_model_layer(model_name)
 
             if layer in ["intermediate", "marts"]:
-                self._update_schema_for_model(model_name, layer)
+                if not self._update_schema_for_model(model_name, layer):
+                    unsaved.append(model_name)
+        return unsaved
 
     def _get_model_layer(self, model_name: str) -> str | None:
         """
@@ -67,20 +74,23 @@ class SchemaManager:
             return None
         return found[1] if found else None
 
-    def _update_schema_for_model(self, model_name: str, layer: str) -> None:
+    def _update_schema_for_model(self, model_name: str, layer: str) -> bool:
         """
         Update schema.yml for a specific model
 
         Args:
             model_name: Name of the model
             layer: Layer (intermediate or marts)
+
+        Returns:
+            False when the file could not be saved; True otherwise (also when nothing changed)
         """
         # Get actual columns from DuckDB
         columns = self._introspect_model_columns(model_name, layer)
 
         if not columns:
             # Model doesn't exist in DB yet (run failed?)
-            return
+            return True
 
         # Schema.yml path: the file already documenting this model (may be hand-made or
         # nested), else the layer default
@@ -93,7 +103,7 @@ class SchemaManager:
             console.print(
                 f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
             )
-            return
+            return True
 
         # Load existing schema.yml or create new
         existing_schema = self._load_schema_yml(schema_path)
@@ -108,17 +118,18 @@ class SchemaManager:
             console.print(
                 f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
             )
-            return
+            return True
         except OSError as e:
             # Full disk, read-only file, ...: the file is unchanged; the other models go on
             console.print(
                 f"[yellow]⚠️[/yellow]  Could not update schema.yml for {model_name}: "
                 f"{escape(str(e))}"
             )
-            return
+            return False
 
         # Notify user of changes
         self._report_changes(model_name, changes, schema_path)
+        return True
 
     def _introspect_model_columns(self, model_name: str, layer: str) -> list[dict[str, str]]:
         """
@@ -350,13 +361,16 @@ class SchemaManager:
             )
 
 
-def update_model_schemas(project_root: Path, model_names: list[str]) -> None:
+def update_model_schemas(project_root: Path, model_names: list[str]) -> list[str]:
     """
     Update schema.yml files for models after successful dbt run
 
     Args:
         project_root: Path to project root
         model_names: List of model names that were run
+
+    Returns:
+        The models whose schema.yml could not be saved (each file is unchanged)
     """
     from dango.config import ConfigLoader
 
@@ -366,4 +380,4 @@ def update_model_schemas(project_root: Path, model_names: list[str]) -> None:
     duckdb_path = project_root / config.platform.duckdb_path
 
     manager = SchemaManager(project_root, duckdb_path)
-    manager.update_schemas_for_models(model_names)
+    return manager.update_schemas_for_models(model_names)

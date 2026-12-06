@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -96,12 +97,15 @@ class _FullDisk(fi.Injector):
 def test_full_disk_during_schema_sync_keeps_the_file_and_says_so(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    scenario = SCENARIOS["schema-sync"]
-    scenario.prepare(tmp_path)
+    from dango.cli.schema_manager import SchemaManager
+
+    SCENARIOS["schema-sync"].prepare(tmp_path)
 
     with injecting(_FullDisk()):
-        scenario.run(tmp_path)
+        manager = SchemaManager(tmp_path, tmp_path / "data" / "warehouse.duckdb")
+        unsaved = manager.update_schemas_for_models(["fct_orders"])
 
+    assert unsaved == ["fct_orders"]  # reported up to `dango run` and MCP run_transform
     schema = tmp_path / "dbt" / "models" / "marts" / "schema.yml"
     assert schema.read_text(encoding="utf-8") == USER_SCHEMA
     out = " ".join(capsys.readouterr().out.split())
@@ -121,3 +125,19 @@ def test_full_disk_during_history_save_keeps_the_history(tmp_path: Path) -> None
 
     assert (history / "sales.json").read_bytes() == before
     assert sorted(p.name for p in history.iterdir()) == ["sales.json"]
+
+
+def test_full_disk_during_dbt_status_save_keeps_the_status_and_warns(tmp_path: Path) -> None:
+    from dango.utils.dbt_status import update_model_status
+
+    SCENARIOS["dbt-status"].prepare(tmp_path)
+    status = tmp_path / ".dango" / "dbt_model_status.json"
+    before = status.read_bytes()
+
+    with patch("dango.utils.dbt_status.logger") as logger, injecting(_FullDisk()):
+        saved = update_model_status(tmp_path)
+
+    assert saved is False
+    assert logger.warning.call_args.args == ("dbt_model_status_save_failed",)
+    assert status.read_bytes() == before
+    assert sorted(p.name for p in status.parent.iterdir()) == ["dbt_model_status.json"]

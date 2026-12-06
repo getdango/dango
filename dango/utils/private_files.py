@@ -40,7 +40,9 @@ def write_private_text(path: Path, text: str) -> None:
     Raises:
         OSError: The folder is missing or not writable, or the replacement failed.
     """
-    temporary = path.parent / f".{path.name}.{uuid4().hex}.tmp"
+    # "<name>.<random>.tmp", e.g. ".dlt/secrets.toml.<random>.tmp": a hard kill can leave it
+    # behind, and the ".dlt/secrets.toml.*.tmp" ignore pattern keeps it out of git
+    temporary = path.parent / f"{path.name}.{uuid4().hex}.tmp"
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     opened = False
     try:

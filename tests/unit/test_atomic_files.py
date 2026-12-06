@@ -6,13 +6,16 @@ The shared atomic writer replaces a file whole or not at all, keeps its mode, an
 from __future__ import annotations
 
 import errno
+import fnmatch
 import os
 import stat
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from dango.utils import atomic_files
 from dango.utils.atomic_files import (
     DiskFullError,
     is_blank_file,
@@ -159,3 +162,131 @@ def test_is_blank_file(tmp_path: Path) -> None:
     assert not is_blank_file(tmp_path / "text")
     assert not is_blank_file(tmp_path / "folder")
     assert not is_blank_file(tmp_path / "missing")
+
+
+class _ReplaceFailsAtFirst:
+    """``os.replace`` that fails like a held file on Windows *failures* times, then works."""
+
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.calls = 0
+        self._real = os.replace
+
+    def __call__(self, src: Any, dst: Any) -> None:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise PermissionError(errno.EACCES, "The file is being used by another process")
+        self._real(src, dst)
+
+
+def _as_windows(
+    monkeypatch: pytest.MonkeyPatch, failures: int
+) -> tuple[_ReplaceFailsAtFirst, list]:
+    replace = _ReplaceFailsAtFirst(failures)
+    waits: list[float] = []
+    monkeypatch.setattr(atomic_files, "_IS_WINDOWS", True)
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(atomic_files.time, "sleep", waits.append)
+    return replace, waits
+
+
+def test_windows_tries_again_while_another_program_holds_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "history.json"
+    target.write_text("[1]", encoding="utf-8")
+    replace, waits = _as_windows(monkeypatch, failures=2)
+
+    write_text_atomic(target, "[1, 2]")
+
+    assert target.read_text(encoding="utf-8") == "[1, 2]"
+    assert replace.calls == 3
+    assert waits == [0.05, 0.1]
+    assert _names(tmp_path) == ["history.json"]
+
+
+def test_windows_gives_up_after_a_short_time_and_keeps_the_old_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "history.json"
+    target.write_text("[1]", encoding="utf-8")
+    replace, waits = _as_windows(monkeypatch, failures=1000)
+
+    with pytest.raises(PermissionError):
+        write_text_atomic(target, "[1, 2]")
+
+    assert replace.calls == 5
+    assert sum(waits) < 1
+    assert target.read_text(encoding="utf-8") == "[1]"
+    assert _names(tmp_path) == ["history.json"]
+
+
+def test_other_platforms_do_not_try_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "history.json"
+    target.write_text("[1]", encoding="utf-8")
+    replace, waits = _as_windows(monkeypatch, failures=1)
+    monkeypatch.setattr(atomic_files, "_IS_WINDOWS", False)
+
+    with pytest.raises(PermissionError):
+        write_text_atomic(target, "[1, 2]")
+
+    assert (replace.calls, waits) == (1, [])
+    assert target.read_text(encoding="utf-8") == "[1]"
+
+
+def test_the_mode_is_set_before_any_content_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / ".env"
+    target.write_text("OLD=1\n", encoding="utf-8")
+    os.chmod(target, 0o600)
+    mode = stat.S_IMODE(target.stat().st_mode)  # what this platform keeps of 0o600
+    seen: list[int] = []
+    real_open = open
+
+    class _Watched:
+        def __init__(self, handle: Any, path: Path) -> None:
+            self._handle, self._path = handle, path
+
+        def write(self, data: Any) -> int:
+            seen.append(stat.S_IMODE(os.stat(self._path).st_mode))
+            return int(self._handle.write(data))
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._handle, name)
+
+        def __enter__(self) -> _Watched:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._handle.close()
+
+    def watched_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        return _Watched(real_open(path, *args, **kwargs), Path(path))
+
+    monkeypatch.setattr(atomic_files, "open", watched_open, raising=False)
+    write_text_atomic(target, "SECRET=2\n")
+
+    assert seen == [mode]  # the secret never sits in a file with a wider mode
+    assert target.read_text(encoding="utf-8") == "SECRET=2\n"
+
+
+def test_the_temporary_name_matches_the_gitignore_patterns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / ".env"
+    target.write_text("A=1\n", encoding="utf-8")
+    sources: list[Path] = []
+    real_replace = os.replace
+
+    def recording_replace(src: Any, dst: Any) -> None:
+        sources.append(Path(src))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", recording_replace)
+    write_text_atomic(target, "A=2\n")
+
+    [temporary] = sources
+    assert temporary.parent == tmp_path
+    assert fnmatch.fnmatchcase(temporary.name, ".env*.tmp")
+    assert fnmatch.fnmatchcase(temporary.name, ".env.*.tmp")

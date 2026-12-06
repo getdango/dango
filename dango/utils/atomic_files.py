@@ -8,11 +8,20 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import time
 from pathlib import Path
 from typing import IO, Any
 from uuid import uuid4
 
 _DISK_FULL = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
+
+# Windows only. Microsoft Defender, the Search indexer or Dango's own web server reading the
+# file can hold it open for a moment, and os.replace then fails with PermissionError. Trying
+# again a little later works (pip and git do the same). This handles that platform behaviour;
+# it is not a limit on any workflow. The waits add up to 0.75 s, then the error is raised.
+_IS_WINDOWS = os.name == "nt"
+_WINDOWS_REPLACE_ATTEMPTS = 5
+_WINDOWS_REPLACE_FIRST_WAIT = 0.05  # seconds; doubles after each failed try: 0.05, 0.1, 0.2, 0.4
 
 
 class DiskFullError(OSError):
@@ -59,7 +68,7 @@ def _replace(path: Path | str, content: str | bytes, allow_read_only: bool) -> N
         raise PermissionError(errno.EACCES, "The file is read-only", str(target))
 
     # "<name>.<random>.tmp": a copy a hard kill leaves behind still matches the ignore patterns
-    # `dango start` adds for sensitive files (".env*.tmp", ".dango/metabase.yml*")
+    # `dango init` and `dango start` write for sensitive files (".env*.tmp", ".dango/metabase.yml*")
     temporary = target.parent / f"{target.name}.{uuid4().hex}.tmp"
     try:
         # "x": a new file only; the umask applies, as for open(path, "w")
@@ -75,7 +84,7 @@ def _replace(path: Path | str, content: str | bytes, allow_read_only: bool) -> N
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, target)
+        _move_into_place(temporary, target)
     except BaseException as exc:
         temporary.unlink(missing_ok=True)
         if isinstance(exc, OSError) and exc.errno in _DISK_FULL:
@@ -86,6 +95,20 @@ def _replace(path: Path | str, content: str | bytes, allow_read_only: bool) -> N
                 str(target),
             ) from exc
         raise
+
+
+def _move_into_place(temporary: Path, target: Path) -> None:
+    """``os.replace``, tried again on Windows while another program holds *target* open."""
+    wait = _WINDOWS_REPLACE_FIRST_WAIT
+    for attempt in range(1, _WINDOWS_REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if not _IS_WINDOWS or attempt == _WINDOWS_REPLACE_ATTEMPTS:
+                raise
+        time.sleep(wait)
+        wait *= 2
 
 
 def is_blank_file(path: Path) -> bool:
