@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
+import duckdb
 import pytest
 
 from dango.cli.commands import mcp_debug
@@ -316,18 +318,31 @@ def test_a_backup_left_by_a_killed_file_refresh_is_kept(
 ) -> None:
     root = project(tmp_path, "p1")
     csv_load_then_remove(root)
+    built: list[str] = []
+
+    def killed_while_loading(self: CSVLoader, **kwargs: Any) -> None:
+        """A kill mid-load: the build table exists, no cleanup runs."""
+        built.append(kwargs["table_name"])
+        conn = duckdb.connect(str(self.duckdb_path))
+        try:
+            conn.execute(f'CREATE TABLE raw_files."{built[0]}" AS SELECT 1 AS id')
+        finally:
+            conn.close()
+        raise SystemExit(1)
+
     with (
-        patch.object(CSVLoader, "load", side_effect=SystemExit(1)),
+        patch.object(CSVLoader, "load", killed_while_loading),
         patch("dango.ingestion.dlt_runner.finish_aborted_refresh", return_value=None),
         pytest.raises(SystemExit),
     ):
         DltPipelineRunner(root)._run_csv_source(csv_source(root, "files"), full_refresh=True)
-    assert raw_tables(root) == {"raw_files": ["files_pre_refresh_backup"]}
+    assert built[0].endswith("_pre_refresh_backup")
+    assert built[0] in raw_tables(root)["raw_files"]
 
     output = cleaned(root, monkeypatch)
 
-    assert raw_tables(root) == {"raw_files": ["files_pre_refresh_backup"]}
-    assert "Kept raw_files.files_pre_refresh_backup" in output
+    assert built[0] in raw_tables(root)["raw_files"]
+    assert f"Kept raw_files.{built[0]}" in output
 
 
 # --- every report agrees with db clean -----------------------------------------------------------

@@ -171,6 +171,8 @@ class CSVLoader:
         target_schema: str = "raw",
         allow_schema_changes: bool = False,
         allow_empty_replace: bool = False,
+        table_name: str | None = None,
+        record_as: str | None = None,
     ) -> dict[str, Any]:
         """
         Load CSV files incrementally
@@ -183,6 +185,10 @@ class CSVLoader:
             allow_empty_replace: If False (default), a sync that would remove every
                 existing row (all source files gone, or only 0-row files remain)
                 fails with error_type "empty_replace_protection" and changes nothing.
+            table_name: Table to load into, in *target_schema* (default: *source_name*).
+                A full refresh loads into a separate build table this way.
+            record_as: Source name the file records are read and written under (default:
+                *source_name*). Every message still names *source_name*.
 
         Returns:
             Dictionary with load statistics
@@ -190,6 +196,7 @@ class CSVLoader:
         console.print(f"📄 Loading file source: {source_name}")
         self.failed_files, self.empty_files, self.date_warnings = [], [], []
         self.dates_scanned = False
+        record = record_as or source_name
 
         # Resolve directory path (relative to project root if not absolute)
         directory = config.directory
@@ -237,7 +244,7 @@ class CSVLoader:
         # a name with a current file is the same ambiguity; a gone file is a normal delete.
         prev_loaded = conn.execute(
             "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status = 'loaded'",
-            [source_name],
+            [record],
         ).fetchall()
         current_set = set(current_files)
         loaded_paths = {r[0] for r in prev_loaded}
@@ -257,7 +264,7 @@ class CSVLoader:
             console.print(f"  Found {len(current_files)} file(s)")
 
         # Classify files
-        classified = self._classify_files(conn, source_name, current_files)
+        classified = self._classify_files(conn, record, current_files)
 
         console.print(
             f"  New: {len(classified['new'])} | "
@@ -270,7 +277,7 @@ class CSVLoader:
         # Use source_name as the table name within raw_{source_name} schema
         # This follows industry practice (Fivetran, Airbyte) where table name = resource name
         # Result: raw_test_csv_1.test_csv_1 (redundant but clear when schema not shown)
-        table_name = source_name
+        table_name = table_name or source_name
         target_table = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
 
         # Empty-replace protection, before any write: every source file is gone.
@@ -368,7 +375,7 @@ class CSVLoader:
                         else:
                             kept.append(f)
                 for filepath in replaced:
-                    if self._delete_file_data(conn, filepath, target_table, source_name):
+                    if self._delete_file_data(conn, filepath, target_table, record):
                         stats["deleted"] += 1
                 classified["deleted"] = kept
 
@@ -380,6 +387,7 @@ class CSVLoader:
                     target_table,
                     source_name,
                     skip_schema_check=allow_schema_changes,
+                    record_as=record,
                 ):
                     stats["new"] += 1
 
@@ -391,6 +399,7 @@ class CSVLoader:
                     target_table,
                     source_name,
                     skip_schema_check=allow_schema_changes,
+                    record_as=record,
                 ):
                     stats["updated"] += 1
 
@@ -404,7 +413,7 @@ class CSVLoader:
 
             # Delete removed files
             for filepath in classified["deleted"]:
-                if self._delete_file_data(conn, filepath, target_table, source_name):
+                if self._delete_file_data(conn, filepath, target_table, record):
                     stats["deleted"] += 1
 
             # Get final row count (only if table exists)
@@ -683,11 +692,11 @@ class CSVLoader:
         }
 
     def _check_table_exists(self, conn: duckdb.DuckDBPyConnection, schema: str, table: str) -> bool:
-        """Check if table exists"""
+        """Check if table exists (in any letter case: DuckDB names ignore case)"""
         result = conn.execute(
             """
             SELECT COUNT(*) FROM information_schema.tables
-            WHERE table_schema = ? AND table_name = ?
+            WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?)
         """,
             [schema, table],
         ).fetchone()[0]
@@ -1227,8 +1236,9 @@ class CSVLoader:
         target_table: str,
         source_name: str,
         skip_schema_check: bool = False,
+        record_as: str | None = None,
     ) -> bool:
-        """Load a new file"""
+        """Load a new file; its file record is written under *record_as* (default *source_name*)"""
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
@@ -1280,7 +1290,13 @@ class CSVLoader:
                     (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at)
                     VALUES (?, ?, ?, ?, ?, 'loaded', CURRENT_TIMESTAMP)
                 """,
-                    [source_name, filepath, metadata["size"], metadata["mtime"], row_count],
+                    [
+                        record_as or source_name,
+                        filepath,
+                        metadata["size"],
+                        metadata["mtime"],
+                        row_count,
+                    ],
                 )
                 conn.execute("COMMIT")
             except BaseException:
@@ -1323,8 +1339,9 @@ class CSVLoader:
         target_table: str,
         source_name: str,
         skip_schema_check: bool = False,
+        record_as: str | None = None,
     ) -> bool:
-        """Reload an updated file (transactional)"""
+        """Reload an updated file (transactional); record under *record_as* (default *source_name*)"""
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
@@ -1380,7 +1397,13 @@ class CSVLoader:
                     (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at)
                     VALUES (?, ?, ?, ?, ?, 'updated', CURRENT_TIMESTAMP)
                 """,
-                    [source_name, filepath, metadata["size"], metadata["mtime"], row_count],
+                    [
+                        record_as or source_name,
+                        filepath,
+                        metadata["size"],
+                        metadata["mtime"],
+                        row_count,
+                    ],
                 )
 
                 conn.execute("COMMIT")
