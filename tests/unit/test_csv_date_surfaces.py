@@ -240,7 +240,7 @@ class TestWizardDateCheck:
         settings, output, asked = _ask(tmp_path, [])
 
         assert settings == {} and asked == []
-        assert "date_format" in output and "no single order" in output
+        assert "date_format" in output and "single order" in output
 
     def test_only_a_few_files_are_looked_at(self, tmp_path: Path) -> None:
         folder = _files(tmp_path, **{f"f{i:02}": "id,d\n1,2026-06-05\n" for i in range(30)})

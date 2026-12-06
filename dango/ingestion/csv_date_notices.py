@@ -26,7 +26,15 @@ def _still_open(warnings: list[str], block: Any) -> list[str]:
         if value
     ]
     kept = [w for w in warnings if not any(f"Set {setting}" in w for setting in declared)]
-    return kept if any(not w.endswith(_SUMMARY_END) for w in kept) else []
+    lines = [w for w in kept if not w.endswith(_SUMMARY_END)]
+    if not lines:
+        return []
+    if len(kept) < len(warnings):  # its count may include lines the setting covers
+        kept = [
+            f"{w.split(': and ')[0]}: and {_SUMMARY_END}" if w.endswith(_SUMMARY_END) else w
+            for w in kept
+        ]
+    return kept
 
 
 def recent_date_warnings(project_root: Path) -> dict[str, list[str]]:

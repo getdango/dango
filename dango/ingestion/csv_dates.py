@@ -59,6 +59,8 @@ class ColumnScan:
     examples: tuple[str, str] = ("", "")
     bad_count: int = 0  # values that do not match the declared format
     first_bad_row: int | None = None
+    blank_in_sample: bool = False  # no value in the sample: a declared format still looks further
+    demoted: bool = False  # looked like dates in the sample, but a later value is not one
 
     @property
     def layout(self) -> Layout | None:
@@ -104,10 +106,16 @@ def format_for_layout(layout: Layout, order: str) -> str | None:
     return f"{text} {time}" if time else text
 
 
-def format_for(scan: ColumnScan, order: str) -> str | None:
-    """The strptime layout for a column read day first (``dmy``) or month first (``mdy``)."""
-    layout = scan.layout
-    return format_for_layout(layout, order) if layout else None
+def format_fits(conn: duckdb.DuckDBPyConnection, path: str, name: str, kind: str, fmt: str) -> bool:
+    """True when every date value in the first ``SAMPLE_ROWS`` rows of the column fits *fmt*."""
+    v = f"NULLIF(TRIM({_ident(name)}), '')"
+    shape = sql_literal(_shapes(DateSettings())[0 if kind == "date" else 1])
+    bad = _bad(f"regexp_full_match({v}, {shape})", v, fmt)
+    row = conn.execute(
+        f"SELECT count(*) FILTER (WHERE {bad}) FROM "
+        f"(SELECT * FROM {_read(path, True)} LIMIT {SAMPLE_ROWS})"
+    ).fetchone()
+    return not (row and row[0])
 
 
 def column_layouts(
@@ -191,6 +199,7 @@ def _read(
 
 _SAMPLE_TABLE = "__dango_date_sample"
 _WIDTH = 11  # values per column in the counting query
+_SHAPE_BATCH = 25  # columns per query when looking for date-shaped values
 
 
 def _bad(looks_like: str, v: str, fmt: str) -> str:
@@ -249,11 +258,42 @@ def scan_file(
 def _numeric_columns(conn: duckdb.DuckDBPyConnection, source: str, names: list[str]) -> set[int]:
     """Indexes of the columns with a value that starts like a day/month/year date."""
     lead = sql_literal(_LEAD)
-    hits = ", ".join(
-        f"count(*) FILTER (WHERE regexp_matches(TRIM({_ident(n)}), {lead}))" for n in names
-    )
-    row = conn.execute(f"SELECT {hits} FROM {source}").fetchone() or ()
-    return {i for i, count in enumerate(row) if count}
+    found: set[int] = set()
+    for start in range(0, len(names), _SHAPE_BATCH):
+        batch = names[start : start + _SHAPE_BATCH]
+        hits = ", ".join(
+            f"count(*) FILTER (WHERE regexp_matches(TRIM({_ident(n)}), {lead}))" for n in batch
+        )
+        row = conn.execute(f"SELECT {hits} FROM {source}").fetchone() or ()
+        found |= {start + i for i, count in enumerate(row) if count}
+    return found
+
+
+def _shape_columns(
+    conn: duckdb.DuckDBPyConnection, source: str, names: list[str], settings: DateSettings
+) -> tuple[set[int], set[int]]:
+    """Indexes of the columns with a value shaped like a date or timestamp, and of the blank ones.
+
+    Asked a few columns at a time: every regular expression of a query keeps its own matcher,
+    and hundreds of them at once take gigabytes of memory on a wide file.
+    """
+    date_re, stamp_re = (sql_literal(p) for p in _shapes(settings))
+    wanted: set[int] = set()
+    blank: set[int] = set()
+    for start in range(0, len(names), _SHAPE_BATCH):
+        batch = names[start : start + _SHAPE_BATCH]
+        parts: list[str] = []
+        for n in batch:
+            v = f"TRIM({_ident(n)})"
+            parts += [
+                f"count(NULLIF({v}, ''))",
+                f"count(*) FILTER (WHERE regexp_full_match({v}, {date_re}) "
+                f"OR regexp_full_match({v}, {stamp_re}))",
+            ]
+        row = conn.execute(f"SELECT {', '.join(parts)} FROM {source}").fetchone() or ()
+        wanted |= {start + i for i in range(len(batch)) if row[2 * i + 1]}
+        blank |= {start + i for i in range(len(batch)) if not row[2 * i]}
+    return wanted, blank
 
 
 def _scan_sample(
@@ -262,9 +302,15 @@ def _scan_sample(
     all_names = _names_of(conn, source)
     if not all_names:
         return []
-    wanted = _numeric_columns(conn, source, all_names) if only_numeric else None
+    wanted: set[int] | None = None
+    blank: set[int] = set()
+    if only_numeric:
+        wanted = _numeric_columns(conn, source, all_names)
+    elif settings.declared:
+        wanted, blank = _shape_columns(conn, source, all_names, settings)
+    plain = [ColumnScan(n, None, blank_in_sample=i in blank) for i, n in enumerate(all_names)]
     if wanted is not None and not wanted:
-        return [ColumnScan(n, None) for n in all_names]
+        return plain
     names = [n for i, n in enumerate(all_names) if wanted is None or i in wanted]
     date_re, stamp_re = (sql_literal(p) for p in _shapes(settings))
     lead, iso = sql_literal(_LEAD), sql_literal(_ISO.pattern)
@@ -304,7 +350,7 @@ def _scan_sample(
     found = {
         name: _column(name, row[i * _WIDTH : (i + 1) * _WIDTH]) for i, name in enumerate(names)
     }
-    return [found.get(name) or ColumnScan(name, None) for name in all_names]
+    return [found.get(name) or plain[i] for i, name in enumerate(all_names)]
 
 
 def _check_whole_file(
@@ -313,33 +359,38 @@ def _check_whole_file(
     """Re-check the columns a declared format governs over every row of the file.
 
     A column that looked like dates in the sample but has another value further down becomes
-    text (kind None); the rest get their ISO flag and bad-value count from the whole file.
+    text (``demoted``); a column that was blank in the sample gets its kind from the whole file;
+    the rest get their ISO flag and bad-value count from the whole file.
     """
-    date_re, stamp_re = (sql_literal(p) for p in _shapes(settings))
+    shapes = {
+        "date": sql_literal(_shapes(settings)[0]),
+        "timestamp": sql_literal(_shapes(settings)[1]),
+    }
+    formats = {"date": settings.date_format, "timestamp": settings.timestamp_format}
     iso = sql_literal(_ISO.pattern)
-    checked: list[ColumnScan] = []
+    checked: list[tuple[ColumnScan, list[str]]] = []
     parts: list[str] = []
     values: list[str] = []
     flags: list[str] = []
     for scan in scans:
-        fmt = settings.date_format if scan.kind == "date" else settings.timestamp_format
-        if scan.kind is None or not fmt:
+        if scan.kind is not None:
+            kinds = [scan.kind]
+        elif scan.blank_in_sample:
+            kinds = ["date", "timestamp"]
+        else:
+            continue
+        kinds = [kind for kind in kinds if formats[kind]]
+        if not kinds:
             continue
         k = len(checked)
-        checked.append(scan)
-        shape = date_re if scan.kind == "date" else stamp_re
+        checked.append((scan, kinds))
         values.append(f"NULLIF(TRIM({_ident(scan.name)}), '') AS v{k}")
-        flags += [
-            f"v{k}",
-            f"regexp_full_match(v{k}, {shape}) AS d{k}",
-            f"regexp_full_match(v{k}, {iso}) AS i{k}",
-        ]
-        parts += [
-            f"count(v{k})",
-            f"count(*) FILTER (WHERE d{k})",
-            f"count(*) FILTER (WHERE i{k})",
-            f"count(*) FILTER (WHERE {_bad(f'd{k}', f'v{k}', fmt)})",
-        ]
+        flags += [f"v{k}", f"regexp_full_match(v{k}, {iso}) AS i{k}"]
+        parts += [f"count(v{k})", f"count(*) FILTER (WHERE i{k})"]
+        for j, kind in enumerate(kinds):
+            flags.append(f"regexp_full_match(v{k}, {shapes[kind]}) AS f{k}_{j}")
+            bad = _bad(f"f{k}_{j}", f"v{k}", formats[kind] or "")
+            parts += [f"count(*) FILTER (WHERE f{k}_{j})", f"count(*) FILTER (WHERE {bad})"]
     if not checked:
         return
     sql = (
@@ -347,12 +398,20 @@ def _check_whole_file(
         f"(SELECT {', '.join(values)} FROM {_read(path, True)}))"
     )
     row = conn.execute(sql).fetchone() or ()
-    for k, scan in enumerate(checked):
-        nonblank, n_kind, n_iso, bad = row[k * 4 : (k + 1) * 4]
-        if n_kind != nonblank:
-            scan.kind, scan.bad_count = None, 0
+    offset = 0
+    for scan, kinds in checked:
+        nonblank, n_iso = row[offset], row[offset + 1]
+        found = [
+            (kind, row[offset + 2 + 2 * j + 1])
+            for j, kind in enumerate(kinds)
+            if nonblank and row[offset + 2 + 2 * j] == nonblank
+        ]
+        offset += 2 + 2 * len(kinds)
+        if not found:
+            if scan.kind is not None:
+                scan.kind, scan.bad_count, scan.demoted = None, 0, True
             continue
-        scan.iso_only, scan.bad_count = n_iso == nonblank, bad or 0
+        scan.kind, scan.iso_only, scan.bad_count = found[0][0], n_iso == nonblank, found[0][1] or 0
 
 
 def _find_first_bad_rows(
@@ -427,12 +486,15 @@ def read_declared(path: str, scans: list[ColumnScan], settings: DateSettings) ->
         more = len(problems) - _MAX_COLUMNS_NAMED
         extra = f"; and {more} more column(s)" if more > 0 else ""
         raise DateFormatMismatch(f"{shown}{extra}. Fix the file or the setting in sources.yml")
-    if not converted:
+    demoted = [scan.name for scan in scans if scan.demoted]
+    if not converted and not demoted:
         return DateReading()
+    types = dict.fromkeys([*(c[0] for c in converted), *demoted], "VARCHAR")
+    if not converted:  # text after the sample: the column stays text, as the file's own
+        return DateReading(_read(path, False, types=types))
     replace = ", ".join(
         f"CASE WHEN NULLIF(TRIM({_ident(n)}), '') IS NULL THEN NULL "
         f"ELSE CAST(try_strptime(TRIM({_ident(n)}), {sql_literal(f)}) AS {t}) END AS {_ident(n)}"
         for n, f, t in converted
     )
-    types = {n: "VARCHAR" for n, _f, _t in converted}
     return DateReading(f"(SELECT * REPLACE ({replace}) FROM {_read(path, False, types=types)})")

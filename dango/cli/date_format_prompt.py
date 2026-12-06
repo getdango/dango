@@ -23,6 +23,7 @@ from dango.ingestion.csv_dates import (
     DateSettings,
     Layout,
     column_layouts,
+    format_fits,
     format_for_layout,
     scan_file,
 )
@@ -39,6 +40,7 @@ class DateColumns:
 
     risky: list[ColumnScan] = field(default_factory=list)  # can be read two ways: shown
     layouts: set[Layout | None] = field(default_factory=set)  # every layout a setting must cover
+    formats: dict[str, str] = field(default_factory=dict)  # order -> format that fits every column
 
 
 def find_date_columns(directory: Path, pattern: str) -> dict[str, DateColumns]:
@@ -80,9 +82,29 @@ def find_date_columns(directory: Path, pattern: str) -> dict[str, DateColumns]:
                 except Exception as exc:
                     reraise_if_interrupt(exc)
                     columns.layouts.add(None)
+            only = [lay for lay in columns.layouts if lay is not None]
+            if len(columns.layouts) == 1 and only:
+                for order in ("dmy", "mdy"):
+                    fmt = format_for_layout(only[0], order)
+                    if fmt and _fits_all(conn, governed[kind], kind, fmt):
+                        columns.formats[order] = fmt
     finally:
         conn.close()
     return found
+
+
+def _fits_all(
+    conn: duckdb.DuckDBPyConnection, columns: list[tuple[str, str]], kind: str, fmt: str
+) -> bool:
+    """True when *fmt* reads every value of every listed (file, column) the way it is written."""
+    for path, name in columns:
+        try:
+            if not format_fits(conn, path, name, kind, fmt):
+                return False
+        except Exception as exc:
+            reraise_if_interrupt(exc)
+            return False
+    return True
 
 
 def _describe(scan: ColumnScan) -> str:
@@ -116,19 +138,23 @@ def ask_date_formats(
         )
         for scan in columns.risky:
             console.print(_describe(scan))
-        layout = next(iter(columns.layouts)) if len(columns.layouts) == 1 else None
-        if layout is None or format_for_layout(layout, "dmy") is None:
+        if not columns.formats:
+            reason = (
+                "No single order reads all of them as they are written."
+                if len(columns.layouts) == 1 and None not in columns.layouts
+                else "These are written in more than one way, so one format cannot cover them."
+            )
             console.print(
-                f"  [dim]These are written in more than one way, so one format cannot cover them "
-                f"all. Set {_SETTINGS[kind]} in .dango/sources.yml once they agree.[/dim]"
+                f"  [dim]{reason} Set {_SETTINGS[kind]} in "
+                f".dango/sources.yml once they agree.[/dim]"
             )
             continue
-        day_first, month_first = (format_for_layout(layout, o) for o in ("dmy", "mdy"))
-        choices = [
-            ("Keep current behaviour (DuckDB guesses for each file; syncs warn)", "keep"),
-            (f"Day first: {day_first}", "dmy"),
-            (f"Month first: {month_first}", "mdy"),
-        ]
+        names = {
+            "dmy": "Day first",
+            "mdy": "Month first",
+        }
+        choices = [("Keep current behaviour (DuckDB guesses for each file; syncs warn)", "keep")]
+        choices += [(f"{names[o]}: {fmt}", o) for o, fmt in columns.formats.items()]
         question = inquirer.List(
             "order",
             message=f"How are these {_TITLES[kind].lower()} written?",
@@ -136,8 +162,7 @@ def ask_date_formats(
             default="keep",
         )
         answers = inquirer.prompt([question], theme=themes.GreenPassion())
-        order = (answers or {}).get("order", "keep")
-        fmt = format_for_layout(layout, order) if order in ("dmy", "mdy") else None
+        fmt = columns.formats.get((answers or {}).get("order", "keep"))
         if fmt:
             chosen[_SETTINGS[kind]] = fmt
             console.print(f"  [green]✓[/green] {_SETTINGS[kind]}: {escape(fmt)}")

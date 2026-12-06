@@ -18,6 +18,7 @@ from dango.ingestion.csv_dates import (
     DateFormatMismatch,
     DateSettings,
     declared_format,
+    format_for_layout,
     read_declared,
     scan_file,
     sql_literal,
@@ -34,23 +35,28 @@ MAX_EARLIER_FILES = 25
 _SWAPPABLE = re.compile(r"%([dm])([-/.])%([dm])\2%Y(.*)")
 
 
+def _clean(text: str) -> str:
+    """*text* on one line: a name may hold a newline or another control character."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
 def _names(paths: list[str]) -> str:
-    shown = ", ".join(Path(p).name for p in paths[:_MAX_NAMED])
+    shown = ", ".join(_clean(Path(p).name) for p in paths[:_MAX_NAMED])
     more = len(paths) - _MAX_NAMED
     return f"{shown} and {more} more" if more > 0 else shown
 
 
 def _columns(names: list[str]) -> str:
-    shown = ", ".join(f"'{n}'" for n in names[:_MAX_COLUMNS_NAMED])
+    shown = ", ".join(f"'{_clean(n)}'" for n in names[:_MAX_COLUMNS_NAMED])
     more = len(names) - _MAX_COLUMNS_NAMED
     label = "columns" if len(names) > 1 else "column"
     return f"{label} {shown} and {more} more" if more > 0 else f"{label} {shown}"
 
 
-def _how_to_declare(source_name: str, setting: str) -> str:
-    example = "'%d/%m/%Y'" if setting == "date_format" else "'%d/%m/%Y %H:%M:%S'"
+def _how_to_declare(source_name: str, setting: str, example: str | None = None) -> str:
+    example = example or ("%d/%m/%Y" if setting == "date_format" else "%d/%m/%Y %H:%M:%S")
     return (
-        f"Set {setting} in .dango/sources.yml (for example {example}), "
+        f"Set {setting} in .dango/sources.yml (for example '{example}'), "
         f"then run: dango sync {source_name} --full-refresh"
     )
 
@@ -98,20 +104,19 @@ def ambiguity_warnings(
             )
             kind_text = "dates" if scan.kind == "date" else "dates and times"
             what = f"{kind_text} like {_shape_of(scan)}"
-            groups.setdefault((setting, what, " and ".join(reasons), as_text, path), []).append(
-                scan.name
-            )
+            example = format_for_layout(layout, "dmy") if layout else None
+            key = (setting, what, " and ".join(reasons), as_text, example, path)
+            groups.setdefault(key, []).append(scan.name)
     merged: dict[tuple, tuple[list[str], list[str]]] = {}
-    for (setting, what, why, as_text, path), names in groups.items():
-        key = (setting, what, why, as_text, tuple(names))
-        merged.setdefault(key, ([], names))[0].append(path)
+    for group, names in groups.items():
+        merged.setdefault((*group[:-1], tuple(names)), ([], names))[0].append(group[-1])
     out = []
-    for (setting, what, why, as_text, _names_key), (paths, names) in merged.items():
+    for (setting, what, why, as_text, example, _names_key), (paths, names) in merged.items():
         how = "DuckDB loads it as text." if as_text else "DuckDB guesses the order for each file."
         out.append(
             f"{source_name}: {_columns(names)} in {_names(paths)} "
             f"{'has' if len(names) == 1 else 'have'} {what}: {why}. "
-            f"{how} {_how_to_declare(source_name, setting)}"
+            f"{how} {_how_to_declare(source_name, setting, example)}"
         )
     return out
 
