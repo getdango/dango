@@ -120,7 +120,7 @@ platform/
 | `common/metabase_admin_repair.py` | Automatic data-preserving recovery of a lost Metabase admin credential (offline `reset-password` CLI, never deletes the volume) | `repair_admin_credential`, `describe_repair_outcome` |
 | `local/network.py` | Shared nginx routing (local dev) | `NetworkConfig`, `NginxManager`, `HostsManager` |
 | `local/routing.py` | Read-only `routing.json` access (same file as `NetworkConfig.routing_file`); used by auth-disabled mode | `routing_file_path()`, `get_registered_domains()` |
-| `local/watcher.py` | File change detection | `DebouncedFileHandler`, `FileWatcher`, `MultiTargetWatcher`, `SyncTrigger` |
+| `local/watcher.py` | File change detection; a move counts for both its source and its destination name, so a file saved by renaming a temporary copy over it (`utils/atomic_files.py`) still triggers | `DebouncedFileHandler`, `FileWatcher`, `MultiTargetWatcher`, `SyncTrigger` |
 | `local/watcher_lifecycle.py` | Watcher subprocess lifecycle. `kill_orphan_watchers` matches only the command line `[python, .../watcher_runner.py, <absolute project directory>]` whose directory resolves to exactly this project (never a substring or relative path) | `start_file_watcher`, `stop_file_watcher`, `get_watcher_status`, `get_watcher_pid_file_path` |
 | `local/watcher_runner.py` | Background watcher process | `main` |
 | `scheduling/scheduler.py` | APScheduler wrapper with SQLite persistence, event listeners, retry callback | `SchedulerService` |

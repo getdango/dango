@@ -12,6 +12,7 @@ from rich.console import Console
 from dango.config.comment_backup import keep_comment_copy
 from dango.error_format import format_structured_error
 from dango.exceptions import ConfigError
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.private_files import write_private_text
 
 console = Console()
@@ -85,7 +86,7 @@ def ensure_sensitive_artifact_gitignores(project_root: Path) -> bool:
     if existing and not existing.endswith("\n"):
         existing += "\n"
 
-    gitignore_path.write_text(existing + addition, encoding="utf-8", newline="\n")
+    write_text_atomic(gitignore_path, existing + addition)
     return True
 
 
@@ -267,8 +268,7 @@ truncate_staging_dataset = true
         # Write to file
         text = toml.dumps(merged)
         keep_comment_copy(self.secrets_file, text)
-        with open(self.secrets_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        write_private_text(self.secrets_file, text)
 
         console.print("[green]✓[/green] Saved credentials to .dlt/secrets.toml")
 
@@ -294,8 +294,7 @@ truncate_staging_dataset = true
         # Write to file
         text = toml.dumps(merged)
         keep_comment_copy(self.config_file, text)
-        with open(self.config_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        write_text_atomic(self.config_file, text)
 
         console.print("[green]✓[/green] Saved config to .dlt/config.toml")
 

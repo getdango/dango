@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from dango.utils.atomic_files import write_text_atomic
+
 
 def update_model_status(project_root: Path) -> None:
     """
@@ -150,7 +152,6 @@ def _save_persistent_status(project_root: Path, status: dict[str, dict[str, Any]
     status_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        with open(status_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(status, f, indent=2)
+        write_text_atomic(status_path, json.dumps(status, indent=2))
     except Exception:  # noqa: BLE001
         pass

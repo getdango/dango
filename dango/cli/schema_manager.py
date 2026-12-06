@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from dango.config.comment_backup import CommentCopyError, keep_comment_copy
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.dbt_escaping import needs_identifier_quoting, neutralize_jinja
 
 console = Console()
@@ -106,6 +107,13 @@ class SchemaManager:
         except CommentCopyError as e:
             console.print(
                 f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
+            )
+            return
+        except OSError as e:
+            # Full disk, read-only file, ...: the file is unchanged; the other models go on
+            console.print(
+                f"[yellow]⚠️[/yellow]  Could not update schema.yml for {model_name}: "
+                f"{escape(str(e))}"
             )
             return
 
@@ -291,8 +299,7 @@ class SchemaManager:
 
         text = yaml.dump(schema, default_flow_style=False, sort_keys=False, allow_unicode=True)
         keep_comment_copy(schema_path, text)
-        with open(schema_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        write_text_atomic(schema_path, text)
 
     def _report_changes(self, model_name: str, changes: dict[str, Any], schema_path: Path) -> None:
         """

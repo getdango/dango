@@ -12,6 +12,7 @@ import yaml
 from pydantic import ValidationError
 
 from dango.exceptions import format_structured_error
+from dango.utils.atomic_files import write_text_atomic
 
 from .comment_backup import CommentCopyError, keep_comment_copy
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
@@ -150,27 +151,15 @@ class ConfigLoader:
         # Ensure parent directory exists
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Write to temp file first (atomic operation)
-        temp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-
         try:
             text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
             keep_comment_copy(file_path, text)
-            with open(temp_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-
-            # Atomic rename (overwrites destination on POSIX systems)
-            temp_path.replace(file_path)
-
+            # Replaces a read-only file too, as this method always has; removes its temporary
+            # file on failure
+            write_text_atomic(file_path, text, allow_read_only=True)
         except CommentCopyError:
             raise
         except Exception as e:
-            # Clean up temp file if it exists
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:  # noqa: BLE001
-                pass
             raise ConfigError(f"Error writing {file_path}: {e}") from e
 
     def load_project_context(self) -> ProjectContext:

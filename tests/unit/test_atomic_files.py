@@ -86,6 +86,19 @@ def test_a_read_only_file_is_not_replaced(tmp_path: Path) -> None:
         os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
 
 
+def test_allow_read_only_replaces_a_read_only_file(tmp_path: Path) -> None:
+    target = tmp_path / "sources.yml"
+    target.write_text("old\n", encoding="utf-8")
+    os.chmod(target, stat.S_IREAD)
+    try:
+        write_text_atomic(target, "new\n", allow_read_only=True)
+        assert target.read_text(encoding="utf-8") == "new\n"
+        assert os.access(target, os.W_OK)  # left writable by its owner, as the loader always did
+        assert _names(tmp_path) == ["sources.yml"]
+    finally:
+        os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+
+
 @pytest.mark.parametrize("failure", [OSError(errno.EIO, "I/O error"), KeyboardInterrupt()])
 def test_a_failed_write_keeps_the_old_file(tmp_path: Path, failure: BaseException) -> None:
     target = tmp_path / "history.json"
