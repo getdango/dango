@@ -161,11 +161,15 @@ def _statement_words(sql: str) -> list[str]:
 
 
 def _shape(sql: str) -> str:
-    """The statement with names and values taken out, so the same site gives the same key."""
+    """The statement with names and values taken out, so the same site gives the same key.
+
+    A batch of several statements is keyed by the sorted set of its statement heads: dlt sends its
+    CREATE TABLE statements as one batch, and their order can change from run to run.
+    """
     text = _QUOTED.sub("?", _COMMENT.sub(" ", sql))
     text = re.sub(r"\d+", "?", text)
-    words = text.split()
-    head = " ".join(words[:3]).upper()
+    heads = {" ".join(part.split()[:3]).upper() for part in text.split(";") if part.split()}
+    head = " + ".join(sorted(heads))
     if "_DLT_" in sql.upper() and "dlt" not in head:
         head += " <dlt-table>"
     if "_staging" in sql:
