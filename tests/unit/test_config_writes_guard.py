@@ -109,10 +109,6 @@ ALLOWED: dict[tuple[str, str], str] = {
         "cli/init_force.py",
         "save_project_config",
     ): "`dango init --force` replaces the files on purpose",
-    (
-        "transformation/generator.py",
-        "DbtModelGenerator.generate_all_models",
-    ): "dbt sources_<name>.yml, created once and never overwritten",
     # dbt files and PII overrides: not one of the shared configuration files (not in this change)
     ("cli/commands/seed.py", "seed_add"): "dbt_project.yml seed entry",
     ("cli/schema_manager.py", "SchemaManager._write_schema_yml"): "dbt schema file",

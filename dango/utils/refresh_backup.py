@@ -2,8 +2,9 @@
 
 Name of the table a file-source full refresh keeps its previous data in, and the test for it.
 
-A full refresh of a csv / local_files source renames the live table to ``<name>_pre_refresh_backup``
-while it reloads. That table is a safety copy, never a source table: code that lists raw tables to
+A full refresh of a csv / local_files source loads into ``<name>_build_<8 hex>_pre_refresh_backup``
+before swapping it in, and versions before 1.0.15 renamed the live table to ``<name>_pre_refresh_backup``
+while it reloaded. A table with that suffix is never a source table: code that lists raw tables to
 create models, tests or monitors leaves it out. Level 0 module (standard library only).
 """
 

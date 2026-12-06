@@ -52,6 +52,20 @@ def stale_parts(backup_dir: Path) -> list[Path]:
     return sorted(stale)
 
 
+def parts_notice(backup_dir: Path, *, remove: bool = False) -> str | None:
+    """The line to print about stale unfinished copies (deleting them first when *remove*)."""
+    if remove:
+        if gone := remove_stale_parts(backup_dir):
+            return f"[dim]Removed {len(gone)} unfinished copy(ies) of an interrupted restore.[/dim]"
+        return None
+    if unfinished := stale_parts(backup_dir):
+        return (
+            f"[yellow]{len(unfinished)} unfinished restore copy(ies) in .dango/backups "
+            "(from an interrupted restore, safe to delete; the next restore removes them).[/yellow]"
+        )
+    return None
+
+
 def remove_stale_parts(backup_dir: Path) -> list[str]:
     """Delete the stale unfinished copies; returns the names removed."""
     removed = []

@@ -14,8 +14,9 @@ after, undoes the other command's change. So:
   prompt, a network call or another lock inside it.
 - ``write_config_text`` writes a file inside a transaction, atomically, so a failed or
   interrupted write never leaves a half-written file and two writers never share a temp file.
-  This is the single place that writes configuration text; a shared atomic-write helper plugs
-  in here.
+  This is the single place that writes configuration text; it writes through
+  ``dango.utils.atomic_files`` (follows a symlink, keeps the file's mode, refuses a read-only
+  file) or, for credentials, ``dango.utils.private_files``.
 
 ``tests/unit/test_config_writes_guard.py`` fails when a configuration write appears outside a
 transaction without a stated reason. Local code: runs on Windows, macOS and Linux.
@@ -23,15 +24,14 @@ transaction without a stated reason. Local code: runs on Windows, macOS and Linu
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from uuid import uuid4
 
 from dango.config.comment_backup import keep_comment_copy
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.file_lock import exclusive_file_lock
-from dango.utils.private_files import apply_private_mode
+from dango.utils.private_files import write_private_text
 
 
 @contextmanager
@@ -58,42 +58,22 @@ def write_config_text(
     *,
     private: bool = False,
     comment_copy: bool = True,
+    allow_read_only: bool = False,
 ) -> None:
     """Write *text* to *path* atomically, inside a transaction.
 
     A file whose comments the new text would drop is copied first (``comment_copy``, see
-    ``comment_backup``). ``private`` makes the file readable by its owner only (credentials).
-    UTF-8, ``\\n`` line endings. Raises ``OSError`` or ``CommentCopyError``; the old file is
-    left as it was.
+    ``comment_backup``). ``private`` writes with ``write_private_text`` (owner-only, for
+    credentials); otherwise ``write_text_atomic`` is used, which follows a symlink, keeps the
+    file's mode and refuses a read-only file unless ``allow_read_only`` (only ``save_yaml``, which
+    has always replaced one). UTF-8, ``\n`` line endings. Raises ``OSError`` or
+    ``CommentCopyError``; the old file is left as it was.
     """
     with config_transaction(project_root):
         path.parent.mkdir(parents=True, exist_ok=True)
         if comment_copy:
             keep_comment_copy(path, text)
         if private:
-            # named "<file>.<random>.tmp" so the `.env*.tmp` gitignore pattern covers a leftover
-            temporary = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            opened = False
-            try:
-                apply_private_mode(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                    opened = True
-                    handle.write(text)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                temporary.replace(path)
-            except BaseException:
-                if not opened:
-                    os.close(fd)
-                temporary.unlink(missing_ok=True)
-                raise
-            return
-        temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-        try:
-            with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(text)
-            os.replace(temporary, path)  # atomic, overwrites the destination (also on Windows)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
+            write_private_text(path, text)
+        else:
+            write_text_atomic(path, text, allow_read_only=allow_read_only)

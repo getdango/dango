@@ -12,6 +12,7 @@ from rich.console import Console
 from dango.config.transaction import config_transaction, write_config_text
 from dango.error_format import format_structured_error
 from dango.exceptions import ConfigError
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.private_files import write_private_text
 
 console = Console()
@@ -54,6 +55,7 @@ SENSITIVE_ARTIFACT_GITIGNORE_PATTERNS = (
     ".dlt/.encryption_key",
     ".env*.backup",
     ".env*.tmp",
+    ".dlt/secrets.toml.*.tmp",
     ".dlt/*.tmp",
 )
 
@@ -86,7 +88,7 @@ def ensure_sensitive_artifact_gitignores(project_root: Path) -> bool:
     if existing and not existing.endswith("\n"):
         existing += "\n"
 
-    gitignore_path.write_text(existing + addition, encoding="utf-8", newline="\n")
+    write_text_atomic(gitignore_path, existing + addition)
     return True
 
 

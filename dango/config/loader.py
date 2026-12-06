@@ -160,7 +160,8 @@ class ConfigLoader:
         """
         try:
             text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
-            write_config_text(self.project_root, file_path, text)
+            # Replaces a read-only file too, as this method always has
+            write_config_text(self.project_root, file_path, text, allow_read_only=True)
         except CommentCopyError:
             raise
         except Exception as e:

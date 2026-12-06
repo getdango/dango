@@ -263,7 +263,9 @@ def run_transform(select: str | None = None, full_refresh: bool = False) -> dict
             (per status), nodes (every model/test/seed: name, resource_type, status,
             message, execution_time, failures) and failed (the nodes that errored or
             failed, with dbt's message saying why, e.g. which test failed).
-        post_build: model_status, schema_sync, metabase outcomes of the follow-up steps.
+        post_build: model_status, schema_sync, metabase outcomes of the follow-up steps
+            (schema_sync "error" plus schema_sync_unsaved, the models whose schema.yml could
+            not be saved, e.g. on a full disk; those files are unchanged).
         error: only when the call itself failed (e.g. dbt lock timeout).
     """
     project_root = _get_project_root()

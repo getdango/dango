@@ -32,6 +32,7 @@ from dango.ingestion.sources.setup_schema import (
     require_agent_setup_supported,
 )
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.project_env import EnvFileError
 from dango.utils.project_env import env_has as _dotenv_has
 
@@ -126,7 +127,7 @@ def provision_geo_targets(project_root: Path, source_name: str) -> list[str]:
     if not seed_dest.exists():
         seeds_dir.mkdir(parents=True, exist_ok=True)
         seed_src = templates_dir / "seeds" / "geo_targets.csv"
-        seed_dest.write_text(seed_src.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        write_text_atomic(seed_dest, seed_src.read_text(encoding="utf-8"))
         created.append("dbt/seeds/geo_targets.csv")
     return created
 
