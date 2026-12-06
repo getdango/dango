@@ -444,7 +444,7 @@ def _run_guarded(
 def _restore_stopped(
     exc: ServiceGuardFiredError, safety_path: str | None, *, partly_applied: bool
 ) -> ServiceGuardFiredError:
-    """The stop error of a restore, naming its safety backup (`rollback` skips those)."""
+    """The stop error of a restore, naming its safety backup (plain `rollback` never picks one)."""
     extra = exc.extra
     if safety_path:
         extra = (
