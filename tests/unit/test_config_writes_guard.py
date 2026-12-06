@@ -2,13 +2,18 @@
 
 Every Dango write of a shared configuration file goes through `dango.config.transaction`: the
 read it decides from happens inside `config_transaction()`, and the text is written by
-`write_config_text()`. This test fails when new code saves a config file outside a transaction
-without a stated reason, so the lost-update bug cannot come back one writer at a time.
+`write_config_text()`. This test is a TRIPWIRE, not a proof. It fails when:
 
-What it checks: calls of the "raw savers" (they write what the caller gives them, so the caller
-must hold the lock from its read) must be inside a `with` of the lock, and every
-`keep_comment_copy` call (the marker every config rewrite carries) must be in the transaction
-module. Anything else needs an entry below, with the reason.
+- one of the named savers (`save_yaml`, `save_sources_config`, ...) is called with no lock block
+  (`with ...config_lock()` / `config_transaction()`) around it in the same function;
+- `keep_comment_copy` (the marker every config rewrite carries) is called outside the
+  transaction module;
+- `write_text(...)` or `open(..., "w")` is called on a path whose text names a config file
+  (`sources_file`, `secrets_file`, `.env`, ...).
+
+It does NOT catch: a read made BEFORE the lock followed by a save inside it (the stale-read bug
+this change fixed), a saver called through an alias or `getattr`, or a lock taken by a caller.
+Reviewers must check the read-inside-the-lock rule by hand. Every exception below needs a reason.
 """
 
 from __future__ import annotations
@@ -33,6 +38,22 @@ RAW_SAVERS = {
     "save_project_config",
 }
 MARKER = "keep_comment_copy"
+# a raw write whose path text mentions one of these is a config write
+CONFIG_PATH_WORDS = (
+    "sources_file",
+    "schedules_file",
+    "project_file",
+    "monitors",
+    "secrets_file",
+    "config_file",
+    "env_file",
+    "secrets.toml",
+    "config.toml",
+    "sources.yml",
+    "schedules.yml",
+    "project.yml",
+    '".env"',
+)
 
 # (file, function) -> why a call there is not inside a lock block
 ALLOWED: dict[tuple[str, str], str] = {
@@ -75,11 +96,6 @@ ALLOWED: dict[tuple[str, str], str] = {
         "config/loader.py",
         "ConfigLoader.save_cloud_config",
     ): "cloud.yml: written by the deploy commands, one at a time",
-    ("transformation/model_docs.py", "remove_model_docs"): "dbt model docs",
-    (
-        "oauth/storage.py",
-        "OAuthStorage._save_secrets",
-    ): "inside config_transaction; the writer is write_private_text, which tests replace here",
     # files that are not read-modify-written by two commands at once
     (
         "cli/init.py",
@@ -93,10 +109,13 @@ ALLOWED: dict[tuple[str, str], str] = {
         "cli/init_force.py",
         "save_project_config",
     ): "`dango init --force` replaces the files on purpose",
+    (
+        "transformation/generator.py",
+        "DbtModelGenerator.generate_all_models",
+    ): "dbt sources_<name>.yml, created once and never overwritten",
     # dbt files and PII overrides: not one of the shared configuration files (not in this change)
     ("cli/commands/seed.py", "seed_add"): "dbt_project.yml seed entry",
     ("cli/schema_manager.py", "SchemaManager._write_schema_yml"): "dbt schema file",
-    ("transformation/model_docs.py", "_write_yaml"): "dbt model docs",
     ("governance/pii_overrides.py", "_save_overrides"): "PII overrides file",
 }
 
@@ -108,6 +127,23 @@ def _call_name(node: ast.Call) -> str | None:
     if isinstance(func, ast.Attribute):
         return func.attr
     return None
+
+
+def _is_raw_config_write(node: ast.Call) -> bool:
+    """`<path>.write_text(...)` or `open(<path>, "w"...)` on a path that names a config file."""
+    func = node.func
+    target = ""
+    if isinstance(func, ast.Attribute) and func.attr == "write_text":
+        target = ast.unparse(func.value)
+    elif isinstance(func, ast.Name) and func.id == "open" and node.args:
+        modes = [a for a in node.args[1:2] if isinstance(a, ast.Constant)]
+        modes += [
+            k.value for k in node.keywords if k.arg == "mode" and isinstance(k.value, ast.Constant)
+        ]
+        if not any(isinstance(m.value, str) and set(m.value) & set("wax") for m in modes):
+            return False
+        target = ast.unparse(node.args[0])
+    return any(word in target for word in CONFIG_PATH_WORDS)
 
 
 def _scan() -> tuple[list[str], set[tuple[str, str]]]:
@@ -136,9 +172,11 @@ def _visit(node, rel, scope, in_lock, offenders, used) -> None:
     if isinstance(node, ast.Call):
         name = _call_name(node)
         if name == MARKER and rel != "config/transaction.py" and rel != "config/comment_backup.py":
-            _check(rel, scope, node, False, offenders, used, name)
+            _check(rel, scope, node, bool(in_lock), offenders, used, name)
         elif name in RAW_SAVERS:
             _check(rel, scope, node, bool(in_lock), offenders, used, name)
+        elif _is_raw_config_write(node):
+            _check(rel, scope, node, bool(in_lock), offenders, used, "raw write")
     for child in ast.iter_child_nodes(node):
         _visit(child, rel, scope, in_lock, offenders, used)
 
@@ -177,3 +215,16 @@ def test_the_guard_notices_an_unlocked_save(tmp_path: Path) -> None:
     offenders: list[str] = []
     _visit(ast.parse(source), "x.py", [], [], offenders, set())
     assert offenders == ["x.py:2 save_sources_config() in bad"]
+
+
+def test_the_guard_notices_a_raw_write_to_a_config_file() -> None:
+    """Positive control for the raw-write check (and a plain write it must leave alone)."""
+    source = (
+        "def bad(root):\n    (root / 'x').write_text('a')\n"
+        "def bad2(secrets_file):\n    open(secrets_file, 'w').write('a')\n"
+        "def fine(path):\n    path.write_text('a')\n"
+        "def read_only(env_file):\n    open(env_file).read()\n"
+    )
+    offenders: list[str] = []
+    _visit(ast.parse(source), "x.py", [], [], offenders, set())
+    assert offenders == ["x.py:4 raw write() in bad2"]
