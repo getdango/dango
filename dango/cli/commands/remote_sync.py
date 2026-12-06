@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import shlex
+from typing import Any
 
 import click
 from rich.markup import escape
@@ -24,6 +25,78 @@ _PROJECT_ROOT = "/srv/dango/project"
 # Environment dango.service gives the web and scheduled syncs: dlt state under the project,
 # and logging/config rooted at the project even though SSH-launched commands start from /.
 SERVICE_ENV = f"env DANGO_CLOUD_MODE=true DANGO_PROJECT_ROOT={_PROJECT_ROOT} DLT_DATA_DIR={_PROJECT_ROOT}/.dlt"
+# How the server's result line starts (``sync_trigger`` prints ``json.dumps(result)``).
+_RESULT_PREFIX = '{"record_id": '
+OUTCOME_UNKNOWN = (
+    "outcome unknown: no sync result was received from the server. The sync may have "
+    "completed, failed or still be running. Check the source's sync history on the server "
+    "before running it again."
+)
+
+
+def _as_result(text: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("status"), str) else None
+
+
+def read_sync_result(stdout: str) -> tuple[dict[str, Any] | None, str]:
+    """Return the result the server printed (``None`` if unreadable) and its other output.
+
+    The sync prints its own progress to the same stream, so the result is the last result
+    line, which can follow unfinished text on that line. Output that is one JSON object with
+    a status and nothing else is also a result.
+    """
+    data = _as_result(stdout.strip())
+    if data is not None:
+        return data, ""
+    lines = stdout.split("\n")
+    for index in range(len(lines) - 1, -1, -1):
+        start = lines[index].rfind(_RESULT_PREFIX)
+        if start < 0:
+            continue
+        data = _as_result(lines[index][start:])
+        if data is not None and "duration_seconds" in data:
+            lines[index] = lines[index][:start]
+            return data, "\n".join(lines).strip()
+    return None, stdout.strip()
+
+
+def _print_unknown(source: str) -> None:
+    console.print(
+        f"[yellow]Sync {OUTCOME_UNKNOWN}[/yellow] (source: {escape(source)})", highlight=False
+    )
+
+
+def _report_result(source: str, result: Any) -> None:
+    """Print the outcome of a waited-for sync; exit 1 unless the server reported success."""
+    stdout = (result.stdout or "").strip()
+    # A command that ended with an error status has no result to trust.
+    data, other = read_sync_result(stdout) if result.success else (None, stdout)
+    if other:
+        click.echo(other)  # server text, printed as it is (no Rich markup)
+
+    status = data["status"] if data is not None else None
+    if data is not None and status == "success":
+        duration = data.get("duration_seconds", 0)
+        console.print(
+            f"[green]Sync completed[/green] for [bold]{escape(source)}[/bold] in {duration}s."
+        )
+        return
+    if data is not None and status == "failed":
+        error = data.get("error", "Unknown error")
+        console.print(
+            f"[red]Sync failed[/red] for [bold]{escape(source)}[/bold]: {escape(str(error))}"
+        )
+        raise SystemExit(1)
+
+    stderr = (result.stderr or "").strip()
+    if stderr and (not result.success or not stdout):
+        console.print(f"[red]Error:[/red] {escape(stderr)}")
+    _print_unknown(source)
+    raise SystemExit(1)
 
 
 @remote.command("sync")
@@ -50,7 +123,8 @@ def remote_sync(
     """Trigger a data sync on the remote cloud server.
 
     Runs the sync via SSH using the server's Python venv and Dango
-    installation.
+    installation. With ``--wait`` the exit status is 0 only when the server reports a
+    successful sync; it is 1 for a failed sync and when no result is received.
 
     Examples:
 
@@ -109,31 +183,7 @@ def remote_sync(
         if wait:
             with Status(f"Syncing [bold]{source}[/bold]...", console=console):
                 result = ssh.exec_command(cmd, timeout=3600, check=False)
-
-            if result.success and result.stdout:
-                try:
-                    data = json.loads(result.stdout.strip())
-                except json.JSONDecodeError:
-                    console.print(result.stdout.rstrip())
-                    return
-
-                status = data.get("status", "unknown")
-                duration = data.get("duration_seconds", 0)
-
-                if status == "success":
-                    console.print(
-                        f"[green]Sync completed[/green] for [bold]{source}[/bold] in {duration}s."
-                    )
-                else:
-                    error = data.get("error", "Unknown error")
-                    console.print(
-                        f"[red]Sync failed[/red] for [bold]{source}[/bold]: {escape(str(error))}"
-                    )
-                    raise SystemExit(1)
-            else:
-                stderr = result.stderr.strip() if result.stderr else "No output"
-                console.print(f"[red]Error:[/red] {escape(stderr)}")
-                raise SystemExit(1)
+            _report_result(source, result)
         else:
             # Fire-and-forget: only the sync command is backgrounded; the directory check
             # and a short liveness check run in the foreground (see remote_launch).
@@ -149,6 +199,8 @@ def remote_sync(
             )
     except CloudSSHError as exc:
         console.print(f"[red]Error:[/red] SSH command failed: {escape(str(exc))}")
+        if wait:
+            _print_unknown(source)
         raise SystemExit(1) from exc
     finally:
         ssh.disconnect()
