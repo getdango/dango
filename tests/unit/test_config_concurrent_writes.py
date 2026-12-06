@@ -118,6 +118,46 @@ class TestLostUpdates:
 
         assert _enabled(project) == {"sa": True, "sb": False, "newcsv": True}
 
+    def test_source_add_holds_the_lock_between_reading_and_saving(self, project: Path) -> None:
+        """Another writer that starts after the wizard has read the file waits for its save."""
+        from dango.cli.source_wizard import SourceWizard
+
+        real_load = ConfigLoader.load_sources_config
+        other_done = threading.Event()
+        started = threading.Event()
+
+        def other_writer() -> None:
+            started.set()
+            setup_lifecycle.set_source_enabled(project, "sb", False)
+            other_done.set()
+
+        def load_then_let_another_writer_try(self_: ConfigLoader):
+            config = real_load(self_)
+            if not started.is_set():
+                threading.Thread(target=other_writer).start()
+                started.wait(timeout=5)
+                other_done.wait(timeout=1.0)  # a locked wizard keeps it waiting this long
+            return config
+
+        inquirer = MagicMock()
+        inquirer.prompt.return_value = {
+            "empty_sync_choice": "Keep the existing data, fail the sync, and alert you"
+        }
+        with (
+            patch("dango.cli.source_wizard.inquirer", inquirer),
+            patch.object(ConfigLoader, "load_sources_config", load_then_let_another_writer_try),
+        ):
+            SourceWizard(project)._save_source(
+                {
+                    "name": "newcsv",
+                    "type": "csv",
+                    "csv": {"directory": "data/uploads/newcsv", "file_pattern": "*.csv"},
+                }
+            )
+        other_done.wait(timeout=10)
+
+        assert _enabled(project) == {"sa": True, "sb": False, "newcsv": True}
+
 
 @pytest.mark.unit
 class TestConfigWriteLock:

@@ -248,17 +248,19 @@ def append_source(project_root: Path, source_config: dict[str, Any]) -> None:
     from dango.config.helpers import load_config
     from dango.config.models import DataSource
 
-    config = load_config(project_root)
-    if config.sources.get_source(source_config["name"]) is not None:
-        raise SourceSetupError([f"Source '{source_config['name']}' already exists"])
-    try:
-        source = DataSource(**source_config)
-    except ValidationError as exc:
-        raise SourceSetupError(
-            [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
-        ) from exc
-    config.sources.sources.append(source)
-    ConfigLoader(project_root).save_sources_config(config.sources)
+    loader = ConfigLoader(project_root)
+    with loader.config_lock():
+        config = load_config(project_root)
+        if config.sources.get_source(source_config["name"]) is not None:
+            raise SourceSetupError([f"Source '{source_config['name']}' already exists"])
+        try:
+            source = DataSource(**source_config)
+        except ValidationError as exc:
+            raise SourceSetupError(
+                [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
+            ) from exc
+        config.sources.sources.append(source)
+        loader.save_sources_config(config.sources)
 
 
 def prepare_source(

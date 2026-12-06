@@ -309,11 +309,13 @@ def set_source_enabled(project_root: Path, source_name: str, enabled: bool) -> b
     """Enable/disable a source. True if changed, False if it was already in that state."""
     from dango.config import ConfigLoader
 
-    config, source = _load_with_source(project_root, source_name)
-    if source.enabled == enabled:
-        return False
-    source.enabled = enabled
-    ConfigLoader(project_root).save_sources_config(config.sources)
+    loader = ConfigLoader(project_root)
+    with loader.config_lock():
+        config, source = _load_with_source(project_root, source_name)
+        if source.enabled == enabled:
+            return False
+        source.enabled = enabled
+        loader.save_sources_config(config.sources)
     return True
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import socket
 import subprocess
 import sys
 import time
@@ -66,7 +67,7 @@ def _leave_orphan_record(project_root: Path, child_pid: int, create_time: float)
                 "source": "cli",
                 "operation": "dbt run",
                 "started_at": "2026-12-01T10:00:00+00:00",
-                "hostname": "test",
+                "hostname": socket.gethostname(),
                 "dbt_child": {"pid": child_pid, "create_time": create_time},
             }
         ),

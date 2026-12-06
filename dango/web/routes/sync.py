@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from dango.auth.audit import AuditEvent, log_auth_event
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
+from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE
 from dango.logging import get_logger
 from dango.platform.scheduling.history import (
     get_execution_record,
@@ -42,6 +43,13 @@ from dango.web.models import SyncRequest, SyncResponse, SyncTriggerRequest
 from dango.web.routes.websocket import ws_manager
 
 _logger = get_logger(__name__)
+
+#: Seconds between looks at whether a source that refused a sync is free again.
+_RERUN_POLL_SECONDS = 15.0
+
+# Sources with a re-run queued (one each, however many syncs were refused)
+_pending_reruns: set[str] = set()
+_rerun_tasks: set[asyncio.Task[None]] = set()  # kept so a task is not collected while it waits
 
 router = APIRouter(tags=["sync"])
 
@@ -105,6 +113,52 @@ async def trigger_sync(
         message=f"Sync started for {source_name}",
         source_name=source_name,
         started_at=datetime.now(tz=timezone.utc).isoformat(),
+    )
+
+
+def _source_is_syncing(project_root: Any, source_name: str) -> bool:
+    from dango.ingestion.source_lock import source_sync_lock
+
+    with source_sync_lock(project_root, source_name) as busy:
+        return busy is not None
+
+
+async def _rerun_when_free(source_name: str, project_root: Any) -> None:
+    """Sync *source_name* once more as soon as the sync that refused it has ended."""
+    try:
+        await asyncio.sleep(_RERUN_POLL_SECONDS)
+        while _source_is_syncing(project_root, source_name):
+            await asyncio.sleep(_RERUN_POLL_SECONDS)
+    finally:
+        _pending_reruns.discard(source_name)
+    append_log_entry(
+        {
+            "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+            "level": "info",
+            "source": source_name,
+            "message": f"Running the queued sync of {source_name}",
+        }
+    )
+    await run_sync_task(source_name, False, None, None)
+
+
+def _queue_rerun(source_name: str, project_root: Any) -> None:
+    if source_name in _pending_reruns:
+        return
+    _pending_reruns.add(source_name)
+    task = asyncio.create_task(_rerun_when_free(source_name, project_root))
+    _rerun_tasks.add(task)
+    task.add_done_callback(_rerun_tasks.discard)
+    append_log_entry(
+        {
+            "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+            "level": "warning",
+            "source": source_name,
+            "message": (
+                f"{source_name} was already syncing, so this sync did not run. "
+                "It is queued and runs when the current sync ends."
+            ),
+        }
     )
 
 
@@ -189,6 +243,17 @@ async def run_sync_task(
         # Activity log entries are written by the subprocess (dlt_runner.py
         # run_source → log_activity). Do NOT write again here — it creates
         # duplicate entries in activity.jsonl.
+
+        if not success:
+            # the process may have died before it closed its own row
+            try:
+                record_failure(db_path, record_id, error_message or "Sync failed")
+            except Exception:
+                _logger.warning("sync_row_not_closed", source=source_name, exc_info=True)
+            # a plain sync refused because the source was already syncing is run once more
+            plain = not (full_refresh or start_date or end_date)
+            if plain and (result or {}).get("error_type") == ALREADY_RUNNING_ERROR_TYPE:
+                _queue_rerun(source_name, project_root)
 
         # Cleanup status file
         cleanup_sync_status(project_root, sync_id=sync_id)

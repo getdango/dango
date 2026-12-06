@@ -9,6 +9,7 @@ from __future__ import annotations
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -28,8 +29,10 @@ def setup_signal_handlers(watcher: Any) -> None:
     signal.signal(signal.SIGINT, signal_handler)
 
 
-def run_sync_command(project_root: Path) -> bool:
-    """Execute dango sync command"""
+def _run_sync_once(project_root: Path) -> tuple[bool, bool]:
+    """Run ``dango sync`` once. Returns (succeeded, refused_because_a_source_was_syncing)."""
+    from dango.ingestion.source_lock import ALREADY_RUNNING_PHRASE
+
     print(f"[FileWatcher] Triggering sync at {datetime.now().isoformat()}")
 
     try:
@@ -45,19 +48,76 @@ def run_sync_command(project_root: Path) -> bool:
 
         if result.returncode == 0:
             print("[FileWatcher] Sync completed successfully")
-            return True
-        else:
-            print(f"[FileWatcher] Sync failed with code {result.returncode}")
-            if result.stderr:
-                print(f"[FileWatcher] Error: {result.stderr[:500]}")
-            return False
+            return True, False
+        print(f"[FileWatcher] Sync failed with code {result.returncode}")
+        if result.stderr:
+            print(f"[FileWatcher] Error: {result.stderr[:500]}")
+        # the printed reason may wrap lines: compare with the whitespace collapsed
+        printed = " ".join(f"{result.stdout or ''} {result.stderr or ''}".split())
+        return False, ALREADY_RUNNING_PHRASE in printed
 
     except subprocess.TimeoutExpired:
         print("[FileWatcher] Sync timed out after 1 hour")
-        return False
+        return False, False
     except Exception as e:
         print(f"[FileWatcher] Sync error: {e}")
-        return False
+        return False, False
+
+
+def run_sync_command(project_root: Path) -> bool:
+    """Execute dango sync command"""
+    return _run_sync_once(project_root)[0]
+
+
+class SyncWithRerun:
+    """Runs the watcher's sync, and runs it once more later when a source was already syncing.
+
+    A source that is already syncing refuses a second sync. If that sync had listed its files
+    before the new file arrived, nobody would load the file, so one re-run is queued. However
+    many syncs are refused meanwhile there is one queued re-run, and a re-run that is refused
+    again is queued again (a sync is running, so it ends). A sync that succeeds drops it.
+    """
+
+    def __init__(self, project_root: Path, delay_seconds: float) -> None:
+        self.project_root = project_root
+        self.delay_seconds = delay_seconds
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+
+    def run(self) -> bool:
+        """Run the sync once; queue or drop the re-run depending on the outcome."""
+        succeeded, refused = _run_sync_once(self.project_root)
+        if refused:
+            self._queue()
+        elif succeeded:
+            self._drop_queued()
+        return succeeded
+
+    def _queue(self) -> None:
+        with self._lock:
+            if self._timer is not None:
+                print("[FileWatcher] A sync re-run is already queued")
+                return
+            self._timer = threading.Timer(self.delay_seconds, self._rerun)
+            self._timer.daemon = True
+            self._timer.start()
+        print(
+            "[FileWatcher] A source was already syncing, so its new files were not loaded. "
+            f"A sync re-run is queued in {int(self.delay_seconds)}s"
+        )
+
+    def _drop_queued(self) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+                print("[FileWatcher] Queued sync re-run dropped: the sync that just ran succeeded")
+
+    def _rerun(self) -> None:
+        with self._lock:
+            self._timer = None
+        print("[FileWatcher] Running the queued sync re-run")
+        self.run()
 
 
 def run_dbt_command(project_root: Path, changed_files: list[Any] | None = None) -> bool:
@@ -242,12 +302,13 @@ def main() -> None:
 
     # Target 1: Data files → sync (auto-generates staging + dbt)
     if platform.auto_sync:
+        syncer = SyncWithRerun(project_root, max(30, platform.debounce_seconds))
 
         def file_callback(event_data: dict) -> None:
             """Data file changes → trigger sync"""
             files = event_data["files"]
             print(f"[FileWatcher] File changes detected, triggering sync for {len(files)} files")
-            run_sync_command(project_root)
+            syncer.run()
 
         multi_watcher.add_watch_target(
             name="file_sync",

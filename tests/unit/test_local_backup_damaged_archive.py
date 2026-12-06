@@ -52,6 +52,23 @@ class TestSafetyBackupInProgress:
 
         assert list((tmp_path / ".dango" / "backups").glob("*.tar.gz")) == []
 
+    def test_while_it_is_written_no_archive_name_exists_yet(self, tmp_path: Path) -> None:
+        """A process killed outright leaves no cleanup: what it leaves must not look finished."""
+        from dango.cli.commands.local_backup import _create_safety_backup
+
+        (tmp_path / "dbt" / "models").mkdir(parents=True)
+        (tmp_path / "dbt" / "models" / "a.sql").write_text("select 1", encoding="utf-8")
+        seen: list[list[str]] = []
+
+        def look(*_args: Any, **_kwargs: Any) -> None:
+            backups = tmp_path / ".dango" / "backups"
+            seen.append([p.name for p in backups.glob("*.tar.gz")])
+
+        with patch(f"{_LB}.add_tree", side_effect=look):
+            _create_safety_backup(tmp_path)
+
+        assert seen and all(names == [] for names in seen)
+
     def test_a_finished_one_is_a_normal_archive(self, tmp_path: Path) -> None:
         from dango.cli.commands.local_backup import _create_safety_backup
 

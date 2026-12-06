@@ -15,6 +15,7 @@ from pathlib import Path
 from rich.console import Console
 
 from dango.exceptions import format_structured_error
+from dango.utils.dbt_child import record_dbt_child
 from dango.utils.duckdb_lock_text import is_lock_error_text
 
 console = Console()
@@ -131,17 +132,18 @@ def run_dbt_models(
         cmd.append("--full-refresh")
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=dbt_dir,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
-            text=True,
-            timeout=300,  # 5 minute timeout
-            env=_dbt_telemetry_env(),
-            encoding="utf-8",
-            errors="replace",
-        )
+        with record_dbt_child(project_root):
+            result = subprocess.run(
+                cmd,
+                cwd=dbt_dir,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
+                text=True,
+                timeout=300,  # 5 minute timeout
+                env=_dbt_telemetry_env(),
+                encoding="utf-8",
+                errors="replace",
+            )
 
         output = result.stdout + result.stderr
 
@@ -235,17 +237,18 @@ def run_dbt_snapshots(
         cmd.extend(["--select", select])
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=dbt_dir,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
-            text=True,
-            timeout=300,  # 5 minute timeout
-            env=_dbt_telemetry_env(),
-            encoding="utf-8",
-            errors="replace",
-        )
+        with record_dbt_child(project_root):
+            result = subprocess.run(
+                cmd,
+                cwd=dbt_dir,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
+                text=True,
+                timeout=300,  # 5 minute timeout
+                env=_dbt_telemetry_env(),
+                encoding="utf-8",
+                errors="replace",
+            )
 
         if result.returncode == 0:
             return (True, result.stdout + result.stderr)
@@ -306,25 +309,26 @@ def generate_dbt_docs(project_root: Path) -> tuple[bool, str]:
     dbt_cmd = _get_dbt_executable()
 
     try:
-        result = subprocess.run(
-            [
-                dbt_cmd,
-                "docs",
-                "generate",
-                "--project-dir",
-                str(dbt_dir),
-                "--profiles-dir",
-                str(dbt_dir),
-            ],
-            cwd=dbt_dir,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
-            text=True,
-            timeout=60,
-            env=_dbt_telemetry_env(),
-            encoding="utf-8",
-            errors="replace",
-        )
+        with record_dbt_child(project_root):
+            result = subprocess.run(
+                [
+                    dbt_cmd,
+                    "docs",
+                    "generate",
+                    "--project-dir",
+                    str(dbt_dir),
+                    "--profiles-dir",
+                    str(dbt_dir),
+                ],
+                cwd=dbt_dir,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
+                text=True,
+                timeout=60,
+                env=_dbt_telemetry_env(),
+                encoding="utf-8",
+                errors="replace",
+            )
 
         return (result.returncode == 0, result.stdout + result.stderr)
 
