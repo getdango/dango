@@ -245,5 +245,6 @@ def webhook_test(ctx: click.Context, name: str) -> None:
             console.print(f"[green]Success![/green] Status: {resp.status_code}")
         else:
             console.print(f"[red]Failed.[/red] Status: {resp.status_code}")
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        # InvalidURL is not an HTTPError: httpx raises it before connecting
         console.print(f"[red]Error:[/red] {escape(str(exc))}")

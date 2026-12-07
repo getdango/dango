@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from dango.utils.atomic_files import write_text_atomic
+from dango.utils.possible_duplicates import history_field, read_warning
 from dango.utils.redact import redact_error_fields
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,11 @@ def save_sync_history_entry(project_root: Path, source_name: str, entry: dict[st
 
     try:
         history = _read_history_for_update(history_file)
+
+        # A saved "rows may be loaded twice" warning is noted in every entry until it is cleared
+        warning = read_warning(project_root, source_name)
+        if warning is not None and "possible_duplicates" not in entry:
+            entry = {**entry, "possible_duplicates": history_field(warning)}
 
         # Add new entry (error text can carry a source credential: redact it once, here)
         history.append(redact_error_fields(project_root, entry, source_name))

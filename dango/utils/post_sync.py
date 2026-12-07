@@ -818,8 +818,11 @@ def _deliver_to_webhooks(
             with httpx.Client(timeout=10.0) as client:
                 resp = client.post(webhook.url, json=json_payload)
             logger.info("webhook_delivered", webhook=webhook.name, status=resp.status_code)
-        except Exception:
-            logger.warning("webhook_delivery_error", webhook=webhook.name, exc_info=True)
+        except Exception as exc:
+            # one line with the error type: a traceback fills the `dango sync` output
+            logger.warning(
+                "webhook_delivery_error", webhook=webhook.name, error_type=type(exc).__name__
+            )
 
 
 def _send_analysis_webhook(

@@ -60,6 +60,27 @@ def _strip_generated_timestamp(content: str) -> str:
     return content
 
 
+def _endpoint_name(item: object) -> str:
+    """The resource name of one configured endpoint ("" when it has none).
+
+    A string is the name itself. A mapping (the wizard writes ``{"path": ..., "name": ...}`` for
+    rest_api) is named by its ``name``, else by its path with ``/`` turned into ``_``, the rule
+    the sync uses to name the table.
+    """
+    if isinstance(item, str):
+        return item
+    if not isinstance(item, dict):
+        return ""
+    name = item.get("name")
+    if isinstance(name, str) and name:
+        return name
+    path = item.get("path")
+    if not isinstance(path, str):
+        nested = item.get("endpoint")
+        path = nested.get("path") if isinstance(nested, dict) else None
+    return path.strip("/").replace("/", "_") if isinstance(path, str) else ""
+
+
 class DbtModelGenerator:
     """
     Generates dbt staging models from data sources configuration.
@@ -267,7 +288,10 @@ class DbtModelGenerator:
                 )
 
                 if isinstance(resources, list) and resources:
-                    return resources
+                    # A rest_api endpoint is a mapping ({"path": ..., "name": ...}), the others
+                    # are plain names: either way the generator works with the table name.
+                    names = [_endpoint_name(item) for item in resources]
+                    return [name for name in names if name]
 
                 # Handle GA4 queries format - each query has a resource_name
                 queries = source_dict.get("queries", [])
@@ -835,6 +859,8 @@ class DbtModelGenerator:
                         "error": str(e),
                     }
                 )
+                # The sync prints the notices, so the error is not left unseen there
+                summary["source_notices"].append({"source": source.name, "error": str(e)})
 
         return summary
 

@@ -11,7 +11,7 @@ storage.
 |------|---------|----------------------|
 | `__init__.py` | Public exports | `SecureTokenStorage`, `MetabaseCredentialStore` |
 | `metabase_credentials.py` | Per-project Metabase admin-password storage outside the project tree | `MetabaseCredentialStore` |
-| `metabase_config.py` | Metabase metadata and administrator-credential access boundary | `load_metabase_metadata`, `resolve_metabase_url` (host-side URL: metadata, then configured port, then 3000; tested by `test_resolve_metabase_url.py`), `load_metabase_admin_credentials`, `write_metabase_metadata` |
+| `metabase_config.py` | Metabase metadata and administrator-credential access boundary | `load_metabase_metadata`, `resolve_metabase_url` (host-side URL: metadata, then configured port, then 3000; tested by `test_resolve_metabase_url.py`), `load_metabase_admin_credentials`, `write_metabase_metadata`, `update_metabase_metadata` (atomic one-key rewrite of an existing file; refuses any password-like key except an unchanged legacy `admin.password`) |
 | `token_storage.py` | Token encryption/decryption with OS keychain key storage | `SecureTokenStorage` |
 | `legacy_backup_artifacts.py` | Lists files in `.dango/backups` and `dango-backup-*` that Dango did not make, for the "restrict access or remove old backups" warning. Dango's own `pre-upgrade-<UTC time>` folders and `pre-restore-<time>-<id>.tar.gz` (and `.part`) archives are never listed, so the warning never advises deleting them; the `comments` folder counts as Dango's | `find_legacy_backup_artifacts` |
 

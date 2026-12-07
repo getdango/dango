@@ -1797,6 +1797,8 @@ def {module_name}_resource(api_key: str):
                 # Skip auth credential params when user selected "none" auth
                 if param["name"] == "auth_token_env" and params.get("auth_type") == "none":
                     continue
+                if param.get("prompt_in_wizard") is False:
+                    continue  # asked about in its own step (the date check below)
                 value = self._prompt_parameter(
                     param, source_name, source_type_display, metadata, required=False
                 )
@@ -1806,7 +1808,16 @@ def {module_name}_resource(api_key: str):
                 if value is not None:
                     params[param["name"]] = value
 
+        if source_type_key in ("csv", "local_files"):
+            params.update(self._ask_date_formats(source_type_key, params))
+
         return params
+
+    def _ask_date_formats(self, source_type: str, params: dict[str, Any]) -> dict[str, str]:
+        """Sample the source's CSV files and ask how ambiguous dates are written (see module)."""
+        from dango.cli.date_format_prompt import ask_date_formats
+
+        return ask_date_formats(self.project_root, params, console)
 
     def _prompt_parameter(
         self,

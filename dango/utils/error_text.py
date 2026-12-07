@@ -9,6 +9,7 @@ from pathlib import Path
 
 from rich.markup import escape
 
+from dango.utils.dlt_data_error_text import error_text
 from dango.utils.dlt_error_text import rewrite_dlt_advice
 from dango.utils.duckdb_lock_text import rewrite_lock_text
 from dango.utils.redact import redact_project_text
@@ -26,10 +27,12 @@ def redacted_error_text(
 ) -> str:
     """Plain text of *error* with secrets masked (for stored text and printed errors).
 
+    A dlt error that quotes a row's values is described without them (``dlt_data_error_text``).
     dlt's command-line advice after a failed load is replaced by Dango's wording, naming
     *source_name* when it is known (``kept=False``: the failed load was a staged full refresh).
     """
-    return rewrite_dlt_advice(redact_project_text(project_root, str(error)), source_name, kept=kept)
+    text = redact_project_text(project_root, error_text(error))
+    return rewrite_dlt_advice(text, source_name, kept=kept)
 
 
 def rich_error_text(
