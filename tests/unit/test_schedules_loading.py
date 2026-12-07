@@ -191,7 +191,7 @@ class TestReloadSchedules:
             "kwargs": {
                 "schedule_name": "my_sync",
                 "sources": ["csv"],
-                "project_root": "/tmp/project",
+                "project_root": str(Path("/tmp/project")),
                 "skip_dbt": False,
             }
         }
@@ -398,7 +398,7 @@ class TestReloadSchedules:
             "kwargs": {
                 "schedule_name": "my_sync",
                 "sources": ["old_source"],
-                "project_root": "/tmp/project",
+                "project_root": str(Path("/tmp/project")),
                 "skip_dbt": False,
             },
             "next_run_time": old_next_run,
@@ -425,7 +425,7 @@ class TestReloadSchedules:
             "kwargs": {
                 "schedule_name": "my_sync",
                 "sources": ["csv"],
-                "project_root": "/tmp/project",
+                "project_root": str(Path("/tmp/project")),
                 "skip_dbt": False,
                 "_timeout_minutes": 30,
             }
@@ -458,7 +458,7 @@ class TestReloadSchedules:
             "kwargs": {
                 "schedule_name": "my_sync",
                 "sources": ["old_source"],
-                "project_root": "/tmp/project",
+                "project_root": str(Path("/tmp/project")),
                 "skip_dbt": False,
             },
             "next_run_time": old_next_run,

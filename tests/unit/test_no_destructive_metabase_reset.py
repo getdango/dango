@@ -98,6 +98,9 @@ def test_no_source_file_instructs_or_performs_a_volume_removal() -> None:
         str(path.relative_to(root))
         for path in root.rglob("*.py")
         if path.name != "docker_audit.py"
-        and ("docker volume rm" in path.read_text() or "_reset_metabase_volume" in path.read_text())
+        and (
+            "docker volume rm" in path.read_text(encoding="utf-8")
+            or "_reset_metabase_volume" in path.read_text(encoding="utf-8")
+        )
     ]
     assert offenders == []

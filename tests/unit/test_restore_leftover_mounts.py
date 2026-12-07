@@ -26,7 +26,6 @@ from dango.cli.commands.remote import remote
 from dango.exceptions import CloudProvisioningError
 from dango.platform.cloud import backup, restore_rename
 from dango.platform.cloud import backup_restore as br
-from dango.platform.cloud import scheduled_backup as sb
 from dango.platform.cloud.ssh import CommandResult, SSHManager
 from tests.factories.backup_shell import ShellSSH, run_spaces_restore
 
@@ -248,6 +247,8 @@ def _kept_files(root: Path, prefix: str) -> list[Path]:
 def test_scheduled_restore_keeps_a_mounted_leftover_and_succeeds(
     tmp_path: Path, prefix: str
 ) -> None:
+    from dango.platform.cloud import scheduled_backup as sb
+
     project = _spaces_layout(tmp_path)
     table = _write_table(tmp_path / "mountinfo")
     private = tmp_path / "private"
@@ -265,6 +266,8 @@ def test_scheduled_restore_keeps_a_mounted_leftover_and_succeeds(
 
 
 def test_scheduled_restore_refused_early_keeps_a_mounted_staging(tmp_path: Path) -> None:
+    from dango.platform.cloud import scheduled_backup as sb
+
     project = _spaces_layout(tmp_path, with_h2=True)
     table = _write_table(tmp_path / "mountinfo")
     with (
@@ -279,6 +282,8 @@ def test_scheduled_restore_refused_early_keeps_a_mounted_staging(tmp_path: Path)
 def test_a_private_directory_that_failed_setup_is_not_removed_through_a_mount(
     tmp_path: Path,
 ) -> None:
+    from dango.platform.cloud import scheduled_backup as sb
+
     root = tmp_path / "private"
     table = _write_table(tmp_path / "mountinfo")
     mkdtemp = _mounting(table, tempfile.mkdtemp, "dango-restore-kept")
@@ -301,6 +306,8 @@ def test_a_private_directory_that_failed_setup_is_not_removed_through_a_mount(
 
 
 def test_scheduled_backup_staging_with_a_mount_is_kept(tmp_path: Path) -> None:
+    from dango.platform.cloud import scheduled_backup as sb
+
     project = tmp_path / "project"
     project.mkdir()
     (tmp_path / "tmp").mkdir()

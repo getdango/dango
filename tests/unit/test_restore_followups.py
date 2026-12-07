@@ -19,7 +19,6 @@ import pytest
 from dango.exceptions import CloudProvisioningError
 from dango.platform.cloud import backup
 from dango.platform.cloud import backup_restore as br
-from dango.platform.cloud import scheduled_backup as sb
 from dango.platform.cloud.ssh import CommandResult
 from tests.factories.backup_shell import ShellSSH, shim_env
 
@@ -67,6 +66,8 @@ def test_private_dir_command_refuses_untrusted_srv_root(tmp_path: Path) -> None:
 
 
 def test_scheduled_staging_refuses_untrusted_srv_root(tmp_path: Path) -> None:
+    from dango.platform.cloud import scheduled_backup as sb
+
     real = tmp_path / "real"
     real.mkdir()
     link = tmp_path / "srv"

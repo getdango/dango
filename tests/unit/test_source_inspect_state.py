@@ -200,6 +200,7 @@ class TestSourceInspectStateCommand:
     ) -> None:
         # Isolate HOME so any incidental local-cache check doesn't touch the real ~/.dlt
         monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fakehome"))
 
         src = _make_mock_source(name="test_src")
         mock_config = _make_config([src])
@@ -221,6 +222,7 @@ class TestSourceInspectStateCommand:
     ) -> None:
         """A CSV-like source has no _dlt_pipeline_state table at all."""
         monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fakehome"))
 
         src = _make_mock_source(name="csv_src")
         mock_config = _make_config([src])
@@ -245,6 +247,7 @@ class TestSourceInspectStateCommand:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fakehome"))
 
         src = _make_mock_source(name="test_src")
         mock_config = _make_config([src])
@@ -265,6 +268,7 @@ class TestSourceInspectStateCommand:
     ) -> None:
         """No warehouse.duckdb at all — never synced anything."""
         monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fakehome"))
         src = _make_mock_source(name="test_src")
         mock_config = _make_config([src])
 
@@ -279,6 +283,7 @@ class TestSourceInspectStateCommand:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fakehome"))
         mock_config = _make_config([_make_mock_source(name="other_src")])
 
         with patch("dango.config.get_config", return_value=mock_config):
@@ -294,6 +299,7 @@ class TestSourceInspectStateCommand:
         fake_home = tmp_path / "fakehome"
         fake_home.mkdir()
         monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("USERPROFILE", str(fake_home))
 
         src = _make_mock_source(name="test_src")
         mock_config = _make_config([src])
@@ -322,6 +328,7 @@ class TestSourceInspectStateCommand:
         issued.
         """
         monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "fakehome"))
 
         src = _make_mock_source(name="test_src")
         mock_config = _make_config([src])
