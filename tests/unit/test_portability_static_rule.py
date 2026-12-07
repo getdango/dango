@@ -22,6 +22,7 @@ SERVER_ONLY = ("dango/platform/cloud/", "dango/runtime/")
 # Each name is documented by CPython as Unix-only (absent on Windows): the ``posix`` module (Windows has
 # ``nt``), os.setpgrp/fork/forkpty/openpty/mkfifo/nice/wait/WNOHANG, signal.SIGQUIT/SIGUSR2/SIGCHLD/SIGPIPE/
 # setitimer/getitimer. ``os.waitpid`` and ``os.getppid`` exist on Windows and are deliberately not listed.
+# The ``dir_fd`` keywords of ``os`` functions raise NotImplementedError on Windows.
 UNIX_ONLY_MODULES = frozenset({"fcntl", "pwd", "grp", "resource", "termios", "posix"})
 UNIX_ONLY_ATTRS = {
     "os": frozenset(
@@ -47,6 +48,20 @@ UNIX_ONLY_ATTRS = {
             "nice",
             "wait",
             "WNOHANG",
+            "O_NOCTTY",
+            "O_CLOEXEC",
+            "getegid",
+            "setuid",
+            "setgid",
+            "seteuid",
+            "setegid",
+            "lchown",
+            "getgroups",
+            "setgroups",
+            "initgroups",
+            "uname",
+            "statvfs",
+            "getloadavg",
         }
     ),
     "signal": frozenset(
@@ -65,6 +80,9 @@ UNIX_ONLY_ATTRS = {
         }
     ),
 }
+
+
+DIR_FD_KEYWORDS = frozenset({"dir_fd", "src_dir_fd", "dst_dir_fd"})
 
 
 def _is_sys_platform(node: ast.expr) -> bool:
@@ -169,7 +187,8 @@ class _Checker:
          expression, for that attribute only.
     ``getattr(os, "x", default)`` is never flagged because the attribute is not an Attribute node; the
     two-argument ``getattr(os, "x")`` (no default) is flagged. ``import os as _os`` / ``import signal as s``
-    aliases are resolved; ``from os import fchmod [as f]`` is flagged at the import.
+    aliases are resolved; ``from os import fchmod [as f]`` is flagged at the import. A ``dir_fd``,
+    ``src_dir_fd`` or ``dst_dir_fd`` keyword other than ``None`` is flagged outside a platform guard.
     """
 
     def __init__(self, aliases: dict[str, str]) -> None:
@@ -264,6 +283,13 @@ class _Checker:
             and (node.value.id, node.attr) not in ctx.present
         ):
             self.found.append((node.lineno, node.attr))
+        if isinstance(node, ast.Call) and not ctx.safe:
+            self.found.extend(
+                (node.lineno, keyword.arg)
+                for keyword in node.keywords
+                if keyword.arg in DIR_FD_KEYWORDS
+                and not (isinstance(keyword.value, ast.Constant) and keyword.value.value is None)
+            )
         for child in ast.iter_child_nodes(node):
             self.walk(child, ctx)
 
@@ -335,6 +361,12 @@ def test_server_only_packages_exist() -> None:
         ("import signal\nsignal.signal(signal.SIGALRM, h)\n", ["SIGALRM"]),
         ("import signal\nsignal.alarm(3)\n", ["alarm"]),
         ("from os import killpg\n", ["killpg"]),
+        ("import os\nos.O_NOCTTY | os.O_CLOEXEC\n", ["O_NOCTTY", "O_CLOEXEC"]),
+        ("import os\nos.open('f', os.O_RDONLY, dir_fd=3)\n", ["dir_fd"]),
+        (
+            "import os\nos.replace('a', 'b', src_dir_fd=d, dst_dir_fd=d)\n",
+            ["src_dir_fd", "dst_dir_fd"],
+        ),
         ("import os\nx = getattr(os, 'killpg')\n", ["killpg"]),
         ("import os as _os\nx = getattr(_os, 'killpg')\n", ["killpg"]),
         # an ImportError handler body and the else branch do not inherit the import guard
@@ -408,6 +440,8 @@ def test_checker_detects(source: str, names: list[str]) -> None:
         "import os as _os\nfd = getattr(_os, 'O_NOFOLLOW', 0)\n",
         "import os as _os\nif hasattr(_os, 'fchmod'):\n    _os.fchmod(1, 0)\n",
         "import os\nos.getcwd()\n",
+        "import os\nos.stat('f', dir_fd=None)\n",
+        "import os, sys\nif sys.platform != 'win32':\n    os.stat('f', dir_fd=3)\n",
         "import signal\nsigs = [signal.SIGINT, getattr(signal, 'SIGHUP', None)]\n",
         "import os\nif hasattr(os, 'fchmod'):\n    os.fchmod(1, 0o600)\n",
         "import os\nx = os.getuid() if hasattr(os, 'getuid') else 0\n",
@@ -421,3 +455,29 @@ def test_checker_detects(source: str, names: list[str]) -> None:
 )
 def test_checker_accepts(source: str) -> None:
     assert find_unguarded(source) == []
+
+
+# platform/cloud holds code that a person's own computer runs (ssh.py generates the deploy key)
+# next to server code, so the package-wide exemption above is too wide. Every module in it is held
+# to the rule except these, which call POSIX-only APIs.
+CLOUD_NOT_HELD = frozenset(
+    {
+        "backup_destination.py",
+        "backup_fd_copy.py",
+        "metabase_pin.py",
+        "scheduled_backup.py",
+        "server_compose.py",
+    }
+)
+
+
+def test_cloud_modules_outside_the_exception_list_follow_the_rule() -> None:
+    cloud = PACKAGE / "platform" / "cloud"
+    assert all((cloud / name).is_file() for name in CLOUD_NOT_HELD)
+    found = [
+        (path.name, name)
+        for path in sorted(cloud.rglob("*.py"))
+        if path.name not in CLOUD_NOT_HELD
+        for _line, name in find_unguarded(path.read_text(encoding="utf-8"))
+    ]
+    assert not found, f"unguarded Unix-only use in platform/cloud: {found}"

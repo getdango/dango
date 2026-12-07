@@ -1,7 +1,7 @@
 """tests/unit/test_failure_injection_dlt_sync_persistent.py
 
-A dlt plain sync of merge and append tables that hits an error which repeats on every retry, at
-any write, loses no row, and the next sync loads nothing twice.
+A dlt plain sync (replace, merge and append tables) that hits an error which repeats on every
+retry, at any write, loses no row, and the next sync loads nothing twice.
 """
 
 from __future__ import annotations
@@ -16,7 +16,12 @@ from tests.factories.failure_injection import PERSISTENT, first_occurrences
 
 pytestmark = pytest.mark.unit
 
-CASES = [("dlt-incremental-plain-sync", PERSISTENT)]
+CASES = [
+    ("dlt-incremental-plain-sync", PERSISTENT),
+    ("dlt-plain-sync", PERSISTENT),
+    ("dlt-replace-plain-sync", PERSISTENT),
+    ("native-replace-plain-sync", PERSISTENT),
+]
 
 
 @pytest.fixture(scope="module")

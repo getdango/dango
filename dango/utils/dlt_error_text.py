@@ -53,6 +53,14 @@ STAGED_PARTIAL_TEXT = (
 )
 
 
+def dlt_advice_sentences(text: str) -> list[str]:
+    """dlt's own pending-package and partial-load sentences in *text* (they name no data).
+
+    Used when an error's text is rebuilt from parts, so the advice still follows the cause.
+    """
+    return [m.group(0) for m in (_PARTIAL.search(text), _PENDING.search(text)) if m]
+
+
 def rewrite_dlt_advice(text: str, source_name: str | None = None, *, kept: bool = True) -> str:
     """*text* with dlt's pending-package and partial-load advice replaced by Dango's wording.
 

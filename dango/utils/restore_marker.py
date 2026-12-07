@@ -1,0 +1,78 @@
+"""dango/utils/restore_marker.py
+
+The marker of a local restore that has not finished: while it exists, no source is synced.
+
+``dango backup restore`` writes it before it changes anything in a project whose warehouse it
+replaces, and removes it once the warehouse and dlt's sync state agree again.  A restore that is
+killed cannot clean up, so the marker stays and the next sync is refused.  Local code: runs on
+Windows, macOS and Linux.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import tempfile
+from pathlib import Path
+from typing import Any
+
+#: Under ``.dango/state``, which backups leave out and git ignores.
+MARKER = ".dango/state/restore_incomplete.json"
+
+
+def read_marker(project_root: Path) -> dict[str, Any] | None:
+    """The marker's content; ``None`` without one, ``{}`` when it cannot be read."""
+    path = project_root / MARKER
+    if not os.path.lexists(path):
+        return None
+    try:
+        content = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return content if isinstance(content, dict) else {}
+
+
+def write_marker(project_root: Path, archive: Path, pipelines: list[str]) -> None:
+    """Write the marker (raises ``OSError``).  The temporary file is new, never a planted link."""
+    path = project_root / MARKER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump({"archive": str(archive), "pipelines": pipelines}, handle)
+        os.chmod(tmp, 0o644)  # a restore run as root: the service user must read it
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def clear_marker(project_root: Path) -> None:
+    """Remove the marker if there is one (raises ``OSError``)."""
+    path = project_root / MARKER
+    if os.path.lexists(path):
+        path.unlink()
+
+
+def unfinished_restore_refusal(project_root: Path) -> str | None:
+    """Why no source may be synced, or ``None`` when no restore is unfinished."""
+    content = read_marker(project_root)
+    if content is None:
+        return None
+    archive = content.get("archive")
+    if isinstance(archive, str) and archive:
+        # A Windows path cannot contain '"', so double quotes are always enough there.
+        target = f'"{archive}"' if os.name == "nt" else shlex.quote(archive)
+    else:
+        target = "<backup file>"
+    return (
+        "A `dango backup restore` of this project did not finish, so the warehouse and the "
+        "saved sync position may not match and a sync could skip or duplicate rows. Run "
+        f"`dango stop`, then `dango backup restore {target} --yes` (or restore another backup "
+        "that includes the warehouse). Syncs are refused until a restore completes. "
+        "`dango backup` lists the backups in .dango/backups, including the safety backup taken "
+        "before the unfinished restore. If no backup is left, delete "
+        f"{MARKER} to sync anyway; rows loaded since the backup may then be missing or loaded "
+        "twice."
+    )

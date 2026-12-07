@@ -80,6 +80,17 @@ def require_project_context(ctx: click.Context) -> Path:
         raise click.Abort() from e
 
 
+def require_push_platform() -> None:
+    """Exit with a plain message, before any resource is made, where deploy and push cannot run."""
+    from dango.exceptions import CloudProvisioningError
+    from dango.platform.cloud.rsync_transport import require_push_supported
+
+    try:
+        require_push_supported()
+    except CloudProvisioningError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 def print_error(message: str) -> None:
     """Print error message."""
     console.print(f"[red]Error:[/red] {message}")

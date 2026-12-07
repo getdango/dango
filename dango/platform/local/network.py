@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.process import pid_alive
 from dango.utils.safe_names import contained_child
 
@@ -58,8 +59,7 @@ class NetworkConfig:
 
     def save_routing(self, routing: dict[str, Any]) -> None:
         """Save routing.json"""
-        with open(self.routing_file, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(routing, f, indent=2)
+        write_text_atomic(self.routing_file, json.dumps(routing, indent=2))
 
     def allocate_port(self) -> int:
         """
@@ -390,8 +390,7 @@ class HostsManager:
         if not self.backup_file.exists():
             with open(self.HOSTS_FILE, encoding="utf-8") as f:
                 content = f.read()
-            with open(self.backup_file, "w", encoding="utf-8", newline="\n") as f:
-                f.write(content)
+            write_text_atomic(self.backup_file, content)
 
     def get_dango_domains(self) -> list[str]:
         """Get list of domains currently in /etc/hosts"""
