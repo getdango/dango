@@ -97,6 +97,24 @@ class TestRaggedCsvRows:
         assert "a.csv" in result["error"]
         assert "more fields" in result["error"]
 
+    def test_a_trailing_delimiter_on_every_line_still_loads(self, env: Env) -> None:
+        env.put("a.csv", "id,name,city,\n" + "".join(f"{i},n{i},c{i},\n" for i in range(1, 50)))
+        result = env.sync()
+        assert result["status"] == "success", result
+        assert env.columns() == ["id", "name", "city", "column3"]
+        assert env.count() == 49
+
+    def test_a_header_named_like_an_unnamed_column_loads(self, env: Env) -> None:
+        env.put("a.csv", "a,column1\n1,2\n")
+        assert env.sync()["status"] == "success"
+        assert env.columns() == ["a", "column1"]
+
+    def test_a_well_formed_file_is_read_as_it_always_was(self, env: Env) -> None:
+        env.put("a.csv", "id,name\n1,x\n2,y\n")
+        env.put("b.csv", "id,name,city\n" + GOOD + "201,short\n")
+        env.sync()
+        assert env.loader._padded_reads == {str(env.dir / "b.csv")}
+
     def test_headerless_file_is_not_taken_for_extra_fields(self, env: Env) -> None:
         env.put("a.csv", "1,2,3\n4,5,6\n")
         assert env.sync()["status"] == "success"
@@ -170,7 +188,7 @@ class TestNonUtf8Text:
 
 @pytest.mark.unit
 class TestReservedColumnNames:
-    @pytest.mark.parametrize("name", ["_dango_filename", "_DANGO_LOADED_AT"])
+    @pytest.mark.parametrize("name", ["_dango_filename", "_DANGO_LOADED_AT", "_dango_other"])
     def test_message_asks_for_a_rename_not_for_removing_the_source(
         self, env: Env, name: str
     ) -> None:
@@ -203,6 +221,15 @@ class TestFilesOfBlankLines:
         assert env.columns() == ["id", "name"]
         assert env.count() == 2
         assert result["empty_files"] == ["a.csv"]
+
+    def test_a_loaded_file_that_becomes_blank_is_named_and_keeps_its_rows(self, env: Env) -> None:
+        env.put("a.csv", "id,name\n1,x\n2,y\n")
+        env.sync()
+        env.put("a.csv", "\n\n")
+        result = env.sync()
+        assert [f["file"] for f in result["failed_files"]] == ["a.csv"]
+        assert "earlier rows were kept" in result["failed_files"][0]["reason"]
+        assert env.count() == 2
 
     def test_only_a_blank_file_is_not_a_success(self, env: Env) -> None:
         env.put("a.csv", "\n\n\n")

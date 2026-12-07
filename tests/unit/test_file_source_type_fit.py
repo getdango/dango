@@ -42,6 +42,21 @@ class Env:
         finally:
             con.close()
 
+    def type_of(self, column: str, table: str = "x") -> str:
+        con = duckdb.connect(str(self.db), read_only=True)
+        try:
+            rows = con.execute(f"DESCRIBE raw_x.{table}").fetchall()
+        finally:
+            con.close()
+        return str(next(r[1] for r in rows if r[0] == column))
+
+    def query_one(self, sql: str) -> Any:
+        con = duckdb.connect(str(self.db), read_only=True)
+        try:
+            return con.execute(sql).fetchone()[0]
+        finally:
+            con.close()
+
     def files(self) -> list[str]:
         con = duckdb.connect(str(self.db), read_only=True)
         try:
@@ -90,15 +105,6 @@ class TestLossyCastsAreMismatches:
         env.put("b.csv", "d\n2026-01-02 23:59:59\n")
         _refused(env.sync())
         assert len(env.rows("d")) == 1
-
-    def test_same_batch_refused_with_and_without_the_flag(self, tmp_path: Path) -> None:
-        for flag in (False, True):
-            env = Env(tmp_path / str(flag))
-            env.put("a.csv", "amount\n10\n20\n")
-            env.put("b.csv", "amount\n10.50\n0.99\n")
-            _refused(env.sync(allow_schema_changes=flag))
-            assert env.rows("amount") == [10, 20]
-            assert env.files() == ["a.csv"]
 
     def test_later_sync_with_the_flag_still_refused(self, env: Env) -> None:
         env.put("a.csv", "amount\n10\n20\n")
@@ -178,3 +184,76 @@ class TestLosslessCastsStillLoad:
         env.put("b.json", '[{"id":2,"addr":{"city":"y"}}]')
         assert env.sync()["status"] == "success"
         assert env.rows("id") == [1, 2]
+
+
+@pytest.mark.unit
+class TestNewTableTakesTheTypeEveryFileFits:
+    """A table made in this run is still empty: each column gets a type all new files fit."""
+
+    @pytest.mark.parametrize("flag", [False, True])
+    def test_same_batch_loads_every_file_exactly(self, tmp_path: Path, flag: bool) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "amount\n10\n20\n")
+        env.put("b.csv", "amount\n10.50\n0.99\n")
+        assert env.sync(allow_schema_changes=flag)["status"] == "success"
+        assert env.type_of("amount") == "DOUBLE"
+        assert env.rows("amount") == [0.99, 10.0, 10.5, 20.0]
+        assert env.files() == ["a.csv", "b.csv"]
+
+    def test_leading_zeros_widen_to_text(self, env: Env) -> None:
+        env.put("a.csv", "zip\n12345\n")
+        env.put("b.csv", "zip\n01234\n00501\n")
+        assert env.sync()["status"] == "success"
+        assert env.type_of("zip") == "VARCHAR"
+        assert env.rows("zip") == ["00501", "01234", "12345"]
+
+    def test_date_and_timestamp_widen_to_timestamp(self, env: Env) -> None:
+        env.put("a.csv", "d\n2026-01-01\n")
+        env.put("b.csv", "d\n2026-01-02 23:59:59\n")
+        assert env.sync()["status"] == "success"
+        assert env.type_of("d") == "TIMESTAMP"
+        assert str(env.rows("d")[1]) == "2026-01-02 23:59:59"
+
+    def test_struct_gets_the_fields_of_every_file(self, tmp_path: Path) -> None:
+        env = Env(tmp_path, "*.json")
+        env.put("a.json", '[{"id":1,"addr":{"city":"x"}}]')
+        env.put("b.json", '[{"id":2,"addr":{"city":"y","zip":"1"}}]')
+        assert env.sync()["status"] == "success"
+        assert "zip" in env.type_of("addr")
+        assert env.query_one("SELECT addr.zip FROM raw_x.x WHERE id = 2") == "1"
+
+    def test_files_that_fit_leave_the_types_alone(self, env: Env) -> None:
+        env.put("a.csv", "n\n1\n2\n")
+        env.put("b.csv", "n\n10.0\n")
+        assert env.sync()["status"] == "success"
+        assert env.type_of("n") == "BIGINT"
+
+    def test_a_table_that_holds_rows_is_never_widened(self, env: Env) -> None:
+        env.put("a.csv", "amount\n10\n20\n")
+        env.sync()
+        env.put("b.csv", "amount\n10.50\n")
+        _refused(env.sync())
+        assert env.type_of("amount") == "BIGINT"
+
+    def test_the_refusal_names_full_refresh_and_a_full_refresh_build_loads_all(
+        self, env: Env
+    ) -> None:
+        env.put("a.csv", "amount\n10\n20\n")
+        env.sync()
+        env.put("b.csv", "amount\n10.50\n0.99\n")
+        refused = env.sync()
+        _refused(refused)
+        assert "dango sync x --full-refresh" in refused["error"]
+        build = "x_build_1_pre_refresh_backup"
+        result = env.loader.load("x", env.config, "raw_x", table_name=build, record_as=build)
+        assert result["status"] == "success", result
+        assert env.type_of("amount", build) == "DOUBLE"
+        assert env.query_one(f"SELECT count(*) FROM raw_x.{build}") == 4
+        assert env.rows("amount") == [10, 20]  # the live table is untouched
+
+    def test_plus_sign_is_not_a_change(self, env: Env) -> None:
+        env.put("a.csv", "n\n1\n2\n")
+        env.sync()
+        env.put("b.csv", "n\n+5\n")
+        assert env.sync()["status"] == "success"
+        assert env.rows("n") == [1, 2, 5]
