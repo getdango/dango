@@ -17,9 +17,6 @@ pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-#: (module, definition, name) findings that are handled in a separate change.
-KNOWN = frozenset({("dango.platform.cloud.ssh", "SSHManager", "fchmod")})
-
 
 def _load_rule() -> Any:
     spec = importlib.util.spec_from_file_location(
@@ -164,7 +161,7 @@ def _package_sources() -> dict[str, str]:
 
 
 def test_local_code_reaches_no_unguarded_unix_only_server_function() -> None:
-    found = sorted(find_reached_findings(_package_sources()) - KNOWN)
+    found = sorted(find_reached_findings(_package_sources()))
     assert not found, f"Unix-only use reachable from a command on a person's computer: {found}"
 
 

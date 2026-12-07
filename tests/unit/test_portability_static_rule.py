@@ -462,7 +462,6 @@ def test_checker_accepts(source: str) -> None:
 # to the rule except these, which call POSIX-only APIs.
 CLOUD_NOT_HELD = frozenset(
     {
-        "backup.py",
         "backup_destination.py",
         "backup_fd_copy.py",
         "metabase_pin.py",
