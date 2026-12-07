@@ -64,6 +64,7 @@ from dango.platform.cloud.compose_helper import (
 )
 from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
+from dango.platform.cloud.restore_source_locks import hold_over_ssh
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
 from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError, fired_in
 from dango.platform.compose_exec import EXIT_BUSY
@@ -1043,6 +1044,9 @@ def restore_from_archive(
     A backup that holds Metabase's database is refused, before anything changes, when the
     server has no Metabase volume to restore it into; ``require_metabase_volume=False``
     (a migration onto a fresh server) restores the rest and records a warning instead.
+
+    So is a restore while a sync runs on the server. Every source's sync lock is held from
+    before the safety backup until the project is written (``restore_source_locks``).
     """
     if _start_time is None:
         _start_time = time.monotonic()
@@ -1077,9 +1081,13 @@ def restore_from_archive(
             metabase_vol = _get_metabase_volume_path(ssh)
             if metabase_vol is None and require_metabase_volume:
                 raise CloudProvisioningError(METABASE_VOLUME_MISSING)
+        # Before anything stops (stopping dango-web would end a sync it started) or changes.
+        locks = hold_over_ssh(ssh, SERVICE_PYTHON, PROJECT_DIR, staging)
     except BaseException:
         _remove_leftovers(ssh, [staging])
         raise
+    if locks.warning:
+        warnings.append(locks.warning)
     # From the safety backup on, the services are stopped: if this client dies, the guard
     # starts them again on the server.
     guard = ServiceGuard(ssh, warnings)
@@ -1120,12 +1128,14 @@ def restore_from_archive(
     except ComposeStopError:
         # stop_services left the services running (or put them back): a second start would wait on
         # the helper lock again for nothing.
+        locks.release()
         guard.disarm()
         _remove_leftovers(ssh, [staging])
         raise
     except BaseException as exc:
         # The safety backup stopped the services and the extracted archive holds project
         # data: put the services back and drop the copy before the interruption propagates.
+        locks.release()
         with contextlib.suppress(Exception):
             start_services(ssh)
             guard.disarm()  # only once the services were started here
@@ -1209,7 +1219,9 @@ def restore_from_archive(
                 restore_cmds.append(restore_backup_dir_cmd(staging, PROJECT_DIR, dpath, kept_dir))
             guard.checkpoint()
             # The last check runs in the copy's own command: a sleep just before it changes nothing.
-            _run_guarded(ssh, guard, " && ".join(restore_cmds), step="restore_files", timeout=300)
+            # The guard's check comes first: the lock prefix ends in `&&`, so a failed flock stops it.
+            copy_cmd = locks.copy_prefix + " && ".join(restore_cmds)
+            _run_guarded(ssh, guard, copy_cmd, step="restore_files", timeout=300)
             files_copied = True
             if ssh.exec_command(f"test -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')}").success:
                 warnings.append(DUPLICATE_ROWS_WARNING)
@@ -1225,7 +1237,8 @@ def restore_from_archive(
                     for h2 in ("metabase.db.mv.db", "metabase.db.trace.db")
                 ]
                 h2_cmds.append(clear_metabase_lock_state_cmd(PROJECT_DIR))
-                _run_guarded(ssh, guard, " && ".join(h2_cmds), step="restore_metabase", timeout=300)
+                h2_cmd = locks.copy_prefix + " && ".join(h2_cmds)
+                _run_guarded(ssh, guard, h2_cmd, step="restore_metabase", timeout=300)
             elif has_h2:
                 warnings.append("Metabase Docker volume not found — H2 restore skipped")
             _notify(on_progress, "restore_metabase", "done")
@@ -1261,6 +1274,7 @@ def restore_from_archive(
             _remove_leftovers(ssh, [p for p in (staging, private_dir, kept_dir) if p])
     finally:
         try:
+            locks.release()  # the project is written: syncs may run once services start
             _notify(on_progress, "start_services", "running")
         finally:
             try:

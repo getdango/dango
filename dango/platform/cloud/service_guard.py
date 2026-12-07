@@ -122,10 +122,17 @@ def fired_path(run_id: str) -> str:
 
 
 def guard_script(marker: str) -> str:
-    """The script the timer runs (no single quotes: it is passed single-quoted to systemd-run)."""
+    """The script the timer runs (no single quotes: it is passed single-quoted to systemd-run).
+
+    A restore's sync-lock holder (``restore_source_locks``, every process of it has DANGO-LOCKS in
+    its command line) does not count: it only waits, and lives as long as a paused client's
+    connection. A copy it waits for still counts.
+    """
     return (
         f"n=0; q=0; while [ $n -lt {MAX_POLLS} ]; do "
-        f'if pgrep -f "{BUSY_PATTERN}" >/dev/null; then q=0; '
+        f'b=0; for p in $(pgrep -f "{BUSY_PATTERN}"); do '
+        'grep -qs "DANGO-LOCK[S]" /proc/$p/cmdline || b=1; done; '
+        "if [ $b = 1 ]; then q=0; "
         f"else q=$((q+1)); [ $q -ge {QUIET_POLLS} ] && break; fi; "
         "n=$((n+1)); sleep 15; done; "
         f": > {marker}; systemctl start dango-web"

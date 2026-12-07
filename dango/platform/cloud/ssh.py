@@ -362,6 +362,30 @@ class CommandResult:
 # ---------------------------------------------------------------------------
 
 
+class RemoteProcess:
+    """A command started by :meth:`SSHManager.start_command` that is still running."""
+
+    def __init__(self, stdin: Any, stdout: Any) -> None:
+        self._stdin = stdin
+        self._stdout = stdout
+
+    def readline(self) -> str:
+        """One line of its output; ``""`` at the end. Raises ``TimeoutError`` after the timeout."""
+        return str(self._stdout.readline())
+
+    def close_stdin(self) -> None:
+        """End its input, as a dropped connection would."""
+        self._stdin.channel.shutdown_write()
+
+    def wait(self, seconds: float) -> bool:
+        """True when it ended within *seconds*."""
+        return bool(self._stdin.channel.status_event.wait(seconds))
+
+    def close(self) -> None:
+        """Close the command's channel."""
+        self._stdin.channel.close()
+
+
 class SSHManager:
     """SSH key management and remote execution for Dango cloud deployments.
 
@@ -736,9 +760,7 @@ class SSHManager:
         effective_timeout = timeout if timeout is not None else self.command_timeout
 
         try:
-            stdin, stdout_chan, stderr_chan = self._client.exec_command(
-                command, timeout=effective_timeout
-            )
+            _stdin, stdout_chan, stderr_chan = self._open_command(command, effective_timeout)
             stdout_data, stderr_data = read_streams(stdout_chan, stderr_chan, effective_timeout)
             exit_code: int = stdout_chan.channel.recv_exit_status()
         except pm.ChannelException as exc:
@@ -761,6 +783,26 @@ class SSHManager:
             )
 
         return result
+
+    def _open_command(self, command: str, timeout: int) -> tuple[Any, Any, Any]:
+        """(stdin, stdout, stderr) of *command*, started on the connected host."""
+        streams: tuple[Any, Any, Any] = self._client.exec_command(command, timeout=timeout)
+        return streams
+
+    def start_command(self, command: str, timeout: int | None = None) -> RemoteProcess:
+        """Start *command* and return at once; its input stays open until the caller closes it.
+
+        Raises:
+            CloudSSHError: If not connected or the channel cannot be opened.
+        """
+        self._require_connected()
+        pm = _ensure_paramiko()
+        effective_timeout = timeout if timeout is not None else self.command_timeout
+        try:
+            stdin, stdout, _stderr = self._open_command(command, effective_timeout)
+        except (pm.SSHException, OSError) as exc:
+            raise CloudSSHError(f"SSH error: {exc}") from exc
+        return RemoteProcess(stdin, stdout)
 
     # ------------------------------------------------------------------
     # SFTP file transfer
