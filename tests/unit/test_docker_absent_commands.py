@@ -10,6 +10,7 @@ import errno
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -65,6 +66,9 @@ def no_docker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     empty = tmp_path / "empty-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", os.pathsep.join([str(empty), sysconfig.get_path("scripts")]))
+    # a non-venv Python's scripts folder can be /usr/local/bin, where Docker Desktop installs docker
+    assert shutil.which("docker") is None or sys.platform == "win32"
+    assert shutil.which("docker-compose") is None or sys.platform == "win32"
     if sys.platform == "win32":
         real_execute_child = subprocess.Popen._execute_child
 
