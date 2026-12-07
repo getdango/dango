@@ -60,6 +60,9 @@ def replace_table(db: duckdb.DuckDBPyConnection, schema: str, table: str, stagin
     for name, sql in indexes:
         try:
             db.execute(sql)
+        except duckdb.BinderException as exc:  # a column it uses is gone, or has another type
+            why = "it uses a column the new rows do not have, or the new rows do not fit it"
+            raise _not_kept(schema, table, [name], why, exc) from None
         except duckdb.Error as exc:
             raise _not_kept(schema, table, [name], "the new rows do not fit it", exc) from None
     try:

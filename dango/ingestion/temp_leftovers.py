@@ -13,12 +13,18 @@ source's files:
 - its last four columns are exactly the loader's (``_dango_filename`` VARCHAR,
   ``_dango_file_mtime`` TIMESTAMP, ``_dango_loaded_at`` TIMESTAMP WITH TIME ZONE,
   ``_dango_deleted`` BOOLEAN, in that order);
+- it holds what one load wrote: one file name and one ``_dango_loaded_at`` time, 0 to 3600
+  seconds after the second in its name (the loader named the copy, then made it, so the time
+  follows the name; a real one was 0.18 s after). A source's raw table ends with the same four
+  columns, so a user's copy of it passes the column check; it fails this one (many load times,
+  or a name like a date, which as seconds is in 1970). When this cannot be checked, it fails;
 - every file name in it is recorded in ``_dango_file_metadata`` as loaded for this source, so its
   rows are already in the source's table (``_temp_schema_*`` names no source, so its files must
   also be recorded for no other source); a ``_temp_<source>_*`` copy with no rows holds nothing.
 
-A view, a table elsewhere, another source's copy or one holding a file that is not loaded is never
-changed; a loader-shaped copy that is kept gets a note with the statement that deletes it.
+A view, a table elsewhere, another source's copy, a copy that is not one load's, or one holding a
+file that is not loaded is never changed. A kept copy of one load that holds this source's files
+gets a note with the statement that deletes it; any other kept table gets no note.
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ LOADER_COLUMNS = [
     ("_dango_deleted", "BOOLEAN"),
 ]
 _SCHEMA_COPY = re.compile(r"_temp_schema_\d+")
+LATEST_STAMP = 3600  # seconds after the name's second: much more than the loader ever took
 
 
 def _candidates(conn: duckdb.DuckDBPyConnection, source_name: str) -> list[str]:
@@ -66,6 +73,26 @@ def _file_names(conn: duckdb.DuckDBPyConnection, table: str) -> set[str | None]:
         f"SELECT DISTINCT _dango_filename FROM main.{quote_identifier(table)}"
     ).fetchall()
     return {r[0] for r in rows}
+
+
+def _one_load(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
+    """Whether a copy with rows holds one file stamped 0 to ``LATEST_STAMP`` s after its name."""
+    try:
+        named = int(table.rsplit("_", 1)[1])
+        row = conn.execute(
+            "SELECT count(DISTINCT _dango_filename), count(DISTINCT _dango_loaded_at), "
+            "count(*) - count(_dango_loaded_at), min(epoch(_dango_loaded_at)) "
+            f"FROM main.{quote_identifier(table)}"
+        ).fetchone()
+    except Exception as exc:
+        reraise_if_interrupt(exc)
+        return False  # cannot be checked: keep it
+    if row is None:
+        return False
+    files, stamps, unstamped, first = row
+    if files != 1 or stamps != 1 or unstamped != 0 or first is None:
+        return False
+    return 0 <= float(first) - named <= LATEST_STAMP
 
 
 def _recorded_names(conn: duckdb.DuckDBPyConnection) -> dict[str, set[str]]:
@@ -105,6 +132,8 @@ def sweep_temp_leftovers(conn: duckdb.DuckDBPyConnection, source_name: str) -> l
         recorded = _recorded_names(conn)
         for table in candidates:
             files = _file_names(conn, table)
+            if files and not _one_load(conn, table):
+                continue  # not what one load wrote (a user's copy of the raw table, say): kept
             if _proven(table, files, source_name, recorded):
                 conn.execute(f"DROP TABLE main.{quote_identifier(table)}")
                 logger.info("temp_leftover_dropped", source=source_name, table=table)
