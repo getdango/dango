@@ -281,6 +281,32 @@ def test_a_copy_stamped_long_after_the_second_in_its_name_is_kept(root: Path) ->
     assert f"main._temp_{NAME}_1700000000" in _main_tables(root)
 
 
+@pytest.mark.parametrize(
+    ("filename", "stamp"),
+    [
+        ("CASE WHEN rn = 1 THEN 'a.csv' ELSE 'b.csv' END", "to_timestamp(1700000000.18)"),
+        ("'a.csv'", "to_timestamp(1700000000.18 + rn * 60)"),  # two load times
+        ("'a.csv'", "CASE WHEN rn = 1 THEN to_timestamp(1700000000.18) END"),  # a time missing
+        ("'a.csv'", "to_timestamp(1700000000 - 5)"),  # stamped before the second in its name
+    ],
+    ids=["two-files", "two-times", "time-missing", "time-before-name"],
+)
+def test_a_copy_that_is_not_one_loads_is_kept(root: Path, filename: str, stamp: str) -> None:
+    assert _sync(root)["status"] == "success"  # a.csv and b.csv are both recorded as loaded
+    data = (root / "uploads" / "a.csv").as_posix()
+    _sql(
+        root,
+        f"CREATE TABLE main._temp_{NAME}_1700000000 AS SELECT * EXCLUDE (rn), "
+        f"{filename} AS _dango_filename, TIMESTAMP '2026-01-01 00:00:00' AS _dango_file_mtime, "
+        f"{stamp} AS _dango_loaded_at, false AS _dango_deleted FROM "
+        f"(SELECT *, row_number() OVER () AS rn FROM read_csv('{data}'))",
+    )
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main._temp_{NAME}_1700000000" in _main_tables(root)
+
+
 def test_a_schema_copy_of_a_file_another_source_also_loaded_is_kept(root: Path) -> None:
     # Both sources read the same folder, so both have loaded a.csv: the copy may be either's
     assert _sync(root, "items")["status"] == "success"
