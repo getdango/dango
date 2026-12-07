@@ -1124,18 +1124,15 @@ class CSVLoader:
 
             source = self._read_source(filepath)
             try:
-                bad_value = conn.execute(
-                    f"SELECT {col_ident} FROM {source} "
-                    f"WHERE {unconvertible_where(col_ident, table_types[col])} LIMIT 1"
+                # 2: a value cannot be converted; 1: one converts to a different value (rounded,
+                # zeros dropped, fields dropped); 0 or no row: every value fits
+                verdict = conn.execute(
+                    f"SELECT max(CASE WHEN {unconvertible_where(col_ident, table_types[col])} "
+                    f"THEN 2 WHEN {changed_where(col_ident, table_types[col], file_types[col])} "
+                    f"THEN 1 ELSE 0 END) FROM {source}"
                 ).fetchone()
-                changed = False
-                if bad_value is None:
-                    # converts, but is it the same value? (rounded, zeros dropped, fields dropped)
-                    changed_value = conn.execute(
-                        f"SELECT {col_ident} FROM {source} WHERE "
-                        f"{changed_where(col_ident, table_types[col], file_types[col])} LIMIT 1"
-                    ).fetchone()
-                    changed = changed_value is not None
+                bad_value = 1 if verdict and verdict[0] == 2 else None
+                changed = bool(verdict and verdict[0] == 1)
             except duckdb.Error as scan_error:
                 reraise_if_interrupt(scan_error)
                 # DuckDB's read_csv_auto infers a column's type from a sample of
