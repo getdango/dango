@@ -113,6 +113,16 @@ def _written_dataset(pipeline: Any) -> str:
         return dlt_dataset_name(pipeline.dataset_name)
 
 
+def _replace_refreshed(pipeline: Any, norm_info: Any) -> dict[str, Any]:
+    """The tables a replace-only full refresh rewrote, for the possible-duplicates warning.
+
+    Every selected resource is ``replace`` on this path, so dlt rewrites every table this run
+    normalized rows for, child tables included. dlt's own tables are left out.
+    """
+    tables = sorted(t for t in norm_info.row_counts if not t.startswith("_dlt"))
+    return {"dataset": _written_dataset(pipeline), "tables": tables}
+
+
 # Suppress confusing dlt paginator warnings via logging filter.
 # dlt may emit "Fallback paginator used: SinglePagePaginator" through
 # the logging module rather than the warnings module.
@@ -1739,6 +1749,8 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
                 **stats,
             }
+            if full_refresh:
+                result["_refreshed"] = _replace_refreshed(pipeline, norm_info)
             if getattr(self, "_current_oauth_warning", None):
                 result["oauth_warning"] = self._current_oauth_warning
             return result
@@ -2369,6 +2381,8 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
                 **stats,
             }
+            if full_refresh:
+                result["_refreshed"] = _replace_refreshed(pipeline, norm_info)
             if getattr(self, "_current_oauth_warning", None):
                 result["oauth_warning"] = self._current_oauth_warning
             return result

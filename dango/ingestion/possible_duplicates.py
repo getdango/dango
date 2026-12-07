@@ -33,8 +33,8 @@ the warning was saved) is moved for good to the whole-table list before anything
 and upsert tables are only removed by the clear command or a full refresh that reloads them.
 A sync timeout or an interrupt during either check is raised as it came, as in the rest of the load.
 ``apply_to_result()`` runs after each source sync. A successful full refresh clears the tables it
-reloaded: the staged reload names them in the result's private ``_refreshed`` key, which is removed
-here. A warned table it did not reload stays. What is left of the warning is added to the result
+reloaded: both refresh paths (the staged reload and the replace-only path) name them in the
+result's private ``_refreshed`` key, which is removed here. A warned table it did not reload stays. What is left of the warning is added to the result
 and its message returned for printing. The saved
 record and the message are in ``dango/utils/possible_duplicates.py``. Local code: runs on Windows,
 macOS and Linux.
@@ -362,7 +362,7 @@ def apply_to_result(
     Returns the message to print, or None. Never raises: a warning that cannot be read or cleared
     is logged and left as it is.
     """
-    refreshed = result.pop("_refreshed", None)  # the tables the staged reload swapped in
+    refreshed = result.pop("_refreshed", None)  # the tables the full refresh rewrote
     try:
         if full_refresh and result.get("status") == "success" and refreshed:
             remove_refreshed(
