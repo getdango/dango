@@ -21,13 +21,19 @@ from dango.config.models import CSVSourceConfig
 from dango.exceptions import CSVSchemaMismatchError
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
+from dango.ingestion.csv_late_values import is_big_enough, late_value_types
 from dango.ingestion.csv_read_options import (
     can_read_wider,
     is_blank_file,
     read_expression,
     shape_problem,
 )
-from dango.ingestion.csv_type_fit import changed_where, mismatch_text, unconvertible_where
+from dango.ingestion.csv_type_fit import (
+    changed_where,
+    mismatch_text,
+    unconvertible_where,
+    widen_new_table,
+)
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
 from dango.ingestion.interrupts import (
     is_interrupt,
@@ -110,13 +116,22 @@ class CSVLoader:
         self._blank_files: set[str] = set()  # CSV files of blank lines only (read as 0 rows)
         self._wide_reads: set[str] = set()  # files read in full to work out column types
         self._padded_reads: set[str] = set()  # CSV files with short rows, read with NULL padding
+        # files read with some columns typed wider (a fraction or a time past DuckDB's sample)
+        self._type_overrides: dict[str, dict[str, str]] = {}
         self.date_warnings: list[str] = []  # ambiguous dates found by the current load()
         self.dates_scanned = False  # the current load() looked at a CSV file's dates
 
-    def _record_failed_file(self, filepath: str, error: BaseException) -> None:
-        """Remember that *filepath* failed to load, with a short reason holding none of its rows."""
+    def _record_failed_file(
+        self, filepath: str, error: BaseException | None, reason: str | None = None
+    ) -> None:
+        """Remember that *filepath* failed to load, with a short reason holding none of its rows.
+
+        *reason* (fixed Dango wording) is used as given; otherwise it is described from *error*.
+        """
         name = os.path.basename(filepath)
-        reason = redacted_error_text(self.project_root, describe_file_error(error))
+        if reason is None:
+            reason = describe_file_error(error) if error is not None else "the file failed"
+        reason = redacted_error_text(self.project_root, reason)
         reason = " ".join(reason.split())
         if len(reason) > _MAX_REASON_CHARS:
             reason = f"{reason[:_MAX_REASON_CHARS]}..."
@@ -157,6 +172,7 @@ class CSVLoader:
             self._sql_quote(filepath),
             padded=filepath in self._padded_reads,
             wide=filepath in self._wide_reads,
+            types=self._type_overrides.get(filepath),
         )
 
     def _raise_date_failure(self, filepath: str) -> None:
@@ -208,7 +224,7 @@ class CSVLoader:
         console.print(f"📄 Loading file source: {source_name}")
         self.failed_files, self.empty_files, self.date_warnings = [], [], []
         self.dates_scanned = False
-        self._wide_reads, self._padded_reads = set(), set()
+        self._wide_reads, self._padded_reads, self._type_overrides = set(), set(), {}
         record = record_as or source_name
 
         # Resolve directory path (relative to project root if not absolute)
@@ -310,6 +326,7 @@ class CSVLoader:
         # This prevents partial data loading when schema mismatches exist
         self._prepare_dates(conn, source_name, config, classified)
         self._prepare_shapes(conn, classified)
+        self._prepare_late_values(conn, classified)
         files_to_validate = [
             entry
             for entry in classified["new"] + classified["updated"]
@@ -360,6 +377,8 @@ class CSVLoader:
             readable = [f for f in readable if f not in self._blank_files]
             if readable:
                 self._create_table_from_file(conn, readable[0], target_table, source_name)
+                # still empty: each column takes the type every new file fits
+                self._widen_new_table(conn, target_table, readable[1:])
 
         # Process files
         stats = {
@@ -549,19 +568,51 @@ class CSVLoader:
                 continue
             try:
                 columns = self._get_file_columns(conn, filepath)
+                ragged = False
                 if filepath.lower().endswith(".csv") and filepath not in self._date_reads:
                     # a row with a different number of fields upsets the delimiter DuckDB finds
                     self._padded_reads.add(filepath)
                     padded = self._get_file_columns(conn, filepath)
-                    if padded == columns:
+                    ragged = padded != columns
+                    if not ragged:
                         self._padded_reads.discard(filepath)
                     columns = padded
-                problem = shape_problem(filepath, columns)
+                problem = shape_problem(filepath, columns, ragged=ragged)
             except Exception as exc:
                 reraise_if_interrupt(exc)
                 continue
             if problem is not None:
                 self._date_failures[filepath] = problem
+
+    def _prepare_late_values(
+        self, conn: duckdb.DuckDBPyConnection, classified: dict[str, list]
+    ) -> None:
+        """Read the columns of a big file wider where a value past DuckDB's sample needs it.
+
+        Only a CSV or JSON file over 40 KB can have rows past the sample (``csv_late_values``);
+        a file that cannot be looked at is left to be read as it was.
+        """
+        for filepath, _meta in classified["new"] + classified["updated"]:
+            if (
+                filepath in self._date_failures
+                or filepath in self._blank_files
+                or filepath in self._date_reads
+                or not is_big_enough(filepath)
+            ):
+                continue
+            try:
+                types = late_value_types(
+                    conn,
+                    self._get_read_function(filepath),
+                    self._sql_quote(filepath),
+                    padded=filepath in self._padded_reads,
+                    file_types=self._get_file_column_types(conn, filepath),
+                )
+            except Exception as exc:
+                reraise_if_interrupt(exc)
+                continue
+            if types:
+                self._type_overrides[filepath] = types
 
     def _has_rows(self, conn: duckdb.DuckDBPyConnection, filepath: str) -> bool:
         """True if the file reads cleanly and has at least one row."""
@@ -1122,17 +1173,12 @@ class CSVLoader:
             # can't break out of the quoted identifier and malform this query.
             col_ident = quote_identifier(col)
 
-            source = self._read_source(filepath)
             try:
-                # 2: a value cannot be converted; 1: one converts to a different value (rounded,
-                # zeros dropped, fields dropped); 0 or no row: every value fits
-                verdict = conn.execute(
-                    f"SELECT max(CASE WHEN {unconvertible_where(col_ident, table_types[col])} "
-                    f"THEN 2 WHEN {changed_where(col_ident, table_types[col], file_types[col])} "
-                    f"THEN 1 ELSE 0 END) FROM {source}"
-                ).fetchone()
-                bad_value = 1 if verdict and verdict[0] == 2 else None
-                changed = bool(verdict and verdict[0] == 1)
+                verdict = self._column_verdict(
+                    conn, filepath, col_ident, table_types[col], file_types[col]
+                )
+                bad_value = 1 if verdict == 2 else None
+                changed = verdict == 1
             except duckdb.Error as scan_error:
                 reraise_if_interrupt(scan_error)
                 # DuckDB's read_csv_auto infers a column's type from a sample of
@@ -1172,6 +1218,10 @@ class CSVLoader:
                         [
                             *mismatch_text(filename, col, table_types[col], changed),
                             "",
+                            "To load every file with types that fit all of them (the current "
+                            f"table stays until the new one is ready): dango sync {source_name} "
+                            "--full-refresh",
+                            "",
                             "To update the table schema:",
                             *self._schema_fix_instructions(source_name),
                             "",
@@ -1180,6 +1230,50 @@ class CSVLoader:
                         ]
                     )
                 )
+
+    def _column_verdict(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        filepath: str,
+        col_ident: str,
+        table_type: str,
+        file_type: str,
+    ) -> int:
+        """How a file's column fits *table_type*: 0 every value, 1 some value would change
+        (rounded, zeros dropped, fields dropped), 2 some value cannot be converted."""
+        row = conn.execute(
+            f"SELECT max(CASE WHEN {unconvertible_where(col_ident, table_type)} "
+            f"THEN 2 WHEN {changed_where(col_ident, table_type, file_type)} "
+            f"THEN 1 ELSE 0 END) FROM {self._read_source(filepath)}"
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def _widen_new_table(
+        self, conn: duckdb.DuckDBPyConnection, target_table: str, files: list[str]
+    ) -> None:
+        """Give the empty table made in this run, per column, the type every file fits.
+
+        Only a column that a file does not fit (a value would change or cannot be converted) is
+        widened, to DuckDB's union of the two types; files that fit leave the types alone.
+        """
+        for filepath in files:
+            table_types = self._get_table_column_types(conn, target_table)
+            misfits: dict[str, str] = {}
+            for col, file_type in self._get_file_column_types(conn, filepath).items():
+                table_type = table_types.get(col)
+                if table_type is None or table_type == file_type:
+                    continue
+                try:
+                    verdict = self._column_verdict(
+                        conn, filepath, quote_identifier(col), table_type, file_type
+                    )
+                except duckdb.Error as exc:
+                    reraise_if_interrupt(exc)
+                    continue  # the type check at load time reports it
+                if verdict:
+                    misfits[col] = file_type
+            if misfits:
+                widen_new_table(conn, target_table, table_types, [misfits])
 
     def _validate_schema_match(
         self, conn: duckdb.DuckDBPyConnection, filepath: str, target_table: str, source_name: str
@@ -1450,6 +1544,12 @@ class CSVLoader:
             self._raise_date_failure(filepath)
             if filepath in self._blank_files:
                 console.print(f"    ⚠️  Skipping {filename} (0 rows, keeping old version)")
+                self._record_failed_file(
+                    filepath,
+                    None,
+                    reason="the file now has no rows (empty or header only); its earlier rows "
+                    "were kept",
+                )
                 return False
             # Validate schema matches table (strict mode - fail on any mismatch)
             # Skipped when allow_schema_changes=True (pre-validation already handled)

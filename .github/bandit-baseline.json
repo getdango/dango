@@ -7260,9 +7260,29 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1129                 verdict = conn.execute(\n1130                     f\"SELECT max(CASE WHEN {unconvertible_where(col_ident, table_types[col])} \"\n1131                     f\"THEN 2 WHEN {changed_where(col_ident, table_types[col], file_types[col])} \"\n1132                     f\"THEN 1 ELSE 0 END) FROM {source}\"\n1133                 ).fetchone()\n",
-      "col_offset": 20,
-      "end_col_offset": 55,
+      "code": "66     checks += [f\"bool_or({ident(c)} <> CAST({ident(c)} AS DATE))\" for c in dates]\n67     row = conn.execute(f\"SELECT {', '.join(checks)} FROM {source}\").fetchone()\n68     hits = {c: wider[c] for c, hit in zip(whole + dates, row or (), strict=False) if hit}\n",
+      "col_offset": 23,
+      "end_col_offset": 66,
+      "filename": "dango/ingestion/csv_late_values.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 67,
+      "line_range": [
+        67
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "1244         row = conn.execute(\n1245             f\"SELECT max(CASE WHEN {unconvertible_where(col_ident, table_type)} \"\n1246             f\"THEN 2 WHEN {changed_where(col_ident, table_type, file_type)} \"\n1247             f\"THEN 1 ELSE 0 END) FROM {self._read_source(filepath)}\"\n1248         ).fetchone()\n",
+      "col_offset": 12,
+      "end_col_offset": 68,
       "filename": "dango/ingestion/csv_loader.py",
       "issue_confidence": "MEDIUM",
       "issue_cwe": {
@@ -7271,11 +7291,32 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1130,
+      "line_number": 1245,
       "line_range": [
-        1130,
-        1131,
-        1132
+        1245,
+        1246,
+        1247
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "75                 wider = conn.execute(\n76                     f\"SELECT typeof(x) FROM (SELECT NULL::{table_type} AS x \"\n77                     f\"UNION ALL SELECT NULL::{file_type}) LIMIT 1\"\n78                 ).fetchone()\n",
+      "col_offset": 20,
+      "end_col_offset": 66,
+      "filename": "dango/ingestion/csv_type_fit.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 76,
+      "line_range": [
+        76,
+        77
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

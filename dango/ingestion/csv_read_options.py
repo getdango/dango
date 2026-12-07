@@ -19,19 +19,36 @@ import duckdb
 
 from dango.ingestion.file_error_text import FileShapeError
 
-# Names Dango adds to every loaded row; a file with one of them as a column cannot be loaded
-RESERVED_COLUMNS = ("_dango_filename", "_dango_file_mtime", "_dango_loaded_at", "_dango_deleted")
+# Dango's own columns start with this; a file with such a column name cannot be loaded
+RESERVED_PREFIX = "_dango_"
 
 _SAMPLED_SUFFIXES = (".csv", ".json", ".jsonl", ".ndjson")
 _BLANK_BYTES = frozenset(b" \t\r\n") | frozenset(b"\xef\xbb\xbf")
 _CHUNK = 65536
 
 
+def _quote(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
 def read_expression(
-    read_function: str, quoted_path: str, *, padded: bool = False, wide: bool = False
+    read_function: str,
+    quoted_path: str,
+    *,
+    padded: bool = False,
+    wide: bool = False,
+    types: dict[str, str] | None = None,
 ) -> str:
-    """The ``FROM`` text reading *quoted_path* (already escaped) with *read_function*."""
+    """The ``FROM`` text reading *quoted_path* (already escaped) with *read_function*.
+
+    *types* sets the type of columns by name: for a CSV file the columns to override, for a JSON
+    file every column (DuckDB takes the whole set).
+    """
     options = []
+    if types:
+        pairs = ", ".join(f"{_quote(name)}: {_quote(kind)}" for name, kind in types.items())
+        keyword = "columns" if read_function == "read_json_auto" else "types"
+        options.append(f"{keyword}={{{pairs}}}")
     if padded and read_function == "read_csv_auto":
         options.append("null_padding=true")
     if wide and read_function in ("read_csv_auto", "read_json_auto"):
@@ -63,16 +80,20 @@ def is_blank_file(path: str) -> bool:
     return True
 
 
-def shape_problem(path: str, columns: list[str]) -> FileShapeError | None:
-    """What stops a file with these *columns* from loading, or None."""
-    reserved = sorted({c for c in columns if c.lower() in RESERVED_COLUMNS})
+def shape_problem(path: str, columns: list[str], *, ragged: bool) -> FileShapeError | None:
+    """What stops a file with these *columns* from loading, or None.
+
+    *ragged*: the columns differ when short rows are padded, so DuckDB named the fields past
+    the header (``column3``); without it such a name is an empty header field or a real name.
+    """
+    reserved = sorted({c for c in columns if c.lower().startswith(RESERVED_PREFIX)})
     if reserved:
         names = ", ".join(f"'{name}'" for name in reserved)
         return FileShapeError(
-            f"the file has a column named {names}, which is reserved for Dango's own columns; "
-            "rename it in the file"
+            f"the file has a column named {names}; names starting with '_dango_' are reserved "
+            "for Dango's own columns, rename it in the file"
         )
-    if Path(path).suffix.lower() == ".csv":
+    if ragged and Path(path).suffix.lower() == ".csv":
         extra = _extra_field_columns(columns)
         if extra:
             return FileShapeError(

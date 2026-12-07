@@ -57,7 +57,7 @@ class TestLateFractions:
         env.put("a.csv", _numbers("2.5"))
         assert env.sync()["status"] == "success"
         assert env.type_of("v") == "DOUBLE"
-        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = 2.5") == [(2,)]
+        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = 2.5") == [(1,)]
 
     def test_csv_later_file_is_refused_not_rounded(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
@@ -77,7 +77,7 @@ class TestLateFractions:
         env.put("b.csv", _numbers("2.5"))
         assert env.sync()["status"] == "success"
         assert env.type_of("v") == "DOUBLE"
-        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = 2.5") == [(2,)]
+        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = 2.5") == [(1,)]
 
     def test_jsonl_late_fraction_is_kept(self, tmp_path: Path) -> None:
         env = Env(tmp_path, "*.jsonl")
@@ -86,6 +86,7 @@ class TestLateFractions:
         assert env.sync()["status"] == "success"
         assert env.type_of("id") == "DOUBLE"
         assert env.query("SELECT count(*) FROM raw_x.x WHERE id = 1.5") == [(1,)]
+        assert env.query("SELECT count(*) FROM raw_x.x WHERE s = 'y'") == [(1,)]
 
     def test_late_time_in_a_date_column_is_kept(self, tmp_path: Path) -> None:
         env = Env(tmp_path)

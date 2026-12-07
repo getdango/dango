@@ -5,11 +5,17 @@ Whether a later file's column fits the type the table locked in without changing
 ``TRY_CAST`` alone accepts a decimal into a whole-number column (rounded), digits with leading
 zeros into a number column (zeros dropped), a date-and-time into a date (time dropped) and a
 nested value with more fields than the table's (fields dropped). A value fits when casting it to
-the table's type and back gives the same value. Level 1 module (SQL conditions only); local code, runs
+the table's type and back gives the same value. A table made in this run holds no rows yet, so
+each of its columns first takes the type every new file fits (``widen_new_table``). Level 1 module; local code, runs
 on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
+
+import duckdb
+
+from dango.ingestion.interrupts import reraise_if_interrupt
+from dango.validation import quote_identifier
 
 
 def unconvertible_where(column: str, table_type: str) -> str:
@@ -20,9 +26,11 @@ def unconvertible_where(column: str, table_type: str) -> str:
 def changed_where(column: str, table_type: str, file_type: str) -> str:
     """A ``WHERE`` condition true for a value that converts to *table_type* but not back unchanged."""
     cast = f"TRY_CAST({column} AS {table_type})"
+    # a leading plus is how the number is written, not a different number
+    same = f"regexp_replace({column}, '^[+]', '')" if file_type == "VARCHAR" else column
     return (
         f"{column} IS NOT NULL AND {cast} IS NOT NULL AND "
-        f"TRY_CAST({cast} AS {file_type}) IS DISTINCT FROM {column}"
+        f"TRY_CAST({cast} AS {file_type}) IS DISTINCT FROM {same}"
     )
 
 
@@ -41,3 +49,42 @@ def mismatch_text(filename: str, column: str, table_type: str, changed: bool) ->
         "",
         f"Column '{column}' is type {table_type} in the existing table, {problem}",
     ]
+
+
+def widen_new_table(
+    conn: duckdb.DuckDBPyConnection,
+    target_table: str,
+    table_types: dict[str, str],
+    files_types: list[dict[str, str]],
+) -> list[str]:
+    """Give each column of an EMPTY *target_table* the type every file fits; the columns changed.
+
+    The wider type is DuckDB's own union of the two (whole numbers and decimals give DOUBLE, a
+    date and a timestamp give TIMESTAMP, anything and text give VARCHAR, structs get the fields
+    of both). A pair DuckDB cannot unite, or a table that refuses the change, is left as it is:
+    the type check then refuses the file that does not fit.
+    """
+    changed: list[str] = []
+    types = dict(table_types)
+    for file_types in files_types:
+        for column, file_type in file_types.items():
+            table_type = types.get(column)
+            if table_type is None or table_type == file_type:
+                continue
+            try:
+                wider = conn.execute(
+                    f"SELECT typeof(x) FROM (SELECT NULL::{table_type} AS x "
+                    f"UNION ALL SELECT NULL::{file_type}) LIMIT 1"
+                ).fetchone()
+                if not wider or wider[0] == table_type:
+                    continue
+                conn.execute(
+                    f"ALTER TABLE {target_table} ALTER COLUMN {quote_identifier(column)} "
+                    f"SET DATA TYPE {wider[0]}"
+                )
+            except duckdb.Error as exc:
+                reraise_if_interrupt(exc)
+                continue
+            types[column] = str(wider[0])
+            changed.append(column)
+    return changed
