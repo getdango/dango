@@ -1,6 +1,6 @@
 """tests/unit/test_file_source_refresh_existing_backup.py
 
-A csv / local_files --full-refresh never drops a _pre_refresh_backup it did not make (real DuckDB).
+A csv / local_files --full-refresh never drops or changes a _pre_refresh_backup it did not make (real DuckDB).
 """
 
 from __future__ import annotations
@@ -18,8 +18,7 @@ from dango.config.models import (
     LocalFilesSourceConfig,
     SourceType,
 )
-from dango.ingestion import dlt_runner, file_refresh
-from dango.ingestion.csv_loader import CSVLoader
+from dango.ingestion import file_refresh
 from dango.ingestion.dlt_runner import DltPipelineRunner
 
 NAME = "orders"
@@ -107,24 +106,15 @@ def _leave_only_the_backup(runner: DltPipelineRunner) -> None:
     )
 
 
-def _assert_refused(result: dict[str, Any]) -> None:
-    assert result["status"] == "failed"
-    assert result["rows_loaded"] == 0
-    assert f"{KEPT} already exists" in result["error"]
-    assert "No data was dropped or loaded" in result["error"]
-    assert result["error"].isascii()
-
-
-def _assert_refused_and_untouched(runner: DltPipelineRunner, kind: str) -> dict[str, Any]:
-    tables, meta = _tables(runner), _metadata(runner)
-    live = _ids(runner, LIVE)
+def _assert_refreshed_and_kept(runner: DltPipelineRunner, kind: str) -> dict[str, Any]:
+    """A full refresh now runs past a leftover backup and leaves it exactly as it was."""
+    kept = _ids(runner, KEPT)
 
     result = _sync(runner, kind, full_refresh=True)
 
-    _assert_refused(result)
-    assert _tables(runner) == tables
-    assert _ids(runner, LIVE) == live
-    assert _metadata(runner) == meta
+    assert result["status"] == "success", result.get("error")
+    assert _ids(runner, LIVE) == [9]
+    assert _ids(runner, KEPT) == kept
     return result
 
 
@@ -134,7 +124,7 @@ def test_partial_table_from_a_killed_refresh_does_not_cost_the_backup(runner, ki
     _sql(runner, f"CREATE TABLE {LIVE} AS SELECT * FROM {KEPT} WHERE id = 1")
     _files_now_hold_less(runner)
 
-    _assert_refused_and_untouched(runner, kind)
+    _assert_refreshed_and_kept(runner, kind)
 
     assert _ids(runner, KEPT) == ORIGINAL
 
@@ -148,36 +138,7 @@ def test_backup_survives_the_sync_after_a_kill_and_the_refresh_after_that(runner
     assert _sync(runner, kind, full_refresh=between == "full")["status"] == "success"
     assert _ids(runner, KEPT) == ORIGINAL
 
-    _assert_refused_and_untouched(runner, kind)
-
-    assert _ids(runner, KEPT) == ORIGINAL
-
-
-def test_backup_kept_by_a_failed_restore_survives_the_next_refresh(runner, kind, monkeypatch):
-    _seed(runner, kind)
-    real_connect = dlt_runner._connect_with_lock_retry
-
-    def no_restore(duckdb_path, source_name, operation, project_root=None):
-        if "restore" in operation:
-            raise OSError("cannot open")
-        return real_connect(duckdb_path, source_name, operation, project_root)
-
-    def partial_then_fail(self, **kwargs):
-        conn = duckdb.connect(str(self.duckdb_path))
-        try:
-            conn.execute(f"CREATE TABLE {LIVE} AS SELECT 99 AS id")
-        finally:
-            conn.close()
-        raise OSError("disk full")
-
-    with monkeypatch.context() as broken:
-        broken.setattr(dlt_runner, "_connect_with_lock_retry", no_restore)
-        broken.setattr(CSVLoader, "load", partial_then_fail)
-        with pytest.raises(OSError, match="disk full"):
-            _sync(runner, kind, full_refresh=True)
-    assert _ids(runner, KEPT) == ORIGINAL
-
-    _assert_refused_and_untouched(runner, kind)
+    _assert_refreshed_and_kept(runner, kind)
 
     assert _ids(runner, KEPT) == ORIGINAL
 
@@ -189,41 +150,29 @@ def test_a_table_of_that_name_that_the_user_made_is_not_dropped(runner, kind, na
 
     result = _sync(runner, kind, full_refresh=True)
 
-    assert result["status"] == "failed"
+    assert result["status"] == "success"
     assert _sql(runner, f'SELECT mine FROM {SCHEMA}."{name}"') == [(77,)]
     assert _ids(runner, LIVE) == ORIGINAL
 
 
-def _statements(error: str) -> tuple[str, str]:
-    """The (keep, delete) statements printed in the refusal."""
-    keep = re.search(r"to keep it, (ALTER \w+ .+? RENAME TO \"[^\"]+\")", error)
-    drop = re.search(r"to delete it, (DROP \w+ \"[^\"]+\"\.\"[^\"]+\")", error)
-    assert keep and drop, error
-    return keep.group(1), drop.group(1)
-
-
 @pytest.mark.parametrize("relation", ["TABLE", "VIEW"])
-@pytest.mark.parametrize("choice", ["keep", "delete"])
-def test_the_printed_statement_clears_the_way(runner, kind, relation, choice):
+def test_the_printed_statement_deletes_the_leftover(runner, kind, relation, capsys):
     _seed(runner, kind)
     _sql(runner, f"CREATE {relation} {KEPT} AS SELECT 77 AS id")
-    result = _sync(runner, kind, full_refresh=True)
-    _assert_refused(result)
-    keep, delete = _statements(result["error"])
+    assert _sync(runner, kind, full_refresh=True)["status"] == "success"
+    shown = " ".join(capsys.readouterr().out.split())
+    drop = re.search(r"DROP \w+ \"[^\"]+\"\.\"[^\"]+\"", shown)
+    assert drop, shown
+    assert drop.group(0) == f'DROP {relation} "{SCHEMA}"."{BACKUP}"'
 
-    _sql(runner, keep if choice == "keep" else delete)
+    _sql(runner, drop.group(0))
     _files_now_hold_less(runner)
     again = _sync(runner, kind, full_refresh=True)
 
     assert again["status"] == "success"
     assert _ids(runner, LIVE) == [9]
-    left = [t for t in _tables(runner) if t != LIVE]
-    if choice == "delete":
-        assert left == []
-    else:
-        # the saved name keeps the suffix, so it stays out of models, monitors and the catalog
-        assert left == [f"{SCHEMA}.{NAME}_saved_pre_refresh_backup"]
-        assert _ids(runner, left[0]) == [77]
+    assert _tables(runner) == [LIVE]
+    assert "DROP" not in capsys.readouterr().out
 
 
 def test_a_failed_check_for_the_backup_is_not_passed_over(runner, kind, monkeypatch):

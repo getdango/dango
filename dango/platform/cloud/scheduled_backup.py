@@ -40,6 +40,11 @@ from dango.platform.cloud.backup_fd_copy import (
     open_owned_dir,
 )
 from dango.platform.cloud.compose_helper import COMPOSE_DIR, HELPER_PATH, SRV_DIR
+from dango.platform.cloud.restore_source_locks import (
+    HOLDER_SCRIPT,
+    ServerSyncLocks,
+    hold_on_server,
+)
 from dango.platform.compose_exec import EXIT_BUSY, uses_helper
 from dango.platform.docker import get_compose_project_name
 from dango.utils.env_file import parse_env_simple
@@ -884,13 +889,14 @@ def _check_spaces_reuse(
     _warn_spaces_reuse(spaces_config, daily_ret, weekly_ret, monthly_ret)
     try:
         MARKER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MARKER_FILE.write_text(
+        _replace_file(
+            MARKER_FILE,
             json.dumps(
                 {
                     "initialized": True,
                     "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                 }
-            )
+            ),
         )
     except OSError:  # noqa: BLE001
         pass  # Best-effort — never fail backup for marker file write
@@ -989,7 +995,27 @@ def _write_health_status(success: bool, error: str | None = None) -> None:
             "last_error": error,
             "consecutive_failures": existing.get("consecutive_failures", 0) + 1,
         }
-    HEALTH_FILE.write_text(json.dumps(status, indent=2))
+    _replace_file(HEALTH_FILE, json.dumps(status, indent=2))
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """Write *text* to *path* through a temporary file and a rename (mode 0644).
+
+    A write cut off by a full disk or a kill leaves the previous file whole (never an empty or
+    half-written one) and removes the temporary file when it can.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _raise_system_exit_on_sigterm(_signum: int, _frame: object) -> None:
@@ -1113,6 +1139,9 @@ def download_from_spaces(spaces_config: dict[str, Any], key: str, local_path: Pa
 def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
     """Download and restore a backup from Spaces. Stops/restarts services.
 
+    Refused, before anything is downloaded or stopped, while a sync runs; every source's sync
+    lock is held until the project is written.
+
     Returns the warnings (also printed to stderr); the client shows them after a successful
     restore.  An archive holding Metabase data is refused, before anything is stopped or changed,
     when the server has no Metabase volume.
@@ -1121,6 +1150,25 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
         raise CloudProvisioningError(
             f"{PROJECT_DIR} is a symlink; refusing to restore into it: nothing was restored"
         )
+    locks = hold_on_server(_sync_lock_holder_argv())
+    try:
+        return _restore_from_spaces(spaces_config, key, locks)
+    finally:
+        locks.release()
+
+
+def _sync_lock_holder_argv() -> list[str]:
+    """Start the lock holder as the service user, so root makes no lock file or folder."""
+    from dango.platform.cloud.backup_restore import SERVICE_USER
+
+    python = ["runuser", "-u", SERVICE_USER, "--", VENV_PYTHON, "-I"]
+    return [*python, "-c", HOLDER_SCRIPT, str(PROJECT_DIR)]
+
+
+def _restore_from_spaces(
+    spaces_config: dict[str, Any], key: str, locks: ServerSyncLocks
+) -> list[str]:
+    """The restore itself; the caller releases *locks* on every exit."""
     name = key.rsplit("/", 1)[-1]
     local_path = BACKUP_DIR / name
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -1181,7 +1229,7 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
     except Exception:
         _remove_leftover_dir(staging)
         raise
-    warnings: list[str] = []
+    warnings: list[str] = [locks.warning] if locks.warning else []
 
     copies_started = False
     nothing_stopped = False
@@ -1303,6 +1351,7 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
         for leftover in (staging, private_dir, kept_dir):
             if leftover is not None:
                 _remove_leftover_dir(leftover)
+        locks.release()  # the project is written: syncs may run once services start
         if not nothing_stopped:
             _start_services()
     return warnings

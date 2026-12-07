@@ -31,6 +31,7 @@ from uuid import uuid4
 
 import dango
 from dango.logging import get_logger
+from dango.utils.stdio import utf8_stdio_env
 
 logger = get_logger(__name__)
 
@@ -157,6 +158,7 @@ def launch_sync_subprocess(
         process = subprocess.Popen(
             [sys.executable, "-m", "dango.platform.scheduling.sync_trigger", json_args],
             cwd=str(project_root),
+            env=utf8_stdio_env(),
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
@@ -208,6 +210,7 @@ async def poll_sync_status(
 
     source_list = sources or ([source_name] if source_name else [])
     last_phase: str | None = None
+    last_record_id: int | None = None
     last_heartbeat = time.time()
     start_time = time.time()
 
@@ -243,6 +246,7 @@ async def poll_sync_status(
 
             if status is not None:
                 current_phase = status.get("phase", "")
+                last_record_id = _record_id_of(status) or last_record_id
 
                 # Broadcast on phase transitions
                 if current_phase != last_phase:
@@ -278,7 +282,9 @@ async def poll_sync_status(
                 status is None or status.get("phase") not in ("completed", "failed")
             ):
                 error_msg = f"Sync process terminated unexpectedly (exit code {exit_code})"
-                _handle_crash(project_root, source_list, exit_code, log_path, error_msg)
+                _handle_crash(
+                    project_root, source_list, exit_code, log_path, error_msg, last_record_id
+                )
                 if log_path:
                     _cleanup_sync_log(log_path, keep=True)
                 await ws_manager.broadcast(
@@ -315,6 +321,7 @@ def poll_sync_status_blocking(
     """
     source_list = sources or ([source_name] if source_name else [])
     last_phase: str | None = None
+    last_record_id: int | None = None
     start_time = time.time()
 
     while True:
@@ -367,6 +374,7 @@ def poll_sync_status_blocking(
 
         if status is not None:
             current_phase = status.get("phase", "")
+            last_record_id = _record_id_of(status) or last_record_id
 
             # Broadcast on phase transitions
             if current_phase != last_phase and broadcast_fn is not None:
@@ -395,7 +403,7 @@ def poll_sync_status_blocking(
             status is None or status.get("phase") not in ("completed", "failed")
         ):
             error_msg = f"Sync process terminated unexpectedly (exit code {exit_code})"
-            _handle_crash(project_root, source_list, exit_code, log_path, error_msg)
+            _handle_crash(project_root, source_list, exit_code, log_path, error_msg, last_record_id)
             if log_path:
                 _cleanup_sync_log(log_path, keep=True)
             if broadcast_fn is not None:
@@ -435,12 +443,19 @@ def _cleanup_sync_log(log_path: Path, *, keep: bool) -> None:
         pass
 
 
+def _record_id_of(status: dict[str, Any]) -> int | None:
+    """The execution row the sync process wrote into its status file, if any."""
+    value = status.get("record_id")
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _handle_crash(
     project_root: Path,
     sources: list[str],
     exit_code: int | None,
     log_path: Path | None,
     error_msg: str,
+    record_id: int | None = None,
 ) -> None:
     """Write crash information to activity log and sync history.
 
@@ -501,6 +516,16 @@ def _handle_crash(
         log_activity(project_root, "error", source_label, f"Sync crashed: {detail[:1000]}")
     except Exception:
         logger.warning("crash_recording_step_failed", step="activity_log", exc_info=True)
+
+    # The process died before it closed its own execution row
+    if record_id is not None:
+        try:
+            from dango.platform.scheduling.history import get_scheduler_db_path
+            from dango.platform.scheduling.history_close import record_failure_if_running
+
+            record_failure_if_running(get_scheduler_db_path(project_root), record_id, detail[:2000])
+        except Exception:
+            logger.warning("crash_recording_step_failed", step="execution_row", exc_info=True)
 
     # Mark downstream dbt models as stale
     try:
@@ -591,6 +616,24 @@ async def _broadcast_phase_transition(
 # ---------------------------------------------------------------------------
 
 
+def clean_dead_status_files(project_root: Path) -> None:
+    """Remove the status files of syncs whose process no longer exists (a server start heals what
+    a hard stop left, so they are not announced again after every start)."""
+    state_dir = project_root / ".dango" / "state"
+    try:
+        paths = list(state_dir.glob("sync_status_*.json"))
+    except OSError:
+        return
+    for path in paths:
+        sync_id = path.name[len("sync_status_") : -len(".json")]
+        if not sync_id:
+            continue
+        status = read_sync_status(project_root, sync_id)
+        pid = status.get("pid") if status else None
+        if isinstance(pid, int) and not _is_pid_alive(pid):
+            cleanup_sync_status(project_root, sync_id=sync_id)
+
+
 async def start_sync_status_watcher(
     project_root: Path,
     poll_interval: float = 2.0,
@@ -604,6 +647,7 @@ async def start_sync_status_watcher(
 
     Returns the ``asyncio.Task`` so the caller can cancel it on shutdown.
     """
+    clean_dead_status_files(project_root)
     task = asyncio.create_task(
         _sync_status_watcher_loop(project_root, poll_interval),
         name="sync_status_watcher",

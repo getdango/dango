@@ -417,8 +417,8 @@ class TestReloadSchedules:
         _, call_kwargs = scheduler.add_job.call_args
         assert call_kwargs["next_run_time"] == old_next_run
 
-    def test_timeout_change_only_stays_unchanged(self):
-        """_timeout_minutes changes are ignored (excluded from kwargs comparison)."""
+    def test_timeout_change_only_replaces_job_keeping_next_run(self):
+        """A changed _timeout_minutes is a change (the stored job runs with its own value)."""
         from dango.config.schedules import ScheduleConfig, reload_schedules
 
         old_kwargs = {
@@ -444,10 +444,8 @@ class TestReloadSchedules:
 
         result = reload_schedules(scheduler, scheds, Path("/tmp/project"))
 
-        # _timeout_minutes is excluded from comparison, so job stays unchanged
-        assert "my_sync" in result.unchanged
-        scheduler.remove_job.assert_not_called()
-        scheduler.add_job.assert_not_called()
+        assert "my_sync" in result.updated
+        assert scheduler.add_job.call_args.kwargs["kwargs"]["_timeout_minutes"] == 60
 
     def test_kwargs_and_trigger_both_changed_updates_job(self):
         """When both trigger and kwargs change, next_run_time is NOT preserved."""

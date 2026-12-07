@@ -5,6 +5,7 @@ write_private_text (atomic, owner-only replace) and the set_env_text / unset_env
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from dango.utils import atomic_files
 from dango.utils.private_files import write_private_text
 from dango.utils.project_env import (
     parse_env_text,
@@ -143,3 +145,52 @@ def test_unset_env_text_removes_only_that_key() -> None:
 def test_auto_quoting_leaves_only_safe_values_bare(value: str, line: str) -> None:
     assert set_env_text("", "A", value, quote_mode="auto") == line
     assert parse_env_text(line)["A"] == value
+
+
+def _secrets_held_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> tuple[Path, list[int], list[float]]:
+    """A Windows .dlt/secrets.toml that another program holds open for *failures* swaps."""
+    target = tmp_path / ".dlt" / "secrets.toml"
+    target.parent.mkdir()
+    target.write_text("old\n", encoding="utf-8")
+    calls: list[int] = []
+    waits: list[float] = []
+    real_replace = os.replace
+
+    def held_replace(src: Any, dst: Any) -> None:
+        calls.append(1)
+        if len(calls) <= failures:
+            raise PermissionError(errno.EACCES, "The file is being used by another process")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(atomic_files, "_IS_WINDOWS", True)
+    monkeypatch.setattr(os, "replace", held_replace)
+    monkeypatch.setattr(atomic_files.time, "sleep", waits.append)
+    return target, calls, waits
+
+
+def test_windows_tries_again_while_another_program_holds_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, calls, waits = _secrets_held_open(tmp_path, monkeypatch, failures=2)
+
+    write_private_text(target, 'token = "new"\n')
+
+    assert target.read_text(encoding="utf-8") == 'token = "new"\n'
+    assert (len(calls), waits) == (3, [0.05, 0.1])
+    assert sorted(p.name for p in target.parent.iterdir()) == ["secrets.toml"]
+
+
+def test_windows_gives_up_on_held_secrets_and_keeps_the_old_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target, calls, waits = _secrets_held_open(tmp_path, monkeypatch, failures=1000)
+
+    with pytest.raises(PermissionError):
+        write_private_text(target, 'token = "new"\n')
+
+    assert len(calls) == 5
+    assert sum(waits) < 1
+    assert target.read_text(encoding="utf-8") == "old\n"
+    assert sorted(p.name for p in target.parent.iterdir()) == ["secrets.toml"]

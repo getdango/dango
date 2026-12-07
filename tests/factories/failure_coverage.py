@@ -23,6 +23,7 @@ MODULES = (
     "dango/cli/commands/local_backup.py",
     "dango/cli/commands/local_backup_files.py",
     "dango/platform/cloud/restore_pipeline_state.py",
+    "dango/utils/restore_marker.py",
 )
 
 _READS = ("SELECT", "DESCRIBE", "PRAGMA", "SHOW", "WITH", "SET", "LOAD", "USE", "SUMMARIZE")

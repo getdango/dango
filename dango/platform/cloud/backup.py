@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -64,9 +65,12 @@ from dango.platform.cloud.compose_helper import (
 )
 from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
+from dango.platform.cloud.restore_source_locks import hold_over_ssh
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
+from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError, fired_in
 from dango.platform.compose_exec import EXIT_BUSY
 from dango.platform.docker import _legacy_path_hash
+from dango.utils.link_safe_read import read_text_refusing_links
 
 _logger = get_logger(__name__)
 
@@ -212,7 +216,10 @@ EXCLUDED_PATHS: dict[str, str] = {
     ".dango/secrets": "per-machine secrets",
     ".dango/ssh": "per-machine SSH keys",
     ".dango/known_hosts": "per-machine SSH host keys",
-    ".dango/state": "runtime state (locks, deploy state), rebuilt on start",
+    ".dango/state": (
+        "runtime state (locks, deploy state), rebuilt on start; also the possible-duplicates "
+        "warnings, which are not rebuilt: a restore does not bring them back"
+    ),
     ".dango/history": "sync history, rebuilt by later syncs",
     ".dango/dbt_model_status.json": "runtime status, rebuilt by the next dbt run",
     ".dango/logs/scripts": "script run logs",
@@ -286,13 +293,24 @@ def _sanitized_metabase_yaml_text(raw_config: str) -> str:
 METABASE_CONFIG_MAX_BYTES = 1024 * 1024
 
 
+def _read_config_windows(source: Path) -> str:
+    """:func:`_read_config_nofollow` where there is no ``O_NOFOLLOW`` or ``dir_fd``."""
+    try:
+        return read_text_refusing_links(source, METABASE_CONFIG_MAX_BYTES)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid Metabase config: {exc}") from exc
+
+
 def _read_config_nofollow(source: Path) -> str:
     """Read *source* without following a link at its name or in its directory.
 
     Root reads files in a tree the service user controls, so neither the file
     nor its parent directory may be a link, and the file must be a modest regular
-    file.  Raises ``ValueError`` otherwise.
+    file.  Raises ``ValueError`` otherwise.  ``dango upgrade`` and the local restore also run
+    this on Windows.
     """
+    if sys.platform == "win32":
+        return _read_config_windows(source)
     dir_fd = -1
     fd = -1
     try:
@@ -424,6 +442,33 @@ def _run_checked(ssh: SSHManager, command: str, *, step: str, timeout: int = 120
             f"{result.stderr.strip() or result.stdout.strip()}"
         )
     return result.stdout
+
+
+def _run_guarded(
+    ssh: SSHManager, guard: ServiceGuard, command: str, *, step: str, timeout: int
+) -> None:
+    """Run *command* only if the restart guard has not fired, checked in the same command."""
+    result = ssh.exec_command(guard.guarded(command), timeout=timeout)
+    if fired_in(result):
+        raise ServiceGuardFiredError
+    if not result.success:
+        raise CloudProvisioningError(
+            f"Backup step '{step}' failed (exit {result.exit_code}): "
+            f"{result.stderr.strip() or result.stdout.strip()}"
+        )
+
+
+def _restore_stopped(
+    exc: ServiceGuardFiredError, safety_path: str | None, *, partly_applied: bool
+) -> ServiceGuardFiredError:
+    """The stop error of a restore, naming its safety backup (plain `rollback` never picks one)."""
+    extra = exc.extra
+    if safety_path:
+        extra = (
+            f"{extra} Your data from before the restore is kept in {safety_path}; "
+            f"`dango remote rollback --backup {safety_path}` puts it back."
+        ).strip()
+    return ServiceGuardFiredError(extra, partly_applied=partly_applied or exc.partly_applied)
 
 
 def _notify(callback: Callable[[str, str], None] | None, step: str, status: str) -> None:
@@ -856,6 +901,12 @@ def create_backup(
 
     nothing_stopped = False
     start_warning: str | None = None
+    # This call starts the services again, so it arms the guard that starts them if the client
+    # dies; with restart_services=False the caller owns the restart (and its guard).
+    guard = ServiceGuard(ssh, warnings) if restart_services else None
+    if guard is not None:
+        guard.arm()
+        on_progress = guard.watch(on_progress)
     try:
         # Inside the try: an interruption after the stop must still restart the services.
         _notify(on_progress, "stop_services", "running")
@@ -893,14 +944,25 @@ def create_backup(
             include_secrets=include_secrets,
             warnings=warnings,
         )
-        _notify(on_progress, "create_archive", "done")
+        try:
+            _notify(on_progress, "create_archive", "done")
+        except ServiceGuardFiredError:
+            # Made while the site may have started again: it can mix files from before and after,
+            # so it must never be picked by a rollback.
+            manifest_dest = archive_path.replace(".tar.gz", ".json")
+            ssh.exec_command(f"rm -f {shlex.quote(archive_path)} {shlex.quote(manifest_dest)}")
+            raise ServiceGuardFiredError("The backup made during the pause was not kept.") from None
     finally:
         if restart_services and not nothing_stopped:
             try:
                 _notify(on_progress, "start_services", "running")
             finally:
                 start_warning = start_services(ssh)
+                if guard is not None:
+                    guard.disarm()
             _notify(on_progress, "start_services", "done")
+        elif guard is not None:
+            guard.disarm()  # nothing was stopped: the services are running
     if start_warning:
         warnings.append(start_warning)
 
@@ -995,6 +1057,9 @@ def restore_from_archive(
     A backup that holds Metabase's database is refused, before anything changes, when the
     server has no Metabase volume to restore it into; ``require_metabase_volume=False``
     (a migration onto a fresh server) restores the rest and records a warning instead.
+
+    So is a restore while a sync runs on the server. Every source's sync lock is held from
+    before the safety backup until the project is written (``restore_source_locks``).
     """
     if _start_time is None:
         _start_time = time.monotonic()
@@ -1029,11 +1094,21 @@ def restore_from_archive(
             metabase_vol = _get_metabase_volume_path(ssh)
             if metabase_vol is None and require_metabase_volume:
                 raise CloudProvisioningError(METABASE_VOLUME_MISSING)
+        # Before anything stops (stopping dango-web would end a sync it started) or changes.
+        locks = hold_over_ssh(ssh, SERVICE_PYTHON, PROJECT_DIR, staging)
     except BaseException:
         _remove_leftovers(ssh, [staging])
         raise
+    if locks.warning:
+        warnings.append(locks.warning)
+    # From the safety backup on, the services are stopped: if this client dies, the guard
+    # starts them again on the server.
+    guard = ServiceGuard(ssh, warnings)
+    safety_path: str | None = None  # named when a restart stops this restore
     try:
         _notify(on_progress, "extract_archive", "done")
+        guard.arm()
+        on_progress = guard.watch(on_progress)
 
         # Pre-restore safety backup — covers all three restore paths
         # (rollback(), _backup_restore_from_local(), and migrate.py all flow
@@ -1047,9 +1122,13 @@ def restore_from_archive(
                 backup_type="pre-restore",
                 restart_services=False,
                 on_server_retention=999,
+                on_progress=guard.watch(None),  # its steps are checkpoints too
             )
             warnings.append(f"Pre-restore safety backup created: {safety.archive_path}")
+            safety_path = safety.archive_path
             safety_ok = True
+        except ServiceGuardFiredError:
+            raise
         except Exception as exc:
             safety_ok = False
             warnings.append(f"Pre-restore safety backup skipped (continuing): {exc}")
@@ -1062,18 +1141,25 @@ def restore_from_archive(
     except ComposeStopError:
         # stop_services left the services running (or put them back): a second start would wait on
         # the helper lock again for nothing.
+        locks.release()
+        guard.disarm()
         _remove_leftovers(ssh, [staging])
         raise
-    except BaseException:
+    except BaseException as exc:
         # The safety backup stopped the services and the extracted archive holds project
         # data: put the services back and drop the copy before the interruption propagates.
+        locks.release()
         with contextlib.suppress(Exception):
             start_services(ssh)
+            guard.disarm()  # only once the services were started here
         _remove_leftovers(ssh, [staging])
+        if isinstance(exc, ServiceGuardFiredError):
+            raise _restore_stopped(exc, safety_path, partly_applied=False) from None
         raise
 
     services_restarted = False
     copies_started = False
+    files_copied = False  # the project files were copied: a stop now leaves a partial restore
     private_dir = ""
     kept_dir = ""
     moved_aside: list[str] = []
@@ -1144,7 +1230,12 @@ def restore_from_archive(
                 )
             for dpath in BACKUP_DIRS:
                 restore_cmds.append(restore_backup_dir_cmd(staging, PROJECT_DIR, dpath, kept_dir))
-            _run_checked(ssh, " && ".join(restore_cmds), step="restore_files", timeout=300)
+            guard.checkpoint()
+            # The last check runs in the copy's own command: a sleep just before it changes nothing.
+            # The guard's check comes first: the lock prefix ends in `&&`, so a failed flock stops it.
+            copy_cmd = locks.copy_prefix + " && ".join(restore_cmds)
+            _run_guarded(ssh, guard, copy_cmd, step="restore_files", timeout=300)
+            files_copied = True
             if ssh.exec_command(f"test -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')}").success:
                 warnings.append(DUPLICATE_ROWS_WARNING)
             for kept_path in moved_aside:
@@ -1159,7 +1250,8 @@ def restore_from_archive(
                     for h2 in ("metabase.db.mv.db", "metabase.db.trace.db")
                 ]
                 h2_cmds.append(clear_metabase_lock_state_cmd(PROJECT_DIR))
-                _run_checked(ssh, " && ".join(h2_cmds), step="restore_metabase", timeout=300)
+                h2_cmd = locks.copy_prefix + " && ".join(h2_cmds)
+                _run_guarded(ssh, guard, h2_cmd, step="restore_metabase", timeout=300)
             elif has_h2:
                 warnings.append("Metabase Docker volume not found — H2 restore skipped")
             _notify(on_progress, "restore_metabase", "done")
@@ -1171,7 +1263,7 @@ def restore_from_archive(
 
             runner_reapply.reapply(ssh, warnings)
             _notify(on_progress, "fix_ownership", "done")
-        except BaseException:
+        except BaseException as exc:
             if copies_started:
                 # A failed copy leaves a partial, root-owned restore; give it back
                 # to the service user before services restart on it.
@@ -1188,11 +1280,14 @@ def restore_from_archive(
                     warnings.append(f"Runner permissions not re-applied: {reapply_exc}")
                 for note in warnings[seen:]:
                     _logger.warning("runner_permissions_not_reapplied", detail=note)
+            if isinstance(exc, ServiceGuardFiredError):
+                raise _restore_stopped(exc, safety_path, partly_applied=files_copied) from None
             raise
         finally:
             _remove_leftovers(ssh, [p for p in (staging, private_dir, kept_dir) if p])
     finally:
         try:
+            locks.release()  # the project is written: syncs may run once services start
             _notify(on_progress, "start_services", "running")
         finally:
             try:
@@ -1203,6 +1298,7 @@ def restore_from_archive(
             except Exception as exc:
                 warnings.append(f"The compose helper could not be prepared: {exc}")
             start_services(ssh)
+            guard.disarm()
             services_restarted = True
         _notify(on_progress, "start_services", "done")
 

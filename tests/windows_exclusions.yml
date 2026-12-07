@@ -718,3 +718,7 @@ tests:
   uses fork:
     tests/unit/test_sync_source_lock_starts.py:
     - test_a_process_forked_during_a_sync_does_not_keep_the_source
+  'POSIX signals sent to a child process: on Windows terminate() is TerminateProcess, not a catchable signal':
+    tests/unit/test_scheduled_sync_child_stop.py:
+    - TestStoppedBeforeTheJobIsRecorded::test_a_sync_that_ignores_the_signal_is_killed_and_its_lock_is_free
+    - TestStoppedBeforeTheJobIsRecorded::test_poll_cap_stops_the_sync_with_one_stop_signal

@@ -11,7 +11,7 @@ from typing import Any
 import duckdb
 import pytest
 
-from dango.ingestion import refresh_outcome
+from dango.ingestion import dlt_runner
 from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE, DltPipelineRunner
 from tests.factories.partial_file_source import (
     NAME,
@@ -24,7 +24,6 @@ from tests.factories.partial_file_source import (
 pytestmark = pytest.mark.unit
 
 LIVE = f"{SCHEMA}.{NAME}"
-BACKUP = f"{NAME}_pre_refresh_backup"
 ORIGINAL = [1, 2, 3, 4]
 FLAG = f"dango sync {NAME} --full-refresh --allow-empty-replace"
 
@@ -92,7 +91,7 @@ def _assert_refused(result: dict[str, Any], runner, before, name: str) -> None:
     assert result["status"] == "failed", result
     assert result["rows_loaded"] == 0
     assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
-    assert "previous data was restored" in result["error"]
+    assert "previous data was not changed" in result["error"]
     assert f"{name} has no rows now" in result["error"]
     assert FLAG in result["error"]
     assert _ids(runner) == ORIGINAL
@@ -164,18 +163,28 @@ def test_the_printed_command_applies_the_refresh(kind, uploads, runner):
     assert _tables(runner) == [NAME]
 
 
-def test_a_restore_that_fails_keeps_the_backup_and_says_so(kind, uploads, runner, monkeypatch):
+def test_a_build_that_cannot_be_dropped_never_hides_the_cause(kind, uploads, runner, monkeypatch):
     src = _seed(kind, uploads, runner)
+    before = _metadata(runner)
     write_good(uploads / "b.csv", [])
-    monkeypatch.setattr(refresh_outcome, "_restore_quietly", lambda *args: False)
+    real_connect = dlt_runner._connect_with_lock_retry
+
+    def no_drop(duckdb_path, source_name, operation, project_root=None):
+        if operation.endswith("drop-build"):
+            raise OSError("cannot open")
+        return real_connect(duckdb_path, source_name, operation, project_root)
+
+    monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", no_drop)
 
     result = _full(runner, src)
 
     assert result["status"] == "failed"
-    assert "error_type" not in result
+    assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
     assert "b.csv has no rows now" in result["error"]
-    assert f"kept in {SCHEMA}.{BACKUP}" in result["error"]
-    assert _ids(runner, f"{SCHEMA}.{BACKUP}") == ORIGINAL
+    assert _ids(runner) == ORIGINAL
+    assert [
+        r for r in _metadata(runner) if r[0] == NAME
+    ] == before  # the build's own rows stay with it
 
 
 def test_a_previous_table_that_cannot_be_checked_is_restored(kind, uploads, runner):

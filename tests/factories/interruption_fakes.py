@@ -21,10 +21,13 @@ from dango.platform.cloud.deploy_pending import BUILD_PENDING_PATH
 from dango.platform.cloud.project_files import AS_DANGO
 from dango.platform.cloud.ssh import CommandResult
 from tests.factories.root_compose_fakes import is_marker_probe, split_wrapper
+from tests.factories.server_sync_locks import HeldProcess
 
 LOCK_PATH = "/srv/dango/deploy.lock"
 JOURNAL_PATH = "/srv/dango/project/.dango/state/deployments.jsonl"
 BACKUP_DIR = "/srv/dango/backups/deploy"
+#: Unit-name prefix of the server-side restart guard (transient systemd timers).
+SERVICE_GUARD_PREFIX = "dango-service-guard"
 
 Event = tuple[str, str]
 
@@ -123,6 +126,15 @@ class FakeServer:
     commands: list[str] = field(default_factory=list)
     kill: KillRule | None = None
     fail_patterns: list[str] = field(default_factory=list)
+    guards: set[str] = field(default_factory=set)  # armed restart-guard units
+    fired: set[str] = field(default_factory=set)  # runs whose guard started the site
+    fire_after: str | None = None  # the guard fires once a command containing this has run
+    busy_step: bool = False  # a Dango step started by an earlier client still runs
+    #: The guard fires just before the first command this matches runs (a sleep right before it).
+    fire_before: Callable[[str], bool] | None = None
+    metabase_volume: str = ""  # host path of the Metabase volume ("" = none found)
+    metabase_data: str = "live"  # "restored" once a restore copied the backup's H2 into it
+    dbt_runs: int = 0  # dbt run commands that ran (each writes the warehouse)
     _counter: int = 0
     _order: list[str] = field(default_factory=list)
 
@@ -143,12 +155,23 @@ class FakeServer:
             self.lost = rule.when == "before" or self.lost
         if hit and rule is not None and rule.when == "before":
             raise Killed(f"killed before: {rule.pattern}")
+        if self.fire_before is not None and self.fire_before(command):
+            self.fire_before = None
+            self.fire_guards()
         partial = hit and rule is not None and rule.when == "partial"
         result = self._apply(command, partial=partial)
+        if self.fire_after is not None and self.fire_after in command:
+            self.fire_after = None
+            self.fire_guards()
         if hit and rule is not None:
             self.lost = self.lost or rule.drop_connection
             raise Killed(f"killed during: {rule.pattern}")
         return result
+
+    def start_command(self, command: str, timeout: int | None = None) -> HeldProcess:
+        if self.lost:
+            raise ConnectionLost("SSH connection lost")
+        return HeldProcess()
 
     # ---- helpers ------------------------------------------------------------------------
     def _ok(self, stdout: str = "") -> CommandResult:
@@ -171,6 +194,23 @@ class FakeServer:
         for pattern in self.fail_patterns:
             if pattern in cmd:
                 return self._fail("injected failure")
+        guarded = re.match(r"if \[ -e \S*-fired-(\w+) \]; then echo (\S+); exit \d+; fi; ", cmd)
+        if guarded:  # the marker check inside the same command as the change it guards
+            if guarded.group(1) in self.fired:
+                return CommandResult(stdout=f"{guarded.group(2)}\n", stderr="", exit_code=3)
+            cmd = cmd[guarded.end() :]
+        if "/dbt run " in cmd:
+            self.dbt_runs += 1
+        if SERVICE_GUARD_PREFIX in cmd:
+            return self._guard_command(cmd)
+        if "docker volume inspect" in cmd and "metabase-data" in cmd:
+            return self._ok(f"{self.metabase_volume}\n" if self.metabase_volume else "")
+        if self.metabase_volume and "Refusing to write through a symlink" in cmd:
+            if f"{self.metabase_volume}/metabase.db.mv.db" in cmd:
+                self.metabase_data = "restored"
+            return self._ok()
+        if cmd.startswith("for p in $(pgrep -f "):  # a Dango step outside dango-web?
+            return self._ok() if self.busy_step else self._fail()
         if cmd.startswith("cat ") and cmd.endswith(".json 2>/dev/null"):
             path = shlex.split(cmd)[1]
             return self._ok(self.manifests[path]) if path in self.manifests else self._fail()
@@ -303,8 +343,50 @@ class FakeServer:
             self.live_data = "restored"
             return self._ok()
         if cmd.startswith("test -f ") and "/metabase/" in cmd:
-            return self._fail()  # the archive holds no Metabase database
+            # The archive holds a Metabase database only when the server has a volume for it.
+            return self._ok() if self.metabase_volume else self._fail()
         return self._ok()
+
+    def _guard_command(self, cmd: str) -> CommandResult:
+        """Arm (``systemd-run --unit=``), stop (one unit or ``prefix-*``) or list guard units."""
+        if cmd.startswith("systemd-run "):
+            unit = re.search(r"--unit=(\S+)", cmd)
+            assert unit, cmd
+            self.guards.add(unit.group(1))
+            return self._ok()
+        if cmd.startswith("systemctl stop "):
+            for name in re.findall(r"'([^']+)\.(?:timer|service)'", cmd):
+                if name.endswith("*"):
+                    self.guards = {g for g in self.guards if not g.startswith(name[:-1])}
+                else:
+                    self.guards.discard(name)
+            for run in re.findall(r"rm -f \S*-fired-(\w+)", cmd):
+                self.fired.discard(run)
+            return self._ok()
+        if cmd.startswith("systemctl list-units"):
+            return self._ok() if self.guards else self._fail()
+        if cmd.startswith("if [ -e ") and "-fired-" in cmd:  # did this run's guard fire?
+            run = re.search(r"-fired-(\w+)", cmd)
+            fired = run is not None and run.group(1) in self.fired
+            return self._ok("dango-guard-fired\n" if fired else "")
+        return self._ok()
+
+    def fire_guards(self) -> None:
+        """Every armed guard fires: it marks its run as fired and starts dango-web (+ Metabase).
+
+        This is what the server does while a paused client (a sleeping laptop) makes no progress.
+        """
+        prefix = f"{SERVICE_GUARD_PREFIX}-"
+        for unit in self.guards:
+            self.fired.add(unit.removeprefix(prefix).rsplit("-", 1)[0])
+        if self.guards:
+            self.guards = set()
+            self.web_active = True
+            self.metabase_up = True
+
+    def guard_pending(self) -> bool:
+        """True when a restart guard is armed: the server starts dango-web by itself later."""
+        return bool(self.guards)
 
     def _age(self, path: str) -> int:
         return self.age_minutes.get(path, 10**6 if path in self.stale else 0)
