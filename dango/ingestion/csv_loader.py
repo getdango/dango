@@ -8,7 +8,6 @@ Supports CSV, JSON, JSONL, and Parquet formats via DuckDB's native readers.
 import contextlib
 import glob
 import os
-import re
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -22,6 +21,7 @@ from dango.config.models import CSVSourceConfig
 from dango.exceptions import CSVSchemaMismatchError
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
+from dango.ingestion.file_error_text import FileReadError, describe_file_error
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -37,8 +37,6 @@ DUPLICATE_FILENAME_ERROR_TYPE = "duplicate_filenames"
 # A file that failed to load is named in the sync result with a short reason.
 _MAX_REASON_CHARS = 200
 _MAX_LISTED_FAILED_FILES = 5
-# DuckDB quotes the cell it could not convert: `Could not convert string "x" to 'BIGINT'`
-_QUOTED_CELL = re.compile(r"""(\bstring\s+)(["'])(.*?)\2(?=\s+to\b)""", re.DOTALL)
 
 # Archives and some file systems keep a file's time to whole or even seconds only
 _MTIME_ROUNDING = timedelta(seconds=2)
@@ -104,19 +102,10 @@ class CSVLoader:
         self.dates_scanned = False  # the current load() looked at a CSV file's dates
 
     def _record_failed_file(self, filepath: str, error: BaseException) -> None:
-        """Remember that *filepath* failed to load, with a short, redacted, single-line reason."""
+        """Remember that *filepath* failed to load, with a short reason holding none of its rows."""
         name = os.path.basename(filepath)
-        text = redacted_error_text(self.project_root, error)
-        text = text.replace(filepath, name).replace(f"{self.project_root}{os.sep}", "")
-        # DuckDB's CSV errors echo the offending row ("Original Line: ...") and quote the cell it
-        # could not convert: leave the row out and mask the cell value
-        text = _QUOTED_CELL.sub(r'\1"..."', text)
-        lines = [
-            ln.strip()
-            for ln in text.splitlines()
-            if ln.strip() and not ln.strip().startswith("Original Line:")
-        ]
-        reason = " ".join(lines[:2]) or type(error).__name__
+        reason = redacted_error_text(self.project_root, describe_file_error(error))
+        reason = " ".join(reason.split())
         if len(reason) > _MAX_REASON_CHARS:
             reason = f"{reason[:_MAX_REASON_CHARS]}..."
         self.failed_files.append({"file": name, "reason": reason})
@@ -131,6 +120,12 @@ class CSVLoader:
             f"{len(failed)} file(s) failed to load and were left out: {shown}{extra}. "
             "Fix or remove the file(s); the next sync tries them again."
         )
+
+    def _printable_error(self, error: BaseException) -> str:
+        """*error* for ``console.print`` (output is kept in sync logs): no file contents."""
+        if isinstance(error, (duckdb.Error, FileReadError)):
+            return rich_error_text(self.project_root, describe_file_error(error))
+        return rich_error_text(self.project_root, error)
 
     def _get_read_function(self, filepath: str) -> str:
         """Get DuckDB read function for file format based on extension."""
@@ -729,7 +724,8 @@ class CSVLoader:
                 conn.execute(f"DROP VIEW IF EXISTS {temp_view}")
             except Exception:  # noqa: BLE001
                 pass
-            raise Exception(f"Failed to read file schema from {filepath}: {e}") from e
+            # `from None`: DuckDB's message quotes the file's rows
+            raise FileReadError(f"Failed to read file schema from {filepath}", e) from None
 
     def _get_table_columns(self, conn: duckdb.DuckDBPyConnection, table_name: str) -> list[str]:
         """
@@ -939,7 +935,8 @@ class CSVLoader:
             except Exception as e:
                 reraise_if_interrupt(e)
                 # If we can't read the file schema, treat as mismatch
-                mismatched_files.append({"filename": filename, "error": str(e)})
+                shown = str(e) if isinstance(e, CSVSchemaMismatchError) else describe_file_error(e)
+                mismatched_files.append({"filename": filename, "error": shown})
 
         # If any mismatches found, build detailed error message
         if mismatched_files:
@@ -1218,7 +1215,7 @@ class CSVLoader:
             """)
 
             conn.execute(f"DROP TABLE {temp_table}")
-        except BaseException:
+        except BaseException as e:
             # A failed or interrupted read must not leave the temp copy of the file behind
             try:
                 conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
@@ -1227,6 +1224,9 @@ class CSVLoader:
                     f"    ⚠️  Failed to cleanup temp table {temp_table}: "
                     f"{rich_error_text(self.project_root, cleanup_error)}"
                 )
+            if isinstance(e, duckdb.Error) and not is_interrupt(e):
+                # Same error type, without DuckDB's text (it quotes the file's rows)
+                raise type(e)(f"Failed to read {filename}: {describe_file_error(e)}") from None
             raise
 
     def _load_new_file(
@@ -1316,9 +1316,7 @@ class CSVLoader:
             # An interrupt is not a failed file: drop the temp table quietly, then stop the sync
             interrupted = isinstance(e, KeyboardInterrupt) or is_interrupt(e)
             if not interrupted:
-                console.print(
-                    f"    ❌ Failed to load {filename}: {rich_error_text(self.project_root, e)}"
-                )
+                console.print(f"    ❌ Failed to load {filename}: {self._printable_error(e)}")
                 self._record_failed_file(filepath, e)
             # Attempt cleanup of temp table
             try:
@@ -1423,9 +1421,7 @@ class CSVLoader:
             raise
         except Exception as e:
             reraise_if_interrupt(e)
-            console.print(
-                f"    ❌ Failed to reload {filename}: {rich_error_text(self.project_root, e)}"
-            )
+            console.print(f"    ❌ Failed to reload {filename}: {self._printable_error(e)}")
             self._record_failed_file(filepath, e)
             return False
 
@@ -1456,9 +1452,7 @@ class CSVLoader:
 
         except Exception as e:
             reraise_if_interrupt(e)
-            console.print(
-                f"    ❌ Failed to delete {filename}: {rich_error_text(self.project_root, e)}"
-            )
+            console.print(f"    ❌ Failed to delete {filename}: {self._printable_error(e)}")
             return False
 
 
