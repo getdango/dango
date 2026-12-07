@@ -5,8 +5,6 @@ An interrupted `dango sync` stops, says so, and exits 130 so a script cannot mis
 
 from __future__ import annotations
 
-import os
-import signal
 import subprocess
 import sys
 import time
@@ -25,6 +23,7 @@ from rich.console import Console
 from dango.cli.commands.source import sync
 from dango.ingestion.dlt_runner import DltPipelineRunner, run_sync
 from dango.utils.sync_history import load_sync_history
+from tests.factories.console_interrupt import ACCEPT_CTRL_C, OWN_CONSOLE, press_ctrl_c
 from tests.unit.test_cli_sync import _patch_sync_prereqs
 from tests.unit.test_runner_error_text import _run
 from tests.unit.test_sync_full_refresh_prompt import _child_env, _project
@@ -133,7 +132,9 @@ class TestCommandExitCode:
                 p.stop()
 
 
-_CHILD = """
+_CHILD = (
+    ACCEPT_CTRL_C
+    + """
 import sys, time
 import dango.ingestion as ing
 def slow_sync(**kwargs):
@@ -143,6 +144,7 @@ ing.run_sync = slow_sync
 from dango.cli.main import cli
 cli(["sync", "--yes"])
 """
+)
 
 
 class TestRealSignal:
@@ -159,6 +161,7 @@ class TestRealSignal:
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
+            creationflags=OWN_CONSOLE,
         )
         assert proc.stdout is not None
         seen = ""
@@ -170,10 +173,7 @@ class TestRealSignal:
             seen += line
             assert time.monotonic() < deadline, seen
         # a python parent sends it: a background job in a non-interactive shell ignores SIGINT.
-        # Windows: the CTRL_C_EVENT branch below has never run (the child is not a console process
-        # group leader, so delivery is unverified); it is a real-device checklist item and this
-        # test is not Windows evidence. The product path (KeyboardInterrupt, Exit(130)) is portable.
-        os.kill(proc.pid, getattr(signal, "CTRL_C_EVENT", signal.SIGINT))
+        press_ctrl_c(proc)
         try:
             rest, _ = proc.communicate(timeout=30)
         except subprocess.TimeoutExpired:
