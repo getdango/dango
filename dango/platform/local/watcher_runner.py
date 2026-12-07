@@ -52,10 +52,13 @@ def _run_sync_once(project_root: Path, source: str | None = None) -> tuple[bool,
     """
     print(f"[FileWatcher] Triggering sync at {datetime.now().isoformat()}")
 
+    from dango.utils.stdio import utf8_stdio_env
+
     try:
         result = subprocess.run(
             [sys.executable, "-m", "dango.cli.main", "sync", *([source] if source else [])],
             cwd=project_root,
+            env=utf8_stdio_env(),
             capture_output=True,
             text=True,
             timeout=3600,  # 1 hour timeout
@@ -261,10 +264,13 @@ def run_validate_command(project_root: Path) -> bool:
     """Execute dango validate command"""
     print(f"[FileWatcher] Triggering validation at {datetime.now().isoformat()}")
 
+    from dango.utils.stdio import utf8_stdio_env
+
     try:
         result = subprocess.run(
             [sys.executable, "-m", "dango.cli.main", "validate"],
             cwd=project_root,
+            env=utf8_stdio_env(),
             capture_output=True,
             text=True,
             timeout=300,  # 5 minutes timeout
@@ -294,6 +300,9 @@ def main() -> None:
 
     from dango.logging import configure_logging
     from dango.utils.log_redaction import redact_standard_streams
+    from dango.utils.stdio import ensure_safe_stdio
+
+    ensure_safe_stdio()  # before any output, for a start without utf8_stdio_env()
 
     # Get project root from command line argument
     if len(sys.argv) < 2:

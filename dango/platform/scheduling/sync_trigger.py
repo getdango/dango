@@ -382,6 +382,10 @@ if __name__ == "__main__":
     from dango.ingestion.interrupts import sigterm_as_interrupt
     from dango.logging import configure_logging
     from dango.utils.log_redaction import redact_standard_streams
+    from dango.utils.stdio import ensure_safe_stdio
+
+    # Before any output: over SSH, or run by hand, nothing has set the stream encoding.
+    ensure_safe_stdio()
 
     if len(sys.argv) < 2:
         print(

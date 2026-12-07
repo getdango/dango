@@ -465,12 +465,15 @@ def _install_script_dependencies(project_root: Path) -> None:
     import subprocess
     import sys
 
+    from dango.utils.stdio import utf8_stdio_env
+
     req_file = project_root / "scripts" / "requirements.txt"
     if not req_file.exists():
         return
     try:
         result = subprocess.run(
             [sys.executable, "-m", "pip", "install", "-r", str(req_file)],
+            env=utf8_stdio_env(),
             capture_output=True,
             text=True,
             timeout=120,
