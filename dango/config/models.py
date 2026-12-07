@@ -10,7 +10,17 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from .source_paths import portable_directory
 
 
 class DeduplicationStrategy(str, Enum):
@@ -177,6 +187,11 @@ class CSVSourceConfig(BaseModel):
         from dango.config.date_formats import validated_format
 
         return validated_format(value, "timestamp", "timestamp_format")
+
+    @field_serializer("directory", when_used="json")
+    def _write_portable_directory(self, value: Path) -> str:
+        """Store a relative directory with ``/`` so the file reads the same on every computer."""
+        return portable_directory(value)
 
 
 class LocalFilesSourceConfig(CSVSourceConfig):

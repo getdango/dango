@@ -19,6 +19,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from dango.config.exceptions import ConfigValidationError
+from dango.config.source_paths import local_separators_to_posix
 from dango.logging import get_logger
 
 if TYPE_CHECKING:
@@ -149,6 +150,11 @@ class ScheduleConfig(BaseModel):
             msg = f"timeout_minutes must be positive. Got: {v!r}"
             raise ValueError(msg)
         return v
+
+    @field_validator("script_path")
+    @classmethod
+    def _posix_script_path(cls, v: str | None) -> str | None:
+        return v if v is None else local_separators_to_posix(v)
 
     @field_validator("notify_on")
     @classmethod

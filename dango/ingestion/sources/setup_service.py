@@ -150,9 +150,9 @@ def prepare_source_directory(
         if rel_path is not None:
             warnings.append(
                 f"'{raw_directory}' is an absolute path. "
-                f"Using relative path '{rel_path}' instead — portable across machines/cloud."
+                f"Using relative path '{rel_path.as_posix()}' instead — portable across machines/cloud."
             )
-            params["directory"] = str(rel_path)
+            params["directory"] = rel_path.as_posix()
         else:
             warnings.append(
                 f"'{raw_directory}' is an absolute path outside the project. "
