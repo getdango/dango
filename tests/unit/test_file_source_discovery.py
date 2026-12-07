@@ -133,15 +133,42 @@ class TestNonDataFiles:
         assert "failed_files" not in result
         assert _names(tmp_path) == [("a.csv", 1)]
 
-    def test_file_with_nul_bytes_is_skipped_and_never_named_as_a_column(
+    def test_nul_bytes_in_a_cell_do_not_keep_a_file_out(
         self, tmp_path: Path, data_dir: Path
+    ) -> None:
+        _csv(data_dir / "a.csv", ["1,x"])
+        (data_dir / "b.csv").write_bytes(b"id,name\n2,pad\x00\x00\n")
+
+        result = _sync(tmp_path, data_dir)
+
+        assert result["status"] == "success"
+        assert [f for f, _n in _names(tmp_path)] == ["a.csv", "b.csv"]
+
+    def test_binary_file_is_unreadable_and_never_printed_as_a_column(
+        self, tmp_path: Path, data_dir: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         _csv(data_dir / "a.csv", ["1,x"])
         (data_dir / "b.csv").write_bytes(b"\x00\x01binary\x00\x00blob\x00" * 20)
 
         result = _sync(tmp_path, data_dir)
 
-        assert result["status"] == "success"
+        assert result["status"] == "partial"
+        assert [f["file"] for f in result["failed_files"]] == ["b.csv"]
+        assert _names(tmp_path) == [("a.csv", 1)]
+        shown = capsys.readouterr().out + result["error"]
+        assert "\x00" not in shown and "binary" not in shown
+
+    def test_utf16_without_a_mark_does_not_block_the_source(
+        self, tmp_path: Path, data_dir: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _csv(data_dir / "a.csv", ["1,x"])
+        (data_dir / "b.csv").write_bytes("id,name\n1,y\n".encode("utf-16-le"))
+
+        result = _sync(tmp_path, data_dir)
+
+        assert result["status"] == "partial"
+        assert [f["file"] for f in result["failed_files"]] == ["b.csv"]
+        assert "\x00" not in capsys.readouterr().out + result["error"]
         assert _names(tmp_path) == [("a.csv", 1)]
 
     def test_utf16_file_is_reported_not_silently_skipped(
@@ -166,7 +193,7 @@ class TestNonDataFiles:
 
     def test_watcher_ignores_lock_files(self, tmp_path: Path) -> None:
         watcher = FileWatcher(lambda event: None)
-        watcher.watch_directory(tmp_path)
+        watcher.watch_directory(tmp_path, data_files=True)
         assert watcher.handler._should_process_file(str(tmp_path / "a.csv"))
         assert not watcher.handler._should_process_file(str(tmp_path / "~$a.csv"))
 
@@ -177,7 +204,7 @@ class TestNonDataFiles:
         root.mkdir(parents=True)
         (root / ".hidden").mkdir()
         watcher = FileWatcher(lambda event: None)
-        watcher.watch_directory(root)
+        watcher.watch_directory(root, data_files=True)
 
         assert watcher.handler._should_process_file(str(root / "a.csv"))
         assert watcher.handler._should_process_file(str(root / "sub" / "a.csv"))
@@ -245,7 +272,8 @@ class TestSymlinks:
 
         result = _sync(tmp_path, data_dir)
 
-        assert result["status"] == "success"
+        assert result["status"] == "partial"
+        assert len(result["failed_files"]) >= 1
         assert _names(tmp_path) == [("a.csv", 1)]
 
     def test_symlink_loop_is_skipped(self, tmp_path: Path, data_dir: Path) -> None:
@@ -255,7 +283,8 @@ class TestSymlinks:
 
         result = _sync(tmp_path, data_dir)
 
-        assert result["status"] == "success"
+        assert result["status"] == "partial"
+        assert len(result["failed_files"]) >= 1
         assert _names(tmp_path) == [("a.csv", 1)]
 
     def test_loaded_file_whose_link_breaks_keeps_its_rows(
@@ -269,7 +298,8 @@ class TestSymlinks:
 
         result = _sync(tmp_path, data_dir)
 
-        assert result["status"] == "success"
+        assert result["status"] == "partial"
+        assert [f["file"] for f in result["failed_files"]] == ["latest.csv"]
         assert _names(tmp_path) == [("a.csv", 1), ("latest.csv", 2)]
 
 
