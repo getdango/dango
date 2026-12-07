@@ -99,6 +99,32 @@ class TestMovedFileThatWasEdited:
         assert _names(tmp_path) == [("o.csv", 1), ("sales.csv", 3)]
 
 
+class TestReloadWithAnOldRecord:
+    def test_an_edited_file_also_replaces_an_old_record_of_the_same_name_once(
+        self, tmp_path: Path, data_dir: Path
+    ) -> None:
+        _csv(data_dir / "b" / "s.csv", ["1,x", "2,y"])
+        assert _sync(tmp_path, data_dir)["status"] == "success"
+        conn = duckdb.connect(str(tmp_path / "data" / "warehouse.duckdb"))
+        try:
+            conn.execute(
+                "INSERT INTO _dango_file_metadata VALUES "
+                "('src', ?, 10, TIMESTAMP '2020-01-01 00:00:00', 2, 'loaded', now(), NULL)",
+                [str(data_dir / "gone" / "s.csv")],
+            )
+        finally:
+            conn.close()
+        _csv(data_dir / "b" / "s.csv", ["1,x", "2,y", "3,z"], later=True)
+
+        result = _sync(tmp_path, data_dir)
+
+        assert result["status"] == "success"
+        assert result["deleted"] == 1
+        assert _names(tmp_path) == [("s.csv", 3)]
+        statuses = _query(tmp_path, "SELECT status FROM _dango_file_metadata ORDER BY file_path")
+        assert sorted(statuses) == [("deleted",), ("updated",)]
+
+
 class TestMoveTransaction:
     def test_a_failure_inside_the_move_transaction_keeps_old_rows_and_record(
         self, tmp_path: Path, data_dir: Path, monkeypatch: pytest.MonkeyPatch

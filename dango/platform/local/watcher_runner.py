@@ -295,6 +295,15 @@ def run_validate_command(project_root: Path) -> bool:
         return False
 
 
+def watch_data_directories(multi_watcher: Any, project_root: Path, directories: list[str]) -> None:
+    """Watch the user's data directories; only the path below each decides what is hidden."""
+    for watch_dir_str in directories:
+        watch_dir = project_root / watch_dir_str
+        watch_dir.mkdir(parents=True, exist_ok=True)
+        multi_watcher.watch_directory("file_sync", watch_dir, recursive=True, data_files=True)
+        print(f"[FileWatcher] Watching data files in: {watch_dir}")
+
+
 def main() -> None:
     """Main entry point for watcher runner"""
 
@@ -364,12 +373,7 @@ def main() -> None:
             debounce_seconds=platform.debounce_seconds,
         )
 
-        # Watch configured data directories
-        for watch_dir_str in platform.watch_directories:
-            watch_dir = project_root / watch_dir_str
-            watch_dir.mkdir(parents=True, exist_ok=True)
-            multi_watcher.watch_directory("file_sync", watch_dir, recursive=True, data_files=True)
-            print(f"[FileWatcher] Watching data files in: {watch_dir}")
+        watch_data_directories(multi_watcher, project_root, platform.watch_directories)
 
     # Target 2: dbt models (SQL files) → dbt run
     if platform.auto_dbt:

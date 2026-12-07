@@ -225,11 +225,6 @@ class CSVLoader:
         current_files = listing.files
         for note in listing.notes:
             console.print(f"  ⚠️  {escape(note)}")
-        # A link that cannot be followed is named in the result (a full refresh must not swap
-        # it away); a lock file is only noted
-        for left_out, why in listing.failed.items():
-            self._record_failed_file(left_out, None, reason=f"skipped: {why}")
-
         # Rows are tracked by file name, so same-named files would overwrite each other
         by_name = self._group_by_name(current_files)
         dupes = {n: paths for n, paths in by_name.items() if len(paths) > 1}
@@ -254,11 +249,19 @@ class CSVLoader:
         # A previously loaded file that still exists (but no longer matches) and shares
         # a name with a current file is the same ambiguity; a gone file is a normal delete.
         prev_loaded = conn.execute(
-            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status = 'loaded'",
+            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
         ).fetchall()
         current_set = set(current_files)
         loaded_paths = {r[0] for r in prev_loaded}
+        # A link that cannot be followed is named in the result (a full refresh must not swap
+        # it away); a lock file is only noted
+        loaded_names = {os.path.basename(p) for p in loaded_paths}
+        for left_out, why in listing.failed.items():
+            kept_rows = (
+                "; its earlier rows were kept" if os.path.basename(left_out) in loaded_names else ""
+            )
+            self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
         for (old_path,) in prev_loaded:
             if old_path not in current_set and os.path.exists(old_path):
                 clash = by_name.get(os.path.basename(old_path))
@@ -278,8 +281,12 @@ class CSVLoader:
         classified = self._classify_files(conn, record, current_files)
         # A file left out of the listing keeps the rows it already has (it is not a deleted file)
         left_out_names = {os.path.basename(p) for p in listing.kept}
+        # (by path; by name only for a name no loading file has, since rows are keyed by name)
         classified["deleted"] = [
-            f for f in classified["deleted"] if os.path.basename(f) not in left_out_names
+            f
+            for f in classified["deleted"]
+            if f not in listing.kept
+            and (os.path.basename(f) not in left_out_names or os.path.basename(f) in by_name)
         ]
 
         console.print(
@@ -1466,6 +1473,9 @@ class CSVLoader:
             conn.execute("BEGIN TRANSACTION")
 
             try:
+                # A moved file's old paths go first: the delete below is by name
+                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
+
                 # Delete old data
                 conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
 
@@ -1477,7 +1487,6 @@ class CSVLoader:
                         f" {missing_cols} → loading as NULL[/dim]"
                     )
                 conn.execute(insert_sql)
-                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
 
                 # Update metadata
                 conn.execute(

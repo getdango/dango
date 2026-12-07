@@ -62,13 +62,19 @@ def _names_matching(folder: str, comp: str) -> list[str]:
     return sorted(fnmatch.filter(names, comp))
 
 
-def _walk(folder: str, comps: list[str], ancestors: frozenset[str]) -> Iterator[str]:
-    """Paths under *folder* matching *comps*; ``**`` is any number of folders (none included)."""
+def _walk(
+    folder: str, comps: list[str], ancestors: frozenset[str], walked: set[tuple[str, int]]
+) -> Iterator[str]:
+    """Paths under *folder* matching *comps*; ``**`` is any number of folders (none included).
+
+    A link to a folder is not walked when its real folder was already walked for the same part of
+    the pattern: a chain with two links per level has 2**n routes and would never finish.
+    """
     if not comps:
         return
     comp, rest = comps[0], comps[1:]
     if comp == "**":
-        yield from _walk(folder, rest, ancestors)
+        yield from _walk(folder, rest, ancestors, walked)
         try:
             names = sorted(os.listdir(folder))
         except OSError:
@@ -78,14 +84,17 @@ def _walk(folder: str, comps: list[str], ancestors: frozenset[str]) -> Iterator[
             real = os.path.realpath(path)
             if name.startswith(".") or not os.path.isdir(path) or real in ancestors:
                 continue
-            yield from _walk(path, comps, ancestors | {real})
+            if os.path.islink(path) and (real, len(comps)) in walked:
+                continue
+            walked.add((real, len(comps)))
+            yield from _walk(path, comps, ancestors | {real}, walked)
         return
     for name in _names_matching(folder, comp):
         path = os.path.join(folder, name)
         if not rest:
             yield path
         elif os.path.isdir(path):
-            yield from _walk(path, rest, ancestors | {os.path.realpath(path)})
+            yield from _walk(path, rest, ancestors | {os.path.realpath(path)}, walked)
 
 
 def _match(directory: Path, pattern: str) -> list[str]:
@@ -95,7 +104,14 @@ def _match(directory: Path, pattern: str) -> list[str]:
     comps = _components(pattern)
     if comps and comps[-1] == "**":
         comps.append("*")
-    return sorted(set(_walk(start, comps, frozenset({os.path.realpath(start)}))))
+    return sorted(set(_walk(start, comps, frozenset({os.path.realpath(start)}), set())))
+
+
+def _through_link(path: str, directory: Path) -> bool:
+    """True if *path* reaches its file through a link to a folder below *directory*."""
+    logical = os.path.relpath(path, directory)
+    actual = os.path.relpath(os.path.realpath(path), os.path.realpath(directory))
+    return logical != actual
 
 
 def list_source_files(directory: Path, pattern: str, supported: Collection[str]) -> FileListing:
@@ -115,7 +131,7 @@ def list_source_files(directory: Path, pattern: str, supported: Collection[str])
         elif os.path.isfile(path):
             usable.append(path)
         elif os.path.islink(path) and not os.path.isdir(path):
-            reason = "a link to a file that cannot be reached; its earlier rows were kept"
+            reason = "a link to a file that cannot be reached"
             listing.kept.add(path)
             listing.failed[path] = reason
             listing.notes.append(f"Skipping {name} ({reason})")
@@ -125,8 +141,8 @@ def list_source_files(directory: Path, pattern: str, supported: Collection[str])
     for path in usable:
         groups.setdefault(os.path.realpath(path), []).append(path)
     for paths in groups.values():
-        # keep the real file over a link to it, else the first by name
-        keeper = next((p for p in paths if not os.path.islink(p)), paths[0])
+        # keep the real file over a link to it (or a path through a folder link), else the first
+        keeper = min(paths, key=lambda p: (os.path.islink(p), _through_link(p, directory)))
         for path in paths:
             if path != keeper:
                 listing.duplicates[path] = keeper
