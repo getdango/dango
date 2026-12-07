@@ -5,6 +5,7 @@ A second process that holds a DuckDB file open, so tests see DuckDB's real lock 
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -56,6 +57,81 @@ def hold_warehouse(path: Path) -> Iterator[int]:
             proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
+
+
+# Like `dango run` (dbt-duckdb) or another source's load: the dbt lock (optional) and a write
+# connection, held until stdin closes; then the connection is closed before the lock is released.
+_WRITER = (
+    "import duckdb, os, sys\n"
+    "from pathlib import Path\n"
+    "from dango.utils.dbt_lock import DbtLock\n"
+    "lock = DbtLock(Path(sys.argv[2]), source='cli', operation='dbt run') if sys.argv[3] == 'lock' "
+    "else None\n"
+    "if lock is not None:\n"
+    "    lock.acquire(timeout=0)\n"
+    "conn = duckdb.connect(sys.argv[1])\n"
+    "print(os.getpid(), flush=True)\n"
+    "sys.stdin.read()\n"
+    "conn.close()\n"
+    "if lock is not None:\n"
+    "    lock.release()\n"
+)
+
+
+class Writer:
+    """The other process; ``release()`` makes it close its connection (then its lock) and exit."""
+
+    def __init__(self, process: subprocess.Popen[str], pid: int) -> None:
+        self.process, self.pid = process, pid
+
+    def release(self) -> None:
+        if self.process.stdin is not None and not self.process.stdin.closed:
+            self.process.stdin.close()
+            assert self.process.wait(timeout=20) == 0
+
+
+@contextmanager
+def writing_elsewhere(project_root: Path, *, dbt_lock: bool) -> Iterator[Writer]:
+    """Another process writes to the project's warehouse (holding the dbt lock if *dbt_lock*)."""
+    import dango
+
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(dango.__file__).resolve().parents[1]),
+        "PYTHONIOENCODING": "utf-8",
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _WRITER,
+            str(project_root / "data" / "warehouse.duckdb"),
+            str(project_root),
+            "lock" if dbt_lock else "nolock",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline().strip()
+        assert line.isdigit(), f"writer did not start: {line!r}"
+        yield Writer(proc, int(line))
+    finally:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=20)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
 
 
 def real_lock_error(path: Path, *, read_only: bool = False) -> tuple[Exception, int]:

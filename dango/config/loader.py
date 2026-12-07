@@ -5,15 +5,17 @@ Handles loading and validation of YAML configuration files.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
 from pydantic import ValidationError
 
+from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import format_structured_error
 
-from .comment_backup import CommentCopyError, keep_comment_copy
+from .comment_backup import CommentCopyError
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
 from .models import (
     CloudConfig,
@@ -22,6 +24,7 @@ from .models import (
     ProjectContext,
     SourcesConfig,
 )
+from .source_paths import read_directory
 
 if TYPE_CHECKING:
     from .schedules import SchedulesConfig
@@ -136,41 +139,33 @@ class ConfigLoader:
                 ),
             ) from e
 
+    def config_lock(self) -> AbstractContextManager[bool]:
+        """Hold the project's configuration lock; see ``dango.config.transaction``.
+
+        Wrap a read-modify-write of a config file in it, so another process's change made in
+        between is not saved over. ``save_yaml`` takes it too; one thread may nest the two.
+        """
+        return config_transaction(self.project_root)
+
     def save_yaml(self, data: dict[str, Any], file_path: Path) -> None:
         """
         Save dict as YAML file atomically.
 
-        Uses temp file + atomic rename to prevent data loss if write fails. A file whose
-        comments the rewrite would drop is copied first (see ``comment_backup``).
+        Written by ``write_config_text``: a uniquely named temp file and an atomic rename under
+        the config lock, so two writers never share a temp file and a failed write never damages
+        the file. A file whose comments the rewrite would drop is copied first.
 
         Args:
             data: Data to save
             file_path: Output file path
         """
-        # Ensure parent directory exists
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write to temp file first (atomic operation)
-        temp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-
         try:
             text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
-            keep_comment_copy(file_path, text)
-            with open(temp_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-
-            # Atomic rename (overwrites destination on POSIX systems)
-            temp_path.replace(file_path)
-
+            # Replaces a read-only file too, as this method always has
+            write_config_text(self.project_root, file_path, text, allow_read_only=True)
         except CommentCopyError:
             raise
         except Exception as e:
-            # Clean up temp file if it exists
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:  # noqa: BLE001
-                pass
             raise ConfigError(f"Error writing {file_path}: {e}") from e
 
     def load_project_context(self) -> ProjectContext:
@@ -232,6 +227,15 @@ class ConfigLoader:
                     "version": sources.version,
                 },
             )
+
+        for source in sources.sources:
+            for block in (source.csv, source.local_files):
+                if block is None:
+                    continue
+                stored = str(block.directory)
+                read = read_directory(self.project_root, stored)
+                if read != stored:
+                    block.directory = Path(read)
 
         return sources
 

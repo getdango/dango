@@ -104,6 +104,7 @@ class ProjectValidator:
         self._check_data_sources()
         self._check_source_names()
         self._check_source_keys()
+        self._check_file_dates()
         self._check_dataset_collisions()
         self._check_orphaned_staging()
         self._check_custom_sources()  # Check for unreferenced custom sources
@@ -190,7 +191,7 @@ class ProjectValidator:
                 )
             except Exception as e:
                 self.results.append(
-                    ValidationResult("Config: sources.yml", "fail", f"Invalid YAML: {str(e)[:100]}")
+                    ValidationResult("Config: sources.yml", "fail", self._sources_problem(e))
                 )
         else:
             self.results.append(
@@ -199,6 +200,28 @@ class ProjectValidator:
                     "warn",
                     "No sources configured. Run 'dango source add' to add sources.",
                 )
+            )
+
+    def _sources_problem(self, error: Exception) -> str:
+        """Why sources.yml is invalid: the plain-words problems when they can be found."""
+        from dango.config.source_checks import describe_sources_errors, load_raw_source_entries
+
+        try:
+            entries = load_raw_source_entries(self.project_root)
+            problems = describe_sources_errors({"sources": entries or []})
+        except Exception:
+            problems = []
+        if problems:
+            return escape("; ".join(problems)[:400])
+        return f"Invalid YAML: {str(error)[:100]}"
+
+    def _check_file_dates(self):
+        """Warn about ambiguous dates the last syncs of file sources found."""
+        from dango.ingestion.csv_date_notices import recent_date_warnings
+
+        for name, warnings in recent_date_warnings(self.project_root).items():
+            self.results.append(
+                ValidationResult(f"Dates: {escape(name)}", "warn", escape(" ".join(warnings)))
             )
 
     def _check_data_sources(self):
@@ -462,7 +485,22 @@ class ProjectValidator:
 
             for result in results:
                 source_type = result.source_type
-                if result.valid:
+                if result.valid and result.error_code in ("network_error", "server_error"):
+                    # Treated as valid so a sync is not blocked, but the provider never
+                    # confirmed the credential: not a pass.
+                    reason = (
+                        "could not reach provider"
+                        if result.error_code == "network_error"
+                        else "provider returned a server error"
+                    )
+                    self.results.append(
+                        ValidationResult(
+                            f"Connectivity: {source_type}",
+                            "warn",
+                            f"API connection not checked ({reason}). Syncs are not blocked.",
+                        )
+                    )
+                elif result.valid:
                     info = result.account_info or ""
                     self.results.append(
                         ValidationResult(
@@ -876,7 +914,11 @@ class ProjectValidator:
 
     def _check_dependencies(self):
         """Check if required Python packages are installed"""
-        from dango.transformation import _get_dbt_executable, installed_dbt_version
+        from dango.transformation import (
+            _dbt_telemetry_env,
+            _get_dbt_executable,
+            installed_dbt_version,
+        )
 
         required_packages = [
             ("duckdb", "DuckDB"),
@@ -914,6 +956,7 @@ class ProjectValidator:
         try:
             result = subprocess.run(
                 [_get_dbt_executable(), "--help"],
+                env=_dbt_telemetry_env(),
                 capture_output=True,
                 text=True,
                 timeout=DBT_VERSION_TIMEOUT_SECONDS,

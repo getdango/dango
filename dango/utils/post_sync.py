@@ -445,13 +445,14 @@ def _enrich_staging_tests(project_root: Path, sources: list[str]) -> None:
 
     Queries profiling stats per model/table to avoid cross-table column name
     collisions (e.g. ``customer_id`` might be nullable in one table but not
-    another).
+    another).  The queries run first; the file is then read, changed and written inside
+    the config transaction, because the MCP doc tools write the same file.
 
     Args:
         project_root: Path to the Dango project root.
         sources: Names of sources that synced successfully.
     """
-    import yaml
+    from dango.config.transaction import config_transaction
 
     staging_dir = project_root / "dbt" / "models" / "staging"
     if not staging_dir.exists():
@@ -459,81 +460,117 @@ def _enrich_staging_tests(project_root: Path, sources: list[str]) -> None:
 
     for source in sources:
         schema_file = staging_dir / f"stg_{source}.yml"
-        if not schema_file.exists():
-            continue
-        if not is_unmodified(project_root, schema_file):
-            # Edited since Dango wrote it, or written by an earlier version: user-owned.
-            logger.debug("staging_tests_user_owned_file_left_alone", source=source)
-            continue
-
         try:
-            content = schema_file.read_text(encoding="utf-8")
-            data = yaml.safe_load(content)
-            if not data or "models" not in data:
+            zero_null = _staging_zero_null_columns(project_root, staging_dir, schema_file, source)
+            if zero_null is None:
                 continue
-
-            changed = False
-            for model in data["models"]:
-                # Extract table name from model name: stg_{source}__{table} → table
-                model_name = model.get("name", "")
-                prefix = f"stg_{source}__"
-                table_name = model_name[len(prefix) :] if model_name.startswith(prefix) else None
-                if not table_name:
-                    continue
-                # A model whose SQL the user took over keeps its YAML untouched.
-                if is_customized_model(staging_dir, model_name):
-                    continue
-
-                # Deduplicate tests: if a column has both a plain "not_null"
-                # and a configured {"not_null": {...}}, keep only the configured one.
-                for col in model.get("columns", []):
-                    tests = col.get("tests", [])
-                    if len(tests) > 1:
-                        has_plain = any(t == "not_null" for t in tests)
-                        has_configured = any(isinstance(t, dict) and "not_null" in t for t in tests)
-                        if has_plain and has_configured:
-                            col["tests"] = [t for t in tests if t != "not_null"]
-                            changed = True
-
-                # Query profiling for this specific table
-                with connect(project_root) as conn:
-                    rows = conn.execute(
-                        "SELECT column_name FROM profiling_stats "
-                        "WHERE source = ? AND table_name = ? "
-                        "AND stat_type = 'null_pct' AND stat_value = '0.0'",
-                        (source, table_name),
-                    ).fetchall()
-                zero_null_cols = {neutralize_jinja(row[0]) for row in rows}
-                if not zero_null_cols:
-                    continue
-
-                for col in model.get("columns", []):
-                    if col["name"] in zero_null_cols:
-                        tests = col.get("tests", [])
-                        if not _has_not_null_test(tests):
-                            tests.append(inferred_not_null_test(col["name"]))
-                            col["tests"] = tests
-                            changed = True
-                        # Generic tests build "select <col> ..."; keyword names need quoting.
-                        if needs_identifier_quoting(col["name"]) and col.get("quote") is not True:
-                            col["quote"] = True
-                            changed = True
-
-            if changed:
-                # Preserve the auto-generated header comment block
-                header_lines: list[str] = []
-                for line in content.splitlines(keepends=True):
-                    if line.startswith("#") or (header_lines and line.strip() == ""):
-                        header_lines.append(line)
-                    else:
-                        break
-                header = "".join(header_lines)
-                yml_body = yaml.dump(data, default_flow_style=False, sort_keys=False)
-                schema_file.write_text(header + yml_body, encoding="utf-8", newline="\n")
-                record_current(project_root, schema_file)
-                logger.debug("staging_tests_enriched", source=source)
+            with config_transaction(project_root):
+                _enrich_staging_file(project_root, staging_dir, schema_file, source, zero_null)
         except Exception:
             logger.warning("staging_test_enrichment_error", source=source, exc_info=True)
+
+
+def _staging_zero_null_columns(
+    project_root: Path, staging_dir: Path, schema_file: Path, source: str
+) -> dict[str, set[str]] | None:
+    """Per staging model, the columns profiling found with no nulls (None: leave the file alone)."""
+    import yaml
+
+    if not schema_file.exists():
+        return None
+    if not is_unmodified(project_root, schema_file):
+        # Edited since Dango wrote it, or written by an earlier version: user-owned.
+        logger.debug("staging_tests_user_owned_file_left_alone", source=source)
+        return None
+    data = yaml.safe_load(schema_file.read_text(encoding="utf-8"))
+    if not data or "models" not in data:
+        return None
+    found: dict[str, set[str]] = {}
+    prefix = f"stg_{source}__"
+    for model in data["models"]:
+        # Extract table name from model name: stg_{source}__{table} -> table
+        model_name = model.get("name", "")
+        table_name = model_name[len(prefix) :] if model_name.startswith(prefix) else None
+        if not table_name or is_customized_model(staging_dir, model_name):
+            continue
+        with connect(project_root) as conn:
+            rows = conn.execute(
+                "SELECT column_name FROM profiling_stats "
+                "WHERE source = ? AND table_name = ? "
+                "AND stat_type = 'null_pct' AND stat_value = '0.0'",
+                (source, table_name),
+            ).fetchall()
+        found[model_name] = {neutralize_jinja(row[0]) for row in rows}
+    return found
+
+
+def _enrich_staging_file(
+    project_root: Path,
+    staging_dir: Path,
+    schema_file: Path,
+    source: str,
+    zero_null: dict[str, set[str]],
+) -> None:
+    """Read the staging file again, add the inferred tests and write it (config lock held)."""
+    import yaml
+
+    from dango.config.transaction import write_config_text
+
+    # The file may have been edited or removed since the lookups: decide from this read.
+    if not schema_file.exists() or not is_unmodified(project_root, schema_file):
+        logger.debug("staging_tests_user_owned_file_left_alone", source=source)
+        return
+    content = schema_file.read_text(encoding="utf-8")
+    data = yaml.safe_load(content)
+    if not data or "models" not in data:
+        return
+
+    changed = False
+    for model in data["models"]:
+        model_name = model.get("name", "")
+        # A model whose SQL the user took over keeps its YAML untouched.
+        if model_name not in zero_null or is_customized_model(staging_dir, model_name):
+            continue
+
+        # Deduplicate tests: if a column has both a plain "not_null"
+        # and a configured {"not_null": {...}}, keep only the configured one.
+        for col in model.get("columns", []):
+            tests = col.get("tests", [])
+            if len(tests) > 1:
+                has_plain = any(t == "not_null" for t in tests)
+                has_configured = any(isinstance(t, dict) and "not_null" in t for t in tests)
+                if has_plain and has_configured:
+                    col["tests"] = [t for t in tests if t != "not_null"]
+                    changed = True
+
+        zero_null_cols = zero_null[model_name]
+        if not zero_null_cols:
+            continue
+        for col in model.get("columns", []):
+            if col["name"] in zero_null_cols:
+                tests = col.get("tests", [])
+                if not _has_not_null_test(tests):
+                    tests.append(inferred_not_null_test(col["name"]))
+                    col["tests"] = tests
+                    changed = True
+                # Generic tests build "select <col> ..."; keyword names need quoting.
+                if needs_identifier_quoting(col["name"]) and col.get("quote") is not True:
+                    col["quote"] = True
+                    changed = True
+
+    if changed:
+        # Preserve the auto-generated header comment block
+        header_lines: list[str] = []
+        for line in content.splitlines(keepends=True):
+            if line.startswith("#") or (header_lines and line.strip() == ""):
+                header_lines.append(line)
+            else:
+                break
+        header = "".join(header_lines)
+        yml_body = yaml.dump(data, default_flow_style=False, sort_keys=False)
+        write_config_text(project_root, schema_file, header + yml_body, comment_copy=False)
+        record_current(project_root, schema_file)
+        logger.debug("staging_tests_enriched", source=source)
 
 
 def _run_profiling(project_root: Path, sources: list[str]) -> None:
@@ -781,8 +818,11 @@ def _deliver_to_webhooks(
             with httpx.Client(timeout=10.0) as client:
                 resp = client.post(webhook.url, json=json_payload)
             logger.info("webhook_delivered", webhook=webhook.name, status=resp.status_code)
-        except Exception:
-            logger.warning("webhook_delivery_error", webhook=webhook.name, exc_info=True)
+        except Exception as exc:
+            # one line with the error type: a traceback fills the `dango sync` output
+            logger.warning(
+                "webhook_delivery_error", webhook=webhook.name, error_type=type(exc).__name__
+            )
 
 
 def _send_analysis_webhook(

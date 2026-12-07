@@ -108,7 +108,7 @@ def test_a_secret_in_the_failure_text_is_masked(tmp_path: Path) -> None:
 def test_a_long_reason_is_cut(tmp_path: Path) -> None:
     loader = _loader(tmp_path)
 
-    loader._record_failed_file(str(tmp_path / "b.csv"), RuntimeError("x" * 500))
+    loader._record_failed_file(str(tmp_path / "b.csv"), OSError(5, "x" * 500))
 
     reason = loader.failed_files[0]["reason"]
     assert reason.endswith("...") and len(reason) <= 203

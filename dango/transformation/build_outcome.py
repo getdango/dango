@@ -19,6 +19,7 @@ UNEXPLAINED_NOTE = (
 )
 ERRORED_NOTE_START = f"{NOTICE_PREFIX}failed models, seeds, snapshots or hooks"
 _NAME_CAP = 5
+_KILLED_EXIT_CODE = 137  # 128 + SIGKILL
 _TEST_TYPES = frozenset({"test", "unit_test"})
 _ERROR_STATUSES = frozenset({"error", "runtime error"})
 _FAILED_TEST_STATUSES = frozenset({"fail", "error", "runtime error"})
@@ -99,6 +100,25 @@ def tests_only_note(verdict: BuildVerdict) -> str:
     return (
         f"{NOTICE_PREFIX}models were built, but tests failed "
         f"({len(verdict.tests_failed)}): {_names(verdict.tests_failed)}"
+    )
+
+
+def stop_signal(returncode: int) -> int | None:
+    """The signal number that stopped a process with this exit code, or None.
+
+    A negative code is a signal (Python's convention on macOS and Linux); 137 is how a shell or a
+    container reports a process that was killed (signal 9, usually the out-of-memory killer).
+    """
+    if returncode < 0:
+        return -returncode
+    return 9 if returncode == _KILLED_EXIT_CODE else None
+
+
+def stopped_note(signal_number: int) -> str:
+    """The note of a dbt build that the system stopped (it never reached a verdict of its own)."""
+    return (
+        f"{NOTICE_PREFIX}dbt was stopped by the system (signal {signal_number}), often because the "
+        "computer ran out of memory. This does not point to a problem in your models."
     )
 
 
