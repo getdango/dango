@@ -29,6 +29,7 @@ import duckdb
 
 from dango.ingestion.interrupts import reraise_if_interrupt
 from dango.logging import get_logger
+from dango.validation import quote_identifier
 
 logger = get_logger(__name__)
 
@@ -61,7 +62,9 @@ def _has_loader_columns(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
 
 
 def _file_names(conn: duckdb.DuckDBPyConnection, table: str) -> set[str | None]:
-    rows = conn.execute(f'SELECT DISTINCT _dango_filename FROM main."{table}"').fetchall()
+    rows = conn.execute(
+        f"SELECT DISTINCT _dango_filename FROM main.{quote_identifier(table)}"
+    ).fetchall()
     return {r[0] for r in rows}
 
 
@@ -103,7 +106,7 @@ def sweep_temp_leftovers(conn: duckdb.DuckDBPyConnection, source_name: str) -> l
         for table in candidates:
             files = _file_names(conn, table)
             if _proven(table, files, source_name, recorded):
-                conn.execute(f'DROP TABLE main."{table}"')
+                conn.execute(f"DROP TABLE main.{quote_identifier(table)}")
                 logger.info("temp_leftover_dropped", source=source_name, table=table)
             elif table.startswith(f"_temp_{source_name}_") or files & recorded.get(
                 source_name, set()
