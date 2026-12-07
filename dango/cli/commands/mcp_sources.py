@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
-import glob
 import posixpath
 import shutil
 from pathlib import Path
@@ -389,13 +388,12 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
         if st in ("local_files", "csv") and block is not None:
             directory = project_root / block.directory
             from dango.ingestion.csv_loader import SUPPORTED_READ_FUNCTIONS
+            from dango.ingestion.file_listing import list_source_files
 
-            # glob.glob (not Path.glob) so dotfiles are skipped exactly like the loader
+            # The loader's own listing, so the count is what a sync would load
             files_found = (
-                sum(
-                    1
-                    for f in glob.glob(str(directory / block.file_pattern))
-                    if Path(f).suffix.lower() in SUPPORTED_READ_FUNCTIONS
+                len(
+                    list_source_files(directory, block.file_pattern, SUPPORTED_READ_FUNCTIONS).files
                 )
                 if directory.is_dir()
                 else 0

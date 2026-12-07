@@ -115,14 +115,17 @@ class TestUnreadableFile:
 
         result = _sync(tmp_path, data_dir)
 
-        assert result["status"] == "partial"
+        # nothing was loaded this sync: the same "error naming the file" as any failed update
+        assert result["status"] == "error"
+        assert [f["file"] for f in result["failed_files"]] == ["b.csv"]
+        assert "b.csv" in result["error"]
         assert _names(tmp_path) == [("a.csv", 2), ("b.csv", 1)]
 
 
 class TestNonDataFiles:
     def test_excel_lock_file_is_skipped(self, tmp_path: Path, data_dir: Path) -> None:
         _csv(data_dir / "a.csv", ["1,x"])
-        (data_dir / "~$a.csv").write_bytes(b"\x05Owner\x00\x00junk\x00" * 8)
+        _csv(data_dir / "~$a.csv", ["owner"], header="owner_name")
 
         result = _sync(tmp_path, data_dir)
 
@@ -211,6 +214,19 @@ class TestSymlinks:
 
         assert result["status"] in ("success", "partial")
         assert sum(n for _f, n in _names(tmp_path)) == 2
+
+    def test_a_link_keeps_its_rows_while_the_real_file_cannot_be_loaded(
+        self, tmp_path: Path, data_dir: Path
+    ) -> None:
+        _csv(data_dir / "real.csv", ["1,x", "2,y"])
+        self._link(data_dir / "latest.csv", data_dir / "real.csv")
+        assert _sync(tmp_path, data_dir, "latest.csv")["status"] == "success"
+        (data_dir / "real.csv").write_bytes(b"id,name\n1,caf\xe9\n")
+
+        result = _sync(tmp_path, data_dir)
+
+        assert [f["file"] for f in result["failed_files"]] == ["real.csv"]
+        assert _names(tmp_path) == [("latest.csv", 2)]
 
     def test_symlink_to_a_file_outside_the_folder_still_loads(
         self, tmp_path: Path, data_dir: Path
@@ -301,8 +317,9 @@ class TestEmptiedFile:
         second = _sync(tmp_path, data_dir)
 
         for result in (first, second):
-            assert result["status"] == "partial"
+            assert result["status"] == "error"
             assert [f["file"] for f in result["failed_files"]] == ["a.csv"]
+            assert "a.csv" in result["error"]
         assert _names(tmp_path) == [("a.csv", 2), ("b.csv", 1)]
 
     def test_emptied_file_beside_a_changed_file_is_still_reported(
