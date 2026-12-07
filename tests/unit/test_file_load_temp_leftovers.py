@@ -75,8 +75,10 @@ def _plant(root: Path, name: str, filename: str, schema: str = "main", shape: st
 
     The old loader named each copy after the second it started and stamped its rows in the same
     statement, so `_dango_loaded_at` is just after the number in the name (0.18 s in a real one).
+    It reads the file it names; a file that is not in the folder gets a.csv's rows.
     """
-    data = (root / "uploads" / "a.csv").as_posix()
+    named = root / "uploads" / filename
+    data = (named if named.exists() else root / "uploads" / "a.csv").as_posix()
     second = re.search(r"_(\d+)$", name)
     stamp = f"to_timestamp({second.group(1)} + 0.18)" if second else "CURRENT_TIMESTAMP"
     meta = (
@@ -327,3 +329,128 @@ def test_a_copy_of_a_file_that_was_removed_is_kept(root: Path) -> None:
     assert _sync(root)["status"] == "success"
 
     assert f"main._temp_{NAME}_1700000000" in _main_tables(root)
+
+
+# --- Only a copy whose every row is already in the source's table is removed --------------------
+
+
+def _old_loader_copy(root: Path, name: str, rows_sql: str, filename: str = "a.csv") -> None:
+    """The old loader's own statement, over *rows_sql* in place of the file's rows."""
+    _sql(
+        root,
+        f"CREATE TABLE main.\"{name}\" AS SELECT *, '{filename}' AS _dango_filename, "
+        "TIMESTAMP '2026-01-01 00:00:00' AS _dango_file_mtime, CURRENT_TIMESTAMP AS "
+        f"_dango_loaded_at, false AS _dango_deleted FROM ({rows_sql})",
+    )
+
+
+def _load_second(root: Path, filename: str) -> int:
+    return _sql(
+        root,
+        f"SELECT floor(epoch(min(_dango_loaded_at)))::BIGINT FROM {SCHEMA}.{NAME} "
+        f"WHERE _dango_filename = '{filename}'",
+    )[0][0]
+
+
+def test_a_users_copy_of_one_files_rows_named_after_its_load_second_is_kept(root: Path) -> None:
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{_load_second(root, 'a.csv')}"  # looks exactly like one load's copy
+    _sql(
+        root,
+        f"CREATE TABLE main.{copy} AS SELECT * FROM {SCHEMA}.{NAME} "
+        "WHERE _dango_filename = 'a.csv'",
+    )
+    (root / "uploads" / "a.csv").write_text("id,item\n1,CHANGED\n2,CHANGED\n", encoding="utf-8")
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main.{copy}" in _main_tables(root)
+    assert _sql(root, f"SELECT item FROM main.{copy} ORDER BY id") == [("a",), ("b",)]
+
+
+def test_a_users_copy_of_a_one_file_sources_table_made_at_once_is_kept(root: Path) -> None:
+    (root / "uploads" / "b.csv").unlink()
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{_load_second(root, 'a.csv')}"  # copied in the second of the load
+    _sql(root, f"CREATE TABLE main.{copy} AS SELECT * FROM {SCHEMA}.{NAME}")
+    (root / "uploads" / "a.csv").write_text("id,item\n1,CHANGED\n", encoding="utf-8")
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main.{copy}" in _main_tables(root)
+    assert _sql(root, f"SELECT COUNT(*) FROM main.{copy}") == [(2,)]
+
+
+def test_the_old_loaders_statement_on_another_folders_file_is_kept(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _sync(root)["status"] == "success"
+    elsewhere = root / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "a.csv").write_text("id,item\n7,never loaded\n", encoding="utf-8")
+    copy = f"_temp_{NAME}_{int(time.time())}"
+    _old_loader_copy(root, copy, f"SELECT * FROM read_csv('{(elsewhere / 'a.csv').as_posix()}')")
+    capsys.readouterr()
+
+    assert _sync(root)["status"] == "success"
+
+    assert _sql(root, f"SELECT id, item FROM main.{copy}") == [(7, "never loaded")]
+    out = " ".join(capsys.readouterr().out.split())
+    assert copy in out and "DROP TABLE" in out  # looks like Dango's: the note says how to delete
+
+
+def test_a_copy_with_one_row_that_is_not_in_the_sources_table_is_kept_with_a_note(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{int(time.time())}"
+    data = (root / "uploads" / "a.csv").as_posix()
+    _old_loader_copy(root, copy, f"SELECT * FROM read_csv('{data}') UNION ALL SELECT 99, 'extra'")
+    capsys.readouterr()
+
+    assert _sync(root)["status"] == "success"
+
+    assert _sql(root, f"SELECT COUNT(*) FROM main.{copy}") == [(3,)]
+    out = " ".join(capsys.readouterr().out.split())
+    assert copy in out and "DROP TABLE" in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["id,item\n1,\n2,b\n", "id,item\n1,a\n1,a\n2,b\n"],
+    ids=["empty-cell", "repeated-row"],
+)
+def test_a_real_leftover_of_a_file_with_empty_cells_or_repeated_rows_is_removed(
+    root: Path, text: str
+) -> None:
+    (root / "uploads" / "b.csv").unlink()
+    (root / "uploads" / "a.csv").write_text(text, encoding="utf-8")
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{int(time.time())}"
+    _old_loader_copy(
+        root, copy, f"SELECT * FROM read_csv('{(root / 'uploads' / 'a.csv').as_posix()}')"
+    )
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main.{copy}" not in _main_tables(root)
+
+
+@pytest.mark.parametrize(
+    "rows_sql",
+    [
+        "SELECT * FROM read_csv('{a}') UNION ALL SELECT 1, 'a'",  # a row once more than loaded
+        "SELECT id, upper(item) AS item FROM read_csv('{a}')",  # 'A' is not 'a'
+        "SELECT id::VARCHAR AS id, item FROM read_csv('{a}')",  # '1' is not the number 1
+        "SELECT *, 0 AS extra FROM read_csv('{a}')",  # a column the source's table lacks
+    ],
+    ids=["one-more-copy", "case", "type", "extra-column"],
+)
+def test_a_copy_that_differs_from_the_sources_rows_is_kept(root: Path, rows_sql: str) -> None:
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{int(time.time())}"
+    _old_loader_copy(root, copy, rows_sql.format(a=(root / "uploads" / "a.csv").as_posix()))
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main.{copy}" in _main_tables(root)
