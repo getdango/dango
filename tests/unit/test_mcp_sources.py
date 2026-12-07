@@ -248,6 +248,7 @@ def test_validate_source_ready_when_configured_with_files(project: Path, csv_fil
         "ready": True,
         "issues": [],
         "files_found": 1,
+        "date_warnings": [],
         "checks": {
             "configuration": True,
             "credentials_present": True,

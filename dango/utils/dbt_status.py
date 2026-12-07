@@ -7,8 +7,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 
-def update_model_status(project_root: Path) -> None:
+logger = get_logger(__name__)
+
+
+def update_model_status(project_root: Path) -> bool:
     """
     Update persistent model status from dbt's run_results.json
 
@@ -17,12 +22,16 @@ def update_model_status(project_root: Path) -> None:
 
     Args:
         project_root: Path to project root
+
+    Returns:
+        False when the status file could not be saved (logged; the file keeps the previous
+        results). True otherwise. Never raises.
     """
     dbt_dir = project_root / "dbt"
     run_results_path = dbt_dir / "target" / "run_results.json"
 
     if not run_results_path.exists():
-        return
+        return True
 
     try:
         # Read dbt's run_results.json
@@ -58,11 +67,12 @@ def update_model_status(project_root: Path) -> None:
             persistent_status[unique_id] = {"status": result.get("status"), "last_run": last_run}
 
         # Save updated persistent status
-        _save_persistent_status(project_root, persistent_status)
+        return _save_persistent_status(project_root, persistent_status)
 
     except Exception:
         # Don't fail the whole process if status update fails
         pass
+    return True
 
 
 def mark_source_models_stale(project_root: Path, failed_sources: list[str]) -> None:
@@ -144,13 +154,20 @@ def _load_persistent_status(project_root: Path) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def _save_persistent_status(project_root: Path, status: dict[str, dict[str, Any]]) -> None:
-    """Save persistent status to file"""
+def _save_persistent_status(project_root: Path, status: dict[str, dict[str, Any]]) -> bool:
+    """Save persistent status to file. Returns False (and logs a warning) if it could not."""
     status_path = project_root / ".dango" / "dbt_model_status.json"
     status_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        with open(status_path, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(status, f, indent=2)
-    except Exception:  # noqa: BLE001
-        pass
+        write_text_atomic(status_path, json.dumps(status, indent=2))
+    except Exception:
+        # Never fail the caller (a sync or dbt run). The file still holds the previous results.
+        logger.warning(
+            "dbt_model_status_save_failed",
+            path=str(status_path),
+            detail="The dbt page shows the previous results until the next successful save.",
+            exc_info=True,
+        )
+        return False
+    return True

@@ -202,19 +202,22 @@ def set_env_value(env_file: Path, key: str, value: str, *, quote_mode: str = "al
     """
     from dotenv import set_key
 
-    read_env_text(env_file)
-    try:
-        set_key(
-            str(env_file),
-            key,
-            value,
-            quote_mode=_resolve_quote_mode(value, quote_mode),
-            encoding="utf-8",
-        )
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise EnvFileError(env_file, exc) from exc
-    except OSError as exc:
-        raise EnvFileError(env_file, exc, action="write") from exc
+    from dango.config.transaction import config_transaction
+
+    with config_transaction(env_file.parent):  # one writer at a time: others' keys are kept
+        read_env_text(env_file)
+        try:
+            set_key(
+                str(env_file),
+                key,
+                value,
+                quote_mode=_resolve_quote_mode(value, quote_mode),
+                encoding="utf-8",
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise EnvFileError(env_file, exc) from exc
+        except OSError as exc:
+            raise EnvFileError(env_file, exc, action="write") from exc
 
 
 def unset_env_value(env_file: Path, key: str) -> bool:
@@ -228,16 +231,19 @@ def unset_env_value(env_file: Path, key: str) -> bool:
     """
     from dotenv import unset_key
 
-    if not env_file.exists():
-        return False
-    read_env_text(env_file)
-    try:
-        removed, _key = unset_key(str(env_file), key, encoding="utf-8")
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise EnvFileError(env_file, exc) from exc
-    except OSError as exc:
-        raise EnvFileError(env_file, exc, action="write") from exc
-    return bool(removed)
+    from dango.config.transaction import config_transaction
+
+    with config_transaction(env_file.parent):
+        if not env_file.exists():
+            return False
+        read_env_text(env_file)
+        try:
+            removed, _key = unset_key(str(env_file), key, encoding="utf-8")
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise EnvFileError(env_file, exc) from exc
+        except OSError as exc:
+            raise EnvFileError(env_file, exc, action="write") from exc
+        return bool(removed)
 
 
 def _quoted(value: str, quote_mode: str) -> str:

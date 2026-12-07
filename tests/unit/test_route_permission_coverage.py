@@ -33,6 +33,8 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/api/auth/login"): "pre-login: credentials are the check",
     ("POST", "/api/auth/2fa/verify"): "pre-login: second step of login, partial session",
     ("POST", "/api/auth/accept-invite"): "pre-login: invite token is the check",
+    ("POST", "/api/auth/invite-info"): "pre-login: invite token is the check",
+    ("GET", "/invite/"): "pre-login: invite HTML shell (token stays in the URL fragment)",
     ("GET", "/api/auth/oauth/{provider_name}/login"): "pre-login: starts an OAuth login",
     ("GET", "/api/auth/oauth/{provider_name}/callback"): "pre-login: completes an OAuth login",
     ("GET", "/login"): "pre-login: HTML shell",

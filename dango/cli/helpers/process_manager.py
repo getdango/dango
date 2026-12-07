@@ -20,6 +20,7 @@ from dango.utils.process import (
     read_pid_record,
     write_pid_record,
 )
+from dango.utils.stdio import utf8_stdio_env
 
 from .port_manager import check_port_in_use, get_process_using_port
 
@@ -197,7 +198,7 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
                 "info",
             ],
             cwd=project_root,
-            env=env,
+            env=utf8_stdio_env(env),
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,

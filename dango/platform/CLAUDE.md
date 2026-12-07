@@ -55,6 +55,7 @@ platform/
 │   ├── firewall.py      # Firewall lifecycle, IP allowlisting (TASK-025)
 │   ├── spaces.py        # DO Spaces client (S3-compatible via boto3)
 │   ├── ssh.py           # SSH key management, TOFU known-hosts, exec/SFTP (TASK-024)
+│   ├── ssh_streams.py   # Reads a command's stdout and stderr together
 │   ├── server_setup.py  # SSH-based server setup orchestration (TASK-026)
 │   ├── server_status.py # Server resource metrics + service status via SSH (TASK-104)
 │   ├── domain.py        # DNS check, set_domain(), remove_domain() (TASK-027)
@@ -121,15 +122,15 @@ platform/
 | `common/metabase_admin_repair.py` | Automatic data-preserving recovery of a lost Metabase admin credential (offline `reset-password` CLI, never deletes the volume) | `repair_admin_credential`, `describe_repair_outcome` |
 | `local/network.py` | Shared nginx routing (local dev) | `NetworkConfig`, `NginxManager`, `HostsManager` |
 | `local/routing.py` | Read-only `routing.json` access (same file as `NetworkConfig.routing_file`); used by auth-disabled mode | `routing_file_path()`, `get_registered_domains()` |
-| `local/watcher.py` | File change detection | `DebouncedFileHandler`, `FileWatcher`, `MultiTargetWatcher`, `SyncTrigger` |
+| `local/watcher.py` | File change detection; a move counts for both its source and its destination name, so a file saved by renaming a temporary copy over it (`utils/atomic_files.py`) still triggers | `DebouncedFileHandler`, `FileWatcher`, `MultiTargetWatcher`, `SyncTrigger` |
 | `local/watcher_lifecycle.py` | Watcher subprocess lifecycle. `kill_orphan_watchers` matches only the command line `[python, .../watcher_runner.py, <absolute project directory>]` whose directory resolves to exactly this project (never a substring or relative path) | `start_file_watcher`, `stop_file_watcher`, `get_watcher_status`, `get_watcher_pid_file_path` |
-| `local/watcher_runner.py` | Background watcher process | `main` |
+| `local/watcher_runner.py` | Background watcher process. `SyncWithRerun` runs the file-change sync (all sources); the sources it was refused because a sync of them was already running (`source_lock.ALREADY_RUNNING_PHRASE`, names read from the printed reason) are waited for by a timer that looks every 15 s, and each is synced alone, once, when its lock is free (`dango sync <name>`), never the other sources; the next full sync replaces the waiting list; each step prints a `[FileWatcher]` line. Its output (`.dango/watcher.log`) is masked as written (`utils/log_redaction.redact_standard_streams`), and a failed command's stderr is masked before the 500-character cut | `main`, `SyncWithRerun` |
 | `scheduling/scheduler.py` | APScheduler wrapper with SQLite persistence, event listeners, retry callback | `SchedulerService` |
 | `scheduling/resilience.py` | Resilience: retry with backoff, timeout via thread kill, cancellation | `ResilienceConfig`, `run_with_resilience`, `_execute_with_timeout`, `_raise_in_thread` |
 | `scheduling/history.py` | Execution history tracking for scheduled jobs | `record_start`, `record_completion`, `record_failure`, `get_schedule_history`, `get_recent_history`, `get_average_duration`, `get_last_run`, `cleanup_old_records` |
 | `scheduling/jobs.py` | Module-level job functions (pickle-safe) | `configure_jobs`, `run_scheduled_sync`, `run_scheduled_dbt`, `run_scheduled_script` |
 | `scheduling/sync_trigger.py` | Subprocess entrypoint for sync operations (progress writing, lock, OAuth) | `run_manual_sync()`, `_write_status()` |
-| `sync_process.py` | Subprocess launch + polling for process-isolated syncs | `launch_sync_subprocess`, `poll_sync_status`, `poll_sync_status_blocking`, `read_sync_status`, `cleanup_sync_status`, `start_sync_status_watcher` |
+| `sync_process.py` | Subprocess launch + polling for process-isolated syncs. Like every Python child Dango starts (web server, watcher, Marimo), the sync gets `utils/stdio.utf8_stdio_env()` so its log file is UTF-8 on any locale | `launch_sync_subprocess`, `poll_sync_status`, `poll_sync_status_blocking`, `read_sync_status`, `cleanup_sync_status`, `clean_dead_status_files` (run when the status watcher starts: removes status files of dead sync processes), `start_sync_status_watcher`. The status file carries the sync's `record_id`; when the process dies without a terminal status, the pollers close that execution row (`scheduling/history_close.py`) |
 | `sync_stop.py` | Ends a sync subprocess before the caller moves on: one SIGTERM (`request_stop`, also used by the blocking poller's time cap; a second signal would interrupt dlt while it finishes running load jobs), `SIGKILL` after `STOP_GRACE_SECONDS`, then the descendants seen while it ran. A sync that already reported failure gets `SELF_EXIT_SECONDS` to exit first. Windows `terminate()` ends it at once. Afterwards starts Metabase if that process had stopped it (marker `.dango/state/metabase_stopped_<pid>`, written by `metabase_lifecycle`). `scheduling/jobs.py` calls it for every scheduled source sync that did not complete | `request_stop`, `stop_sync_process` |
 | `notifications/webhook.py` | Event types, config models, event filtering, async sender with retry | `WebhookSender`, `WebhookConfig`, `NotificationConfig`, `EventType`, `EventCategory`, `WebhookPayload` |
 | `notifications/slack.py` | Slack Block Kit formatter for webhook payloads | `format_slack_message` |
@@ -140,6 +141,7 @@ platform/
 | `cloud/firewall.py` | Firewall lifecycle and IP allowlisting | `create_default_firewall`, `add_allowed_ip`, `restrict_web_to_ips`, `allow_all_web`, `validate_ip_or_cidr`, `save_firewall_metadata` |
 | `cloud/spaces.py` | DigitalOcean Spaces (S3-compatible) client | `SpacesClient` |
 | `cloud/ssh.py` | SSH key management (runs on the user's computer, Windows included; a non-empty private key is copied to `backups/ssh-keys/` before `generate_key_pair()` replaces it), TOFU known-hosts, command exec, SFTP | `SSHManager`, `CommandResult` |
+| `cloud/ssh_streams.py` | Reads a command's stdout and stderr together (stderr in a thread): both share one SSH window, so leaving one unread stalls the command. The command timeout limits silence on stdout | `read_streams` |
 | `cloud/server_setup.py` | SSH-based server setup orchestration (16 steps + optional UFW for BYOS) + install source detection | `setup_server` (`setup_ufw`, `install_source` params), `SetupResult`, `resolve_install_source` |
 | `cloud/server_status.py` | Server resource metrics, service status, PyPI version check | `ServerStatus`, `ServiceInfo`, `collect_server_status`, `check_latest_pypi_version`, `get_local_resource_usage` |
 | `cloud/domain.py` | DNS check, domain set/remove for HTTPS via Caddy | `check_dns`, `set_domain`, `remove_domain` |

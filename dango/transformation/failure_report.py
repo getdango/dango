@@ -40,6 +40,74 @@ _KIND_HEADER_RE = re.compile(
     r"^(?:Compilation|Parsing|Runtime|Database|Dependency) Error(?: in .*)?$"
 )
 _FIX_PREFIX = "Suggested fix:"
+# A DuckDB message starts with its kind ("Conversion Error: Could not convert string '<cell>' ...").
+# The text after the kind can quote a row's values, so stored and sent text keeps only the kind.
+_DB_KIND_RE = re.compile(r"^([A-Za-z][A-Za-z-]*(?: [A-Za-z-]+){0,3} Error):")
+# Only a kind on this fixed list (DuckDB's exception type names) is kept, so no word of an error's
+# text can reach stored or sent text: a value can hold a line shaped like "<words> Error: ...".
+_DUCKDB_KINDS = frozenset(
+    f"{name} Error"
+    for name in (
+        "Auto-load",
+        "Binder",
+        "Catalog",
+        "Connection",
+        "Constraint",
+        "Conversion",
+        "Decimal",
+        "Dependency",
+        "Divide by Zero",
+        "Executor",
+        "Expression",
+        "Extension Autoloading",
+        "FATAL",
+        "HTTP",
+        "INTERNAL",
+        "INTERRUPT",
+        "IO",
+        "Index",
+        "Invalid",
+        "Invalid Configuration",
+        "Invalid Input",
+        "Invalid type",
+        "Mismatch Type",
+        "Missing Extension",
+        "Network",
+        "Not implemented",
+        "NullPointer",
+        "Object Size",
+        "Optimizer",
+        "Out of Memory",
+        "Out of Range",
+        "Parameter Not Allowed",
+        "Parameter Not Resolved",
+        "Parser",
+        "Permission",
+        "Planner",
+        "Scheduler",
+        "Sequence",
+        "Serialization",
+        "Settings",
+        "Stat",
+        "Syntax",
+        "TransactionContext",
+        "Unknown Type",
+    )
+)
+_GENERIC_KIND = "Error"
+# A failure dbt reports for one node while it ran against data: its message can quote a value.
+# Hooks (`on-run-start`, `on-run-end`) are compiled during the run, so a hook macro can read
+# data with run_query and raise with it: their `Compilation Error in operation` counts too.
+_DATA_HEADER_RE = re.compile(r"^(?:(?:Runtime|Database) Error in |Compilation Error in operation )")
+_UNKNOWN_CAUSE = "dbt error (the full message is in the terminal output and dbt's log)"
+# Dango's own fixed sentence when it stops dbt (`run_dbt_models`, `run_dbt_snapshots`, `dbt parse`)
+_OWN_TIMEOUT_RE = re.compile(
+    r"^dbt (?:build|snapshot|parse) timed out after \d+ (?:minutes|seconds)$"
+)
+_WHOLE_KINDS = frozenset({"IO Error"})
+_NODE_RE = re.compile(
+    r"^(?:Failure|(?:(Database|Runtime|Compilation) Error)) in (?!test\b)(\w+) ([^\s(]+)"
+)
 
 
 @dataclass(frozen=True)
@@ -115,15 +183,91 @@ def _suggested_fix(text: str) -> list[str]:
     return []
 
 
+def _known_kind(line: str) -> str | None:
+    """The DuckDB kind *line* starts with, when it is on the fixed list."""
+    kind = _DB_KIND_RE.match(line)
+    return kind.group(1) if kind and kind.group(1) in _DUCKDB_KINDS else None
+
+
+def _without_values(line: str) -> str:
+    """*line*, or only its error kind when it is shaped like a DuckDB message (which can quote values).
+
+    A kind that is not on the fixed list becomes the word "Error". An ``IO Error`` is kept whole: it
+    names a file and the operating system's reason (a held warehouse lock, a full disk), never a
+    row's values, and it tells the user what to do.
+    """
+    if _DB_KIND_RE.match(line) is None:
+        return line
+    kind = _known_kind(line)
+    if kind in _WHOLE_KINDS:
+        return line
+    return kind or _GENERIC_KIND
+
+
+def _failed_nodes(output: str) -> list[str]:
+    """``<type> <name> (<error kind>)`` for each failed model, seed, snapshot or hook block.
+
+    Only dbt's header (node type and name) and a DuckDB kind from the fixed list are read. A header
+    counts only on a line dbt stamped with its time: the message lines under it are not stamped, so
+    a value that holds "Failure in model x" on a line of its own cannot add a node.
+    """
+    lines = output.splitlines()
+    start = next((i for i, ln in enumerate(lines) if "Completed with" in ln), None)
+    if start is None:
+        return []
+    nodes: list[list[str]] = []  # [label, dbt kind, DuckDB kind]
+    for line in lines[start + 1 :]:
+        unstamped = _unstamped(line)
+        body = unstamped.strip()
+        if body.startswith("Done."):
+            break
+        stamped = unstamped != line
+        node = _NODE_RE.match(body) if stamped and _HEADER_RE.match(body) else None
+        if node:
+            label = f"{node.group(2)} {node.group(3)}"
+            dbt_kind = f"{node.group(1)} Error" if node.group(1) else ""
+            if nodes and nodes[-1][0] == label:  # `Runtime Error in model x` under `Failure in`
+                nodes[-1][1] = nodes[-1][1] or dbt_kind
+            else:
+                nodes.append([label, dbt_kind, ""])
+            continue
+        db_kind = _known_kind(body)
+        if nodes and db_kind and not nodes[-1][2]:
+            nodes[-1][2] = db_kind
+    # no "name: kind" shape: a name like `x_token` would read as a secret to redact
+    return [f"{label} ({db or dbt or 'error'})" for label, dbt, db in nodes[:_DETAIL_BLOCKS]]
+
+
+def _stored_kind(line: str) -> str:
+    """Only what a fixed list allows from a line that may quote data: dbt's node header, Dango's own
+    timeout sentence, a DuckDB kind on the list (an ``IO Error`` line whole), or "" otherwise."""
+    if _NODE_RE.match(line) or _OWN_TIMEOUT_RE.match(line):
+        return line
+    kind = _known_kind(line)
+    if kind in _WHOLE_KINDS:
+        return line
+    return kind or ""
+
+
 def _first_cause(text: str) -> str:
-    """The first line of dbt's output that names an error, with its message line if it has one."""
+    """The first line of dbt's output that names an error, with its message line if it has one.
+
+    A project-level error (parse, profile, packages, connection: no data was read) keeps its
+    message, a DuckDB message cut to its kind. A node that failed while running against data
+    (``Runtime Error in model x``, ``Database Error in model x``) and a bare error line keep only
+    dbt's header and a DuckDB kind on the fixed list: a Python model's error can quote a value.
+    """
     lines = [_unstamped(ln).strip() for ln in text.splitlines()]
     for i, line in enumerate(lines):
         if _KIND_HEADER_RE.match(line):
             message = next((ln for ln in lines[i + 1 :] if ln), "")
+            if _DATA_HEADER_RE.match(line):
+                message = _stored_kind(message)
+            else:
+                message = _without_values(message)
             return f"{line}: {message}" if message else line
         if _CAUSE_RE.search(line):
-            return line
+            return _stored_kind(line) or _UNKNOWN_CAUSE
     return ""
 
 
@@ -142,16 +286,18 @@ def describe_failure(project_root: Path | None, dbt_output: str) -> FailureText:
 
 
 def reason_line(project_root: Path | None, dbt_output: str, limit: int = REASON_LOG_CHARS) -> str:
-    """One short plain line saying why a ``run_dbt_models`` build failed (for logs).
+    """One short plain line saying why a ``run_dbt_models`` build failed (stored, sent and logged).
 
-    The known reason (notes and dbt's error message); otherwise the first line of dbt's output that
-    names an error. Redacted first, then cut to ``limit``; never contains a newline.
+    The known reason: the notes plus each failed node's name and error kind, never DuckDB's message
+    (it can quote a row's values; the terminal and dbt's own log keep it). Otherwise the first line
+    of dbt's output that names an error, a DuckDB message cut to its kind. Redacted first, then cut
+    to ``limit``; never contains a newline.
     """
     redacted = _ANSI_RE.sub("", redacted_error_text(project_root, dbt_output))
     notes = notes_in(redacted)
     details = _error_details(redacted)
     if _is_explained(notes, details):
-        parts = [*notes, *details]
+        parts = [*notes, *_failed_nodes(redacted)]
     else:
         parts = [_first_cause(redacted) or (notes[0] if notes else "dbt exited with an error")]
     return _one_line("; ".join(parts), limit)

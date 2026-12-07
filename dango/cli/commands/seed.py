@@ -16,6 +16,7 @@ from rich.markup import escape
 
 from dango.cli import console
 from dango.config.comment_backup import CommentCopyError, keep_comment_copy
+from dango.utils.atomic_files import write_text_atomic
 
 # dbt identifier rules: start with a letter/underscore, then letters/digits/underscores.
 _VALID_DBT_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -108,8 +109,7 @@ def seed_add(ctx: click.Context, path: str) -> None:
                                 dbt_data, default_flow_style=False, allow_unicode=True
                             )
                             keep_comment_copy(dbt_project_path, text)
-                            with open(dbt_project_path, "w", encoding="utf-8", newline="\n") as f:
-                                f.write(text)
+                            write_text_atomic(dbt_project_path, text)
                             schema_configured = True
                         else:
                             schema_configured = True

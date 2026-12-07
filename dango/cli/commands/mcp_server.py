@@ -86,7 +86,9 @@ _MAX_QUERY_SQL_LENGTH = 102_400
 async def list_sources() -> list[dict[str, Any]]:
     """List all configured data sources with their sync status and row counts.
 
-    Returns a list of dicts with: name, type, enabled, last_sync, rows, status.
+    Returns a list of dicts with: name, type, enabled, last_sync, rows, status,
+    possible_duplicates (tables whose rows may be loaded twice, or None) and
+    possible_duplicates_message (what to check, and how to clear the warning).
     """
     project_root = _get_project_root()
     from dango.web.app import app as web_app
@@ -131,6 +133,8 @@ async def list_sources() -> list[dict[str, Any]]:
                 "last_sync": status.last_sync,
                 "rows": status.row_count,
                 "status": status.status,
+                "possible_duplicates": status.possible_duplicates,
+                "possible_duplicates_message": status.possible_duplicates_message,
             }
         )
     return results

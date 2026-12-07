@@ -27,6 +27,9 @@ from dango.utils.safe_names import contained_child
 
 logger = get_logger(__name__)
 
+# The words of the refusal text that name this cause, for code that only sees a sync's printed output
+ALREADY_RUNNING_PHRASE = "a sync of this source is already running"
+
 # error_type of a source that was not synced because its lock was held (a sync or a restore)
 ALREADY_RUNNING_ERROR_TYPE = "already_running"
 _SYNC, _RESTORE = "sync", "restore"
@@ -120,7 +123,7 @@ def _holder(holder_path: Path) -> tuple[str, str]:
 
 def _already_running_message(source_name: str, holder_path: Path) -> str:
     operation, who = _holder(holder_path)
-    running = "a sync of this source is already running"
+    running = ALREADY_RUNNING_PHRASE
     if operation == _RESTORE:
         running = "a `dango backup restore` is running"
     return (

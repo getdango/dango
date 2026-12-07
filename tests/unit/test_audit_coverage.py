@@ -34,6 +34,10 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     # --- no state worth attributing ---
     (
         "POST",
+        "/api/auth/invite-info",
+    ): "read-only pre-login check of an invite token (POST keeps the token out of URLs)",
+    (
+        "POST",
         "/api/notebooks/{name}/heartbeat",
     ): "lock keep-alive ping; the lock itself is the attributed action",
     # --- loopback-only internal call, no user ---
