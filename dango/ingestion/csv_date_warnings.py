@@ -7,13 +7,15 @@ be read two ways, and files that DuckDB reads in different orders.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
-from dango.ingestion.csv_date_types import format_for_layout
+from dango.ingestion.csv_date_types import DateReading, format_for_layout
 from dango.ingestion.csv_dates import (
     ColumnScan,
     DateFormatMismatch,
@@ -186,6 +188,8 @@ class DatePlan:
     """How the CSV files about to load are read, and what to tell the user."""
 
     reads: dict[str, str] = field(default_factory=dict)  # file -> FROM text with declared dates
+    # file -> the same read with other column types set (``read_declared``'s *types*)
+    rereads: dict[str, Callable[[dict[str, str]], DateReading]] = field(default_factory=dict)
     failures: dict[str, Exception] = field(default_factory=dict)  # file -> why its dates fail
     warnings: list[str] = field(default_factory=list)
     scanned: bool = False  # some CSV file's dates were looked at
@@ -225,6 +229,7 @@ def plan_dates(
         scanned[path] = scans
         if reading is not None and reading.source:
             plan.reads[path] = reading.source
+            plan.rereads[path] = partial(read_declared, path, scans, settings)
     plan.scanned = bool(scanned)
     warnings = ambiguity_warnings(source_name, scanned, settings)
     dated = [

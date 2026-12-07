@@ -1,7 +1,7 @@
 """tests/unit/test_file_source_widen_checks.py
 
-A new table's column widens only to a type every file so far fits; a JSON file with a late value
-is read in full so no late key is dropped; a full refresh that changes a live column's type says so.
+A new table's column whose files disagree is text in every file; a JSON file with a late value is
+read in full so no late key is dropped; a full refresh that changes a live column's type says so.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ class TestJsonLateValueKeepsLateKeys:
         env = Env(tmp_path)
         env.put("a.jsonl", self._lines({"id": 99, "v": 1.5, "extra": "KEEP"}))
         assert env.sync()["status"] == "success"
-        assert env.type_of("v") == "DOUBLE"
+        assert env.type_of("v") == "DOUBLE"  # JSON values carry their own type: read in full
         assert env.query("SELECT extra FROM raw_x.x WHERE v = 1.5") == [("KEEP",)]
 
     def test_a_late_fraction_and_a_late_struct_field_both_load(self, tmp_path: Path) -> None:
@@ -84,7 +84,6 @@ class TestUnionTypeFitsEarlierFiles:
         [
             ("v\n1\n2\n", "v\n2026-01-01\n", "csv", {"1", "2", "2026-01-01"}),
             ("v\n1\n2\n", "v\n10:30:00\n", "csv", {"1", "2", "10:30:00"}),
-            ('{"v": 1}\n', '{"v": [1, 2]}\n', "jsonl", {"1", "[1, 2]"}),
             (
                 "v\n9007199254740993\n",
                 "v\n0.5\n",
@@ -113,12 +112,22 @@ class TestUnionTypeFitsEarlierFiles:
         assert env.sync()["status"] == "success"
         assert env.query("SELECT count(*) FROM raw_x.x") == [(4,)]
 
-    def test_a_pair_that_fits_keeps_the_union_type(self, tmp_path: Path) -> None:
+    def test_whole_numbers_and_a_decimal_load_as_text(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
         env.put("a.csv", "v\n1\n2\n")
         env.put("b.csv", "v\n1.5\n")
         assert env.sync()["status"] == "success"
-        assert env.type_of("v") == "DOUBLE"
+        assert env.type_of("v") == "VARCHAR"
+        assert sorted(r[0] for r in env.query("SELECT v FROM raw_x.x")) == ["1", "1.5", "2"]
+
+    def test_a_json_list_after_a_json_number_is_refused_by_name(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.jsonl", '{"v": 1}\n')
+        env.put("b.jsonl", '{"v": [1, 2]}\n')
+        result = env.sync()
+        assert result["status"] == "error"
+        assert "b.jsonl" in result["error"]
+        assert env.query("SELECT v FROM raw_x.x") == [(1,)]
 
 
 @pytest.mark.unit
@@ -132,9 +141,7 @@ class TestTypeChangeNotice:
         result = env.sync()
         shown = capsys.readouterr().out
         assert result["status"] == "success"
-        assert "id" in shown
-        assert "BIGINT" in shown
-        assert "VARCHAR" in shown
+        assert "Column id is text" in shown
         assert "type_changes" not in result
 
     def test_a_full_refresh_build_lists_the_live_columns_whose_type_changed(
@@ -181,4 +188,4 @@ class TestShapeAndGate:
         assert len(text.encode()) < 40960
         env.put("a.csv", text)
         assert env.sync()["status"] == "success"
-        assert env.type_of("v") == "DOUBLE"
+        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = '2.5'") == [(1,)]

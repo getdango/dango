@@ -411,16 +411,24 @@ def declared_format(scan: ColumnScan, settings: DateSettings) -> str | None:
     return fmt
 
 
-def read_declared(path: str, scans: list[ColumnScan], settings: DateSettings) -> DateReading:
+def read_declared(
+    path: str,
+    scans: list[ColumnScan],
+    settings: DateSettings,
+    types: dict[str, str] | None = None,
+) -> DateReading:
     """How to read *path* under the declared formats; raises ``DateFormatMismatch``.
 
-    The exception text names the column, the setting and the first row, never a value.
+    The exception text names the column, the setting and the first row, never a value. *types*
+    sets the type of other columns (or of a date column, which is then not converted): the
+    loader reads a column as text this way.
     """
+    overrides = types or {}
     problems: list[str] = []
     converted: list[tuple[str, str, str]] = []
     for scan in scans:
         fmt = declared_format(scan, settings)
-        if fmt is None:
+        if fmt is None or scan.name in overrides:
             continue
         setting = "date_format" if scan.kind == "date" else "timestamp_format"
         if scan.bad_count:
@@ -434,10 +442,10 @@ def read_declared(path: str, scans: list[ColumnScan], settings: DateSettings) ->
         more = len(problems) - _MAX_COLUMNS_NAMED
         extra = f"; and {more} more column(s)" if more > 0 else ""
         raise DateFormatMismatch(f"{shown}{extra}. Fix the file or the setting in sources.yml")
-    demoted = [scan.name for scan in scans if scan.demoted]
-    if not converted and not demoted:
+    demoted = [scan.name for scan in scans if scan.demoted and scan.name not in overrides]
+    if not converted and not demoted and not overrides:
         return DateReading()
-    types = dict.fromkeys([*(c[0] for c in converted), *demoted], "VARCHAR")
+    types = {**dict.fromkeys([*(c[0] for c in converted), *demoted], "VARCHAR"), **overrides}
     if not converted:  # text after the sample: the column stays text, as the file's own
         return DateReading(_read(path, False, types=types))
     replace = ", ".join(

@@ -2,13 +2,16 @@
 
 How a data file is read, and the checks on a file's shape that need no query on its rows.
 
-A CSV file is read as DuckDB reads it, except in two cases. If a row of its first 20,480 rows has a
+A CSV file is read as DuckDB reads it, except in three cases. If a row of its first 20,480 rows has a
 different number of fields than the header, DuckDB cannot settle on a delimiter and reads the whole
 file as one column (or as a different set of columns): such a file is read with
-``null_padding=true``, which gives a short row NULLs for the missing fields. A file whose types
-have to be worked out from every row (``sample_size=-1``) is read that way only after a value past
-DuckDB's sample failed to convert. Level 1 module (no SQL, no I/O except ``is_blank_file``); local
-code, runs on Windows, macOS and Linux.
+``null_padding=true``, which gives a short row NULLs for the missing fields. If the first quoted
+value comes past the sample, the file is read with the quote character found in the whole file
+(column types are still worked out from the sample). Columns whose values DuckDB's own type would
+change are read as text (``types=``). A JSON file is read with its types
+worked out from every row (``sample_size=-1``) only after a value past DuckDB's sample did not fit;
+a CSV file never is. Level 1 module (no SQL, no I/O except ``is_blank_file``); local code, runs on
+Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from dango.ingestion.file_error_text import FileShapeError
 # Dango's own columns start with this; a file with such a column name cannot be loaded
 RESERVED_PREFIX = "_dango_"
 
-_SAMPLED_SUFFIXES = (".csv", ".json", ".jsonl", ".ndjson")
+_JSON_SUFFIXES = (".json", ".jsonl", ".ndjson")
 _BLANK_BYTES = frozenset(b" \t\r\n") | frozenset(b"\xef\xbb\xbf")
 _CHUNK = 65536
 
@@ -39,29 +42,33 @@ def read_expression(
     padded: bool = False,
     wide: bool = False,
     types: dict[str, str] | None = None,
+    quote: tuple[str, str] | None = None,
 ) -> str:
     """The ``FROM`` text reading *quoted_path* (already escaped) with *read_function*.
 
     *types* sets the type of columns by name: ``types=`` for a CSV file (the columns to override)
     and ``columns=`` for a JSON file (the columns to read: a key not listed is not read, so a
-    caller that needs every key leaves it out and uses *wide*).
+    caller that needs every key leaves it out and uses *wide*). *quote* is a CSV file's quote and
+    escape characters, when DuckDB's sample does not show them.
     """
     options = []
+    if quote and read_function == "read_csv_auto":
+        options.append(f"quote={_quote(quote[0])}, escape={_quote(quote[1])}")
     if types:
         pairs = ", ".join(f"{_quote(name)}: {_quote(kind)}" for name, kind in types.items())
         keyword = "columns" if read_function == "read_json_auto" else "types"
         options.append(f"{keyword}={{{pairs}}}")
     if padded and read_function == "read_csv_auto":
         options.append("null_padding=true")
-    if wide and read_function in ("read_csv_auto", "read_json_auto"):
+    if wide and read_function == "read_json_auto":
         options.append("sample_size=-1")
     extra = "".join(f", {option}" for option in options)
     return f"{read_function}('{quoted_path}'{extra})"
 
 
 def can_read_wider(path: str, error: BaseException) -> bool:
-    """True when *error* may come from a value past the sample, so a full-file read can help."""
-    if Path(path).suffix.lower() not in _SAMPLED_SUFFIXES:
+    """True when *error* may come from a value past the sample of a JSON file (read it in full)."""
+    if Path(path).suffix.lower() not in _JSON_SUFFIXES:
         return False
     if isinstance(error, duckdb.ConversionException):
         return True

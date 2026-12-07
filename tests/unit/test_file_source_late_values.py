@@ -1,7 +1,7 @@
 """tests/unit/test_file_source_late_values.py
 
 Values past DuckDB's 20,480-row type sample that DuckDB converts without an error (a fraction in
-a whole-number column, a time in a date column) change the data: the file's column is read wider.
+a whole-number column, a time in a date column) change the data: the file's column is read as text.
 """
 
 from __future__ import annotations
@@ -56,8 +56,8 @@ class TestLateFractions:
         env = Env(tmp_path)
         env.put("a.csv", _numbers("2.5"))
         assert env.sync()["status"] == "success"
-        assert env.type_of("v") == "DOUBLE"
-        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = 2.5") == [(1,)]
+        assert env.type_of("v") == "VARCHAR"
+        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = '2.5'") == [(1,)]
 
     def test_csv_later_file_is_refused_not_rounded(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
@@ -69,15 +69,15 @@ class TestLateFractions:
         assert "type mismatch" in result["error"]
         assert env.query("SELECT count(*) FROM raw_x.x") == [(2,)]
 
-    def test_csv_new_table_takes_the_type_of_a_later_file_with_a_late_fraction(
+    def test_csv_new_table_reads_a_column_with_a_late_fraction_as_text(
         self, tmp_path: Path
     ) -> None:
         env = Env(tmp_path)
         env.put("a.csv", "v\n1\n2\n")
         env.put("b.csv", _numbers("2.5"))
         assert env.sync()["status"] == "success"
-        assert env.type_of("v") == "DOUBLE"
-        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = 2.5") == [(1,)]
+        assert env.type_of("v") == "VARCHAR"
+        assert env.query("SELECT count(*) FROM raw_x.x WHERE v = '2.5'") == [(1,)]
 
     def test_jsonl_late_fraction_is_kept(self, tmp_path: Path) -> None:
         env = Env(tmp_path, "*.jsonl")
@@ -93,10 +93,8 @@ class TestLateFractions:
         body = "d,n\n" + "".join(f"2026-01-01,{i}\n" for i in range(ROWS))
         env.put("a.csv", body + "2026-01-02 10:30:00,5\n")
         assert env.sync()["status"] == "success"
-        assert env.type_of("d") == "TIMESTAMP"
-        assert env.query(
-            "SELECT count(*) FROM raw_x.x WHERE d = TIMESTAMP '2026-01-02 10:30:00'"
-        ) == [(1,)]
+        assert env.type_of("d") == "VARCHAR"
+        assert env.query("SELECT count(*) FROM raw_x.x WHERE d = '2026-01-02 10:30:00'") == [(1,)]
 
     def test_whole_numbers_and_dates_stay_as_they_are(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
@@ -105,4 +103,4 @@ class TestLateFractions:
         assert env.sync()["status"] == "success"
         assert env.type_of("d") == "DATE"
         assert env.type_of("n") == "BIGINT"
-        assert env.loader._type_overrides == {}
+        assert env.loader._text_columns == {}

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import duckdb
 import pytest
@@ -232,11 +232,18 @@ class TestTypeChangeLines:
         assert result["type_changes"] == ["id: BIGINT -> VARCHAR"]
         assert shown.count("Column type changed") == 1
 
-    def test_a_struct_key_that_looks_like_markup_is_printed_safely(self, tmp_path: Path) -> None:
+    def test_a_struct_key_that_looks_like_markup_is_printed_safely(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         env = Env(tmp_path)
         env.put("a.jsonl", '{"s": {"a": 1}}\n')
+        assert env.sync()["status"] == "success"
         env.put("b.jsonl", '{"s": {"a": 2, "[/yellow]": 3}}\n')
+        capsys.readouterr()
         assert env.build()["status"] == "success"
+        shown = capsys.readouterr().out
+        assert "Column type changed" in shown
+        assert "[/yellow]" in shown
 
     def test_three_types_in_one_column_give_one_text_column(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -266,3 +273,175 @@ class TestJsonNumbersAreNotWidened:
         assert result["status"] == "error"
         assert "b.jsonl" in result["error"]
         assert env.values("v") == ["1", "2"]
+
+
+@pytest.mark.unit
+class TestTextThatAlreadyLoadedExactly:
+    """Pairs DuckDB itself already reads as text keep loading exactly."""
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [(["12345"], ["01234"]), (["1"], ["+5"]), (["1", "2"], ["N/A"])],
+    )
+    def test_every_value_is_the_text_of_the_file(
+        self, tmp_path: Path, first: list[str], second: list[str]
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", lines("v", first))
+        env.put("b.csv", lines("v", second))
+        assert env.sync()["status"] == "success"
+        assert env.type_of("v") == "VARCHAR"
+        assert env.values("v") == first + second
+
+
+@pytest.mark.unit
+class TestLateTextInATypedColumn:
+    """A value past the sample that is not a date, true/false or time makes the column text."""
+
+    @pytest.mark.parametrize(
+        ("early", "late"),
+        [("2026-01-01", "soon"), ("true", "2"), ("10:30:00", "25:00:00")],
+    )
+    def test_a_lone_file_loads_every_value_as_written(
+        self, tmp_path: Path, early: str, late: str
+    ) -> None:
+        env = Env(tmp_path)
+        values = [early] * ROWS + [late]
+        env.put("a.csv", lines("v", values))
+        assert env.sync()["status"] == "success"
+        assert env.type_of("v") == "VARCHAR"
+        assert env.values("v") == values
+
+
+@pytest.mark.unit
+class TestLateQuotedValue:
+    """A file whose first quoted value is past the sample is read with that quote character."""
+
+    @pytest.mark.parametrize(
+        ("written", "value", "kind"),
+        [('"1,234"', "1,234", "VARCHAR"), ('"line1\nline2"', "line1\nline2", "VARCHAR")],
+    )
+    def test_the_quoted_value_loads_as_one_value(
+        self, tmp_path: Path, written: str, value: str, kind: str
+    ) -> None:
+        env = Env(tmp_path)
+        body = "".join(f"{i},{i},k\n" for i in range(ROWS))
+        env.put("a.csv", "id,v,w\n" + body + f"{ROWS},{written},k\n")
+        assert env.sync()["status"] == "success"
+        assert env.type_of("v") == kind
+        assert env.query("SELECT count(*) FROM raw_x.x") == [(ROWS + 1,)]
+        assert env.query(f"SELECT v, w FROM raw_x.x WHERE id = {ROWS}") == [(value, "k")]
+
+    def test_a_file_name_with_braces_is_read_with_the_late_quote(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        body = "".join(f"{i},{i},k\n" for i in range(ROWS))
+        env.put("a{1}.csv", "id,v,w\n" + body + f'{ROWS},"1,234",k\n')
+        assert env.sync()["status"] == "success"
+        assert env.query(f"SELECT v, w FROM raw_x.x WHERE id = {ROWS}") == [("1,234", "k")]
+
+
+@pytest.mark.unit
+class TestLateJsonKeyInABatch:
+    """A key first seen past the sample is treated like the same key early in the file."""
+
+    @pytest.mark.parametrize("at", [3, ROWS])
+    def test_the_batch_is_refused_naming_the_file(self, tmp_path: Path, at: int) -> None:
+        env = Env(tmp_path, "*.jsonl")
+        env.put("a.jsonl", '{"id": 1}\n')
+        rows = [{"id": i} for i in range(ROWS + 1)]
+        rows[at] = {"id": at, "extra": "KEEP"}
+        env.put("b.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+        result = env.sync()
+        assert result["status"] == "error"
+        assert "b.jsonl" in result["error"]
+        assert "extra" in result["error"]
+
+
+@pytest.mark.unit
+class TestTheTypeEveryFileAgreesOn:
+    def test_a_file_with_no_value_in_the_column_does_not_make_it_text(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "id,v\n1,\n2,\n")
+        env.put("b.csv", "id,v\n3,5\n")
+        assert env.sync()["status"] == "success"
+        assert env.type_of("v") == "BIGINT"
+        assert env.values("v") == [None, None, "5"]
+
+    def test_a_late_leading_zero_makes_the_column_text(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        values = [*range(1, ROWS), "007"]
+        env.put("a.csv", lines("v", values))
+        assert env.sync()["status"] == "success"
+        assert env.values("v") == [str(v) for v in values]
+
+    @pytest.mark.parametrize("late", ["007.5", "-07.5"])
+    def test_a_late_leading_zero_in_a_decimal_column_makes_it_text(
+        self, tmp_path: Path, late: str
+    ) -> None:
+        env = Env(tmp_path)
+        values = [f"{i}.5" for i in range(1, ROWS)] + [late]
+        env.put("a.csv", lines("v", values))
+        assert env.sync()["status"] == "success"
+        assert env.values("v") == values
+
+    @pytest.mark.parametrize(("big", "small"), [("a.csv", "b.csv"), ("b.csv", "a.csv")])
+    def test_a_late_odd_value_makes_the_column_text_in_every_file(
+        self, tmp_path: Path, big: str, small: str
+    ) -> None:
+        env = Env(tmp_path)
+        values = ["true"] * ROWS + ["2"]
+        env.put(big, lines("v", values))
+        env.put(small, "v\nTRUE\nFalse\n")
+        assert env.sync()["status"] == "success"
+        expected = {big: values, small: ["TRUE", "False"]}
+        assert env.values("v") == expected["a.csv"] + expected["b.csv"]
+
+
+@pytest.mark.unit
+class TestNewJsonColumnWithTheFlag:
+    def test_a_decimal_in_a_new_whole_number_column_is_refused_not_rounded(
+        self, tmp_path: Path
+    ) -> None:
+        env = Env(tmp_path, "*.jsonl")
+        env.put("a.jsonl", '{"id": 1}\n')
+        assert env.sync()["status"] == "success"
+        env.put("b.jsonl", '{"id": 2, "n": 1}\n')
+        env.put("c.jsonl", '{"id": 3, "n": 1.5}\n')
+        result = env.sync(allow_schema_changes=True)
+        assert result["status"] == "error"
+        assert "'c.jsonl'" in result["error"]
+        assert env.query("SELECT id, n FROM raw_x.x ORDER BY id") == [(1, None), (2, 1)]
+
+
+class _FailingAlter:
+    """A connection whose ALTER TABLE fails, as a disk error would."""
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, *args: Any) -> Any:
+        if sql.lstrip().upper().startswith("ALTER TABLE"):
+            raise duckdb.IOException("injected")
+        return self._conn.execute(sql, *args)
+
+
+@pytest.mark.unit
+class TestAFailedTypeChangeFailsTheLoad:
+    def test_the_load_is_not_reported_as_loaded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = CSVLoader._set_column_types
+
+        def failing(self: CSVLoader, conn: Any, table: str, settled: dict[str, str]) -> None:
+            real(self, cast(duckdb.DuckDBPyConnection, _FailingAlter(conn)), table, settled)
+
+        monkeypatch.setattr(CSVLoader, "_set_column_types", failing)
+        env = Env(tmp_path)
+        env.put("a.csv", "id,v\n,z\n")  # no id: DuckDB types the column as text
+        env.put("b.csv", "id,v\n3,y\n")
+        with pytest.raises(duckdb.IOException):
+            env.sync()
+        tables = env.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = 'x'"
+        )
+        assert tables == [] or env.query("SELECT count(*) FROM raw_x.x") == [(0,)]

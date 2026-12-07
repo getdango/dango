@@ -5,19 +5,25 @@ Whether a later file's column fits the type the table locked in without changing
 ``TRY_CAST`` alone accepts a decimal into a whole-number column (rounded), digits with leading
 zeros into a number column (zeros dropped), a date-and-time into a date (time dropped) and a
 nested value with more fields than the table's (fields dropped). A value fits when casting it to
-the table's type and back gives the same value. A table made in this run holds no rows yet, so
-each of its columns first takes the type every new file fits (``widen_new_table``). Level 1 module; local code, runs
+the table's type and back gives the same value.
+
+A table made in this run takes one type per column, chosen before any file loads
+(``settled_type``): the type every file reads the column as; else, when CSV files disagree, text
+(each CSV file then reads the column as text, so every value is exactly as written); else, for
+JSON, a struct with the fields of every file (``struct_union``). Dango never picks another number
+or date type: a file that still does not fit is refused by name. Level 1 module; local code, runs
 on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from typing import Any
 
 import duckdb
 
 from dango.ingestion.interrupts import reraise_if_interrupt
-from dango.validation import quote_identifier
+
+TEXT = "VARCHAR"
 
 
 def unconvertible_where(column: str, table_type: str) -> str:
@@ -53,51 +59,57 @@ def mismatch_text(filename: str, column: str, table_type: str, changed: bool) ->
     ]
 
 
-def widen_new_table(
-    conn: duckdb.DuckDBPyConnection,
-    target_table: str,
-    table_types: dict[str, str],
-    files_types: list[dict[str, str]],
-    fits: Callable[[str], bool],
-) -> dict[str, tuple[str, str]]:
-    """Give each column of an EMPTY *target_table* a type every file so far fits.
+def settled_type(
+    conn: duckdb.DuckDBPyConnection, votes: list[tuple[str, bool]]
+) -> tuple[str | None, bool]:
+    """The one type of a column, from the types its files read it as, in load order.
 
-    Returns ``{column: (type before, type now)}`` for the columns changed. The wider type is
-    DuckDB's own union of the two (whole numbers and decimals give DOUBLE, a date and a timestamp
-    give TIMESTAMP, anything and text give VARCHAR, structs get the fields of both). The union of
-    NULLs is not always a type real values fit (a whole number and a date give DATE), so after
-    each change *fits(column)* must say every file read so far still fits; if not, the column
-    becomes VARCHAR, and if that does not fit either it keeps its type and the file that does not
-    fit is refused by name. A pair DuckDB cannot unite, or a table that refuses the change, is
-    left as it is.
+    *votes* are ``(type, from a CSV file)`` of the files that hold a value in the column. Returns
+    ``(type, text)``: *text* is True when the CSV files disagree, and then every CSV file reads
+    the column as text. Otherwise the type all files agree on, or a struct with the fields of
+    every JSON file; None when there is no vote or no such type (the table keeps the first file's
+    type, and a file that does not fit it is refused by name).
     """
-    changes: dict[str, tuple[str, str]] = {}
-    types = dict(table_types)
-    for file_types in files_types:
-        for column, file_type in file_types.items():
-            table_type = types.get(column)
-            if table_type is None or table_type == file_type:
-                continue
-            try:
-                union = conn.execute(
-                    f"SELECT typeof(x) FROM (SELECT NULL::{table_type} AS x "
-                    f"UNION ALL SELECT NULL::{file_type}) LIMIT 1"
-                ).fetchone()
-                if not union or union[0] == table_type:
-                    continue
-                chosen = table_type
-                for kind in dict.fromkeys((str(union[0]), "VARCHAR", table_type)):
-                    conn.execute(
-                        f"ALTER TABLE {target_table} ALTER COLUMN {quote_identifier(column)} "
-                        f"SET DATA TYPE {kind}"
-                    )
-                    chosen = kind
-                    if kind == table_type or fits(column):
-                        break
-            except duckdb.Error as exc:
-                reraise_if_interrupt(exc)
-                continue
-            types[column] = chosen
-            if chosen != table_type:
-                changes[column] = (changes.get(column, (table_type, ""))[0], chosen)
-    return changes
+    if len({kind for kind, from_csv in votes if from_csv}) > 1:
+        return TEXT, True
+    kinds = list(dict.fromkeys(kind for kind, _from_csv in votes))
+    if len(kinds) <= 1:
+        return (kinds[0] if kinds else None), False
+    return struct_union(conn, kinds), False
+
+
+def struct_union(conn: duckdb.DuckDBPyConnection, kinds: list[str]) -> str | None:
+    """The struct (or list of structs) type that holds each of *kinds* by adding fields, or None.
+
+    A field both types have must have the same type in both (no number or date is widened).
+    """
+    try:
+        merged: Any = conn.sqltype(kinds[0])
+        for kind in kinds[1:]:
+            merged = _with_fields_of(conn, merged, conn.sqltype(kind))
+            if merged is None:
+                return None
+        return str(merged)
+    except duckdb.Error as exc:
+        reraise_if_interrupt(exc)
+        return None
+
+
+def _with_fields_of(conn: duckdb.DuckDBPyConnection, first: Any, other: Any) -> Any:
+    """*first* with the fields *other* adds, or None when they differ in another way."""
+    if str(first) == str(other):
+        return first
+    if first.id == "struct" and other.id == "struct":
+        fields = dict(first.children)
+        for name, kind in other.children:
+            if name in fields:
+                fields[name] = _with_fields_of(conn, fields[name], kind)
+                if fields[name] is None:
+                    return None
+            else:
+                fields[name] = kind
+        return conn.struct_type(fields)
+    if first.id == "list" and other.id == "list":
+        child = _with_fields_of(conn, first.children[0][1], other.children[0][1])
+        return None if child is None else conn.list_type(child)
+    return None
