@@ -16,6 +16,7 @@ import re
 import duckdb
 
 from dango.exceptions import CSVSchemaMismatchError
+from dango.ingestion.csv_date_types import DateFormatMismatch
 
 # DuckDB's own opening words, matched from the start of the message: no file content precedes them
 _CSV_LINE = re.compile(r"\A[A-Za-z ]+Error: CSV Error on Line: (\d+)")
@@ -59,6 +60,8 @@ def describe_file_error(error: BaseException) -> str:
         return error.problem
     if isinstance(error, CSVSchemaMismatchError):
         return str(error)  # Dango's own text: column names and types
+    if isinstance(error, DateFormatMismatch):
+        return str(error)  # Dango's own text: file, column, setting and first row, never a value
     unknown = f"the file could not be loaded ({type(error).__name__})"
     if isinstance(error, OSError):
         return error.strerror or unknown
