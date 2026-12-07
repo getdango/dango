@@ -18,13 +18,19 @@ source's files:
   follows the name; a real one was 0.18 s after). A source's raw table ends with the same four
   columns, so a user's copy of it passes the column check; it fails this one (many load times,
   or a name like a date, which as seconds is in 1970). When this cannot be checked, it fails;
-- every file name in it is recorded in ``_dango_file_metadata`` as loaded for this source, so its
-  rows are already in the source's table (``_temp_schema_*`` names no source, so its files must
-  also be recorded for no other source); a ``_temp_<source>_*`` copy with no rows holds nothing.
+- every file name in it is recorded in ``_dango_file_metadata`` as loaded for this source
+  (``_temp_schema_*`` names no source, so its files must also be recorded for no other source);
+- the proof: every row of it is already in ``raw_<source>.<source>``, each repeat counted
+  (``EXCEPT ALL`` over every column except ``_dango_loaded_at`` and ``_dango_file_mtime``, which
+  each load sets anew, leaves nothing). Each column must be in that table with the same type.
+  The checks above only pick out candidates: a user's own table can pass them all, but then
+  nothing is lost when it is dropped, because all its rows are in the source's table. A check
+  that fails or cannot run keeps the table.
 
-A view, a table elsewhere, another source's copy, a copy that is not one load's, or one holding a
-file that is not loaded is never changed. A kept copy of one load that holds this source's files
-gets a note with the statement that deletes it; any other kept table gets no note.
+A view, a table elsewhere, another source's copy, a copy that is not one load's, or a copy with a
+row the source's table does not have is never changed. A kept copy of one load that is named for
+this source, or holds this source's files, gets a note with the statement that deletes it; any
+other kept table gets no note.
 """
 
 from __future__ import annotations
@@ -84,15 +90,45 @@ def _one_load(conn: duckdb.DuckDBPyConnection, table: str) -> bool:
             "count(*) - count(_dango_loaded_at), min(epoch(_dango_loaded_at)) "
             f"FROM main.{quote_identifier(table)}"
         ).fetchone()
+        if row is None:
+            return False
+        files, stamps, unstamped, first = row
+        if files != 1 or stamps != 1 or unstamped != 0 or first is None:
+            return False
+        return 0 <= float(first) - named <= LATEST_STAMP
+    except Exception as exc:
+        reraise_if_interrupt(exc)
+        return False  # cannot be checked (a name too long for a number, say): keep it
+
+
+_SET_BY_EACH_LOAD = ("_dango_loaded_at", "_dango_file_mtime")
+
+
+def _columns(conn: duckdb.DuckDBPyConnection, schema: str, table: str) -> list[tuple[str, str]]:
+    return conn.execute(
+        "SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = "
+        "current_database() AND schema_name = ? AND table_name = ? ORDER BY column_index",
+        [schema, table],
+    ).fetchall()
+
+
+def _rows_all_loaded(conn: duckdb.DuckDBPyConnection, table: str, source_name: str) -> bool:
+    """Whether every row of the copy, each repeat counted, is in ``raw_<source>.<source>``."""
+    try:
+        schema = f"raw_{source_name}"
+        loaded = dict(_columns(conn, schema, source_name))
+        compared = [(n, t) for n, t in _columns(conn, "main", table) if n not in _SET_BY_EACH_LOAD]
+        if any(loaded.get(n) != t for n, t in compared):
+            return False  # a column it lacks or has with another type (or no such table)
+        cols = ", ".join(quote_identifier(n) for n, _ in compared)
+        row = conn.execute(
+            f"SELECT count(*) FROM (SELECT {cols} FROM main.{quote_identifier(table)} EXCEPT ALL "
+            f"SELECT {cols} FROM {quote_identifier(schema)}.{quote_identifier(source_name)})"
+        ).fetchone()
+        return row is not None and row[0] == 0
     except Exception as exc:
         reraise_if_interrupt(exc)
         return False  # cannot be checked: keep it
-    if row is None:
-        return False
-    files, stamps, unstamped, first = row
-    if files != 1 or stamps != 1 or unstamped != 0 or first is None:
-        return False
-    return 0 <= float(first) - named <= LATEST_STAMP
 
 
 def _recorded_names(conn: duckdb.DuckDBPyConnection) -> dict[str, set[str]]:
@@ -134,7 +170,9 @@ def sweep_temp_leftovers(conn: duckdb.DuckDBPyConnection, source_name: str) -> l
             files = _file_names(conn, table)
             if files and not _one_load(conn, table):
                 continue  # not what one load wrote (a user's copy of the raw table, say): kept
-            if _proven(table, files, source_name, recorded):
+            if _proven(table, files, source_name, recorded) and _rows_all_loaded(
+                conn, table, source_name
+            ):
                 conn.execute(f"DROP TABLE main.{quote_identifier(table)}")
                 logger.info("temp_leftover_dropped", source=source_name, table=table)
             elif table.startswith(f"_temp_{source_name}_") or files & recorded.get(
@@ -142,9 +180,9 @@ def sweep_temp_leftovers(conn: duckdb.DuckDBPyConnection, source_name: str) -> l
             ):
                 notes.append(
                     f"main.{table} looks like a copy an older Dango version's file load left "
-                    f"after it was stopped, but it holds files that are not loaded for "
-                    f"{source_name}, so it is kept. If you no longer need it, delete it with "
-                    f"DROP TABLE main.{table} on data/warehouse.duckdb."
+                    f"after it was stopped, but Dango cannot confirm that all of its rows are in "
+                    f"raw_{source_name}.{source_name}, so it is kept. If you no longer need it, "
+                    f"delete it with DROP TABLE main.{table} on data/warehouse.duckdb."
                 )
     except Exception as exc:
         reraise_if_interrupt(exc)
