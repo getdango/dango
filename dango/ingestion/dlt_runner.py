@@ -77,13 +77,13 @@ from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
     MergeStagingRefused,
-    drop_merge_staging_schemas,
     drop_refresh_staging_schemas,
+    drop_staging_after_sync,
+    ensure_staging_tables,
     merge_staging_refusal,
     staged_refresh_claim_refusal,
     staged_refresh_content_refusal,
     staging_collision_refusals,
-    staging_schemas_to_drop,
 )
 from dango.ingestion.status_codes import has_status_code
 from dango.utils.dlt_data_error_text import error_text
@@ -320,6 +320,22 @@ def _enable_load_package_cleanup() -> None:
     so an operator can override it. Failed packages keep their job files either way.
     """
     os.environ.setdefault("LOAD__DELETE_COMPLETED_JOBS", "true")
+
+
+def _warehouse_destination(duckdb_path: Path) -> Any:
+    """dlt's DuckDB destination for a sync's own pipeline (not the staged full refresh's).
+
+    A replace table is loaded into `<dataset>_staging` first and then copied into the live table
+    (`insert-from-staging`), and dlt runs each copy and each merge in one transaction
+    (`supports_transactions`). So a failure, an interrupt or a kill leaves every replace or merge
+    table with all its old rows or all its new ones. DuckDB's default empties a replace table
+    when the load starts. Arguments given here take priority over a user's dlt config.
+    """
+    return dlt.destinations.duckdb(
+        credentials=str(duckdb_path),
+        replace_strategy="insert-from-staging",
+        supports_transactions=True,
+    )
 
 
 def _dlt_pipelines_dir() -> Path:
@@ -1495,7 +1511,7 @@ class DltPipelineRunner:
             pipeline_name = config.pipeline_name or source_name
             pipeline = dlt.pipeline(
                 pipeline_name=pipeline_name,
-                destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                destination=_warehouse_destination(self.duckdb_path),
                 dataset_name=dataset_name,
             )
         finally:
@@ -1569,7 +1585,7 @@ class DltPipelineRunner:
                 # would for a pipeline_name that has never been synced before.
                 pipeline = dlt.pipeline(
                     pipeline_name=pipeline_name,
-                    destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                    destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
                 try:
@@ -2102,7 +2118,7 @@ class DltPipelineRunner:
             # Create pipeline with DuckDB destination
             pipeline = dlt.pipeline(
                 pipeline_name=source_name,
-                destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                destination=_warehouse_destination(self.duckdb_path),
                 dataset_name=dataset_name,
             )
         finally:
@@ -2179,7 +2195,7 @@ class DltPipelineRunner:
                 # would for a pipeline_name that has never been synced before.
                 pipeline = dlt.pipeline(
                     pipeline_name=source_name,
-                    destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                    destination=_warehouse_destination(self.duckdb_path),
                     dataset_name=dataset_name,
                 )
                 try:
@@ -3387,11 +3403,15 @@ Need help? Visit: https://github.com/getdango/dango/issues
         source_name: str,
         max_lock_wait: int = 300,
         before_load: Callable[[], None] | None = None,
+        *,
+        ensure_staging: bool = True,
     ) -> LoadInfo:
         """Load data under DbtLock to serialize DuckDB writes.
 
         ``before_load`` runs first under the lock (the replace recount); what it raises stops the
-        load before anything is written.
+        load before anything is written. ``ensure_staging=False`` skips `ensure_staging_tables`:
+        the staged full refresh's own pipeline starts from empty schemas and a new pipeline
+        folder, so dlt sets every staging table up itself.
 
         The lock is acquired only for the DuckDB write phase (pipeline.load()).
         Extraction (API calls) and normalization run outside the lock so
@@ -3419,7 +3439,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 if before_load is not None:
                     before_load()
 
-                # dlt must not use a staging schema that holds anything but its own merge staging
+                # dlt must not use a staging schema that holds anything but its own staging tables
                 refusal = merge_staging_refusal(
                     pipeline,
                     source_name,
@@ -3440,6 +3460,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         self.duckdb_path, source_name, "possible-duplicates-check"
                     ),
                 )
+                if ensure_staging:
+                    ensure_staging_tables(pipeline)
 
                 _LOCK_MAX_RETRIES = 5
                 _LOCK_RETRY_WAIT = 10  # seconds
@@ -3772,6 +3794,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
         console.print("  🔄 Full refresh: staging reload before swapping into destination")
         _enable_load_package_cleanup()
+        # dlt's defaults here: this pipeline loads into its own schema, and the swap below
+        # moves the tables into the live schema in one transaction
         staging_pipeline = dlt.pipeline(
             pipeline_name=staging_pipeline_name,
             destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
@@ -3869,7 +3893,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
             # Phase 3: Load into staging (DuckDB write, UNDER LOCK)
             console.print("  ⏳ Loading data to staging...")
-            staging_load_info = self._load_with_lock(staging_pipeline, source_name, max_lock_wait)
+            staging_load_info = self._load_with_lock(
+                staging_pipeline, source_name, max_lock_wait, ensure_staging=False
+            )
 
             # Where the refreshed data ends (cursor, boundary row hashes): read before the swap, so a
             # failure here leaves the destination untouched. The real pipeline adopts it after the swap.
@@ -4475,27 +4501,19 @@ def run_sync(
 
     console.print(f"{'=' * 60}\n")
 
-    # Clean up dlt's merge-staging schemas after successful sync
+    # Clean up dlt's staging schemas after successful sync (under the dbt and source locks)
     if success_sources:
         try:
-            conn = _connect_with_lock_retry(
-                project_root / "data" / "warehouse.duckdb", "multiple", "staging-cleanup"
+            dropped = drop_staging_after_sync(
+                project_root,
+                success_sources,
+                sources,
+                lambda: _connect_with_lock_retry(
+                    project_root / "data" / "warehouse.duckdb", "multiple", "staging-cleanup"
+                ),
             )
-            try:
-                schemas = conn.execute(
-                    "SELECT schema_name FROM information_schema.schemata "
-                    "WHERE schema_name LIKE '%\\_staging' ESCAPE '\\'"
-                ).fetchall()
-                # Only schemas of sources that synced and that no configured source loads into,
-                # and of those only the ones that look like merge staging
-                candidates = staging_schemas_to_drop(
-                    [row[0] for row in schemas], success_sources, project_root, sources
-                )
-                dropped = drop_merge_staging_schemas(conn, candidates)
-                if dropped:
-                    console.print(f"[dim]🧹 Cleaned up {len(dropped)} staging schema(s)[/dim]")
-            finally:
-                conn.close()
+            if dropped:
+                console.print(f"[dim]🧹 Cleaned up {len(dropped)} staging schema(s)[/dim]")
         except Exception:  # noqa: BLE001
             pass  # Don't fail sync for cleanup errors
 

@@ -1,7 +1,7 @@
 """tests/unit/test_failure_injection_dlt_sync_kills.py
 
-A dlt plain sync of merge and append tables killed hard (no cleanup runs) at any write loses no
-row, and the next sync loads nothing twice. The kill happens in a child process.
+A dlt plain sync (replace, merge and append tables) killed hard (no cleanup runs) at any write
+loses no row, and the next sync loads nothing twice. The kill happens in a child process.
 """
 
 from __future__ import annotations
@@ -12,12 +12,17 @@ import pytest
 
 from tests.factories import failure_dlt_scenarios as scenarios
 from tests.factories.failure_cases import References, scenario_failures
-from tests.factories.failure_injection import kill_points
+from tests.factories.failure_injection import KILL, kill_points
 
 pytestmark = pytest.mark.unit
 
 # The incremental plain-sync kill cases are tracked separately and return here once settled.
-CASES: list[tuple[str, str]] = []
+CASES = [
+    ("dlt-plain-sync", KILL),
+    ("native-plain-sync", KILL),
+    ("dlt-replace-plain-sync", KILL),
+    ("native-replace-plain-sync", KILL),
+]
 
 
 @pytest.fixture(scope="module")
