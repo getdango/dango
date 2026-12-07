@@ -156,10 +156,12 @@ class TestATableThatExistsIsNeverReplaced:
         root, a = synced_then_dropped(tmp_path, method)
         real = DltPipelineRunner._load_with_lock
 
-        def another_process_writes_first(runner: Any, pipeline: Any, *args: Any) -> Any:
+        def another_process_writes_first(
+            runner: Any, pipeline: Any, *args: Any, **kwargs: Any
+        ) -> Any:
             if pipeline.pipeline_name.endswith("_fullrefresh_staging"):
                 create_table(root, shared_by(method), "events", ADDED)
-            return real(runner, pipeline, *args)
+            return real(runner, pipeline, *args, **kwargs)
 
         with patch.object(DltPipelineRunner, "_load_with_lock", another_process_writes_first):
             summary = refresh(root, a, {"events": FRESH})

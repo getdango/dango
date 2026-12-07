@@ -3403,11 +3403,15 @@ Need help? Visit: https://github.com/getdango/dango/issues
         source_name: str,
         max_lock_wait: int = 300,
         before_load: Callable[[], None] | None = None,
+        *,
+        ensure_staging: bool = True,
     ) -> LoadInfo:
         """Load data under DbtLock to serialize DuckDB writes.
 
         ``before_load`` runs first under the lock (the replace recount); what it raises stops the
-        load before anything is written.
+        load before anything is written. ``ensure_staging=False`` skips `ensure_staging_tables`:
+        the staged full refresh's own pipeline starts from empty schemas and a new pipeline
+        folder, so dlt sets every staging table up itself.
 
         The lock is acquired only for the DuckDB write phase (pipeline.load()).
         Extraction (API calls) and normalization run outside the lock so
@@ -3456,7 +3460,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         self.duckdb_path, source_name, "possible-duplicates-check"
                     ),
                 )
-                ensure_staging_tables(pipeline)
+                if ensure_staging:
+                    ensure_staging_tables(pipeline)
 
                 _LOCK_MAX_RETRIES = 5
                 _LOCK_RETRY_WAIT = 10  # seconds
@@ -3888,7 +3893,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
             # Phase 3: Load into staging (DuckDB write, UNDER LOCK)
             console.print("  ⏳ Loading data to staging...")
-            staging_load_info = self._load_with_lock(staging_pipeline, source_name, max_lock_wait)
+            staging_load_info = self._load_with_lock(
+                staging_pipeline, source_name, max_lock_wait, ensure_staging=False
+            )
 
             # Where the refreshed data ends (cursor, boundary row hashes): read before the swap, so a
             # failure here leaves the destination untouched. The real pipeline adopts it after the swap.
