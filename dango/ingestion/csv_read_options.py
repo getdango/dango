@@ -1,0 +1,90 @@
+"""dango/ingestion/csv_read_options.py
+
+How a data file is read, and the checks on a file's shape that need no query on its rows.
+
+A CSV file is read as DuckDB reads it, except in two cases. If a row of its first 20,480 rows has a
+different number of fields than the header, DuckDB cannot settle on a delimiter and reads the whole
+file as one column (or as a different set of columns): such a file is read with
+``null_padding=true``, which gives a short row NULLs for the missing fields. A file whose types
+have to be worked out from every row (``sample_size=-1``) is read that way only after a value past
+DuckDB's sample failed to convert. Level 1 module (no SQL, no I/O except ``is_blank_file``); local
+code, runs on Windows, macOS and Linux.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import duckdb
+
+from dango.ingestion.file_error_text import FileShapeError
+
+# Names Dango adds to every loaded row; a file with one of them as a column cannot be loaded
+RESERVED_COLUMNS = ("_dango_filename", "_dango_file_mtime", "_dango_loaded_at", "_dango_deleted")
+
+_SAMPLED_SUFFIXES = (".csv", ".json", ".jsonl", ".ndjson")
+_BLANK_BYTES = frozenset(b" \t\r\n") | frozenset(b"\xef\xbb\xbf")
+_CHUNK = 65536
+
+
+def read_expression(
+    read_function: str, quoted_path: str, *, padded: bool = False, wide: bool = False
+) -> str:
+    """The ``FROM`` text reading *quoted_path* (already escaped) with *read_function*."""
+    options = []
+    if padded and read_function == "read_csv_auto":
+        options.append("null_padding=true")
+    if wide and read_function in ("read_csv_auto", "read_json_auto"):
+        options.append("sample_size=-1")
+    extra = "".join(f", {option}" for option in options)
+    return f"{read_function}('{quoted_path}'{extra})"
+
+
+def can_read_wider(path: str, error: BaseException) -> bool:
+    """True when *error* may come from a value past the sample, so a full-file read can help."""
+    if Path(path).suffix.lower() not in _SAMPLED_SUFFIXES:
+        return False
+    if isinstance(error, duckdb.ConversionException):
+        return True
+    return isinstance(error, duckdb.InvalidInputException) and "JSON transform error" in str(error)
+
+
+def is_blank_file(path: str) -> bool:
+    """True for a CSV file that holds only blank lines, spaces and a byte-order mark."""
+    if Path(path).suffix.lower() != ".csv":
+        return False
+    try:
+        with open(path, "rb") as handle:
+            while chunk := handle.read(_CHUNK):
+                if any(byte not in _BLANK_BYTES for byte in chunk):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def shape_problem(path: str, columns: list[str]) -> FileShapeError | None:
+    """What stops a file with these *columns* from loading, or None."""
+    reserved = sorted({c for c in columns if c.lower() in RESERVED_COLUMNS})
+    if reserved:
+        names = ", ".join(f"'{name}'" for name in reserved)
+        return FileShapeError(
+            f"the file has a column named {names}, which is reserved for Dango's own columns; "
+            "rename it in the file"
+        )
+    if Path(path).suffix.lower() == ".csv":
+        extra = _extra_field_columns(columns)
+        if extra:
+            return FileShapeError(
+                f"a row has more fields than the header (extra column {', '.join(extra)}); "
+                "fix that row"
+            )
+    return None
+
+
+def _extra_field_columns(columns: list[str]) -> list[str]:
+    """Names DuckDB gave to fields past the header's last column (``column3`` and so on)."""
+    start = len(columns)
+    while start > 0 and columns[start - 1] == f"column{start - 1}":
+        start -= 1
+    return [f"'{name}'" for name in columns[start:]] if 0 < start < len(columns) else []

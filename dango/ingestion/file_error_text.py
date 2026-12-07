@@ -46,6 +46,10 @@ _CONSTRAINTS = (
 )
 
 
+class FileShapeError(Exception):
+    """A file that cannot be loaded because of its layout. The text holds no cell value."""
+
+
 class FileReadError(Exception):
     """A file whose columns could not be read, described without any of its contents."""
 
@@ -62,6 +66,8 @@ def describe_file_error(error: BaseException) -> str:
         return str(error)  # Dango's own text: column names and types
     if isinstance(error, DateFormatMismatch):
         return str(error)  # Dango's own text: file, column, setting and first row, never a value
+    if isinstance(error, FileShapeError):
+        return str(error)  # Dango's own text: column names only
     unknown = f"the file could not be loaded ({type(error).__name__})"
     if isinstance(error, OSError):
         return error.strerror or unknown
@@ -97,7 +103,7 @@ def _csv_problem(error: BaseException, text: str, line: str, unknown: str) -> st
         expected, got = match.groups()
         return f"line {line}: wrong number of columns (expected {expected}, found {got})"
     if kind == "encoding":
-        return f"line {line}: the file is not UTF-8 encoded"
+        return f"line {line}: the file is not UTF-8 encoded (convert it to UTF-8 and sync again)"
     if kind == "long":
         return f"line {line}: the line is longer than {match.group(1)} bytes"
     if kind == "quote":

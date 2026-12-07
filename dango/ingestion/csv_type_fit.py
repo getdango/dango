@@ -1,0 +1,43 @@
+"""dango/ingestion/csv_type_fit.py
+
+Whether a later file's column fits the type the table locked in without changing a value.
+
+``TRY_CAST`` alone accepts a decimal into a whole-number column (rounded), digits with leading
+zeros into a number column (zeros dropped), a date-and-time into a date (time dropped) and a
+nested value with more fields than the table's (fields dropped). A value fits when casting it to
+the table's type and back gives the same value. Level 1 module (SQL conditions only); local code, runs
+on Windows, macOS and Linux.
+"""
+
+from __future__ import annotations
+
+
+def unconvertible_where(column: str, table_type: str) -> str:
+    """A ``WHERE`` condition true for a value of *column* that cannot be converted to *table_type*."""
+    return f"{column} IS NOT NULL AND TRY_CAST({column} AS {table_type}) IS NULL"
+
+
+def changed_where(column: str, table_type: str, file_type: str) -> str:
+    """A ``WHERE`` condition true for a value that converts to *table_type* but not back unchanged."""
+    cast = f"TRY_CAST({column} AS {table_type})"
+    return (
+        f"{column} IS NOT NULL AND {cast} IS NOT NULL AND "
+        f"TRY_CAST({cast} AS {file_type}) IS DISTINCT FROM {column}"
+    )
+
+
+def mismatch_text(filename: str, column: str, table_type: str, changed: bool) -> list[str]:
+    """The first lines of the type-mismatch error (never a value from the file)."""
+    if changed:
+        problem = (
+            "but this file has a value in that column that would change if loaded as that "
+            "type (a decimal rounded to a whole number, leading zeros dropped, a time dropped "
+            "from a date-and-time, or fields of a nested value left out)."
+        )
+    else:
+        problem = "but this file has a value in that column that cannot be converted to that type."
+    return [
+        f"❌ Column type mismatch detected in '{filename}'",
+        "",
+        f"Column '{column}' is type {table_type} in the existing table, {problem}",
+    ]

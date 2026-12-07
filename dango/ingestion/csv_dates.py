@@ -124,7 +124,7 @@ def _read(
     if types:
         pairs = ", ".join(f"{sql_literal(k)}: {sql_literal(v)}" for k, v in types.items())
         args += f", types={{{pairs}}}"
-    return f"read_csv_auto({sql_literal(path)}{args})"
+    return f"read_csv_auto({sql_literal(path)}, null_padding=true{args})"
 
 
 _SAMPLE_TABLE = "__dango_date_sample"

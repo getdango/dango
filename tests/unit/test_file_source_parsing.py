@@ -81,13 +81,13 @@ class TestRaggedCsvRows:
     def test_row_with_extra_fields_fails_that_file_only(self, env: Env) -> None:
         env.put("a.csv", "id,name,city\n1,a,b\n")
         env.sync()
-        env.put("b.csv", "id,name,city\n" + GOOD + "201,a,b,extra\n")
+        env.put("b.csv", "id,name,city\n" + GOOD + "201,a,b,zzvalue\n")
         result = env.sync()
-        assert result["status"] == "partial"
+        assert result["status"] == "error"
         failed = result["failed_files"]
         assert [f["file"] for f in failed] == ["b.csv"]
         assert "more fields" in failed[0]["reason"]
-        assert "extra" not in failed[0]["reason"].replace("more fields", "")
+        assert "zzvalue" not in result["error"]
         assert env.count() == 1
 
     def test_row_with_extra_fields_in_the_only_file_loads_nothing(self, env: Env) -> None:

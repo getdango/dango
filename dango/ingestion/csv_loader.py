@@ -21,6 +21,13 @@ from dango.config.models import CSVSourceConfig
 from dango.exceptions import CSVSchemaMismatchError
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
+from dango.ingestion.csv_read_options import (
+    can_read_wider,
+    is_blank_file,
+    read_expression,
+    shape_problem,
+)
+from dango.ingestion.csv_type_fit import changed_where, mismatch_text, unconvertible_where
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
 from dango.ingestion.interrupts import (
     is_interrupt,
@@ -97,7 +104,12 @@ class CSVLoader:
         self.failed_files: list[dict[str, str]] = []
         self.empty_files: list[str] = []  # new files read with no rows
         self._date_reads: dict[str, str] = {}  # CSV files read with their declared date format
-        self._date_failures: dict[str, Exception] = {}  # files whose dates do not match it
+        # files that cannot load as they are: dates that do not match the declared format, a
+        # reserved column name, a row with more fields than the header
+        self._date_failures: dict[str, Exception] = {}
+        self._blank_files: set[str] = set()  # CSV files of blank lines only (read as 0 rows)
+        self._wide_reads: set[str] = set()  # files read in full to work out column types
+        self._padded_reads: set[str] = set()  # CSV files with short rows, read with NULL padding
         self.date_warnings: list[str] = []  # ambiguous dates found by the current load()
         self.dates_scanned = False  # the current load() looked at a CSV file's dates
 
@@ -140,7 +152,12 @@ class CSVLoader:
         if filepath in self._date_reads:
             return self._date_reads[filepath]
         read_fn = self._get_read_function(filepath)
-        return f"{read_fn}('{self._sql_quote(filepath)}')"
+        return read_expression(
+            read_fn,
+            self._sql_quote(filepath),
+            padded=filepath in self._padded_reads,
+            wide=filepath in self._wide_reads,
+        )
 
     def _raise_date_failure(self, filepath: str) -> None:
         """Fail a file whose dates do not match the declared format (see ``_prepare_dates``)."""
@@ -191,6 +208,7 @@ class CSVLoader:
         console.print(f"📄 Loading file source: {source_name}")
         self.failed_files, self.empty_files, self.date_warnings = [], [], []
         self.dates_scanned = False
+        self._wide_reads, self._padded_reads = set(), set()
         record = record_as or source_name
 
         # Resolve directory path (relative to project root if not absolute)
@@ -291,10 +309,11 @@ class CSVLoader:
         # PRE-VALIDATE: Check ALL file schemas match before loading ANY data
         # This prevents partial data loading when schema mismatches exist
         self._prepare_dates(conn, source_name, config, classified)
+        self._prepare_shapes(conn, classified)
         files_to_validate = [
             entry
             for entry in classified["new"] + classified["updated"]
-            if entry[0] not in self._date_failures
+            if entry[0] not in self._date_failures and entry[0] not in self._blank_files
         ]
         evolution_columns: dict[str, str] = {}  # new columns to add if evolving
         if files_to_validate:
@@ -338,6 +357,7 @@ class CSVLoader:
         if not table_exists and (classified["new"] or classified["updated"]):
             readable = [f for f, _m in classified["new"] + classified["updated"]]
             readable = [f for f in readable if f not in self._date_failures]
+            readable = [f for f in readable if f not in self._blank_files]
             if readable:
                 self._create_table_from_file(conn, readable[0], target_table, source_name)
 
@@ -381,7 +401,7 @@ class CSVLoader:
                     filepath,
                     target_table,
                     source_name,
-                    skip_schema_check=allow_schema_changes,
+                    skip_schema_check=allow_schema_changes and table_exists,
                     record_as=record,
                 ):
                     stats["new"] += 1
@@ -393,7 +413,7 @@ class CSVLoader:
                     filepath,
                     target_table,
                     source_name,
-                    skip_schema_check=allow_schema_changes,
+                    skip_schema_check=allow_schema_changes and table_exists,
                     record_as=record,
                 ):
                     stats["updated"] += 1
@@ -511,8 +531,42 @@ class CSVLoader:
         for message in self.date_warnings:
             console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
 
+    def _prepare_shapes(self, conn: duckdb.DuckDBPyConnection, classified: dict[str, list]) -> None:
+        """Decide how each CSV file is laid out, and set aside the files that cannot load.
+
+        A CSV file of blank lines only is read as 0 rows (no table is made from it). A CSV file
+        whose columns differ when short rows are padded with NULL is read that way. A file with
+        a column Dango reserves, or a row with more fields than its header, fails when its turn
+        comes, like a file with dates that do not match (``_date_failures``). A file that cannot
+        be read here is left to fail, as before, when it is read.
+        """
+        self._blank_files = set()
+        for filepath, _meta in classified["new"] + classified["updated"]:
+            if filepath in self._date_failures:
+                continue
+            if is_blank_file(filepath):
+                self._blank_files.add(filepath)
+                continue
+            try:
+                columns = self._get_file_columns(conn, filepath)
+                if filepath.lower().endswith(".csv") and filepath not in self._date_reads:
+                    # a row with a different number of fields upsets the delimiter DuckDB finds
+                    self._padded_reads.add(filepath)
+                    padded = self._get_file_columns(conn, filepath)
+                    if padded == columns:
+                        self._padded_reads.discard(filepath)
+                    columns = padded
+                problem = shape_problem(filepath, columns)
+            except Exception as exc:
+                reraise_if_interrupt(exc)
+                continue
+            if problem is not None:
+                self._date_failures[filepath] = problem
+
     def _has_rows(self, conn: duckdb.DuckDBPyConnection, filepath: str) -> bool:
         """True if the file reads cleanly and has at least one row."""
+        if is_blank_file(filepath):
+            return False
         try:
             source = self._read_source(filepath)
             return bool(conn.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0])
@@ -1068,13 +1122,20 @@ class CSVLoader:
             # can't break out of the quoted identifier and malform this query.
             col_ident = quote_identifier(col)
 
+            source = self._read_source(filepath)
             try:
                 bad_value = conn.execute(
-                    f"SELECT {col_ident} FROM {self._read_source(filepath)} "
-                    f"WHERE {col_ident} IS NOT NULL AND "
-                    f"TRY_CAST({col_ident} AS {table_types[col]}) IS NULL "
-                    f"LIMIT 1"
+                    f"SELECT {col_ident} FROM {source} "
+                    f"WHERE {unconvertible_where(col_ident, table_types[col])} LIMIT 1"
                 ).fetchone()
+                changed = False
+                if bad_value is None:
+                    # converts, but is it the same value? (rounded, zeros dropped, fields dropped)
+                    changed_value = conn.execute(
+                        f"SELECT {col_ident} FROM {source} WHERE "
+                        f"{changed_where(col_ident, table_types[col], file_types[col])} LIMIT 1"
+                    ).fetchone()
+                    changed = changed_value is not None
             except duckdb.Error as scan_error:
                 reraise_if_interrupt(scan_error)
                 # DuckDB's read_csv_auto infers a column's type from a sample of
@@ -1082,7 +1143,11 @@ class CSVLoader:
                 # fit the inferred type makes the scan itself raise a raw
                 # ConversionException — before TRY_CAST ever sees the value. Don't
                 # let that raw DuckDB error escape from validation code whose whole
-                # point is producing a *clear* error: raise our own instead.
+                # point is producing a *clear* error: raise our own instead. A value
+                # past the sample may still fit once the types come from every row.
+                if self._read_in_full(filepath, scan_error):
+                    self._validate_schema_match(conn, filepath, target_table, source_name)
+                    return
                 filename = os.path.basename(filepath)
                 raise CSVSchemaMismatchError(
                     "\n".join(
@@ -1103,16 +1168,12 @@ class CSVLoader:
                     )
                 ) from None
 
-            if bad_value is not None:
+            if bad_value is not None or changed:
                 filename = os.path.basename(filepath)
                 raise CSVSchemaMismatchError(
                     "\n".join(
                         [
-                            f"❌ Column type mismatch detected in '{filename}'",
-                            "",
-                            f"Column '{col}' is type {table_types[col]} in the existing table, "
-                            "but this file has a value in that column that cannot be "
-                            "converted to that type.",
+                            *mismatch_text(filename, col, table_types[col], changed),
                             "",
                             "To update the table schema:",
                             *self._schema_fix_instructions(source_name),
@@ -1182,6 +1243,63 @@ class CSVLoader:
         # Column names match. Check types.
         self._check_column_types(conn, filepath, target_table, source_name)
 
+    def _read_in_full(self, filepath: str, error: BaseException) -> bool:
+        """Read *filepath* from now on with its types worked out from every row, if that can help.
+
+        True when *error* may come from a value past DuckDB's sample and the file was not
+        already read that way (a file read with a declared date format is not).
+        """
+        if filepath in self._wide_reads or filepath in self._date_reads:
+            return False
+        if not can_read_wider(filepath, error):
+            return False
+        self._wide_reads.add(filepath)
+        return True
+
+    def _create_temp_table(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        temp_table: str,
+        filepath: str,
+        filename_escaped: str,
+        metadata: dict[str, Any],
+        target_table: str | None = None,
+        source_name: str = "",
+    ) -> None:
+        """Read *filepath* into *temp_table* with Dango's metadata columns.
+
+        DuckDB works out column types from the first 20,480 rows, so a value further down that
+        does not fit fails the read. The read is then repeated once with the types worked out
+        from every row. Against an existing table (*target_table*) the file is checked again
+        first, because its types and columns may now differ from the table's; if they no longer
+        fit, the file fails with the original read error.
+        """
+        create = f"""
+            CREATE TABLE {temp_table} AS
+            SELECT
+                *,
+                '{filename_escaped}' AS _dango_filename,
+                TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
+                CURRENT_TIMESTAMP AS _dango_loaded_at,
+                false AS _dango_deleted
+            FROM """
+        # a temp table of the same name is left by a run that was killed in the same second
+        conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+        try:
+            conn.execute(create + self._read_source(filepath))
+        except duckdb.Error as exc:
+            reraise_if_interrupt(exc)
+            if not self._read_in_full(filepath, exc):
+                raise
+            conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+            if target_table is not None:
+                try:
+                    self._validate_schema_match(conn, filepath, target_table, source_name)
+                except Exception as check:
+                    reraise_if_interrupt(check)
+                    raise exc from None  # the file fails, and says which value did not fit
+            conn.execute(create + self._read_source(filepath))
+
     def _create_table_from_file(
         self,
         conn: duckdb.DuckDBPyConnection,
@@ -1197,16 +1315,7 @@ class CSVLoader:
 
         try:
             # Load to temp table with metadata columns
-            conn.execute(f"""
-                CREATE TABLE {temp_table} AS
-                SELECT
-                    *,
-                    '{filename_escaped}' AS _dango_filename,
-                    TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
-                    CURRENT_TIMESTAMP AS _dango_loaded_at,
-                    false AS _dango_deleted
-                FROM {self._read_source(filepath)}
-            """)
+            self._create_temp_table(conn, temp_table, filepath, filename_escaped, metadata)
 
             # Create target table from temp (empty)
             conn.execute(f"""
@@ -1244,6 +1353,10 @@ class CSVLoader:
 
         try:
             self._raise_date_failure(filepath)
+            if filepath in self._blank_files:
+                console.print(f"    ⚠️  Skipping {filename} (0 rows)")
+                self.empty_files.append(filename)
+                return False
             # Validate schema matches table (strict mode - fail on any mismatch)
             # Skipped when allow_schema_changes=True (pre-validation already handled)
             if not skip_schema_check:
@@ -1253,16 +1366,9 @@ class CSVLoader:
             filename_escaped = self._sql_quote(filename)
 
             # Load to temp table
-            conn.execute(f"""
-                CREATE TABLE {temp_table} AS
-                SELECT
-                    *,
-                    '{filename_escaped}' AS _dango_filename,
-                    TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
-                    CURRENT_TIMESTAMP AS _dango_loaded_at,
-                    false AS _dango_deleted
-                FROM {self._read_source(filepath)}
-            """)
+            self._create_temp_table(
+                conn, temp_table, filepath, filename_escaped, metadata, target_table, source_name
+            )
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]
 
@@ -1345,6 +1451,9 @@ class CSVLoader:
 
         try:
             self._raise_date_failure(filepath)
+            if filepath in self._blank_files:
+                console.print(f"    ⚠️  Skipping {filename} (0 rows, keeping old version)")
+                return False
             # Validate schema matches table (strict mode - fail on any mismatch)
             # Skipped when allow_schema_changes=True (pre-validation already handled)
             if not skip_schema_check:
@@ -1354,16 +1463,9 @@ class CSVLoader:
             filename_escaped = self._sql_quote(filename)
 
             # Load to temp table
-            conn.execute(f"""
-                CREATE TABLE {temp_table} AS
-                SELECT
-                    *,
-                    '{filename_escaped}' AS _dango_filename,
-                    TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
-                    CURRENT_TIMESTAMP AS _dango_loaded_at,
-                    false AS _dango_deleted
-                FROM {self._read_source(filepath)}
-            """)
+            self._create_temp_table(
+                conn, temp_table, filepath, filename_escaped, metadata, target_table, source_name
+            )
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]
 
