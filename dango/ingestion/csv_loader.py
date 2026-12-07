@@ -1198,7 +1198,7 @@ class CSVLoader:
         try:
             # Load to temp table with metadata columns
             conn.execute(f"""
-                CREATE TABLE {temp_table} AS
+                CREATE TEMP TABLE {temp_table} AS
                 SELECT
                     *,
                     '{filename_escaped}' AS _dango_filename,
@@ -1254,7 +1254,7 @@ class CSVLoader:
 
             # Load to temp table
             conn.execute(f"""
-                CREATE TABLE {temp_table} AS
+                CREATE TEMP TABLE {temp_table} AS
                 SELECT
                     *,
                     '{filename_escaped}' AS _dango_filename,
@@ -1355,7 +1355,7 @@ class CSVLoader:
 
             # Load to temp table
             conn.execute(f"""
-                CREATE TABLE {temp_table} AS
+                CREATE TEMP TABLE {temp_table} AS
                 SELECT
                     *,
                     '{filename_escaped}' AS _dango_filename,
