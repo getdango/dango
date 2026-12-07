@@ -1520,6 +1520,10 @@ def status(ctx: click.Context) -> None:
         except Exception:
             logger.debug("oauth_token_display_failed", exc_info=True)
 
+        from .source_duplicates import print_duplicate_warnings
+
+        print_duplicate_warnings(project_root)
+
         # Ambiguous dates the last syncs found in file sources that declare no format
         try:
             from dango.ingestion.csv_date_notices import recent_date_warnings

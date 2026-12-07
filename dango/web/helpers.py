@@ -1003,6 +1003,23 @@ def _get_staleness_threshold_hours(source_name: str) -> float | None:
     return (min(intervals) / 3600) * 2
 
 
+def possible_duplicates_of(source_name: str) -> dict[str, Any]:
+    """The source's saved "rows may be loaded twice" warning, as status fields (None: none)."""
+    from dango.utils.possible_duplicates import qualified_tables, read_warning, warning_text
+
+    try:
+        warning = read_warning(get_project_root(), source_name)
+    except Exception:  # extra detail only: the rest of the status still shows
+        logger.debug("possible_duplicates_status_unreadable", exc_info=True)
+        warning = None
+    if warning is None:
+        return {"possible_duplicates": None, "possible_duplicates_message": None}
+    return {
+        "possible_duplicates": qualified_tables(warning),
+        "possible_duplicates_message": warning_text(warning),
+    }
+
+
 async def get_source_status_data(
     source: dict, *, staleness_thresholds: dict[str, float | None] | None = None
 ) -> SourceStatus:
@@ -1152,6 +1169,8 @@ async def get_source_status_data(
     if lookback_days is None and meta:
         lookback_days = (meta.get("default_config") or {}).get("lookback_days")
 
+    duplicates = await asyncio.to_thread(possible_duplicates_of, source_name)
+
     return SourceStatus(
         name=source_name,
         type=source_type,
@@ -1167,4 +1186,9 @@ async def get_source_status_data(
         lookback_days=lookback_days,
         write_disposition=write_disposition,
         last_sync_duration_seconds=last_sync_duration,
+        needs_attention=duplicates["possible_duplicates"] is not None,
+        attention_reason="Some rows may be loaded twice"
+        if duplicates["possible_duplicates"]
+        else None,
+        **duplicates,
     )

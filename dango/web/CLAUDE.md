@@ -118,6 +118,7 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 - **Target table cells via `data-column` attributes, not `nth-child()`.** Positional selectors silently break when column order changes. See `renderDbtModelsTable()` / `updateDbtModelStatus()` in app.js. (The Sources table uses the equivalent `data-col` attribute.)
 - **Sync history badges go through `syncStatusBadge()`** in app.js (popup and source detail table): `success`, `partial` and `interrupted` have their own labels; anything else is a failure. Add a new status there.
 - **A full refresh started from the web asks first.** `triggerFullRefresh()` in app.js shows a `confirm()` saying that rows the source can no longer return are lost; any new control that starts a full refresh goes through it.
+- **Possible-duplicates warning:** `SourceStatus.possible_duplicates` / `possible_duplicates_message`, and the same keys in `/api/sources/{name}/details`, come from `helpers.possible_duplicates_of()` (the saved warning in `utils/possible_duplicates.py`); a source with one also gets `needs_attention`. The source detail modal shows the message in `#detail-duplicates-alert` using `textContent` only.
 - **Sync history error text is stored under `error_message`** (not `error`); `load_sync_history()` returns it already redacted.
 
 ## Sort/Filter Patterns

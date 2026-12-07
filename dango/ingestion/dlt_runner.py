@@ -58,6 +58,13 @@ from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
     sigterm_as_interrupt,
 )
+from dango.ingestion.possible_duplicates import (
+    WarningNotSaved,
+    apply_to_result,
+    check_before_load,
+    upsert_tables,
+    verify_after_load,
+)
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.shared_dataset import shared_dataset_refusal
@@ -917,12 +924,13 @@ class DltPipelineRunner:
                         message=f"Sync timeout: {error_message}",
                     )
 
-                    return {
+                    timed_out = {
                         "status": "failed",
                         "source": source_name,
                         "error": error_message,
                         "rows_loaded": 0,
                     }
+                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
             # All other sources: dlt pipelines with timeout
             else:
                 try:
@@ -961,15 +969,17 @@ class DltPipelineRunner:
                         message=f"Sync timeout: {error_message}",
                     )
 
-                    return {
+                    timed_out = {
                         "status": "failed",
                         "source": source_name,
                         "error": error_message,
                         "rows_loaded": 0,
                     }
+                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
 
             # Calculate duration
             duration = (datetime.now(tz=timezone.utc) - start_time).total_seconds()
+            self._show_possible_duplicates(source_name, result, full_refresh)
 
             # Save sync history and log result
             result_status = result.get("status", "failed")
@@ -1088,12 +1098,25 @@ class DltPipelineRunner:
                 message=f"Sync failed: {error_message}",
             )
 
-            return {
+            failed = {
                 "status": "failed",
                 "source": source_name,
                 "error": error_message,
                 "rows_loaded": 0,
             }
+            return self._show_possible_duplicates(source_name, failed, full_refresh)
+
+    def _show_possible_duplicates(
+        self, source_name: str, result: dict[str, Any], full_refresh: bool
+    ) -> dict[str, Any]:
+        """Add an active "rows may be loaded twice" warning to *result* and print it.
+
+        A successful full refresh clears the warning instead. Returns *result*.
+        """
+        text = apply_to_result(self.project_root, source_name, result, full_refresh)
+        if text:
+            console.print(f"\n[yellow]{escape(text)}[/yellow]", soft_wrap=True, highlight=False)
+        return result
 
     def _run_csv_source(
         self,
@@ -1703,7 +1726,7 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
-        except MergeStagingRefused as refusal:
+        except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
@@ -1780,7 +1803,7 @@ class DltPipelineRunner:
 
     def _merge_staging_refused(
         self,
-        refusal: MergeStagingRefused,
+        refusal: MergeStagingRefused | WarningNotSaved,
         pipeline: Any,
         source_name: str,
         state_backup: Path | None,
@@ -2322,7 +2345,7 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
-        except MergeStagingRefused as refusal:
+        except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
@@ -2447,7 +2470,7 @@ class DltPipelineRunner:
                             "rows_loaded": 0,
                             "uses_replace_mode": uses_replace_mode,
                         }
-                    except MergeStagingRefused as refusal:
+                    except (MergeStagingRefused, WarningNotSaved) as refusal:
                         return self._merge_staging_refused(
                             refusal,
                             pipeline,
@@ -3367,6 +3390,16 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 )
                 if refusal is not None:
                     raise MergeStagingRefused(refusal)
+                # A resumed job may write rows a second time: save the warning first
+                check_before_load(
+                    self.project_root,
+                    source_name,
+                    pipeline,
+                    _written_dataset(pipeline),
+                    lambda: _connect_with_lock_retry(
+                        self.duckdb_path, source_name, "possible-duplicates-check"
+                    ),
+                )
 
                 _LOCK_MAX_RETRIES = 5
                 _LOCK_RETRY_WAIT = 10  # seconds
@@ -3377,6 +3410,16 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         if (run_load := getattr(self, "_run_load", None)) is not None:
                             run_load.loaded(load_info)
                         _prune_loaded_packages(pipeline)
+                        if not load_info.has_failed_jobs:
+                            # Merge tables of the warning whose rows are not stored twice leave it
+                            verify_after_load(
+                                self.project_root,
+                                source_name,
+                                lambda: _connect_with_lock_retry(
+                                    self.duckdb_path, source_name, "possible-duplicates-check"
+                                ),
+                                upsert_tables(pipeline),
+                            )
                         return load_info
                     except PipelineStepFailed as _exc:
                         # pipeline.load() always wraps step exceptions in
