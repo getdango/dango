@@ -243,3 +243,68 @@ class TestWatcherWiring:
         handler = multi.watchers["file_sync"].handler
         assert handler._should_process_file(str(data / "a.csv"))
         assert not handler._should_process_file(str(data / ".hidden" / "a.csv"))
+
+
+class TestLinkGraphEdgeCases:
+    def test_a_link_met_again_at_a_later_part_of_the_pattern_is_still_walked(
+        self, tmp_path: Path
+    ) -> None:
+        folder = tmp_path / "data"
+        _csv(folder / "b" / "y" / "x" / "f5_0.csv", ["1,x"])
+        _csv(folder / "y" / "a" / "f4_0.csv", ["1,x"])
+        (folder / "y" / "a" / "b").symlink_to(folder / "b" / "y" / "x", target_is_directory=True)
+
+        listing = list_source_files(folder, "**/a/**/*.csv", {".csv"})
+
+        rels = sorted(os.path.relpath(f, folder) for f in listing.files + list(listing.duplicates))
+        assert os.path.join("y", "a", "b", "f5_0.csv") in rels
+        assert os.path.join("y", "a", "f4_0.csv") in rels
+
+    def test_a_link_to_another_drive_does_not_break_the_listing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        folder = tmp_path / "data"
+        _csv(folder / "a.csv", ["1,x"])
+        _csv(tmp_path / "elsewhere" / "t.csv", ["2,y"])
+        (folder / "other_drive.csv").symlink_to(tmp_path / "elsewhere" / "t.csv")
+        real_relpath = os.path.relpath
+
+        def relpath(path: str, start: str = os.curdir) -> str:
+            # what Windows does for paths on two drives
+            if str(path).startswith(str(tmp_path / "elsewhere")):
+                raise ValueError("path is on mount 'D:', start on mount 'C:'")
+            return real_relpath(path, start)
+
+        monkeypatch.setattr(os.path, "relpath", relpath)
+
+        listing = list_source_files(folder, "*.csv", {".csv"})
+
+        assert sorted(os.path.basename(f) for f in listing.files) == ["a.csv", "other_drive.csv"]
+
+    def test_the_delete_guard_survives_a_link_to_another_drive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from dango.web.source_file_guard import check_deletable_source_file
+
+        folder = tmp_path / "data"
+        _csv(folder / "a.csv", ["1,x"])
+        _csv(tmp_path / "elsewhere" / "t.csv", ["2,y"])
+        (folder / "other_drive.csv").symlink_to(tmp_path / "elsewhere" / "t.csv")
+        real_relpath = os.path.relpath
+
+        def relpath(path: str, start: str = os.curdir) -> str:
+            if str(path).startswith(str(tmp_path / "elsewhere")):
+                raise ValueError("path is on mount 'D:', start on mount 'C:'")
+            return real_relpath(path, start)
+
+        monkeypatch.setattr(os.path, "relpath", relpath)
+
+        allowed = check_deletable_source_file(
+            folder / "a.csv",
+            source_dir=folder.resolve(),
+            file_pattern="*.csv",
+            project_root=tmp_path.resolve(),
+            warehouse_path=(tmp_path / "data" / "warehouse.duckdb").resolve(),
+        )
+
+        assert allowed.name == "a.csv"
