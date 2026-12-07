@@ -1,6 +1,6 @@
 """tests/unit/test_csv_loader_error_text.py
 
-CSV loader failure messages print literally even when a cell value or column looks like markup.
+CSV loader failure messages print literally even when a column or error text looks like markup.
 """
 
 from __future__ import annotations
@@ -41,7 +41,9 @@ def _bad_csv(path: Path) -> None:
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
-def test_load_failure_with_markup_like_cell_is_reported(tmp_path: Path, out: StringIO) -> None:
+def test_load_failure_with_markup_like_cell_does_not_print_the_cell(
+    tmp_path: Path, out: StringIO
+) -> None:
     loader, data = _loader(tmp_path)
     bad = data / "b.csv"
     _bad_csv(bad)
@@ -49,7 +51,8 @@ def test_load_failure_with_markup_like_cell_is_reported(tmp_path: Path, out: Str
     conn.execute("CREATE TABLE t (a BIGINT, b BIGINT)")
     ok = loader._load_new_file(conn, str(bad), "t", "orders", skip_schema_check=True)
     assert ok is False
-    assert "see [/x] note" in out.getvalue()
+    assert 'column "b"' in out.getvalue()
+    assert "see [/x] note" not in out.getvalue()
 
 
 def test_reload_and_delete_failures_are_escaped(tmp_path: Path, out: StringIO) -> None:
@@ -65,7 +68,7 @@ def test_reload_and_delete_failures_are_escaped(tmp_path: Path, out: StringIO) -
     boom.execute.side_effect = RuntimeError("bad [/x] value")
     assert loader._delete_file_data(boom, str(bad), "t", "orders") is False
     printed = out.getvalue()
-    assert "see [/x] note" in printed and "bad [/x] value" in printed
+    assert "see [/x] note" not in printed and "bad [/x] value" in printed
 
 
 def test_schema_mismatch_with_markup_like_column_is_reported(tmp_path: Path, out: StringIO) -> None:

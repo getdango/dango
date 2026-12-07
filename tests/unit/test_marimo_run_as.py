@@ -128,6 +128,7 @@ def test_legacy_launch_is_unchanged(tmp_path: Path) -> None:
         str(tmp_path / "notebooks"),
     ]
     expected = {**os.environ, "LEAKY": _SECRET, "DANGO_NOTEBOOK_DB_PATH": str(snap)}
+    expected["PYTHONIOENCODING"] = "utf-8:replace"  # added to every Python child
     assert popen.call_args.kwargs["env"] == expected
     assert json.loads(get_marimo_pid_file_path(tmp_path).read_text()).get("runner") is None
     assert not marimo_process.is_runner_record(get_marimo_pid_file_path(tmp_path))

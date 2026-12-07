@@ -101,12 +101,13 @@ def set_auth_enabled(project_root: Path, *, enabled: bool) -> None:
     config_path = get_auth_config_path(project_root)
     loader = ConfigLoader(project_root)
 
-    data: dict[str, Any] = {}
-    if config_path.exists():
-        data = loader.load_yaml(config_path)
+    with loader.config_lock():  # read and save with no other command's change in between
+        data: dict[str, Any] = {}
+        if config_path.exists():
+            data = loader.load_yaml(config_path)
 
-    data["enabled"] = enabled
-    loader.save_yaml(data, config_path)
+        data["enabled"] = enabled
+        loader.save_yaml(data, config_path)
 
 
 # ---------------------------------------------------------------------------

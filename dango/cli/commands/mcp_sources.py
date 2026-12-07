@@ -80,6 +80,15 @@ def _result_dict(r: Any, status: str, extra_files: list[str] | None = None) -> d
     }
 
 
+_DATE_NOTE = (
+    "Dates such as 03/04/2026 are ambiguous (day and month both 12 or below, two-digit years, "
+    "or files that disagree): DuckDB guesses per file and the sync warns. When the files have "
+    "them, ask the user how they are written and set date_format (and timestamp_format for "
+    "date-and-time columns) in config, e.g. '%d/%m/%Y' or '%m/%d/%Y'. Values that do not match "
+    "then fail that file with a reason; ISO dates (2026-06-05) need no setting."
+)
+
+
 @mcp.tool()
 def list_source_types() -> list[dict[str, Any]]:
     """List all available source types in the Dango registry.
@@ -131,8 +140,8 @@ def get_source_setup_schema(source_type: str) -> dict[str, Any]:
             elif source_type == "local_files":
                 schema["note"] = (
                     "To import a local file, pass file_path to create_source and omit "
-                    "'directory': the file is copied to data/uploads/<source_name>/."
-                )
+                    "'directory': the file is copied to data/uploads/<source_name>/. "
+                ) + _DATE_NOTE
             return schema
         except SourceSetupError as e:
             return _service_error(e)
@@ -359,7 +368,8 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
     tokens against the provider (API-key/database sources are not contacted: the first
     run_sync is the real test).
 
-    Returns dict with: source_name, type, enabled, ready, issues, files_found, checks.
+    Returns dict with: source_name, type, enabled, ready, issues, files_found, date_warnings
+    (ambiguous dates the last sync found in a file source with no date_format set), checks.
     """
     project_root = _get_project_root()
     try:
@@ -410,12 +420,19 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
         "ready": not issues,
         "issues": issues,
         "files_found": files_found,
+        "date_warnings": _date_warnings(project_root, source_name),
         "checks": {
             "configuration": config_ok,
             "credentials_present": not cred_issues,
             "connectivity": "oauth_only" if check_connectivity else "not_checked",
         },
     }
+
+
+def _date_warnings(project_root: Path, source_name: str) -> list[str]:
+    from dango.ingestion.csv_date_notices import recent_date_warnings
+
+    return recent_date_warnings(project_root).get(source_name, [])
 
 
 def _connectivity_issues(source_type: str, project_root: Path) -> list[str]:

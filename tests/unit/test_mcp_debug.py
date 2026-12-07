@@ -6,7 +6,6 @@ Tests for the read-only MCP debugging tools (dango/cli/commands/mcp_debug.py).
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import os
 import sys
@@ -224,6 +223,8 @@ class TestPlatformStatus:
 @pytest.mark.skipif(sys.platform == "win32", reason="flock probe is POSIX-only")
 class TestLockStatus:
     def test_lock_status_detects_held_lock(self, tmp_path: Path) -> None:
+        import fcntl
+
         state = tmp_path / ".dango" / "state"
         state.mkdir(parents=True)
         lock = state / "dbt.lock"

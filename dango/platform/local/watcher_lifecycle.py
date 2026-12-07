@@ -20,6 +20,7 @@ from dango.utils.process import (
     read_pid_record,
     write_pid_record,
 )
+from dango.utils.stdio import utf8_stdio_env
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,7 @@ def start_file_watcher(project_root: Path) -> int | None:
         # Start watcher runner
         proc = subprocess.Popen(
             [sys.executable, str(watcher_runner), str(project_root)],
+            env=utf8_stdio_env(),
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,

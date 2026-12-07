@@ -10,7 +10,17 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from .source_paths import portable_directory
 
 
 class DeduplicationStrategy(str, Enum):
@@ -148,6 +158,40 @@ class CSVSourceConfig(BaseModel):
         default=None,
         description="Optional notes about how to regenerate this CSV data (e.g., script to run, export steps)",
     )
+    date_format: str | None = Field(
+        default=None,
+        description=(
+            "How dates such as 03/04/2026 are written in these files, as a strptime layout "
+            "(e.g. '%d/%m/%Y' day first, '%m/%d/%Y' month first, '%d/%m/%y' two-digit year). "
+            "Unset: DuckDB guesses per file"
+        ),
+    )
+    timestamp_format: str | None = Field(
+        default=None,
+        description=(
+            "How date-and-time values are written, as a strptime layout "
+            "(e.g. '%d/%m/%Y %H:%M:%S' or '%m/%d/%Y %I:%M %p'). Unset: DuckDB guesses per file"
+        ),
+    )
+
+    @field_validator("date_format")
+    @classmethod
+    def _check_date_format(cls, value: str | None) -> str | None:
+        from dango.config.date_formats import validated_format
+
+        return validated_format(value, "date", "date_format")
+
+    @field_validator("timestamp_format")
+    @classmethod
+    def _check_timestamp_format(cls, value: str | None) -> str | None:
+        from dango.config.date_formats import validated_format
+
+        return validated_format(value, "timestamp", "timestamp_format")
+
+    @field_serializer("directory", when_used="json")
+    def _write_portable_directory(self, value: Path) -> str:
+        """Store a relative directory with ``/`` so the file reads the same on every computer."""
+        return portable_directory(value)
 
 
 class LocalFilesSourceConfig(CSVSourceConfig):

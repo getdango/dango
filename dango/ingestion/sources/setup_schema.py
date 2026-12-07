@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
+from dango.config.date_formats import Kind, format_problem
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
 from dango.ingestion.sources.setup_hosts import (
     HOST_BEARING_PARAMS,
@@ -345,6 +346,9 @@ def _coerce(param: dict[str, Any], value: Any) -> Any:
     return value
 
 
+_DATE_FORMAT_KINDS: dict[str, Kind] = {"date_format": "date", "timestamp_format": "timestamp"}
+
+
 def file_pattern_error(pattern: str) -> str | None:
     """Why a file source's ``file_pattern`` may not be set by the wizard or an agent, or None.
 
@@ -441,6 +445,11 @@ def normalize_params(
             pattern_error = file_pattern_error(value)
             if pattern_error:
                 errors.append(pattern_error)
+                continue
+        if param.get("validator") in _DATE_FORMAT_KINDS and isinstance(value, str):
+            problem = format_problem(value, _DATE_FORMAT_KINDS[param["validator"]])
+            if problem:
+                errors.append(f"Parameter '{name}' {problem} (got '{value}')")
                 continue
         if check_hosts and name == HOST_BEARING_PARAMS.get(source_type):
             host_error = validate_host_param(source_type, value, require_https=require_https)

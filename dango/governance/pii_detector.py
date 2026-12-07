@@ -130,6 +130,8 @@ def _get_analyzer() -> Any | None:
         import tempfile
         import urllib.request
 
+        from dango.utils.stdio import utf8_stdio_env
+
         try:
             whl_name = _SPACY_MODEL_URL.rsplit("/", 1)[-1]
             # A private directory (mode 0700) removed afterwards, also on failure: nothing
@@ -139,6 +141,7 @@ def _get_analyzer() -> Any | None:
                 urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)
                 subprocess.check_call(
                     [sys.executable, "-m", "pip", "install", whl_path],
+                    env=utf8_stdio_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )

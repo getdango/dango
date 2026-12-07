@@ -217,6 +217,22 @@ class MergeStagingRefused(Exception):
     """A load that must not run; the message is what the user is told."""
 
 
+def _client_of(pipeline: Any, schema: Any) -> Any:
+    """dlt's destination client for *schema*, with settings resolved as `pipeline.load()` does."""
+    from dlt.common.configuration import inject_section
+    from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
+
+    context = ConfigSectionContext(pipeline_name=pipeline.pipeline_name, sections=("load",))
+    with inject_section(context):
+        return pipeline._get_destination_clients(schema)[0]
+
+
+def staging_dataset_name(pipeline: Any, load_id: str) -> str:
+    """The schema dlt uses for merge staging when it loads the package *load_id* (asked of dlt)."""
+    schema = pipeline._get_load_storage().normalized_packages.load_schema(load_id)
+    return str(_client_of(pipeline, schema).config.normalize_staging_dataset_name(schema))
+
+
 def _staging_schemas_of_load(pipeline: Any) -> list[str]:
     """The schemas dlt will create or change tables in as staging when it loads *pipeline*'s packages.
 
@@ -224,22 +240,18 @@ def _staging_schemas_of_load(pipeline: Any) -> list[str]:
     staging schema up for each table it knows that loads through it, with new rows or without.
     Settings are resolved as `pipeline.load()` resolves them, per-pipeline ones included.
     """
-    from dlt.common.configuration import inject_section
-    from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
     from dlt.common.schema.utils import has_table_seen_data
 
     found: list[str] = []
     for load_id in pipeline.list_normalized_load_packages():
         schema = pipeline._get_load_storage().normalized_packages.load_schema(load_id)
-        context = ConfigSectionContext(pipeline_name=pipeline.pipeline_name, sections=("load",))
-        with inject_section(context):
-            client = pipeline._get_destination_clients(schema)[0]
-            if any(
-                has_table_seen_data(schema.tables[table])
-                and client.should_load_data_to_staging_dataset(table)
-                for table in schema.data_table_names()
-            ):
-                found.append(client.config.normalize_staging_dataset_name(schema))
+        client = _client_of(pipeline, schema)
+        if any(
+            has_table_seen_data(schema.tables[table])
+            and client.should_load_data_to_staging_dataset(table)
+            for table in schema.data_table_names()
+        ):
+            found.append(client.config.normalize_staging_dataset_name(schema))
     return list(dict.fromkeys(found))
 
 
