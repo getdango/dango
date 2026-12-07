@@ -3,11 +3,10 @@
 Which dlt staging schemas (`<dataset>_staging`) the end of a sync may drop, which sources a sync
 must refuse because of them, when a load must not run because its staging schema holds other data,
 and when a staged full refresh must not run because it would drop a schema it did not make. dlt
-loads merge tables and (from 1.0.15) replace tables there first. At the end of a sync only a schema
-shaped like dlt's staging is dropped, under the dbt lock and the sync lock of its source. A schema
-a configured source loads into is never dropped: a source called `a_staging` writes
-`raw_a_staging`, the same name dlt uses for the staging tables of source `a`, and dlt empties
-same-named tables there after every sync of `a`, so `a` is not synced while that source exists.
+loads merge and replace tables there first. The end of a sync drops only a schema shaped like
+dlt's staging, under the dbt lock and its source's sync lock, and never a schema a configured
+source loads into: source `a_staging` writes `raw_a_staging`, dlt's staging name for source `a`,
+and dlt empties same-named tables there after every sync of `a`, so `a` is not synced then.
 
 No schema is dropped with CASCADE. Tables are dropped one by one and then the schema, which DuckDB
 refuses while anything else is in it or depends on it. Only a table dlt's record of the schema
@@ -209,12 +208,10 @@ def drop_staging_after_sync(
 ) -> list[str]:
     """Drop the staging schemas of the sources of this sync that *succeeded*; return the dropped ones.
 
-    It holds the sync lock of each of those sources and the dbt lock (which every load holds), so
-    it never runs during a load. A source that another sync has started in the meantime keeps its
-    staging schema. While another write holds the dbt lock nothing is dropped, and it does not
-    wait. The next successful sync drops what was left. A lock that cannot be made at all (no
-    `.dango/state` folder) does not stop it, as for the sync lock. Which schemas go:
-    `staging_schemas_to_drop`, then `drop_merge_staging_schemas`.
+    Holds each such source's sync lock and the dbt lock (every load holds it), so it never runs
+    during a load: a source another sync has started since keeps its schema, and while another
+    write holds the dbt lock nothing is dropped (no wait; the next successful sync drops it). A
+    lock that cannot be made at all (no `.dango/state` folder) does not stop it.
     """
     with ExitStack() as held:
         free = [
@@ -268,10 +265,7 @@ class MergeStagingRefused(Exception):
 
 
 def _clients_of_waiting_packages(pipeline: Any) -> Iterator[tuple[str, Any, Any]]:
-    """``(load id, schema, destination client)`` for every package of *pipeline* waiting to load.
-
-    Settings are resolved as `pipeline.load()` resolves them, per-pipeline ones included.
-    """
+    """``(load id, schema, client)`` per waiting package; settings as `pipeline.load()` has them."""
     from dlt.common.configuration import inject_section
     from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
 
@@ -280,6 +274,22 @@ def _clients_of_waiting_packages(pipeline: Any) -> Iterator[tuple[str, Any, Any]
         context = ConfigSectionContext(pipeline_name=pipeline.pipeline_name, sections=("load",))
         with inject_section(context):
             yield load_id, schema, pipeline._get_destination_clients(schema)[0]
+
+
+def _client_of(pipeline: Any, schema: Any) -> Any:
+    """dlt's destination client for *schema*, with settings resolved as `pipeline.load()` does."""
+    from dlt.common.configuration import inject_section
+    from dlt.common.configuration.specs.config_section_context import ConfigSectionContext
+
+    context = ConfigSectionContext(pipeline_name=pipeline.pipeline_name, sections=("load",))
+    with inject_section(context):
+        return pipeline._get_destination_clients(schema)[0]
+
+
+def staging_dataset_name(pipeline: Any, load_id: str) -> str:
+    """The schema dlt uses for merge staging when it loads the package *load_id* (asked of dlt)."""
+    schema = pipeline._get_load_storage().normalized_packages.load_schema(load_id)
+    return str(_client_of(pipeline, schema).config.normalize_staging_dataset_name(schema))
 
 
 def _staging_schemas_of_load(pipeline: Any) -> list[str]:
@@ -302,20 +312,15 @@ def _staging_schemas_of_load(pipeline: Any) -> list[str]:
 
 
 def ensure_staging_tables(pipeline: Any) -> None:
-    """Create the staging tables that the waiting packages load into and that do not exist yet.
+    """Create the staging tables the waiting packages load into that do not exist yet.
 
-    dlt makes them itself, except in two cases left by Dango 1.0.14, which loaded replace tables
-    straight into the live table. dlt skips the set-up of a package that a load already started,
-    and skips the staging schema when it already records the same schema version (a staging
-    schema 1.0.14 used for merge tables and did not clean up). In both cases the load would fail
-    on a missing replace staging table on every try.
-
-    For a package 1.0.14 started, a replace table whose job already finished has its rows in the
-    live table, which 1.0.14 emptied when the package started: so the live table holds exactly
-    what the package loaded. Its new staging table is made as a copy of the live table, in one
-    statement, because dlt copies every table of the chain from staging into the live table at
-    the end. Call it under the dbt lock, after `merge_staging_refusal`: it only adds tables, and
-    only to a schema that check allowed.
+    dlt skips that set-up in two cases left by 1.0.14 (which loaded replace tables straight into
+    the live table): a package a load already started, and a staging schema that already records
+    the same schema version. The load would then fail on every try. For a package 1.0.14 started,
+    a replace table whose job finished has its rows only in the live table (emptied when the
+    package started), and dlt copies every table of the chain from staging at the end: so its
+    staging table is made as a copy of the live table, in one statement. Call it under the dbt
+    lock, after `merge_staging_refusal`: it only adds tables, to a schema that check allowed.
     """
     from dlt.common.schema.utils import get_write_disposition, has_table_seen_data
 
@@ -408,8 +413,8 @@ def staging_collision_refusals(project_root: Path, given: Iterable[DataSource]) 
 
     A source whose dlt staging schema is claimed by another configured source (enabled or not) or by
     another source of this sync is refused: dlt first loads its new rows there (merge and replace
-    tables) and empties the same-named tables of the claimant after every sync. The claimant itself is not refused. When the
-    configuration cannot be read, only the sources of this sync are compared.
+    tables) and empties the claimant's same-named tables after every sync. The claimant is not
+    refused. When the configuration cannot be read, only the sources of this sync are compared.
     """
     listed = list(given)
     try:

@@ -92,9 +92,11 @@ def deploy(  # noqa: PLR0913
     if ctx.invoked_subcommand is not None:
         return
 
-    from dango.cli.utils import require_project_context
+    from dango.cli.utils import require_project_context, require_push_platform
 
     project_root: Path = require_project_context(ctx)
+    if not reconnect:
+        require_push_platform()  # native Windows: refuse before any key or server is made
 
     # --- Existing deployment guard ---
     if not reconnect:

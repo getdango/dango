@@ -71,12 +71,16 @@ class DebouncedFileHandler(FileSystemEventHandler):
         if event.is_directory:
             return
 
-        if not self._should_process_file(event.src_path):
+        # A move counts for both names: Dango saves a file by writing a temporary copy and
+        # renaming it over the old one, so the watched name is the move's destination.
+        names = [event.src_path, getattr(event, "dest_path", "")]
+        paths = [str(p) for p in names if p and self._should_process_file(str(p))]
+        if not paths:
             return
 
         with self._lock:
             # Add file to pending set
-            self._pending_files.add(event.src_path)
+            self._pending_files.update(paths)
 
             # Cancel existing timer
             if self._timer is not None:
@@ -87,7 +91,7 @@ class DebouncedFileHandler(FileSystemEventHandler):
             self._timer.daemon = True
             self._timer.start()
 
-            print(f"[FileWatcher] Detected change: {Path(event.src_path).name}")
+            print(f"[FileWatcher] Detected change: {Path(paths[-1]).name}")
             print(f"[FileWatcher] Will trigger in {self.debounce_seconds}s if no more changes...")
 
     def _trigger_callback(self):

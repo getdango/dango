@@ -145,6 +145,9 @@ def _called_from_dango() -> bool:
     return frame is not None and frame.f_globals.get("__name__", "").startswith("dango.")
 
 
+#: Joins the statement heads of a batch in its key (see ``_shape``).
+BATCH_JOIN = " + "
+
 _COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
 _QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'")
 
@@ -161,11 +164,15 @@ def _statement_words(sql: str) -> list[str]:
 
 
 def _shape(sql: str) -> str:
-    """The statement with names and values taken out, so the same site gives the same key."""
+    """The statement with names and values taken out, so the same site gives the same key.
+
+    A batch of several statements is keyed by the sorted set of its statement heads: dlt sends its
+    CREATE TABLE statements as one batch, and their order can change from run to run.
+    """
     text = _QUOTED.sub("?", _COMMENT.sub(" ", sql))
     text = re.sub(r"\d+", "?", text)
-    words = text.split()
-    head = " ".join(words[:3]).upper()
+    heads = {" ".join(part.split()[:3]).upper() for part in text.split(";") if part.split()}
+    head = BATCH_JOIN.join(sorted(heads))
     if "_DLT_" in sql.upper() and "dlt" not in head:
         head += " <dlt-table>"
     if "_staging" in sql:
@@ -392,6 +399,22 @@ def first_occurrences(points: list[Point]) -> list[Point]:
     out = []
     for point in points:
         if point.key not in seen:
+            seen.add(point.key)
+            out.append(point)
+    return out
+
+
+def first_and_batch_occurrences(points: list[Point]) -> list[Point]:
+    """One point per key (its first occurrence), plus every later occurrence of a batch's key.
+
+    A batch of statements is keyed by the kinds of statement it holds (see ``_shape``), so two
+    different batches of the same kinds share a key. Each of them stays a point of its own.
+    """
+    seen: set[str] = set()
+    out = []
+    for point in points:
+        is_batch = point.kind == "sql" and BATCH_JOIN in point.key.split("|sql:", 1)[-1]
+        if point.key not in seen or is_batch:
             seen.add(point.key)
             out.append(point)
     return out

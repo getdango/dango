@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from dango.auth.audit import AuditEvent, log_auth_event
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
+from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE
 from dango.logging import get_logger
 from dango.platform.scheduling.history import (
     get_execution_record,
@@ -26,6 +27,7 @@ from dango.platform.scheduling.history import (
     record_failure,
     record_start,
 )
+from dango.platform.scheduling.history_close import record_failure_if_running
 from dango.utils.redact import redact_project_text
 from dango.validation import (
     parse_backfill_duration,
@@ -42,6 +44,13 @@ from dango.web.models import SyncRequest, SyncResponse, SyncTriggerRequest
 from dango.web.routes.websocket import ws_manager
 
 _logger = get_logger(__name__)
+
+#: Seconds between looks at whether a source that refused a sync is free again.
+_RERUN_POLL_SECONDS = 15.0
+
+# Sources with a re-run queued (one each, however many syncs were refused)
+_pending_reruns: set[str] = set()
+_rerun_tasks: set[asyncio.Task[None]] = set()  # kept so a task is not collected while it waits
 
 router = APIRouter(tags=["sync"])
 
@@ -108,14 +117,66 @@ async def trigger_sync(
     )
 
 
+def _source_is_syncing(project_root: Any, source_name: str) -> bool:
+    from dango.ingestion.source_lock import source_sync_lock
+
+    with source_sync_lock(project_root, source_name) as busy:
+        return busy is not None
+
+
+async def _rerun_when_free(source_name: str, project_root: Any) -> None:
+    """Sync *source_name* once more as soon as the sync that refused it has ended."""
+    try:
+        await asyncio.sleep(_RERUN_POLL_SECONDS)
+        while _source_is_syncing(project_root, source_name):
+            await asyncio.sleep(_RERUN_POLL_SECONDS)
+    finally:
+        _pending_reruns.discard(source_name)
+    append_log_entry(
+        {
+            "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+            "level": "info",
+            "source": source_name,
+            "message": f"Running the queued sync of {source_name}",
+        }
+    )
+    await run_sync_task(source_name, False, None, None, rerun_if_busy=True)
+
+
+def _queue_rerun(source_name: str, project_root: Any) -> None:
+    if source_name in _pending_reruns:
+        return
+    _pending_reruns.add(source_name)
+    task = asyncio.create_task(_rerun_when_free(source_name, project_root))
+    _rerun_tasks.add(task)
+    task.add_done_callback(_rerun_tasks.discard)
+    append_log_entry(
+        {
+            "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+            "level": "warning",
+            "source": source_name,
+            "message": (
+                f"{source_name} was already syncing, so this sync did not run. "
+                "It is queued and runs when the current sync ends."
+            ),
+        }
+    )
+
+
 async def run_sync_task(
     source_name: str,
     full_refresh: bool,
     start_date: str | None,
     end_date: str | None,
     allow_empty_replace: bool | None = None,
+    rerun_if_busy: bool = False,
 ) -> None:
-    """Run sync task in a subprocess, polling for status and broadcasting updates."""
+    """Run sync task in a subprocess, polling for status and broadcasting updates.
+
+    With *rerun_if_busy* (a file upload asked for this sync), a plain sync that was refused because
+    the source was already syncing is run once more when that sync ends: the file may have arrived
+    after that sync listed its files. A Sources page click is not re-run: its refusal says so.
+    """
     from dango.platform.sync_process import (
         cleanup_sync_status,
         launch_sync_subprocess,
@@ -189,6 +250,18 @@ async def run_sync_task(
         # Activity log entries are written by the subprocess (dlt_runner.py
         # run_source → log_activity). Do NOT write again here — it creates
         # duplicate entries in activity.jsonl.
+
+        if not success:
+            # the process may have died before it closed its own row
+            try:
+                record_failure_if_running(db_path, record_id, error_message or "Sync failed")
+            except Exception:
+                _logger.warning("sync_row_not_closed", source=source_name, exc_info=True)
+            # a plain sync refused because the source was already syncing is run once more
+            plain = not (full_refresh or start_date or end_date)
+            refused = (result or {}).get("error_type") == ALREADY_RUNNING_ERROR_TYPE
+            if rerun_if_busy and plain and refused:
+                _queue_rerun(source_name, project_root)
 
         # Cleanup status file
         cleanup_sync_status(project_root, sync_id=sync_id)

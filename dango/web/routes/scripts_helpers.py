@@ -116,7 +116,7 @@ def _discover_scripts(project_root: Path) -> list[dict[str, Any]]:
         if _is_hidden_script(rel):
             continue
 
-        rel_path = str(rel)
+        rel_path = rel.as_posix()  # the key in scripts.yml and schedules.yml
         result.append(
             {
                 "name": rel_path,
