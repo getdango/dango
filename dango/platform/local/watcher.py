@@ -216,13 +216,15 @@ class FileWatcher:
             }
         )
 
-    def watch_directory(self, path: Path, recursive: bool = True):
+    def watch_directory(self, path: Path, recursive: bool = True, data_files: bool = False):
         """
         Add directory to watch list
 
         Args:
             path: Directory to watch
             recursive: Watch subdirectories too
+            data_files: The directory holds the user's data files: only the path below it
+                decides what is hidden (a project under ``~/.work`` is still watched)
         """
         if not path.exists():
             raise ValueError(f"Directory does not exist: {path}")
@@ -239,7 +241,8 @@ class FileWatcher:
         # Schedule the path with observer
         watch_handle = self.observer.schedule(self.handler, str(path), recursive=recursive)
 
-        self.handler.add_root(path)
+        if data_files:
+            self.handler.add_root(path)
         self.watched_paths[path_str] = {
             "path": path,
             "handle": watch_handle,
@@ -339,7 +342,9 @@ class MultiTargetWatcher:
         self.watchers[name] = watcher
         print(f"[MultiTargetWatcher] Added watch target: {name} (patterns: {watch_patterns})")
 
-    def watch_directory(self, target_name: str, path: Path, recursive: bool = True):
+    def watch_directory(
+        self, target_name: str, path: Path, recursive: bool = True, data_files: bool = False
+    ):
         """
         Add directory to a watch target
 
@@ -347,11 +352,12 @@ class MultiTargetWatcher:
             target_name: Name of the watch target
             path: Directory to watch
             recursive: Watch subdirectories too
+            data_files: The directory holds the user's data files (see FileWatcher)
         """
         if target_name not in self.watchers:
             raise ValueError(f"Watch target '{target_name}' not found")
 
-        self.watchers[target_name].watch_directory(path, recursive)
+        self.watchers[target_name].watch_directory(path, recursive, data_files)
 
     def start(self):
         """Start all watchers"""
@@ -526,7 +532,7 @@ class SyncTrigger:
 
     def watch_directory(self, path: Path):
         """Add directory to watch list"""
-        self.file_watcher.watch_directory(path)
+        self.file_watcher.watch_directory(path, data_files=True)
 
     def start(self):
         """Start watching for file changes"""

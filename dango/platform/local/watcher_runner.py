@@ -368,7 +368,7 @@ def main() -> None:
         for watch_dir_str in platform.watch_directories:
             watch_dir = project_root / watch_dir_str
             watch_dir.mkdir(parents=True, exist_ok=True)
-            multi_watcher.watch_directory("file_sync", watch_dir, recursive=True)
+            multi_watcher.watch_directory("file_sync", watch_dir, recursive=True, data_files=True)
             print(f"[FileWatcher] Watching data files in: {watch_dir}")
 
     # Target 2: dbt models (SQL files) → dbt run

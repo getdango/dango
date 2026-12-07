@@ -72,6 +72,15 @@ def _file_changed(
     return not timezone_shift
 
 
+# What a file whose column names hold control characters (UTF-16 without a mark, a binary file) says
+_NOT_TEXT_REASON = "the file is not text (its column names hold control characters)"
+
+
+def _has_control_character(name: str) -> bool:
+    """True if *name* has a control character other than tab, line feed or carriage return."""
+    return any((ord(ch) < 32 and ch not in "\t\n\r") or ord(ch) == 127 for ch in name)
+
+
 class CSVLoader:
     """
     Incremental CSV loader with metadata tracking
@@ -216,6 +225,10 @@ class CSVLoader:
         current_files = listing.files
         for note in listing.notes:
             console.print(f"  ⚠️  {escape(note)}")
+        # A link that cannot be followed is named in the result (a full refresh must not swap
+        # it away); a lock file is only noted
+        for left_out, why in listing.failed.items():
+            self._record_failed_file(left_out, None, reason=f"skipped: {why}")
 
         # Rows are tracked by file name, so same-named files would overwrite each other
         by_name = self._group_by_name(current_files)
@@ -264,7 +277,10 @@ class CSVLoader:
         # Classify files
         classified = self._classify_files(conn, record, current_files)
         # A file left out of the listing keeps the rows it already has (it is not a deleted file)
-        classified["deleted"] = [f for f in classified["deleted"] if f not in listing.kept]
+        left_out_names = {os.path.basename(p) for p in listing.kept}
+        classified["deleted"] = [
+            f for f in classified["deleted"] if os.path.basename(f) not in left_out_names
+        ]
 
         console.print(
             f"  New: {len(classified['new'])} | "
@@ -358,14 +374,16 @@ class CSVLoader:
         }
 
         try:
-            # A moved file (old path gone, same name) must have its old rows removed before
-            # the new copy loads; the later name-keyed delete would otherwise hit the new rows.
-            # Already-deleted paths linger in "deleted" and must never delete by name again.
+            # A moved file (old path gone, same name): its old rows are removed in the same
+            # transaction that loads the new copy (`replaces`), so a copy that fails to load
+            # leaves them in place. Already-deleted paths linger in "deleted" and must never
+            # delete by name again.
+            replaces: dict[str, list[str]] = {}
             if table_exists:
                 loading = {
                     os.path.basename(f) for f, _m in classified["new"] + classified["updated"]
                 }
-                replaced, kept = [], []
+                kept = []
                 for f in classified["deleted"]:
                     name = os.path.basename(f)
                     if name not in by_name:
@@ -373,12 +391,9 @@ class CSVLoader:
                     elif f in loaded_paths and name in loading:
                         # 0-row/unreadable copy: normal delete (empty-replace block applies)
                         if self._has_rows(conn, by_name[name][0]):
-                            replaced.append(f)
+                            replaces.setdefault(name, []).append(f)
                         else:
                             kept.append(f)
-                for filepath in replaced:
-                    if self._delete_file_data(conn, filepath, target_table, record):
-                        stats["deleted"] += 1
                 classified["deleted"] = kept
 
             ok_paths = {f for f, _m in classified["unchanged"]}
@@ -394,8 +409,10 @@ class CSVLoader:
                     source_name,
                     skip_schema_check=allow_schema_changes,
                     record_as=record,
+                    replaces=replaces.get(os.path.basename(filepath)),
                 ):
                     stats["new"] += 1
+                    stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
 
             # Reload updated files
@@ -409,8 +426,10 @@ class CSVLoader:
                     source_name,
                     skip_schema_check=allow_schema_changes,
                     record_as=record,
+                    replaces=replaces.get(os.path.basename(filepath)),
                 ):
                     stats["updated"] += 1
+                    stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
 
             # A path that is the same real file as another match is dropped from the table only
@@ -419,6 +438,14 @@ class CSVLoader:
                 f
                 for f in classified["deleted"]
                 if f not in listing.duplicates or listing.duplicates[f] in ok_paths
+            ]
+
+            # Rows are deleted by file name: an older record sharing the name of a file that was
+            # left out, could not be read or failed this run must not delete that file's rows
+            protected = {os.path.basename(p) for p in listing.kept | self._unreadable}
+            protected |= {entry["file"] for entry in self.failed_files}
+            classified["deleted"] = [
+                f for f in classified["deleted"] if os.path.basename(f) not in protected
             ]
 
             # Empty-replace protection: loads are done, deletions are the last write.
@@ -739,6 +766,8 @@ class CSVLoader:
             )
             columns = [col[0] for col in conn.execute(f"DESCRIBE {temp_view}").fetchall()]
             conn.execute(f"DROP VIEW {temp_view}")
+            if any(_has_control_character(col) for col in columns):
+                raise OSError(0, _NOT_TEXT_REASON)
             return columns
         except Exception as e:
             reraise_if_interrupt(e)
@@ -1281,8 +1310,13 @@ class CSVLoader:
         source_name: str,
         skip_schema_check: bool = False,
         record_as: str | None = None,
+        replaces: list[str] | None = None,
     ) -> bool:
-        """Load a new file; its file record is written under *record_as* (default *source_name*)"""
+        """Load a new file; its file record is written under *record_as* (default *source_name*).
+
+        *replaces* are old paths of a moved file with this name: their rows and records go in
+        the same transaction as the new rows, so a failed load keeps them.
+        """
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
@@ -1327,6 +1361,7 @@ class CSVLoader:
             # between them keeps neither, so the next sync loads the file exactly once.
             conn.execute("BEGIN TRANSACTION")
             try:
+                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
                 conn.execute(insert_sql)
                 conn.execute(
                     """
@@ -1382,8 +1417,13 @@ class CSVLoader:
         source_name: str,
         skip_schema_check: bool = False,
         record_as: str | None = None,
+        replaces: list[str] | None = None,
     ) -> bool:
-        """Reload an updated file (transactional); record under *record_as* (default *source_name*)"""
+        """Reload an updated file (transactional); record under *record_as* (default *source_name*)
+
+        *replaces* are old paths of a moved file with this name, marked deleted in the same
+        transaction (the delete below already clears the rows).
+        """
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
@@ -1437,6 +1477,7 @@ class CSVLoader:
                         f" {missing_cols} → loading as NULL[/dim]"
                     )
                 conn.execute(insert_sql)
+                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
 
                 # Update metadata
                 conn.execute(
@@ -1474,6 +1515,18 @@ class CSVLoader:
             console.print(f"    ❌ Failed to reload {filename}: {self._printable_error(e)}")
             self._record_failed_file(filepath, e)
             return False
+
+    def _drop_replaced(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        replaces: list[str] | None,
+        target_table: str,
+        record: str,
+    ) -> None:
+        """Inside the load transaction: remove the rows and records of a moved file's old paths."""
+        for old_path in replaces or []:
+            if not self._delete_file_data(conn, old_path, target_table, record):
+                raise RuntimeError("could not remove the rows of the file's earlier location")
 
     def _delete_file_data(
         self,

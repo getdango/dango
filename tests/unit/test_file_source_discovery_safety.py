@@ -92,7 +92,9 @@ class TestRowsOfLeftOutFilesStay:
 
         result = _sync(tmp_path, data_dir)
 
-        assert result["status"] == "partial"
+        # nothing else changed, so nothing loaded: the failed file is named in the error
+        assert result["status"] == "error"
+        assert [f["file"] for f in result["failed_files"]] == ["sales.csv"]
         assert _names(tmp_path) == [("other.csv", 1), ("sales.csv", 2)]
 
     def test_moved_file_whose_new_copy_is_unreadable_keeps_its_rows(
@@ -103,7 +105,9 @@ class TestRowsOfLeftOutFilesStay:
 
         result = _sync(tmp_path, data_dir)
 
-        assert result["status"] == "partial"
+        # nothing else changed, so nothing loaded: the failed file is named in the error
+        assert result["status"] == "error"
+        assert [f["file"] for f in result["failed_files"]] == ["sales.csv"]
         assert _names(tmp_path) == [("other.csv", 1), ("sales.csv", 2)]
 
     def test_moved_file_whose_new_copy_fails_the_type_check_keeps_its_rows(
@@ -145,6 +149,22 @@ class TestRowsOfLeftOutFilesStay:
 
         assert result["status"] == "partial"
         assert _names(tmp_path) == [("jan.csv", 1), ("latest.csv", 2)]
+
+
+class TestOnlyFileBecomesALeftOutLink:
+    def test_the_only_file_turning_into_a_broken_link_is_named_not_treated_as_all_gone(
+        self, tmp_path: Path, data_dir: Path
+    ) -> None:
+        target = _csv(tmp_path / "elsewhere" / "latest.csv", ["1,x", "2,y"])
+        (data_dir / "latest.csv").symlink_to(target)
+        assert _sync(tmp_path, data_dir, "*.csv")["status"] == "success"
+        target.unlink()
+
+        result = _sync(tmp_path, data_dir, "*.csv")
+
+        assert result["status"] == "partial"
+        assert "error_type" not in result
+        assert _names(tmp_path) == [("latest.csv", 2)]
 
 
 class TestFullRefreshWithALeftOutFile:
