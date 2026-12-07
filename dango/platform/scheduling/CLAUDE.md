@@ -14,7 +14,7 @@ APScheduler-based job scheduling for Dango data pipelines. Manages scheduled syn
 | `history_close.py` | `record_failure_if_running()`: marks an execution row failed only while it is still `running` (used when the process that owned the row died) | `record_failure_if_running` |
 | `history.py` (499 lines) | Execution history tracking in scheduler SQLite DB | `record_start`, `record_completion`, `record_failure`, `record_cancellation`, `record_timeout`, `get_schedule_history`, `get_recent_history`, `get_average_duration`, `get_last_run`, `cleanup_old_records` |
 | `jobs.py` (1627 lines) | Module-level job functions (pickle-safe for APScheduler). Supports `skip_dbt` for SYNC_ONLY schedules and `run_scheduled_script` for SCRIPT schedules. Writes to activity log on start/complete/fail/timeout/cancel. A source refused because a sync of it is already running (`ingestion/source_lock.py`) is recorded as failed but its models are not marked stale. | `configure_jobs`, `run_scheduled_sync`, `run_scheduled_dbt`, `run_scheduled_script` |
-| `sync_trigger.py` (330 lines) | Subprocess entrypoint for sync operations — progress writing (incl. dbt phase passthrough via progress_callback), lock acquisition, OAuth validation | `run_manual_sync()`, `_write_status()` |
+| `sync_trigger.py` (330 lines) | Subprocess entrypoint for sync operations — progress writing (incl. dbt phase passthrough via progress_callback), lock acquisition, OAuth validation. As `__main__` it calls `redact_standard_streams()` before `configure_logging()`, so the sync log (its stdout/stderr) is masked as written; the final JSON result line goes to `sys.__stdout__` unchanged (its `error` is already redacted) | `run_manual_sync()`, `_write_status()` |
 
 ## Key Conventions
 

@@ -257,7 +257,7 @@ def run_transform(select: str | None = None, full_refresh: bool = False) -> dict
 
     Returns dict with:
         status: "completed" or "failed".
-        output: dbt output, ANSI codes stripped, last 20 000 characters.
+        output: dbt output, ANSI codes stripped, secrets redacted, last 20 000 characters.
         results: summary of this build's run_results.json (null if dbt wrote none, e.g. a
             compile/parse error; `results_note` then explains): elapsed_seconds, counts
             (per status), nodes (every model/test/seed: name, resource_type, status,
@@ -315,7 +315,9 @@ def run_transform(select: str | None = None, full_refresh: bool = False) -> dict
         # JSON-RPC channel here — reroute to stderr.
         with contextlib.redirect_stdout(sys.stderr):
             post = finalize_dbt_build(project_root, success=success)
-        clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output)[-20000:]
+        plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output)
+        # redact before the cut: part of a secret must not survive it
+        clean = redact_project_text(project_root, plain)[-20000:]
         response: dict[str, Any] = {
             "status": "completed" if success else "failed",
             "output": clean,

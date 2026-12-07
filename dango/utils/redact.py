@@ -53,6 +53,19 @@ _WEBHOOK_RE = re.compile(
     r"https://(?:discord(?:app)?\.com)/api/(?:v\d+/)?webhooks/)[^\s\"'<>]+"
 )
 
+# The fields of a Google service-account key file that are the same public text for every key
+# (or a public certificate address): not secrets.
+_PUBLIC_KEY_FIELDS = frozenset(
+    {
+        "type",
+        "auth_uri",
+        "token_uri",
+        "auth_provider_x509_cert_url",
+        "client_x509_cert_url",
+        "universe_domain",
+    }
+)
+
 _cache: dict[Path, tuple[tuple[int, int], frozenset[str]]] = {}
 
 
@@ -98,11 +111,30 @@ def _collect_strings(node: Any, out: set[str]) -> None:
     if isinstance(node, str):
         out.add(node)
     elif isinstance(node, dict):
-        for value in node.values():
-            _collect_strings(value, out)
+        public = _PUBLIC_KEY_FIELDS if node.get("type") == "service_account" else frozenset()
+        for key, value in node.items():
+            if key not in public:
+                _collect_strings(value, out)
     elif isinstance(node, list):
         for value in node:
             _collect_strings(value, out)
+
+
+def _collect_record_secrets(node: Any, out: set[str]) -> None:
+    """Dango's own ``[dango]`` records: only what is stored under a secret-looking name.
+
+    The rest (provider, scopes, dates, account labels) are ordinary words that also occur in
+    source names and URLs; a Facebook ``app_secret`` is kept there too.
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if SECRET_KEY_RE.search(key):
+                _collect_strings(value, out)
+            else:
+                _collect_record_secrets(value, out)
+    elif isinstance(node, list):
+        for value in node:
+            _collect_record_secrets(value, out)
 
 
 def _stat_key(path: Path) -> tuple[int, int]:
@@ -117,7 +149,9 @@ def _read_file_values(path: Path) -> frozenset[str]:
     try:
         if path.name == "secrets.toml":
             found: set[str] = set()
-            _collect_strings(toml.loads(path.read_text(encoding="utf-8")), found)
+            data = toml.loads(path.read_text(encoding="utf-8"))
+            _collect_record_secrets(data.pop("dango", None), found)
+            _collect_strings(data, found)
         else:
             found = set(parse_env_file(path.read_text(encoding="utf-8")).values())
     except Exception:
