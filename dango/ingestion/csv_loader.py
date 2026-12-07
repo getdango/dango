@@ -10,6 +10,7 @@ import glob
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +120,7 @@ class CSVLoader:
         # files read with some columns typed wider (a fraction or a time past DuckDB's sample)
         self._type_overrides: dict[str, dict[str, str]] = {}
         self.date_warnings: list[str] = []  # ambiguous dates found by the current load()
+        self.type_changes: list[str] = []  # live columns whose type the current load() changes
         self.dates_scanned = False  # the current load() looked at a CSV file's dates
 
     def _record_failed_file(
@@ -223,6 +225,7 @@ class CSVLoader:
         """
         console.print(f"📄 Loading file source: {source_name}")
         self.failed_files, self.empty_files, self.date_warnings = [], [], []
+        self.type_changes = []
         self.dates_scanned = False
         self._wide_reads, self._padded_reads, self._type_overrides = set(), set(), {}
         record = record_as or source_name
@@ -378,7 +381,10 @@ class CSVLoader:
             if readable:
                 self._create_table_from_file(conn, readable[0], target_table, source_name)
                 # still empty: each column takes the type every new file fits
-                self._widen_new_table(conn, target_table, readable[1:])
+                widened = self._widen_new_table(conn, target_table, readable)
+                self.type_changes = self._report_type_changes(
+                    conn, target_schema, source_name, table_name, widened
+                )
 
         # Process files
         stats = {
@@ -497,6 +503,8 @@ class CSVLoader:
                 result["date_warnings"] = list(self.date_warnings)
             if self.empty_files:
                 result["empty_files"] = list(self.empty_files)
+            if self.type_changes:
+                result["type_changes"] = list(self.type_changes)
             if self.failed_files:
                 # Some files loaded and stay recorded; the failed ones are tried again next sync
                 failed = list(self.failed_files)
@@ -577,19 +585,35 @@ class CSVLoader:
                     if not ragged:
                         self._padded_reads.discard(filepath)
                     columns = padded
-                problem = shape_problem(filepath, columns, ragged=ragged)
+                problem = shape_problem(
+                    filepath,
+                    columns,
+                    ragged=ragged,
+                    holds_value=partial(self._has_value, conn, filepath),
+                )
             except Exception as exc:
                 reraise_if_interrupt(exc)
                 continue
             if problem is not None:
                 self._date_failures[filepath] = problem
 
+    def _has_value(self, conn: duckdb.DuckDBPyConnection, filepath: str, column: str) -> bool:
+        """True if some row of the file has a value in *column* (an error counts as yes)."""
+        try:
+            row = conn.execute(
+                f"SELECT count({quote_identifier(column)}) FROM {self._read_source(filepath)}"
+            ).fetchone()
+        except duckdb.Error as exc:
+            reraise_if_interrupt(exc)
+            return True
+        return bool(row and row[0])
+
     def _prepare_late_values(
         self, conn: duckdb.DuckDBPyConnection, classified: dict[str, list]
     ) -> None:
         """Read the columns of a big file wider where a value past DuckDB's sample needs it.
 
-        Only a CSV or JSON file over 40 KB can have rows past the sample (``csv_late_values``);
+        Only a CSV or JSON file over 20 KB can have rows past the sample (``csv_late_values``);
         a file that cannot be looked at is left to be read as it was.
         """
         for filepath, _meta in classified["new"] + classified["updated"]:
@@ -600,10 +624,11 @@ class CSVLoader:
                 or not is_big_enough(filepath)
             ):
                 continue
+            read_function = self._get_read_function(filepath)
             try:
                 types = late_value_types(
                     conn,
-                    self._get_read_function(filepath),
+                    read_function,
                     self._sql_quote(filepath),
                     padded=filepath in self._padded_reads,
                     file_types=self._get_file_column_types(conn, filepath),
@@ -611,7 +636,10 @@ class CSVLoader:
             except Exception as exc:
                 reraise_if_interrupt(exc)
                 continue
-            if types:
+            if types and read_function == "read_json_auto":
+                # explicit columns would drop a key first seen late: read every row to sniff
+                self._wide_reads.add(filepath)
+            elif types:
                 self._type_overrides[filepath] = types
 
     def _has_rows(self, conn: duckdb.DuckDBPyConnection, filepath: str) -> bool:
@@ -1250,13 +1278,36 @@ class CSVLoader:
 
     def _widen_new_table(
         self, conn: duckdb.DuckDBPyConnection, target_table: str, files: list[str]
-    ) -> None:
+    ) -> dict[str, tuple[str, str]]:
         """Give the empty table made in this run, per column, the type every file fits.
 
-        Only a column that a file does not fit (a value would change or cannot be converted) is
-        widened, to DuckDB's union of the two types; files that fit leave the types alone.
+        *files* are the files in load order, the first one made the table. Only a column that a
+        file does not fit (a value would change or cannot be converted) is widened, to DuckDB's
+        union of the two types, and only to a type every file read so far fits (else text);
+        files that fit leave the types alone. Returns ``{column: (type before, type now)}``.
         """
-        for filepath in files:
+        changes: dict[str, tuple[str, str]] = {}
+        seen = files[:1]
+
+        def fits(column: str) -> bool:
+            """True when every file read so far fits the table's current type of *column*."""
+            table_type = self._get_table_column_types(conn, target_table).get(column)
+            for earlier in seen:
+                file_type = self._get_file_column_types(conn, earlier).get(column)
+                if table_type is None or file_type is None or file_type == table_type:
+                    continue
+                try:
+                    if self._column_verdict(
+                        conn, earlier, quote_identifier(column), table_type, file_type
+                    ):
+                        return False
+                except duckdb.Error as exc:
+                    reraise_if_interrupt(exc)
+                    return False
+            return True
+
+        for filepath in files[1:]:
+            seen.append(filepath)
             table_types = self._get_table_column_types(conn, target_table)
             misfits: dict[str, str] = {}
             for col, file_type in self._get_file_column_types(conn, filepath).items():
@@ -1273,7 +1324,45 @@ class CSVLoader:
                 if verdict:
                     misfits[col] = file_type
             if misfits:
-                widen_new_table(conn, target_table, table_types, [misfits])
+                for col, (before, now) in widen_new_table(
+                    conn, target_table, table_types, [misfits], fits
+                ).items():
+                    changes[col] = (changes.get(col, (before, now))[0], now)
+        return {c: t for c, t in changes.items() if t[0] != t[1]}
+
+    def _report_type_changes(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        target_schema: str,
+        source_name: str,
+        table_name: str,
+        widened: dict[str, tuple[str, str]],
+    ) -> list[str]:
+        """Print a line per widened column; return ``column: old -> new`` for each one whose type
+        differs from the live table's (a full refresh builds a table beside the live one)."""
+        for column, (before, now) in widened.items():
+            console.print(
+                f"  [yellow]Column {escape(column)} is {now} (the first file had {before}): "
+                "another file has values that do not fit it[/yellow]"
+            )
+        if not widened or table_name == source_name:
+            return []
+        if not self._check_table_exists(conn, target_schema, source_name):
+            return []
+        live = self._get_table_column_types(
+            conn, f"{quote_identifier(target_schema)}.{quote_identifier(source_name)}"
+        )
+        changes = [
+            f"{column}: {live[column]} -> {now}"
+            for column, (_before, now) in widened.items()
+            if column in live and live[column] != now
+        ]
+        for line in changes:
+            console.print(
+                f"  [yellow]Column type changed: {escape(line)}. Models that use the column "
+                "may need a cast.[/yellow]"
+            )
+        return changes
 
     def _validate_schema_match(
         self, conn: duckdb.DuckDBPyConnection, filepath: str, target_table: str, source_name: str

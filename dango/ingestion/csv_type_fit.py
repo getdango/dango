@@ -12,6 +12,8 @@ on Windows, macOS and Linux.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import duckdb
 
 from dango.ingestion.interrupts import reraise_if_interrupt
@@ -56,15 +58,20 @@ def widen_new_table(
     target_table: str,
     table_types: dict[str, str],
     files_types: list[dict[str, str]],
-) -> list[str]:
-    """Give each column of an EMPTY *target_table* the type every file fits; the columns changed.
+    fits: Callable[[str], bool],
+) -> dict[str, tuple[str, str]]:
+    """Give each column of an EMPTY *target_table* a type every file so far fits.
 
-    The wider type is DuckDB's own union of the two (whole numbers and decimals give DOUBLE, a
-    date and a timestamp give TIMESTAMP, anything and text give VARCHAR, structs get the fields
-    of both). A pair DuckDB cannot unite, or a table that refuses the change, is left as it is:
-    the type check then refuses the file that does not fit.
+    Returns ``{column: (type before, type now)}`` for the columns changed. The wider type is
+    DuckDB's own union of the two (whole numbers and decimals give DOUBLE, a date and a timestamp
+    give TIMESTAMP, anything and text give VARCHAR, structs get the fields of both). The union of
+    NULLs is not always a type real values fit (a whole number and a date give DATE), so after
+    each change *fits(column)* must say every file read so far still fits; if not, the column
+    becomes VARCHAR, and if that does not fit either it keeps its type and the file that does not
+    fit is refused by name. A pair DuckDB cannot unite, or a table that refuses the change, is
+    left as it is.
     """
-    changed: list[str] = []
+    changes: dict[str, tuple[str, str]] = {}
     types = dict(table_types)
     for file_types in files_types:
         for column, file_type in file_types.items():
@@ -72,19 +79,25 @@ def widen_new_table(
             if table_type is None or table_type == file_type:
                 continue
             try:
-                wider = conn.execute(
+                union = conn.execute(
                     f"SELECT typeof(x) FROM (SELECT NULL::{table_type} AS x "
                     f"UNION ALL SELECT NULL::{file_type}) LIMIT 1"
                 ).fetchone()
-                if not wider or wider[0] == table_type:
+                if not union or union[0] == table_type:
                     continue
-                conn.execute(
-                    f"ALTER TABLE {target_table} ALTER COLUMN {quote_identifier(column)} "
-                    f"SET DATA TYPE {wider[0]}"
-                )
+                chosen = table_type
+                for kind in dict.fromkeys((str(union[0]), "VARCHAR", table_type)):
+                    conn.execute(
+                        f"ALTER TABLE {target_table} ALTER COLUMN {quote_identifier(column)} "
+                        f"SET DATA TYPE {kind}"
+                    )
+                    chosen = kind
+                    if kind == table_type or fits(column):
+                        break
             except duckdb.Error as exc:
                 reraise_if_interrupt(exc)
                 continue
-            types[column] = str(wider[0])
-            changed.append(column)
-    return changed
+            types[column] = chosen
+            if chosen != table_type:
+                changes[column] = (changes.get(column, (table_type, ""))[0], chosen)
+    return changes

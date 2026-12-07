@@ -4914,7 +4914,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "371         key_data = base64.b64decode(parts[1])\n372         digest = hashlib.md5(key_data).hexdigest()  # noqa: S324 \u2014 MD5 for fingerprint matching only\n373         return \":\".join(digest[i : i + 2] for i in range(0, len(digest), 2))\n",
+      "code": "371         key_data = base64.b64decode(parts[1])\n372         digest = hashlib.md5(key_data).hexdigest()  # noqa: S324 — MD5 for fingerprint matching only\n373         return \":\".join(digest[i : i + 2] for i in range(0, len(digest), 2))\n",
       "col_offset": 17,
       "end_col_offset": 38,
       "filename": "dango/cli/commands/deploy.py",
@@ -7302,7 +7302,27 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "75                 wider = conn.execute(\n76                     f\"SELECT typeof(x) FROM (SELECT NULL::{table_type} AS x \"\n77                     f\"UNION ALL SELECT NULL::{file_type}) LIMIT 1\"\n78                 ).fetchone()\n",
+      "code": "603             row = conn.execute(\n604                 f\"SELECT count({quote_identifier(column)}) FROM {self._read_source(filepath)}\"\n605             ).fetchone()\n",
+      "col_offset": 16,
+      "end_col_offset": 94,
+      "filename": "dango/ingestion/csv_loader.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 604,
+      "line_range": [
+        604
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "82                 union = conn.execute(\n83                     f\"SELECT typeof(x) FROM (SELECT NULL::{table_type} AS x \"\n84                     f\"UNION ALL SELECT NULL::{file_type}) LIMIT 1\"\n85                 ).fetchone()\n",
       "col_offset": 20,
       "end_col_offset": 66,
       "filename": "dango/ingestion/csv_type_fit.py",
@@ -7313,10 +7333,10 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 76,
+      "line_number": 83,
       "line_range": [
-        76,
-        77
+        83,
+        84
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

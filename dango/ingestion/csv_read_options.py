@@ -13,6 +13,7 @@ code, runs on Windows, macOS and Linux.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
@@ -41,8 +42,9 @@ def read_expression(
 ) -> str:
     """The ``FROM`` text reading *quoted_path* (already escaped) with *read_function*.
 
-    *types* sets the type of columns by name: for a CSV file the columns to override, for a JSON
-    file every column (DuckDB takes the whole set).
+    *types* sets the type of columns by name: ``types=`` for a CSV file (the columns to override)
+    and ``columns=`` for a JSON file (the columns to read: a key not listed is not read, so a
+    caller that needs every key leaves it out and uses *wide*).
     """
     options = []
     if types:
@@ -80,11 +82,19 @@ def is_blank_file(path: str) -> bool:
     return True
 
 
-def shape_problem(path: str, columns: list[str], *, ragged: bool) -> FileShapeError | None:
+def shape_problem(
+    path: str,
+    columns: list[str],
+    *,
+    ragged: bool,
+    holds_value: Callable[[str], bool] = lambda _name: True,
+) -> FileShapeError | None:
     """What stops a file with these *columns* from loading, or None.
 
     *ragged*: the columns differ when short rows are padded, so DuckDB named the fields past
     the header (``column3``); without it such a name is an empty header field or a real name.
+    *holds_value(name)*: a name past the header counts only if some row has a value there (a
+    trailing delimiter makes an empty field, not a long row).
     """
     reserved = sorted({c for c in columns if c.lower().startswith(RESERVED_PREFIX)})
     if reserved:
@@ -94,7 +104,7 @@ def shape_problem(path: str, columns: list[str], *, ragged: bool) -> FileShapeEr
             "for Dango's own columns, rename it in the file"
         )
     if ragged and Path(path).suffix.lower() == ".csv":
-        extra = _extra_field_columns(columns)
+        extra = [f"'{name}'" for name in _extra_field_columns(columns) if holds_value(name)]
         if extra:
             return FileShapeError(
                 f"a row has more fields than the header (extra column {', '.join(extra)}); "
@@ -108,4 +118,4 @@ def _extra_field_columns(columns: list[str]) -> list[str]:
     start = len(columns)
     while start > 0 and columns[start - 1] == f"column{start - 1}":
         start -= 1
-    return [f"'{name}'" for name in columns[start:]] if 0 < start < len(columns) else []
+    return columns[start:] if 0 < start < len(columns) else []

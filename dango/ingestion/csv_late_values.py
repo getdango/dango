@@ -19,8 +19,9 @@ import duckdb
 from dango.ingestion.csv_read_options import read_expression
 
 SAMPLED_SUFFIXES = (".csv", ".json", ".jsonl", ".ndjson")
-# A file with more than 20,480 rows has at least two bytes a row; smaller files were sampled whole
-MIN_BYTES = 40960
+# A file with more than 20,480 rows has at least one byte a row (a blank line is a row);
+# smaller files were sampled whole
+MIN_BYTES = 20480
 _WHOLE = ("BIGINT", "INTEGER", "SMALLINT", "TINYINT", "HUGEINT", "UBIGINT", "UINTEGER")
 
 
@@ -42,9 +43,10 @@ def late_value_types(
     padded: bool,
     file_types: dict[str, str],
 ) -> dict[str, str]:
-    """The ``types`` to read the file with so no late fraction or time is lost ({} if none).
+    """The wider ``types`` of the columns holding a late fraction or time ({} if none).
 
-    For a JSON file the result holds every column (DuckDB takes the whole set).
+    A CSV file is then read with them. A JSON file is read in full instead (explicit columns would
+    drop a key that first appears late), so for JSON only "is the dict empty" matters.
     """
     whole = [c for c, kind in file_types.items() if kind in _WHOLE]
     dates = [c for c, kind in file_types.items() if kind == "DATE"]
@@ -69,4 +71,4 @@ def late_value_types(
     hits = {c: wider[c] for c, hit in zip(whole + dates, row or (), strict=False) if hit}
     if not hits:
         return {}
-    return {**file_types, **hits} if json else hits
+    return hits
