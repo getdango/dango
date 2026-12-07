@@ -123,6 +123,17 @@ def test_plain_sync_says_the_table_is_missing_when_there_is_no_backup(root: Path
     assert f"dango sync {NAME} --full-refresh" in error
 
 
+def test_plain_sync_does_not_offer_a_stopped_build_as_the_lost_rows(root: Path) -> None:
+    build = _left_by_a_stopped_refresh(root)  # a half-done 1.0.15 build, named in the record
+    _sql(root, f"DROP TABLE {SCHEMA}.{NAME}")
+
+    error = _sync(root)["error"]
+
+    assert f"{SCHEMA}.{NAME} does not exist" in error
+    assert build not in error  # its rows are a load that never finished, not the old data
+    assert f"dango sync {NAME} --full-refresh" in error
+
+
 def test_the_full_refresh_the_message_suggests_loads_the_files_again(root: Path) -> None:
     _left_by_an_older_version(root)
 

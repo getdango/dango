@@ -10,6 +10,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
+from dango.ingestion.table_indexes import IndexNotKept, replace_table
 from tests.factories.empty_guard_runs import METHODS
 from tests.factories.failure_dlt_scenarios import BEFORE, MIXED, NOW, SCHEMA, read, sync
 
@@ -88,3 +89,24 @@ def test_a_table_with_no_index_refreshes_as_before(tmp_path: Path, method: str) 
 
     assert result["status"] == "success", result.get("error")
     assert _user_indexes(tmp_path) == {}
+
+
+def test_an_index_on_a_column_the_new_rows_lack_names_the_missing_column(tmp_path: Path) -> None:
+    con = duckdb.connect(str(tmp_path / "w.duckdb"))
+    con.execute("CREATE SCHEMA s; CREATE SCHEMA st")
+    con.execute(
+        "CREATE TABLE s.t AS SELECT 1 AS id, 'x' AS gone; CREATE INDEX t_gone ON s.t (gone)"
+    )
+    con.execute("CREATE TABLE st.t AS SELECT 2 AS id")  # the new rows no longer have `gone`
+    con.execute("BEGIN TRANSACTION")
+
+    with pytest.raises(IndexNotKept) as raised:
+        replace_table(con, "s", "t", "st")
+    con.execute("ROLLBACK")
+
+    message = str(raised.value)
+    assert "t_gone" in message
+    assert "uses a column the new rows do not have" in message
+    assert "DROP INDEX" in message
+    assert con.execute("SELECT * FROM s.t").fetchall() == [(1, "x")]  # nothing changed
+    con.close()
