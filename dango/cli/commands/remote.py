@@ -450,8 +450,12 @@ def remote_push(
             remote_report.warning(warning)
 
     except Exception as exc:
+        from dango.platform.cloud.deployer import DeployLockHeldError
+
         remote_report.failure("Push failed", exc)
-        if not dry_run:
+        if not dry_run and not isinstance(
+            exc, DeployLockHeldError
+        ):  # a lock refusal changed nothing
             console.print(
                 "[dim]A pre-deploy backup may have been created. "
                 "Use [bold]dango remote rollback[/bold] to check and restore.[/dim]"
