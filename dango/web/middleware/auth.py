@@ -91,6 +91,7 @@ _PUBLIC_EXACT: frozenset[str] = frozenset({
     "/api/auth/2fa/verify",
     "/api/auth/oauth/callback",
     "/api/auth/accept-invite",
+    "/api/auth/invite-info",
     "/api/initial-sync/start",  # Accepts deploy token OR admin session (own auth check)
     "/api/internal/schedules/reload",  # CLI schedule reload (localhost-only check in handler)
     "/api/internal/scheduler/status",  # CLI/MCP scheduler status (localhost-only check in handler)

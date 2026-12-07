@@ -30,14 +30,15 @@ from dango.auth.database import (
     update_user,
 )
 from dango.auth.models import Role, User, UserResponse, UserUpdate
+from dango.auth.password_reset import reset_user_password
 from dango.auth.permissions import require_permission
 from dango.auth.security import (
     generate_invite_token,
     generate_temp_password,
     hash_password,
-    set_password,
+    invite_link,
 )
-from dango.exceptions import UserExistsError
+from dango.exceptions import UserExistsError, UserNotFoundError
 from dango.logging import get_logger
 from dango.web.models import ChangeRoleRequest, CreateUserRequest, DeleteUserConfirmation
 from dango.web.routes.ui import _render_template
@@ -217,10 +218,12 @@ async def admin_create_user(
         details={"role": role.value, "created_by": user.email, "method": "invite"},
     )
     resp = UserResponse.model_validate(new_user)
-    base = str(request.base_url).rstrip("/")
     return JSONResponse(
         status_code=201,
-        content={"user": resp.model_dump(mode="json"), "invite_url": f"{base}/invite/{raw_token}"},
+        content={
+            "user": resp.model_dump(mode="json"),
+            "invite_url": invite_link(str(request.base_url), raw_token),
+        },
     )
 
 
@@ -264,8 +267,7 @@ async def admin_reinvite_user(
         ip=_get_client_ip(request),
         details={"resent_by": user.email},
     )
-    base = str(request.base_url).rstrip("/")
-    return JSONResponse(content={"invite_url": f"{base}/invite/{raw_token}"})
+    return JSONResponse(content={"invite_url": invite_link(str(request.base_url), raw_token)})
 
 
 @router.put("/api/admin/users/{user_id}/role")
@@ -345,9 +347,17 @@ async def admin_reset_password(
         return JSONResponse(status_code=404, content={"message": "User not found"})
 
     password = generate_temp_password()
-    updated = set_password(target.email, password, db_path, must_change_password=True)
-    invalidate_all_user_sessions(db_path, user_id)
-    revoke_all_user_api_keys(db_path, user_id)
+    try:
+        # One transaction: the password is returned only once all three changes are saved
+        updated = reset_user_password(db_path, user_id, hash_password(password))
+    except UserNotFoundError:
+        return JSONResponse(status_code=404, content={"message": "User not found"})
+    except Exception:
+        logger.exception("admin_password_reset_failed", user_id=user_id)
+        return JSONResponse(
+            status_code=500,
+            content={"message": "The password was not reset. Nothing was changed; try again."},
+        )
     ws_manager.request_recheck(user_id)
     log_auth_event(
         AuditEvent.PASSWORD_RESET,

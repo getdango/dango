@@ -121,6 +121,8 @@ INCREMENTAL = ("events", "log")
 SCENARIOS: dict[str, Scenario] = {
     scn.name: scn
     for scn in (
+        dlt_scenario("dlt-plain-sync", "dlt", MIXED, NOW),
+        dlt_scenario("native-plain-sync", "native", MIXED, NOW),
         dlt_scenario("dlt-incremental-plain-sync", "dlt", INCREMENTAL, NOW),
         dlt_scenario("native-incremental-plain-sync", "native", INCREMENTAL, NOW),
         dlt_scenario("dlt-replace-plain-sync", "dlt", REPLACE_ONLY, NOW),

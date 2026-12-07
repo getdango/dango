@@ -3,6 +3,8 @@
 Structured logging infrastructure for Dango (structlog + stdlib integration).
 
 Provides JSON-formatted file logging and human-readable console logging.
+Secrets are masked in every record written to ``dango.log``
+(``dango.utils.log_redaction``); the console handler is left as it is.
 Wraps stdlib logging so existing ``logging.getLogger(__name__)`` calls in
 web/app.py and metabase.py automatically produce structured output once
 ``configure_logging()`` has been called.
@@ -162,6 +164,12 @@ def configure_logging(
         else:
             log_dir = Path.cwd() / ".dango" / "logs"
 
+    # Imported here: dango.utils modules use this module to log.
+    from dango.utils.log_redaction import redaction_processor
+
+    # The project whose secret values dango.log must not hold (patterns only when unknown).
+    project_root = log_dir.parent.parent if log_dir.parts[-2:] == (".dango", "logs") else None
+
     # --- Build handlers ---
     handlers: dict[str, dict] = {}
     shared_processors = _build_shared_processors()
@@ -193,6 +201,15 @@ def configure_logging(
                     "()": structlog.stdlib.ProcessorFormatter,
                     "processors": [
                         structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                        structlog.processors.JSONRenderer(),
+                    ],
+                    "foreign_pre_chain": shared_processors,
+                },
+                "file_json": {
+                    "()": structlog.stdlib.ProcessorFormatter,
+                    "processors": [
+                        structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                        redaction_processor(project_root),
                         structlog.processors.JSONRenderer(),
                     ],
                     "foreign_pre_chain": shared_processors,
@@ -258,7 +275,7 @@ def _setup_file_handler(
 
     handlers["file"] = {
         "()": _DangoFileHandler,
-        "formatter": "json",
+        "formatter": "file_json",
         "filename": str(log_file),
         "when": "midnight",
         "backupCount": _DEFAULT_BACKUP_COUNT,

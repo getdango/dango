@@ -74,23 +74,40 @@ class TestExtractRetry:
         assert [c.args[0] for c in slept.call_args_list] == [2, 4]
 
 
-def fast_alarm(seconds: int) -> Any:
-    """signal.alarm with a 0.3 second budget instead of whole seconds (real signal delivery)."""
-    return signal.setitimer(signal.ITIMER_REAL, 0.3 if seconds else 0)
+def recording_alarm(requested: list[int]) -> Any:
+    """signal.alarm that records the budget the runner asks for; 0 cancels the real timer."""
+
+    def alarm(seconds: int) -> Any:
+        requested.append(seconds)
+        if not seconds:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        return 0
+
+    return alarm
 
 
 @pytest.mark.parametrize("method", METHODS)
 def test_a_timeout_during_extract_ends_the_sync_instead_of_succeeding(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
-    """Real SIGALRM: the first extract hangs past the budget; the sync must end as a timeout."""
-    monkeypatch.setattr(signal, "alarm", fast_alarm, raising=False)
+    """Real SIGALRM: the first extract hangs past the budget; the sync must end as a timeout.
+
+    The runner's alarm is recorded, and the real timer (0.3 s instead of the runner's minute) starts
+    only when the extract hangs, so a busy machine cannot fire it before the extract runs.
+    """
+    requested: list[int] = []
+    monkeypatch.setattr(signal, "alarm", recording_alarm(requested), raising=False)
     calls: list[int] = []
+    armed_with: list[int] = []
+    hung_at: list[float] = []
 
     @dlt.resource(name="events", write_disposition="append")
     def events() -> Any:
         calls.append(1)
         if len(calls) == 1:
+            armed_with.extend(requested)  # what the runner set before the extract started
+            hung_at.append(time.monotonic())
+            signal.setitimer(signal.ITIMER_REAL, 0.3)
             time.sleep(5)  # a hung API call, cut short by the alarm
         yield {"id": 1}
 
@@ -99,8 +116,9 @@ def test_a_timeout_during_extract_ends_the_sync_instead_of_succeeding(
         return events
 
     runner = DltPipelineRunner(tmp_path)
-    started = time.monotonic()
     with pytest.raises(SyncTimeoutError):
         runner._run_with_timeout(lambda: sync(runner, method, "tmo", src()), 1)
+    assert armed_with == [60]  # the runner's one-minute alarm was on during the extract
     assert len(calls) == 1
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - hung_at[0] < 2
+    assert requested[-1] == 0  # and was cancelled when the sync ended

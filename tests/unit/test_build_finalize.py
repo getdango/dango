@@ -136,7 +136,7 @@ def test_finalize_success_runs_all_and_collects_nested_models(
     (models / "intermediate" / "int_y.sql").write_text("select 1")
     (models / "staging").mkdir()
     (models / "staging" / "stg_z.sql").write_text("select 1")
-    schemas = MagicMock()
+    schemas = MagicMock(return_value=[])  # every schema.yml saved
     sync = MagicMock(return_value=True)
     monkeypatch.setattr(_UMS, MagicMock())
     monkeypatch.setattr(_UPS, schemas)
@@ -180,3 +180,29 @@ def test_finalize_never_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert out["model_status"] == "error"
     assert out["schema_sync"] == "error"
     assert out["metabase"] == "skipped"
+
+
+@pytest.mark.unit
+def test_finalize_reports_schema_files_it_could_not_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "dbt" / "models" / "marts").mkdir(parents=True)
+    (tmp_path / "dbt" / "models" / "marts" / "fct_orders.sql").write_text("select 1")
+    monkeypatch.setattr(_UMS, MagicMock(return_value=True))
+    monkeypatch.setattr(_UPS, MagicMock(return_value=["fct_orders"]))  # e.g. a full disk
+
+    out = finalize_dbt_build(tmp_path, success=True, refresh_metabase=False)
+
+    assert out["schema_sync"] == "error"
+    assert out["schema_sync_unsaved"] == ["fct_orders"]
+
+
+@pytest.mark.unit
+def test_finalize_reports_a_status_file_it_could_not_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_UMS, MagicMock(return_value=False))  # not saved, logged
+
+    out = finalize_dbt_build(tmp_path, success=False)
+
+    assert out["model_status"] == "error"

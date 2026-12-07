@@ -5,6 +5,7 @@ Read-only MCP debugging tools: project validation, logs, platform status, and wa
 
 from __future__ import annotations
 
+import errno
 import json
 import re
 import sys
@@ -84,6 +85,38 @@ def _read_tail_lines(path: Path) -> list[str]:
     return lines
 
 
+# What msvcrt.locking raises for a byte another handle holds: EACCES, or EDEADLOCK (EDEADLK where
+# the platform has no EDEADLOCK name).
+_WINDOWS_LOCK_HELD_ERRNOS = frozenset({errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)})
+
+
+def _probe_windows_lock(lock_path: Path) -> bool | None:
+    """Whether another handle holds the dbt lock on Windows; None when the probe cannot tell.
+
+    Takes the same one-byte msvcrt lock as DbtLock, without blocking, and gives it back at once.
+    Never creates, truncates or unlinks the file.
+    """
+    if sys.platform != "win32":
+        return None
+    if not lock_path.exists():
+        return False
+    import msvcrt
+
+    try:
+        with open(lock_path, "rb") as f:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                return True if exc.errno in _WINDOWS_LOCK_HELD_ERRNOS else None
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass  # closing the handle below releases the byte as well
+            return False
+    except OSError:
+        return None
+
+
 def _lock_status(project_root: Path) -> dict[str, Any]:
     """Probe the dbt lock without ever creating, truncating or unlinking it."""
     state_dir = project_root / ".dango" / "state"
@@ -95,7 +128,14 @@ def _lock_status(project_root: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         info = None
     if sys.platform == "win32":
-        return {"held": None, "holder": None, "last_holder": info}
+        win_held = _probe_windows_lock(lock_path)
+        if win_held is None:
+            return {"held": None, "holder": None, "last_holder": info}
+        return {
+            "held": win_held,
+            "holder": info if win_held else None,
+            "last_holder": None if win_held else info,
+        }
     held = False
     if lock_path.exists():
         import fcntl

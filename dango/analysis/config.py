@@ -18,7 +18,7 @@ from typing import Any
 import yaml
 
 from dango.analysis.models import MonitorConfig, MonitorsConfig
-from dango.config.comment_backup import keep_comment_copy
+from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import AnalysisConfigError
 from dango.logging import get_logger
 
@@ -81,7 +81,6 @@ def save_monitors_config(
         header_comment: Optional comment block prepended to the file.
     """
     path = project_root / ".dango" / "monitors.yml"
-    path.parent.mkdir(parents=True, exist_ok=True)
 
     data: dict[str, Any] = {
         "enabled": config.enabled,
@@ -96,9 +95,7 @@ def save_monitors_config(
 
     lines.append(yaml.dump(data, default_flow_style=False, sort_keys=False))
 
-    text = "\n".join(lines)
-    keep_comment_copy(path, text)
-    path.write_text(text, encoding="utf-8", newline="\n")
+    write_config_text(project_root, path, "\n".join(lines))
 
 
 def add_monitors_to_config(
@@ -119,9 +116,10 @@ def add_monitors_to_config(
     Returns:
         The merged ``MonitorsConfig``.
     """
-    existing = load_monitors_config(project_root)
-    existing_names = {m.name for m in existing.monitors}
-    merged = list(existing.monitors) + [m for m in new_monitors if m.name not in existing_names]
-    config = MonitorsConfig(enabled=existing.enabled, monitors=merged)
-    save_monitors_config(project_root, config, header_comment=header_comment)
+    with config_transaction(project_root):  # read, merge and save without a change in between
+        existing = load_monitors_config(project_root)
+        existing_names = {m.name for m in existing.monitors}
+        merged = list(existing.monitors) + [m for m in new_monitors if m.name not in existing_names]
+        config = MonitorsConfig(enabled=existing.enabled, monitors=merged)
+        save_monitors_config(project_root, config, header_comment=header_comment)
     return config

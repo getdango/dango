@@ -455,3 +455,30 @@ def test_checker_detects(source: str, names: list[str]) -> None:
 )
 def test_checker_accepts(source: str) -> None:
     assert find_unguarded(source) == []
+
+
+# platform/cloud holds code that a person's own computer runs (ssh.py generates the deploy key)
+# next to server code, so the package-wide exemption above is too wide. Every module in it is held
+# to the rule except these, which call POSIX-only APIs.
+CLOUD_NOT_HELD = frozenset(
+    {
+        "backup.py",
+        "backup_destination.py",
+        "backup_fd_copy.py",
+        "metabase_pin.py",
+        "scheduled_backup.py",
+        "server_compose.py",
+    }
+)
+
+
+def test_cloud_modules_outside_the_exception_list_follow_the_rule() -> None:
+    cloud = PACKAGE / "platform" / "cloud"
+    assert all((cloud / name).is_file() for name in CLOUD_NOT_HELD)
+    found = [
+        (path.name, name)
+        for path in sorted(cloud.rglob("*.py"))
+        if path.name not in CLOUD_NOT_HELD
+        for _line, name in find_unguarded(path.read_text(encoding="utf-8"))
+    ]
+    assert not found, f"unguarded Unix-only use in platform/cloud: {found}"

@@ -1,7 +1,7 @@
 """tests/unit/test_failure_injection_dlt_refresh_kills.py
 
-A staged dlt full refresh killed hard (no cleanup runs) at any write loses no row, and the next
-sync ends as it would without the kill. The kill happens in a child process.
+A dlt full refresh (staged, or replace-only) killed hard (no cleanup runs) at any write loses no
+row, and the next sync ends as it would without the kill. The kill happens in a child process.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from tests.factories.failure_injection import KILL, kill_points
 
 pytestmark = pytest.mark.unit
 
-CASES = [("dlt-staged-full-refresh", KILL)]
+CASES = [("dlt-staged-full-refresh", KILL), ("native-replace-full-refresh", KILL)]
 
 
 @pytest.fixture(scope="module")
