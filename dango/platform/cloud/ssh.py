@@ -38,6 +38,7 @@ from typing import Any
 
 from dango.exceptions import CloudError, CloudSSHError
 from dango.logging import get_logger
+from dango.platform.cloud.ssh_streams import read_streams
 
 _logger = get_logger(__name__)
 
@@ -727,8 +728,7 @@ class SSHManager:
             stdin, stdout_chan, stderr_chan = self._client.exec_command(
                 command, timeout=effective_timeout
             )
-            stdout_data = stdout_chan.read().decode("utf-8", errors="replace")
-            stderr_data = stderr_chan.read().decode("utf-8", errors="replace")
+            stdout_data, stderr_data = read_streams(stdout_chan, stderr_chan, effective_timeout)
             exit_code: int = stdout_chan.channel.recv_exit_status()
         except pm.ChannelException as exc:
             raise CloudSSHError(f"SSH channel error: {exc}") from exc
