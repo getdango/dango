@@ -142,6 +142,21 @@ def test_a_spaces_restore_is_refused_while_a_sync_runs(
     _untouched(project)
 
 
+def test_a_restore_refused_by_a_sync_arms_no_guard_and_clears_no_other_runs_guard(
+    tmp_path: Path, server: tuple[Path, Path]
+) -> None:
+    """Arming first clears every earlier guard (DISARM_ALL): a refused restore must not get there."""
+    from dango.platform.cloud.service_guard import GUARD_PREFIX
+
+    project, archive = server
+    ssh = ShellSSH(tmp_path / "shim")
+    with syncing_elsewhere(project, NAME), _patched(tmp_path, project):
+        with pytest.raises(CloudProvisioningError, match="A sync of 'ev' is running"):
+            _ssh_restore(ssh, archive)
+    assert ssh.processes, "the locks were not asked for"
+    assert not [c for c in ssh.commands if GUARD_PREFIX in c or "systemd-run" in c]
+
+
 def test_a_removed_source_that_is_still_syncing_refuses_the_restore(
     tmp_path: Path, server: tuple[Path, Path]
 ) -> None:
@@ -213,6 +228,34 @@ def test_every_failing_exit_releases_the_sources(
         _ssh_restore(ssh, archive)
     assert not _busy(project)
     assert [p.wait(0) for p in ssh.processes] == [True]
+
+
+@pytest.mark.parametrize("fired_after", ["create_backup", "stop_services"])
+def test_a_guard_that_fired_before_the_copy_releases_the_sources(
+    tmp_path: Path, server: tuple[Path, Path], fired_after: str
+) -> None:
+    """A paused client that wakes after the guard started the site stops at its next checkpoint;
+    it must let the locks go, or syncs stay refused until its connection closes."""
+    from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError
+
+    project, archive = server
+    ssh = ShellSSH(tmp_path / "shim")
+    fired = {"now": False}
+
+    def pause(*_a: object, **_k: object) -> Any:
+        fired["now"] = True  # the guard fires while this step runs
+        return MagicMock(archive_path="safety")
+
+    with (
+        _patched(tmp_path, project, **{fired_after: pause}) as mocks,
+        patch.object(ServiceGuard, "_fired", lambda _self: fired["now"]),
+        pytest.raises(ServiceGuardFiredError),
+    ):
+        _ssh_restore(ssh, archive)
+    assert not _busy(project)
+    assert [p.wait(0) for p in ssh.processes] == [True]  # no holder left running
+    _untouched(project)
+    mocks.start_services.assert_called_once()
 
 
 def test_a_connection_dropped_during_the_copy_keeps_the_locks_until_the_copy_ends(
