@@ -5,16 +5,17 @@ Handles loading and validation of YAML configuration files.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
 from pydantic import ValidationError
 
+from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import format_structured_error
-from dango.utils.atomic_files import write_text_atomic
 
-from .comment_backup import CommentCopyError, keep_comment_copy
+from .comment_backup import CommentCopyError
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
 from .models import (
     CloudConfig,
@@ -137,26 +138,30 @@ class ConfigLoader:
                 ),
             ) from e
 
+    def config_lock(self) -> AbstractContextManager[bool]:
+        """Hold the project's configuration lock; see ``dango.config.transaction``.
+
+        Wrap a read-modify-write of a config file in it, so another process's change made in
+        between is not saved over. ``save_yaml`` takes it too; one thread may nest the two.
+        """
+        return config_transaction(self.project_root)
+
     def save_yaml(self, data: dict[str, Any], file_path: Path) -> None:
         """
         Save dict as YAML file atomically.
 
-        Uses temp file + atomic rename to prevent data loss if write fails. A file whose
-        comments the rewrite would drop is copied first (see ``comment_backup``).
+        Written by ``write_config_text``: a uniquely named temp file and an atomic rename under
+        the config lock, so two writers never share a temp file and a failed write never damages
+        the file. A file whose comments the rewrite would drop is copied first.
 
         Args:
             data: Data to save
             file_path: Output file path
         """
-        # Ensure parent directory exists
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-
         try:
             text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
-            keep_comment_copy(file_path, text)
-            # Replaces a read-only file too, as this method always has; removes its temporary
-            # file on failure
-            write_text_atomic(file_path, text, allow_read_only=True)
+            # Replaces a read-only file too, as this method always has
+            write_config_text(self.project_root, file_path, text, allow_read_only=True)
         except CommentCopyError:
             raise
         except Exception as e:

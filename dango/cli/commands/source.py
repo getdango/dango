@@ -16,7 +16,6 @@ from dango.config.helpers import (
     check_unreferenced_custom_sources,
     format_unreferenced_sources_warning,
 )
-from dango.utils.atomic_files import write_text_atomic
 from dango.utils.docker_hints import (
     DOCKER_UNAVAILABLE_ERROR,
     metabase_skip_reported,
@@ -234,7 +233,33 @@ def source_edit(ctx: click.Context, name: str | None) -> None:
         console.print("[yellow]Changes NOT saved.[/yellow] The original sources.yml is unchanged.")
         raise click.Abort()
 
-    write_text_atomic(sources_file, edited)
+    # The editor may have been open a long time: save only if no other command changed the file
+    # meanwhile (the lock is not held while the editor is open). If one did, keep the edit apart.
+    import time
+
+    from dango.config.transaction import config_transaction, write_config_text
+
+    with config_transaction(project_root):
+        if sources_file.read_text(encoding="utf-8") == original:
+            write_config_text(project_root, sources_file, edited, comment_copy=False)
+            changed_meanwhile = None
+        else:
+            changed_meanwhile = sources_file.with_name(
+                f"sources.yml.edited-{time.strftime('%Y%m%d-%H%M%S')}"
+            )
+            write_config_text(project_root, changed_meanwhile, edited, comment_copy=False)
+    if changed_meanwhile is not None:
+        console.print(
+            "[red]sources.yml changed while you were editing[/red] (another command saved it)."
+        )
+        console.print(
+            "[yellow]Your edit was NOT applied.[/yellow] It is saved in "
+            f"{escape(str(changed_meanwhile))}. Compare it with sources.yml and copy your "
+            "change over.",
+            soft_wrap=True,
+            highlight=False,
+        )
+        raise click.Abort()
     console.print("[green]sources.yml updated[/green]")
 
     if name:

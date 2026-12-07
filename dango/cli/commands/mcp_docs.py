@@ -358,8 +358,14 @@ def update_source_table_docs(
     Returns dict with: status ("updated"/"unchanged"), path; or error.
     """
     project_root = _get_project_root()
+    from dango.config.transaction import config_transaction
     from dango.transformation.model_common import ModelServiceError
-    from dango.transformation.model_docs import _load_yaml, _write_yaml, validate_column_entries
+    from dango.transformation.model_docs import (
+        _load_yaml,
+        _write_yaml,
+        merge_column_docs,
+        validate_column_entries,
+    )
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", source_name) or ".." in source_name:
         return {"error": f"Invalid source name '{source_name}'"}
@@ -370,46 +376,34 @@ def update_source_table_docs(
         return {
             "error": f"No docs file for source '{source_name}' (expected {path.name}). Sync it first."
         }
-    try:
-        validate_column_entries(columns, description)
-        data = _load_yaml(path)
-    except ModelServiceError as e:
-        return {"error": "; ".join(e.errors), "errors": list(e.errors)}
+    with config_transaction(project_root):  # read, change and write as one step
+        try:
+            validate_column_entries(columns, description)
+            data = _load_yaml(path)
+        except ModelServiceError as e:
+            return {"error": "; ".join(e.errors), "errors": list(e.errors)}
 
-    original = copy.deepcopy(data)
-    sources = data.get("sources")
-    tbls = [
-        t
-        for src in (sources if isinstance(sources, list) else [])
-        for t in ((src.get("tables") if isinstance(src, dict) else None) or [])
-        if isinstance(t, dict)
-    ]
-    names = [str(t.get("name")) for t in tbls]
-    entry = next((t for t in tbls if t.get("name") == table), None)
-    if entry is None:
-        return {"error": f"Table '{table}' not found in {path.name}." + _suggest(table, names)}
-    if description is not None:
-        entry["description"] = description
-    if columns:
-        existing = entry.get("columns")
-        existing = existing if isinstance(existing, list) else []
-        for col in columns:
-            target = next(
-                (c for c in existing if isinstance(c, dict) and c.get("name") == col["name"]), None
-            )
-            if target is None:
-                existing.append(dict(col))
-            else:
-                if "data_tests" in col or "tests" in col:  # dbt rejects both keys on one column
-                    target.pop("tests", None)
-                    target.pop("data_tests", None)
-                target.update(col)
-        entry["columns"] = existing
+        original = copy.deepcopy(data)
+        sources = data.get("sources")
+        tbls = [
+            t
+            for src in (sources if isinstance(sources, list) else [])
+            for t in ((src.get("tables") if isinstance(src, dict) else None) or [])
+            if isinstance(t, dict)
+        ]
+        names = [str(t.get("name")) for t in tbls]
+        entry = next((t for t in tbls if t.get("name") == table), None)
+        if entry is None:
+            return {"error": f"Table '{table}' not found in {path.name}." + _suggest(table, names)}
+        if description is not None:
+            entry["description"] = description
+        if columns:
+            merge_column_docs(entry, columns)
 
-    rel = str(path.relative_to(project_root))
-    if data == original:
-        return {"status": "unchanged", "path": rel}
-    _write_yaml(path, data)
+        rel = str(path.relative_to(project_root))
+        if data == original:
+            return {"status": "unchanged", "path": rel}
+        _write_yaml(path, data)
     result: dict[str, Any] = {"status": "updated", "path": rel}
     try:
         if warnings := _git_warnings(project_root):

@@ -19,6 +19,7 @@ from dango.cli.env_helpers import (
     guide_env_setup,
 )
 from dango.config.helpers import load_config, save_config
+from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource
 from dango.ingestion.sources.registry import (
     SOURCE_REGISTRY,
@@ -270,10 +271,6 @@ class SourceWizard:
                     # All inputs collected, break out of state machine
                     break
 
-            # Step 6: Write default_config to .dlt/config.toml (for stability across upgrades)
-            if metadata.get("default_config"):
-                self._write_config_template(source_type, metadata)
-
             # Step 6a: Provision geo_targets seed for Google Ads
             if source_type == "google_ads":
                 self._provision_geo_targets(source_name)
@@ -332,6 +329,12 @@ class SourceWizard:
             # Step 9: Only save source config if validation passed or no secrets required
             self._save_source(source_config)
             console.print(f"\n[green]✅ Saved '{source_name}' to sources.yml[/green]")
+
+            # Step 9a: Write default_config to .dlt/config.toml (for stability across upgrades).
+            # After the source is saved, so a removal of another source of this type that runs
+            # meanwhile sees it and keeps the type's section.
+            if metadata.get("default_config"):
+                self._write_config_template(source_type, metadata)
 
             # Step 9b: Show setup guide + secrets.toml template for
             # sources with credentials in secrets.toml (not .env).
@@ -2410,8 +2413,6 @@ def {module_name}_resource(api_key: str):
 
     def _save_source(self, source_config: dict[str, Any]) -> None:
         """Save source to sources.yml"""
-        config = load_config(self.project_root)
-
         if source_config.get("type") in REPLACE_MODE_SOURCE_TYPES:
             console.print(
                 "\nThis source replaces its entire table on every sync. "
@@ -2435,11 +2436,12 @@ def {module_name}_resource(api_key: str):
             else:
                 source_config["empty_sync_policy"] = "block"
 
-        # Add new source
-        config.sources.sources.append(DataSource(**source_config))
-
-        # Save
-        save_config(config, self.project_root)
+        # Read the config only now, after the question, so a change another process made while
+        # the question was open is kept; the lock keeps it from changing between read and save.
+        with ConfigLoader(self.project_root).config_lock():
+            config = load_config(self.project_root)
+            config.sources.sources.append(DataSource(**source_config))
+            save_config(config, self.project_root)
 
 
 def add_source(project_root: Path) -> bool:

@@ -81,8 +81,19 @@ def load_sources_config() -> list[dict[str, Any]]:
         if custom_sources_dir.exists():
             discovered = discover_custom_sources(custom_sources_dir)
             existing_names = {s.get("name", "") for s in sources}
+            # a configured source may use another name than its function: it is not listed twice
+            configured = {
+                (cfg.get("source_module"), cfg.get("source_function"))
+                for s in sources
+                if s.get("type") == "dlt_native" and isinstance(s.get("dlt_native"), dict)
+                for cfg in [s["dlt_native"]]
+            }
             for name, d in discovered.items():
-                if name not in existing_names:
+                already_configured = any(
+                    function == d.function_name and module in (None, "", d.module_name)
+                    for module, function in configured
+                )
+                if name not in existing_names and not already_configured:
                     sources.append(
                         {
                             "name": name,

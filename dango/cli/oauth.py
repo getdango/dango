@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 
-from dango.utils.atomic_files import write_text_atomic
+from dango.config.transaction import config_transaction, write_config_text
 
 console = Console()
 
@@ -40,33 +40,39 @@ class OAuthHelper:
             value: Value to save
             comment: Optional comment to add above the variable
         """
-        # Read existing .env if it exists
-        env_lines = []
-        if self.env_file.exists():
-            with open(self.env_file, encoding="utf-8") as f:
-                env_lines = f.readlines()
+        with config_transaction(self.project_root):  # read, change and write as one step
+            env_lines: list[str] = []
+            if self.env_file.exists():
+                with open(self.env_file, encoding="utf-8") as f:
+                    env_lines = f.readlines()
 
-        # Remove existing key if present
-        new_lines: list[str] = []
-        skip_next = False
-        for i, line in enumerate(env_lines):
-            if skip_next:
-                skip_next = False
-                continue
-            if line.strip().startswith(f"{key}="):
-                # Skip this line and any comment above it
-                if i > 0 and env_lines[i - 1].strip().startswith("#"):
-                    new_lines.pop()  # Remove comment line
-                continue
-            new_lines.append(line)
+            # Remove existing key if present
+            new_lines: list[str] = []
+            skip_next = False
+            for i, line in enumerate(env_lines):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if line.strip().startswith(f"{key}="):
+                    # Skip this line and any comment above it
+                    if i > 0 and env_lines[i - 1].strip().startswith("#"):
+                        new_lines.pop()  # Remove comment line
+                    continue
+                new_lines.append(line)
 
-        # Add new key-value pair
-        if comment:
-            new_lines.append(f"# {comment}\n")
-        new_lines.append(f"{key}={value}\n")
+            # Add new key-value pair
+            if comment:
+                new_lines.append(f"# {comment}\n")
+            new_lines.append(f"{key}={value}\n")
 
-        # Write back to .env
-        write_text_atomic(self.env_file, "".join(new_lines))
+            # Owner-only, replaced atomically (a .env holds credentials)
+            write_config_text(
+                self.project_root,
+                self.env_file,
+                "".join(new_lines),
+                private=True,
+                comment_copy=False,
+            )
 
         console.print(f"[green]✓[/green] Saved {key} to .env")
 

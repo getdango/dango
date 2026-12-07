@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from dango.config.comment_backup import CommentCopyError
+from dango.config.transaction import config_transaction
 from dango.transformation.model_common import (
     CUSTOM_MODEL_LAYERS,
     MODEL_LAYERS,
@@ -23,9 +24,9 @@ from dango.transformation.model_common import (
     stems,
 )
 from dango.transformation.model_docs import (
+    DocsMemo,
     locate_model_docs,
     remove_model_docs,
-    resolve_docs_path,
     upsert_model_docs,
     validate_column_entries,
 )
@@ -92,19 +93,35 @@ class _Snapshot:
 
     def __init__(self) -> None:
         self._prior: dict[Path, bytes | None] = {}
+        self._written: dict[Path, bytes | None] = {}
 
     def take(self, path: Path) -> None:
         """Record path's current bytes (once)."""
         if path not in self._prior:
             self._prior[path] = path.read_bytes() if path.exists() else None
 
-    def restore(self) -> None:
-        """Put every recorded file back (delete files that did not exist)."""
+    def note_written(self, path: Path) -> None:
+        """Record what path holds after this call's write."""
+        self._written[path] = path.read_bytes() if path.exists() else None
+
+    def restore(self) -> list[Path]:
+        """Put every recorded file back (delete files that did not exist).
+
+        A file that no longer holds what this call wrote was changed by another call: it is
+        left as it is, and returned.
+        """
+        left: list[Path] = []
         for path, content in self._prior.items():
+            if path in self._written:
+                now = path.read_bytes() if path.exists() else None
+                if now != self._written[path]:
+                    left.append(path)
+                    continue
             if content is None:
                 path.unlink(missing_ok=True)
             else:
                 write_bytes_atomic(path, content)
+        return left
 
 
 def _check_upstream_exists(project_root: Path, upstream: list[str]) -> list[str]:
@@ -135,21 +152,27 @@ def _apply(
     snap = _Snapshot()
     snap.take(sql_path)
     docs_wanted = description is not None or bool(columns)
-    if docs_wanted:
-        snap.take(resolve_docs_path(project_root, layer, name))
+    # Only this model's entry is put back on failure: the file holds the other models too
+    docs_memo = DocsMemo(project_root, layer, name) if docs_wanted else None
     try:
         if content is not None:
             sql_path.parent.mkdir(parents=True, exist_ok=True)
             write_text_atomic(sql_path, content)
+            snap.note_written(sql_path)
             result.files_changed.append(rel_path(project_root, sql_path))
         if docs_wanted:
-            docs_rel = upsert_model_docs(
-                project_root, layer, name, description=description, columns=columns
-            )
+            with config_transaction(project_root):  # so the entry noted is the one written
+                docs_rel = upsert_model_docs(
+                    project_root, layer, name, description=description, columns=columns
+                )
+                if docs_memo is not None:
+                    docs_memo.note_written()
             if docs_rel:
                 result.files_changed.append(docs_rel)
     except BaseException:
         snap.restore()
+        if docs_memo is not None:
+            docs_memo.restore()
         raise
 
     if not parse:
@@ -161,9 +184,19 @@ def _apply(
     ok, out = parse_project(project_root)
     result.parse_ok = ok
     if not ok:
-        snap.restore()
+        left = [rel_path(project_root, p) for p in snap.restore()]
+        if docs_memo is not None and not docs_memo.restore():
+            left.append(rel_path(project_root, docs_memo.path))
+        note = (
+            f" (left as it is, because another call changed it meanwhile: {', '.join(left)})"
+            if left
+            else ""
+        )
         raise ModelServiceError(
-            [f"dbt parse failed after this change; it was rolled back. Output tail: {out[-4000:]}"]
+            [
+                f"dbt parse failed after this change; it was rolled back{note}. "
+                f"Output tail: {out[-4000:]}"
+            ]
         )
 
 
@@ -421,24 +454,27 @@ def remove_model(
     try:
         # Docs first: if their comments cannot be copied, nothing has been removed yet.
         # If the SQL file then cannot be deleted, the docs file is put back.
-        snap = _Snapshot()
-        if docs_path:
-            snap.take(docs_path)
-        remove_model_docs(project_root, layer, model_name)
+        docs_memo = DocsMemo(project_root, layer, model_name) if docs_path else None
+        with config_transaction(project_root):
+            remove_model_docs(project_root, layer, model_name)
+            if docs_memo is not None:
+                docs_memo.note_written()
         try:
             sql_path.unlink()
         except OSError:
-            snap.restore()
+            if docs_memo is not None:
+                docs_memo.restore()
             raise
         if monitors:
             try:
                 from dango.analysis.config import load_monitors_config, save_monitors_config
                 from dango.analysis.models import MonitorsConfig
 
-                cfg = load_monitors_config(project_root)
-                kept = [m for m in cfg.monitors if m.name not in monitors]
-                # MonitorsConfig is frozen — create a new instance
-                save_monitors_config(project_root, MonitorsConfig(monitors=kept))
+                with config_transaction(project_root):
+                    cfg = load_monitors_config(project_root)
+                    kept = [m for m in cfg.monitors if m.name not in monitors]
+                    # MonitorsConfig is frozen — create a new instance
+                    save_monitors_config(project_root, MonitorsConfig(monitors=kept))
             except CommentCopyError as exc:
                 result.warnings.append(f"Could not update monitors.yml: {exc}")
             except Exception:  # noqa: BLE001

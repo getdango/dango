@@ -9,7 +9,7 @@ from typing import Any
 import toml
 from rich.console import Console
 
-from dango.config.comment_backup import keep_comment_copy
+from dango.config.transaction import config_transaction, write_config_text
 from dango.error_format import format_structured_error
 from dango.exceptions import ConfigError
 from dango.utils.atomic_files import write_text_atomic
@@ -55,7 +55,7 @@ SENSITIVE_ARTIFACT_GITIGNORE_PATTERNS = (
     ".dlt/.encryption_key",
     ".env*.backup",
     ".env*.tmp",
-    ".dlt/secrets.toml.*.tmp",
+    ".dlt/*.tmp",
 )
 
 
@@ -122,7 +122,16 @@ class CredentialManager:
         # Create .dlt directory if it doesn't exist
         self.dlt_dir.mkdir(exist_ok=True)
 
-        # Create secrets.toml if it doesn't exist
+        # Create secrets.toml if it doesn't exist (checked again under the lock, so a file another
+        # command saved in between is never overwritten with the template)
+        with config_transaction(self.project_root):
+            self._create_templates()
+
+        # Ensure .gitignore includes .dlt/secrets.toml
+        self._update_gitignore()
+
+    def _create_templates(self) -> None:
+        """Write the secrets.toml and config.toml templates that are missing."""
         if not self.secrets_file.exists():
             secrets_template = """# dlt secrets configuration
 # This file contains sensitive credentials and is gitignored
@@ -158,11 +167,10 @@ truncate_staging_dataset = true
 # [sources.facebook_ads]
 # start_date = "2024-01-01"
 """
-            self.config_file.write_text(config_template, encoding="utf-8", newline="\n")
+            write_config_text(
+                self.project_root, self.config_file, config_template, comment_copy=False
+            )
             console.print(f"[dim]Created {self.config_file.relative_to(self.project_root)}[/dim]")
-
-        # Ensure .gitignore includes .dlt/secrets.toml
-        self._update_gitignore()
 
     def _update_gitignore(self) -> None:
         """
@@ -255,21 +263,15 @@ truncate_staging_dataset = true
             secrets: Dictionary of secrets to save
             merge: If True, merge with existing secrets. If False, overwrite completely.
         """
-        # Ensure .dlt directory exists
-        self.dlt_dir.mkdir(exist_ok=True)
-
-        # Load existing secrets if merging
-        if merge and self.secrets_file.exists():
-            existing_secrets = self.load_secrets()
-            # Deep merge
-            merged = self._deep_merge(existing_secrets, secrets)
-        else:
-            merged = secrets
-
-        # Write to file
-        text = toml.dumps(merged)
-        keep_comment_copy(self.secrets_file, text)
-        write_private_text(self.secrets_file, text)
+        # Read, merge and write with no other change in between
+        with config_transaction(self.project_root):
+            if merge and self.secrets_file.exists():
+                merged = self._deep_merge(self.load_secrets(), secrets)
+            else:
+                merged = secrets
+            write_config_text(
+                self.project_root, self.secrets_file, toml.dumps(merged), private=True
+            )
 
         console.print("[green]✓[/green] Saved credentials to .dlt/secrets.toml")
 
@@ -281,21 +283,13 @@ truncate_staging_dataset = true
             config: Dictionary of config to save
             merge: If True, merge with existing config. If False, overwrite completely.
         """
-        # Ensure .dlt directory exists
-        self.dlt_dir.mkdir(exist_ok=True)
-
-        # Load existing config if merging
-        if merge and self.config_file.exists():
-            existing_config = self.load_config()
-            # Deep merge
-            merged = self._deep_merge(existing_config, config)
-        else:
-            merged = config
-
-        # Write to file
-        text = toml.dumps(merged)
-        keep_comment_copy(self.config_file, text)
-        write_text_atomic(self.config_file, text)
+        # Read, merge and write with no other change in between
+        with config_transaction(self.project_root):
+            if merge and self.config_file.exists():
+                merged = self._deep_merge(self.load_config(), config)
+            else:
+                merged = config
+            write_config_text(self.project_root, self.config_file, toml.dumps(merged))
 
         console.print("[green]✓[/green] Saved config to .dlt/config.toml")
 
