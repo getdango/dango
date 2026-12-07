@@ -6,7 +6,6 @@ Supports CSV, JSON, JSONL, and Parquet formats via DuckDB's native readers.
 """
 
 import contextlib
-import glob
 import os
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -22,6 +21,7 @@ from dango.exceptions import CSVSchemaMismatchError
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
+from dango.ingestion.file_listing import list_source_files
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -72,6 +72,15 @@ def _file_changed(
     return not timezone_shift
 
 
+# What a file whose column names hold control characters (UTF-16 without a mark, a binary file) says
+_NOT_TEXT_REASON = "the file is not text (its column names hold control characters)"
+
+
+def _has_control_character(name: str) -> bool:
+    """True if *name* has a control character other than tab, line feed or carriage return."""
+    return any((ord(ch) < 32 and ch not in "\t\n\r") or ord(ch) == 127 for ch in name)
+
+
 class CSVLoader:
     """
     Incremental CSV loader with metadata tracking
@@ -100,11 +109,19 @@ class CSVLoader:
         self._date_failures: dict[str, Exception] = {}  # files whose dates do not match it
         self.date_warnings: list[str] = []  # ambiguous dates found by the current load()
         self.dates_scanned = False  # the current load() looked at a CSV file's dates
+        self._unreadable: set[str] = set()  # files pre-validation could not read (left out)
 
-    def _record_failed_file(self, filepath: str, error: BaseException) -> None:
-        """Remember that *filepath* failed to load, with a short reason holding none of its rows."""
+    def _record_failed_file(
+        self, filepath: str, error: BaseException | None, reason: str | None = None
+    ) -> None:
+        """Remember that *filepath* failed to load, with a short reason holding none of its rows.
+
+        *reason* (fixed Dango wording) is used as given; otherwise it is described from *error*.
+        """
         name = os.path.basename(filepath)
-        reason = redacted_error_text(self.project_root, describe_file_error(error))
+        if reason is None:
+            reason = describe_file_error(error) if error is not None else "the file failed"
+        reason = redacted_error_text(self.project_root, reason)
         reason = " ".join(reason.split())
         if len(reason) > _MAX_REASON_CHARS:
             reason = f"{reason[:_MAX_REASON_CHARS]}..."
@@ -191,6 +208,7 @@ class CSVLoader:
         console.print(f"📄 Loading file source: {source_name}")
         self.failed_files, self.empty_files, self.date_warnings = [], [], []
         self.dates_scanned = False
+        self._unreadable = set()
         record = record_as or source_name
 
         # Resolve directory path (relative to project root if not absolute)
@@ -203,17 +221,10 @@ class CSVLoader:
 
         # Get current files matching pattern
         pattern = str(directory / config.file_pattern)
-        all_matched_files = sorted(glob.glob(pattern))
-
-        # Filter to supported formats only
-        current_files = []
-        for f in all_matched_files:
-            ext = Path(f).suffix.lower()
-            if ext in SUPPORTED_READ_FUNCTIONS:
-                current_files.append(f)
-            elif ext:  # Skip directories (no extension)
-                console.print(f"  ⚠️  Skipping unsupported format: {Path(f).name}")
-
+        listing = list_source_files(directory, config.file_pattern, SUPPORTED_READ_FUNCTIONS)
+        current_files = listing.files
+        for note in listing.notes:
+            console.print(f"  ⚠️  {escape(note)}")
         # Rows are tracked by file name, so same-named files would overwrite each other
         by_name = self._group_by_name(current_files)
         dupes = {n: paths for n, paths in by_name.items() if len(paths) > 1}
@@ -238,11 +249,19 @@ class CSVLoader:
         # A previously loaded file that still exists (but no longer matches) and shares
         # a name with a current file is the same ambiguity; a gone file is a normal delete.
         prev_loaded = conn.execute(
-            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status = 'loaded'",
+            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
         ).fetchall()
         current_set = set(current_files)
         loaded_paths = {r[0] for r in prev_loaded}
+        # A link that cannot be followed is named in the result (a full refresh must not swap
+        # it away); a lock file is only noted
+        loaded_names = {os.path.basename(p) for p in loaded_paths}
+        for left_out, why in listing.failed.items():
+            kept_rows = (
+                "; its earlier rows were kept" if os.path.basename(left_out) in loaded_names else ""
+            )
+            self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
         for (old_path,) in prev_loaded:
             if old_path not in current_set and os.path.exists(old_path):
                 clash = by_name.get(os.path.basename(old_path))
@@ -260,6 +279,15 @@ class CSVLoader:
 
         # Classify files
         classified = self._classify_files(conn, record, current_files)
+        # A file left out of the listing keeps the rows it already has (it is not a deleted file)
+        left_out_names = {os.path.basename(p) for p in listing.kept}
+        # (by path; by name only for a name no loading file has, since rows are keyed by name)
+        classified["deleted"] = [
+            f
+            for f in classified["deleted"]
+            if f not in listing.kept
+            and (os.path.basename(f) not in left_out_names or os.path.basename(f) in by_name)
+        ]
 
         console.print(
             f"  New: {len(classified['new'])} | "
@@ -337,7 +365,9 @@ class CSVLoader:
 
         if not table_exists and (classified["new"] or classified["updated"]):
             readable = [f for f, _m in classified["new"] + classified["updated"]]
-            readable = [f for f in readable if f not in self._date_failures]
+            readable = [
+                f for f in readable if f not in self._date_failures and f not in self._unreadable
+            ]
             if readable:
                 self._create_table_from_file(conn, readable[0], target_table, source_name)
 
@@ -351,14 +381,16 @@ class CSVLoader:
         }
 
         try:
-            # A moved file (old path gone, same name) must have its old rows removed before
-            # the new copy loads; the later name-keyed delete would otherwise hit the new rows.
-            # Already-deleted paths linger in "deleted" and must never delete by name again.
+            # A moved file (old path gone, same name): its old rows are removed in the same
+            # transaction that loads the new copy (`replaces`), so a copy that fails to load
+            # leaves them in place. Already-deleted paths linger in "deleted" and must never
+            # delete by name again.
+            replaces: dict[str, list[str]] = {}
             if table_exists:
                 loading = {
                     os.path.basename(f) for f, _m in classified["new"] + classified["updated"]
                 }
-                replaced, kept = [], []
+                kept = []
                 for f in classified["deleted"]:
                     name = os.path.basename(f)
                     if name not in by_name:
@@ -366,16 +398,17 @@ class CSVLoader:
                     elif f in loaded_paths and name in loading:
                         # 0-row/unreadable copy: normal delete (empty-replace block applies)
                         if self._has_rows(conn, by_name[name][0]):
-                            replaced.append(f)
+                            replaces.setdefault(name, []).append(f)
                         else:
                             kept.append(f)
-                for filepath in replaced:
-                    if self._delete_file_data(conn, filepath, target_table, record):
-                        stats["deleted"] += 1
                 classified["deleted"] = kept
+
+            ok_paths = {f for f, _m in classified["unchanged"]}
 
             # Load new files
             for filepath, _metadata in classified["new"]:
+                if filepath in self._unreadable:
+                    continue
                 if self._load_new_file(
                     conn,
                     filepath,
@@ -383,11 +416,16 @@ class CSVLoader:
                     source_name,
                     skip_schema_check=allow_schema_changes,
                     record_as=record,
+                    replaces=replaces.get(os.path.basename(filepath)),
                 ):
                     stats["new"] += 1
+                    stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
+                    ok_paths.add(filepath)
 
             # Reload updated files
             for filepath, _metadata in classified["updated"]:
+                if filepath in self._unreadable:
+                    continue
                 if self._reload_updated_file(
                     conn,
                     filepath,
@@ -395,8 +433,27 @@ class CSVLoader:
                     source_name,
                     skip_schema_check=allow_schema_changes,
                     record_as=record,
+                    replaces=replaces.get(os.path.basename(filepath)),
                 ):
                     stats["updated"] += 1
+                    stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
+                    ok_paths.add(filepath)
+
+            # A path that is the same real file as another match is dropped from the table only
+            # once the file kept in its place is there (loaded now or already unchanged)
+            classified["deleted"] = [
+                f
+                for f in classified["deleted"]
+                if f not in listing.duplicates or listing.duplicates[f] in ok_paths
+            ]
+
+            # Rows are deleted by file name: an older record sharing the name of a file that was
+            # left out, could not be read or failed this run must not delete that file's rows
+            protected = {os.path.basename(p) for p in listing.kept | self._unreadable}
+            protected |= {entry["file"] for entry in self.failed_files}
+            classified["deleted"] = [
+                f for f in classified["deleted"] if os.path.basename(f) not in protected
+            ]
 
             # Empty-replace protection: loads are done, deletions are the last write.
             if not allow_empty_replace and table_exists and classified["deleted"]:
@@ -716,6 +773,8 @@ class CSVLoader:
             )
             columns = [col[0] for col in conn.execute(f"DESCRIBE {temp_view}").fetchall()]
             conn.execute(f"DROP VIEW {temp_view}")
+            if any(_has_control_character(col) for col in columns):
+                raise OSError(0, _NOT_TEXT_REASON)
             return columns
         except Exception as e:
             reraise_if_interrupt(e)
@@ -875,14 +934,25 @@ class CSVLoader:
         filepaths = [f[0] for f in files]
 
         # Get schema from first file (or existing table)
+        reference_file: str | None = None
         if table_exists:
             # Incremental load: all files must match existing table
             reference_columns = self._get_table_columns(conn, target_table)
             reference_name = "existing table"
         else:
-            # First load: all files must match first file
-            reference_columns = self._get_file_columns(conn, filepaths[0])
-            reference_name = os.path.basename(filepaths[0])
+            # First load: all files must match the first file that can be read
+            reference_columns = []
+            for candidate in filepaths:
+                try:
+                    reference_columns = self._get_file_columns(conn, candidate)
+                except FileReadError as unreadable:
+                    self._leave_out_unreadable(candidate, unreadable)
+                    continue
+                reference_file = candidate
+                break
+            if reference_file is None:
+                return {}
+            reference_name = os.path.basename(reference_file)
 
         reference_set = set(reference_columns)
 
@@ -894,8 +964,8 @@ class CSVLoader:
         for filepath in filepaths:
             filename = os.path.basename(filepath)
 
-            # Skip reference file for first load
-            if not table_exists and filepath == filepaths[0]:
+            # Skip the reference file for first load, and files already found unreadable
+            if filepath in self._unreadable or (not table_exists and filepath == reference_file):
                 continue
 
             try:
@@ -932,9 +1002,11 @@ class CSVLoader:
                     # _load_new_file/_reload_updated_file skip _validate_schema_match
                     # entirely (skip_schema_check=allow_schema_changes) on this path.
                     self._check_column_types(conn, filepath, target_table, source_name)
+            except FileReadError as unreadable:
+                # One unreadable file leaves only itself out; the others load
+                self._leave_out_unreadable(filepath, unreadable)
             except Exception as e:
                 reraise_if_interrupt(e)
-                # If we can't read the file schema, treat as mismatch
                 shown = str(e) if isinstance(e, CSVSchemaMismatchError) else describe_file_error(e)
                 mismatched_files.append({"filename": filename, "error": shown})
 
@@ -999,6 +1071,14 @@ class CSVLoader:
             raise CSVSchemaMismatchError("\n".join(error_lines))
 
         return all_new_columns
+
+    def _leave_out_unreadable(self, filepath: str, error: FileReadError) -> None:
+        """Record a file whose columns cannot be read as failed and keep it out of this load."""
+        console.print(
+            f"    ❌ Failed to read {os.path.basename(filepath)}: {self._printable_error(error)}"
+        )
+        self._unreadable.add(filepath)
+        self._record_failed_file(filepath, error)
 
     @staticmethod
     def _schema_fix_instructions(source_name: str) -> list[str]:
@@ -1237,8 +1317,13 @@ class CSVLoader:
         source_name: str,
         skip_schema_check: bool = False,
         record_as: str | None = None,
+        replaces: list[str] | None = None,
     ) -> bool:
-        """Load a new file; its file record is written under *record_as* (default *source_name*)"""
+        """Load a new file; its file record is written under *record_as* (default *source_name*).
+
+        *replaces* are old paths of a moved file with this name: their rows and records go in
+        the same transaction as the new rows, so a failed load keeps them.
+        """
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
@@ -1283,6 +1368,7 @@ class CSVLoader:
             # between them keeps neither, so the next sync loads the file exactly once.
             conn.execute("BEGIN TRANSACTION")
             try:
+                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
                 conn.execute(insert_sql)
                 conn.execute(
                     """
@@ -1338,8 +1424,13 @@ class CSVLoader:
         source_name: str,
         skip_schema_check: bool = False,
         record_as: str | None = None,
+        replaces: list[str] | None = None,
     ) -> bool:
-        """Reload an updated file (transactional); record under *record_as* (default *source_name*)"""
+        """Reload an updated file (transactional); record under *record_as* (default *source_name*)
+
+        *replaces* are old paths of a moved file with this name, marked deleted in the same
+        transaction (the delete below already clears the rows).
+        """
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
@@ -1370,12 +1461,21 @@ class CSVLoader:
             if row_count == 0:
                 console.print(f"    ⚠️  Skipping {filename} (0 rows, keeping old version)")
                 conn.execute(f"DROP TABLE {temp_table}")
+                self._record_failed_file(
+                    filepath,
+                    None,
+                    reason="the file now has no rows (empty or header only); its earlier rows "
+                    "were kept",
+                )
                 return False
 
             # Atomic swap
             conn.execute("BEGIN TRANSACTION")
 
             try:
+                # A moved file's old paths go first: the delete below is by name
+                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
+
                 # Delete old data
                 conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
 
@@ -1425,6 +1525,18 @@ class CSVLoader:
             self._record_failed_file(filepath, e)
             return False
 
+    def _drop_replaced(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        replaces: list[str] | None,
+        target_table: str,
+        record: str,
+    ) -> None:
+        """Inside the load transaction: remove the rows and records of a moved file's old paths."""
+        for old_path in replaces or []:
+            if not self._delete_file_data(conn, old_path, target_table, record):
+                raise RuntimeError("could not remove the rows of the file's earlier location")
+
     def _delete_file_data(
         self,
         conn: duckdb.DuckDBPyConnection,
@@ -1461,10 +1573,6 @@ def check_duplicate_filenames(project_root: Path, config: CSVSourceConfig) -> di
     directory = config.directory
     if not directory.is_absolute():
         directory = project_root / directory
-    files = [
-        f
-        for f in sorted(glob.glob(str(directory / config.file_pattern)))
-        if Path(f).suffix.lower() in SUPPORTED_READ_FUNCTIONS
-    ]
+    files = list_source_files(directory, config.file_pattern, SUPPORTED_READ_FUNCTIONS).files
     dupes = {n: p for n, p in CSVLoader._group_by_name(files).items() if len(p) > 1}
     return CSVLoader._duplicate_filename_error(directory, dupes) if dupes else None
