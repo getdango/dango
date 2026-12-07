@@ -1,0 +1,213 @@
+"""tests/unit/test_file_load_temp_leftovers.py
+
+A killed file load leaves no `_temp_*` table in the warehouse, and older leftovers are removed only when proven.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from dango.config.models import CSVSourceConfig, DataSource, SourceType
+from dango.ingestion.dlt_runner import DltPipelineRunner
+
+pytestmark = pytest.mark.unit
+
+NAME = "orders"
+SCHEMA = f"raw_{NAME}"
+REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    folder = tmp_path / "proj" / "uploads"
+    folder.mkdir(parents=True)
+    (folder / "a.csv").write_text("id,item\n1,a\n2,b\n", encoding="utf-8")
+    (folder / "b.csv").write_text("id,item\n3,c\n", encoding="utf-8")
+    return tmp_path / "proj"
+
+
+def _source(root: Path, name: str = NAME) -> DataSource:
+    cfg = CSVSourceConfig(directory=root / "uploads", file_pattern="*.csv")
+    return DataSource(name=name, type=SourceType.CSV, csv=cfg)
+
+
+def _sync(root: Path, name: str = NAME) -> dict:
+    return DltPipelineRunner(root)._run_csv_source(_source(root, name))
+
+
+def _db(root: Path) -> Path:
+    return root / "data" / "warehouse.duckdb"
+
+
+def _sql(root: Path, sql: str) -> list[tuple]:
+    con = duckdb.connect(str(_db(root)))
+    try:
+        return con.execute(sql).fetchall()
+    finally:
+        con.close()
+
+
+def _main_tables(root: Path) -> set[str]:
+    rows = _sql(
+        root,
+        "SELECT schema_name || '.' || table_name FROM duckdb_tables() "
+        "WHERE database_name = current_database() AND NOT temporary",
+    )
+    rows += _sql(
+        root,
+        "SELECT schema_name || '.' || view_name FROM duckdb_views() "
+        "WHERE database_name = current_database() AND NOT internal",
+    )
+    return {r[0] for r in rows}
+
+
+def _plant(root: Path, name: str, filename: str, schema: str = "main", shape: str = "loader"):
+    """A table shaped like the loader's per-file copy (or another shape), as old versions left."""
+    data = (root / "uploads" / "a.csv").as_posix()
+    meta = (
+        f"'{filename}' AS _dango_filename, TIMESTAMP '2026-01-01 00:00:00' AS _dango_file_mtime, "
+        "CURRENT_TIMESTAMP AS _dango_loaded_at, false AS _dango_deleted"
+    )
+    select = {
+        "loader": f"*, {meta}",  # exactly what the loader's per-file copy holds
+        "plain": "*",
+        "reordered": f"{meta}, *",
+        "view": f"*, {meta}",
+    }[shape]
+    kind = "VIEW" if shape == "view" else "TABLE"
+    _db(root).parent.mkdir(parents=True, exist_ok=True)
+    _sql(
+        root,
+        f'CREATE SCHEMA IF NOT EXISTS "{schema}"; '
+        f'CREATE {kind} "{schema}"."{name}" AS SELECT {select} FROM read_csv(\'{data}\')',
+    )
+
+
+# --- No leftover after a hard kill -------------------------------------------------------------
+
+
+CHILD = textwrap.dedent(
+    """
+    import os, sys
+    from pathlib import Path
+    from dango.config.models import CSVSourceConfig, DataSource, SourceType
+    from dango.ingestion.csv_loader import CSVLoader
+    from dango.ingestion.dlt_runner import DltPipelineRunner
+
+    def die(*args, **kwargs):
+        os._exit(137)  # a hard kill: no cleanup runs
+
+    CSVLoader._build_insert_select = die  # the per-file copy exists at this point
+    root = Path(sys.argv[1])
+    cfg = CSVSourceConfig(directory=root / "uploads", file_pattern="*.csv")
+    src = DataSource(name="orders", type=SourceType.CSV, csv=cfg)
+    DltPipelineRunner(root)._run_csv_source(src)
+    """
+)
+
+
+def test_a_hard_kill_during_a_file_load_leaves_no_temp_table(root: Path) -> None:
+    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    done = subprocess.run(
+        [sys.executable, "-c", CHILD, str(root)], env=env, capture_output=True, timeout=120
+    )
+    assert done.returncode == 137, done.stderr.decode(errors="replace")
+
+    assert not [t for t in _main_tables(root) if "_temp_" in t]
+
+
+def test_a_normal_load_still_loads_every_row(root: Path) -> None:
+    assert _sync(root)["status"] == "success"
+
+    assert _sql(root, f"SELECT COUNT(*) FROM {SCHEMA}.{NAME}") == [(3,)]
+    assert not [t for t in _main_tables(root) if "_temp_" in t]
+
+
+# --- Leftovers of older versions ---------------------------------------------------------------
+
+
+def test_a_proven_leftover_of_a_loaded_file_is_removed_by_the_next_sync(root: Path) -> None:
+    assert _sync(root)["status"] == "success"
+    _plant(root, f"_temp_{NAME}_1700000000", "a.csv")
+    _plant(root, "_temp_schema_1700000001", "b.csv")
+
+    assert _sync(root)["status"] == "success"
+
+    assert not [t for t in _main_tables(root) if "_temp_" in t]
+    assert _sql(root, f"SELECT COUNT(*) FROM {SCHEMA}.{NAME}") == [(3,)]
+
+
+def test_a_leftover_of_a_file_this_sync_loads_is_removed(root: Path) -> None:
+    _plant(root, f"_temp_{NAME}_1700000000", "a.csv")  # killed during the very first load
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main._temp_{NAME}_1700000000" not in _main_tables(root)
+
+
+def test_a_leftover_of_a_file_that_is_not_loaded_is_kept(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _sync(root)["status"] == "success"
+    _plant(root, f"_temp_{NAME}_1700000000", "gone.csv")  # its file was removed since
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main._temp_{NAME}_1700000000" in _main_tables(root)
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"_temp_{NAME}_1700000000" in out
+    assert "DROP TABLE" in out
+
+
+@pytest.mark.parametrize(
+    ("schema", "name", "shape"),
+    [
+        ("main", "_temp_items_1700000000", "loader"),  # another source's leftover
+        ("main", f"_temp_{NAME}_2023_1700000000", "loader"),  # source `orders_2023`
+        ("main", f"_temp_{NAME}_1700000000", "plain"),  # no loader columns: not Dango's
+        ("main", f"_temp_{NAME}_1700000000", "reordered"),  # columns not as the loader writes
+        ("main", f"_temp_{NAME}_1700000000", "view"),  # a view is never ours
+        (SCHEMA, f"_temp_{NAME}_1700000000", "loader"),  # not where the loader wrote them
+        ("main", f"_temp_{NAME}_x1700000000", "loader"),  # not the loader's name
+        ("main", f"my_temp_{NAME}_1700000000", "loader"),
+    ],
+)
+def test_an_unproven_lookalike_is_never_removed(
+    root: Path, schema: str, name: str, shape: str
+) -> None:
+    assert _sync(root)["status"] == "success"
+    _plant(root, name, "a.csv", schema=schema, shape=shape)
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"{schema}.{name}" in _main_tables(root)
+
+
+def test_another_sources_leftover_survives_its_neighbours_sync(root: Path) -> None:
+    assert _sync(root, "items")["status"] == "success"
+    assert _sync(root)["status"] == "success"
+    _plant(root, "_temp_items_1700000000", "a.csv")
+
+    assert _sync(root)["status"] == "success"  # orders, not items
+
+    assert "main._temp_items_1700000000" in _main_tables(root)
+    assert _sync(root, "items")["status"] == "success"
+    assert "main._temp_items_1700000000" not in _main_tables(root)
+
+
+def test_nothing_is_removed_when_the_load_failed(root: Path) -> None:
+    assert _sync(root)["status"] == "success"
+    _plant(root, f"_temp_{NAME}_1700000000", "a.csv")
+    (root / "uploads" / "c.csv").write_text("other,columns,here\n1,2,3\n", encoding="utf-8")
+
+    result = _sync(root)
+
+    assert result["status"] not in ("success",)
+    assert f"main._temp_{NAME}_1700000000" in _main_tables(root)
