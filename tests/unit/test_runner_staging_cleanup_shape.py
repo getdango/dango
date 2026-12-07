@@ -120,8 +120,8 @@ class TestOtherContentsAreKept:
         self, tmp_path: Path
     ) -> None:
         root = project(tmp_path, "p", entry_of("dlt_native", "a"))
-        plant(root, "a_staging", MERGE_STAGING)
-        plant(root, "raw_a_staging", MERGE_STAGING)
+        plant(root, "a_staging", MERGE_STAGING, proven=True)  # with dlt's record
+        plant(root, "raw_a_staging", MERGE_STAGING, proven=True)
 
         with unreadable("a_staging"):
             sync_a(root)

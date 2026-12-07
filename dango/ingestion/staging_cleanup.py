@@ -6,11 +6,19 @@ and when a staged full refresh must not run because it would drop a schema it di
 end of a sync only a schema shaped like dlt's merge staging is dropped. A schema a configured
 source loads into is never dropped: a source called `a_staging` writes `raw_a_staging`, the same
 name dlt uses for the merge-staging tables of source `a`, and dlt empties same-named tables there
-after every sync of `a`, so `a` is not synced while that source exists. Local code: runs on Windows, macOS and Linux.
+after every sync of `a`, so `a` is not synced while that source exists.
+
+No schema is dropped with CASCADE. Tables are dropped one by one and then the schema, which DuckDB
+refuses while anything else is in it or depends on it. Only a table dlt's record of the schema
+names is taken to be dlt's: without a record that can be read, everything is kept. Local code: runs
+on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
 
+import base64
+import json
+import zlib
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -28,6 +36,7 @@ logger = get_logger(__name__)
 __all__ = [
     "MergeStagingRefused",
     "drop_merge_staging_schemas",
+    "drop_refresh_staging_schemas",
     "merge_staging_refusal",
     "staged_refresh_claim_refusal",
     "staged_refresh_content_refusal",
@@ -39,6 +48,8 @@ __all__ = [
 _DLT_VERSION_TABLE = "_dlt_version"
 # dlt records every load in this table of a dataset; its merge-staging schemas never have it
 _DLT_LOADS_TABLE = "_dlt_loads"
+# dlt's own tables
+_DLT_TABLES = (_DLT_VERSION_TABLE, _DLT_LOADS_TABLE, "_dlt_pipeline_state")
 
 
 def _claimed_by_configuration(project_root: Path, given: Iterable[DataSource]) -> set[str] | None:
@@ -96,8 +107,48 @@ def _is_merge_staging(tables: Iterable[str]) -> bool:
     return _DLT_VERSION_TABLE in names and _DLT_LOADS_TABLE not in names
 
 
+def _recorded_tables(connection: Any, schema: str) -> set[str] | None:
+    """Lower-case names of the tables dlt recorded writing in *schema* (None: no record to read).
+
+    `_dlt_version` holds every version of the schema dlt wrote there, as JSON, or compressed when
+    it is too long for a text column. Any other failure to read it raises.
+    """
+    import duckdb  # lazy, as in the runner
+
+    table = f"{quote_identifier(schema)}.{quote_identifier(_DLT_VERSION_TABLE)}"
+    try:
+        rows = connection.execute('SELECT "schema" FROM query_table(?)', [table]).fetchall()
+        names = set(_DLT_TABLES)
+        for (stored,) in rows:
+            try:
+                stored = zlib.decompress(base64.b64decode(stored, validate=True)).decode("utf-8")
+            except ValueError:
+                pass  # not base64: plain JSON
+            names.update(str(name).lower() for name in json.loads(stored)["tables"])
+    except (duckdb.BinderException, zlib.error, ValueError, KeyError, TypeError):
+        return None
+    return names if rows else None
+
+
+def _not_dlts(connection: Any, schema: str, tables: list[str]) -> list[str]:
+    """Those of *tables* (all the tables and views of *schema*) not shown to be dlt's.
+
+    Without a `_dlt_version` that holds a record that can be read, that is all of them.
+    """
+    if _DLT_VERSION_TABLE not in {table.lower() for table in tables}:
+        return tables
+    recorded = _recorded_tables(connection, schema)
+    return tables if recorded is None else [t for t in tables if t.lower() not in recorded]
+
+
+def _drop_tables(connection: Any, schema: str, tables: Iterable[str]) -> None:
+    """Drop *tables* of *schema* one by one, `_dlt_version` last: what is left stays recognisable."""
+    for table in sorted(tables, key=lambda name: name.lower() == _DLT_VERSION_TABLE):
+        connection.execute(f"DROP TABLE {quote_identifier(schema)}.{quote_identifier(table)}")
+
+
 def _drop_if_merge_staging(connection: Any, schema: str) -> bool:
-    """Drop *schema* if it is empty or holds dlt's `_dlt_version` and no `_dlt_loads`."""
+    """Drop *schema* if it is empty or holds only what dlt's merge staging holds."""
     import duckdb  # lazy, as in the runner
 
     drop = f"DROP SCHEMA IF EXISTS {quote_identifier(schema)}"
@@ -108,10 +159,19 @@ def _drop_if_merge_staging(connection: Any, schema: str) -> bool:
         return True
     except duckdb.DependencyException:
         pass
-    if not _is_merge_staging(_tables_in(connection, schema)):
+    tables = _tables_in(connection, schema)
+    if not _is_merge_staging(tables) or _not_dlts(connection, schema, tables):
         logger.debug("staging_schema_kept_not_merge_staging", schema=schema)
         return False
-    connection.execute(f"{drop} CASCADE")
+    # All or nothing: dlt does not recreate a table its `_dlt_version` still records
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        _drop_tables(connection, schema, tables)
+        connection.execute(drop)
+        connection.execute("COMMIT")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
     return True
 
 
@@ -121,7 +181,8 @@ def drop_merge_staging_schemas(connection: Any, schemas: Iterable[str]) -> list[
     A name alone does not show who made a schema: a hand-made schema, or the kept data of a removed
     source called `<x>_staging`, has the same name as the merge staging of source `x`. What dlt
     leaves there is `_dlt_version` plus copies of the merged tables, or nothing when a load was
-    interrupted before creating them. Anything else is kept, as is a schema that cannot be read.
+    interrupted before creating them. A schema holding anything else (or that something elsewhere
+    depends on) is kept whole, as is one that cannot be read.
     An empty schema made by hand cannot be told apart from an empty one left by dlt.
     """
     dropped = []
@@ -132,6 +193,24 @@ def drop_merge_staging_schemas(connection: Any, schemas: Iterable[str]) -> list[
         except Exception as exc:
             logger.debug("staging_schema_kept_on_error", schema=schema, error=type(exc).__name__)
     return dropped
+
+
+def drop_refresh_staging_schemas(connection: Any, schemas: Iterable[str]) -> None:
+    """Remove what a staged full refresh made in *schemas*, and each schema that is then empty.
+
+    dlt's tables go even when something else keeps the schema, so that no staged row is carried into
+    a later refresh. Tables dlt did not make, other objects, and what depends on them, stay.
+    """
+    import duckdb  # lazy, as in the runner
+
+    for schema in schemas:
+        tables = _tables_in(connection, schema)
+        others = set(_not_dlts(connection, schema, tables))
+        _drop_tables(connection, schema, [t for t in tables if t not in others])
+        try:
+            connection.execute(f"DROP SCHEMA IF EXISTS {quote_identifier(schema)}")
+        except duckdb.DependencyException:
+            logger.debug("refresh_staging_schema_kept_not_empty", schema=schema)
 
 
 class MergeStagingRefused(Exception):
@@ -296,15 +375,15 @@ def staged_refresh_claim_refusal(
 def staged_refresh_content_refusal(
     connection: Any, source_name: str, schemas: Iterable[str]
 ) -> str | None:
-    """Why the staged full refresh must not drop one of *schemas* (None: nothing foreign in them).
+    """Why the staged full refresh must not use one of *schemas* (None: nothing foreign in them).
 
-    A schema left by an earlier refresh is empty or holds dlt's `_dlt_version` table. Tables or
-    views without it were not made by a refresh. Data that dlt itself loaded cannot be told apart
-    from a leftover; sources.yml is what protects that (`staged_refresh_claim_refusal`).
+    A schema left by an earlier refresh is empty or holds dlt's `_dlt_version` table and the tables
+    it records. Other tables or views were not made by a refresh. Data that dlt itself loaded cannot
+    be told apart from a leftover; sources.yml is what protects that (`staged_refresh_claim_refusal`).
     """
     for schema in schemas:
-        tables = _tables_in(connection, schema)
-        if not tables or _DLT_VERSION_TABLE in {table.lower() for table in tables}:
+        tables = _not_dlts(connection, schema, _tables_in(connection, schema))
+        if not tables:
             continue
         shown = ", ".join(tables[:5]) + (f" and {len(tables) - 5} more" if len(tables) > 5 else "")
         return (

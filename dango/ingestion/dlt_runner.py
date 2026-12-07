@@ -58,6 +58,11 @@ from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
     sigterm_as_interrupt,
 )
+from dango.ingestion.pending_refresh import (
+    put_back_resource_state,
+    unreloaded_resource_state,
+    unreloaded_rows_refusal,
+)
 from dango.ingestion.possible_duplicates import (
     WarningNotSaved,
     apply_to_result,
@@ -73,6 +78,7 @@ from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
     MergeStagingRefused,
     drop_merge_staging_schemas,
+    drop_refresh_staging_schemas,
     merge_staging_refusal,
     staged_refresh_claim_refusal,
     staged_refresh_content_refusal,
@@ -555,6 +561,16 @@ class DltPipelineRunner:
             "rows_loaded": 0,
             "uses_replace_mode": uses_replace_mode,
         }
+
+    def _unreloaded_refusal(
+        self, pipeline: Any, source: Any, source_name: str
+    ) -> dict[str, Any] | None:
+        """Failed result when a full refresh would discard rows it does not reload, or None."""
+        refusal = unreloaded_rows_refusal(pipeline, source, source_name)
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
 
     def _load_credentials(self):
         """
@@ -1486,6 +1502,10 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
+        # A full refresh discards waiting rows: not those of a resource it does not reload
+        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+            return {**refused, "uses_replace_mode": uses_replace_mode}
+
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
 
@@ -1528,6 +1548,7 @@ class DltPipelineRunner:
                 )
             else:
                 console.print("  🔄 Full refresh: dropping pipeline state")
+                kept_state = unreloaded_resource_state(pipeline, source)
                 try:
                     pipeline.drop()
                 except Exception as e:
@@ -1551,6 +1572,12 @@ class DltPipelineRunner:
                     destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
                     dataset_name=dataset_name,
                 )
+                try:
+                    put_back_resource_state(pipeline, kept_state)
+                except Exception:
+                    # Stop before anything loads; put the state back as it was.
+                    self._restore_dlt_state(state_backup)
+                    raise
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
@@ -2082,6 +2109,10 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
+        # A full refresh discards waiting rows: not those of a resource it does not reload
+        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+            return {**refused, "uses_replace_mode": uses_replace_mode}
+
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)
 
@@ -2124,6 +2155,7 @@ class DltPipelineRunner:
                 )
             else:
                 console.print("  🔄 Full refresh: dropping pipeline state")
+                kept_state = unreloaded_resource_state(pipeline, source)
                 try:
                     pipeline.drop()
                 except Exception as e:
@@ -2150,6 +2182,12 @@ class DltPipelineRunner:
                     destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
                     dataset_name=dataset_name,
                 )
+                try:
+                    put_back_resource_state(pipeline, kept_state)
+                except Exception:
+                    # Stop before anything loads; put the state back as it was.
+                    self._restore_dlt_state(state_backup)
+                    raise
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
@@ -3702,8 +3740,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     project_root=self.project_root,
                 )
                 try:
-                    db.execute(f'DROP SCHEMA IF EXISTS "{staging_dataset_name}" CASCADE')
-                    db.execute(f'DROP SCHEMA IF EXISTS "{staging_internal_dataset}" CASCADE')
+                    drop_refresh_staging_schemas(
+                        db, [staging_dataset_name, staging_internal_dataset]
+                    )
                 finally:
                     db.close()
             except Exception as e:

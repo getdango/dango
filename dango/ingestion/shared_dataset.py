@@ -3,8 +3,8 @@
 Sources can load into one dataset (a `dlt_native` `dataset_name`). A staged `--full-refresh`, and the
 full refresh of a file source, drop or empty tables of that dataset. In a dataset that another source
 also loads into, Dango cannot tell whose rows a table holds, so they are refused when one of those
-tables already exists; tables that are not there yet are created. Local code: runs on Windows, macOS
-and Linux.
+tables already exists; tables that are not there yet are created. Also the `dango validate` warning
+for sources that share a dlt pipeline name. Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -18,12 +18,12 @@ import duckdb
 
 from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource, SourceType
-from dango.config.source_datasets import schemas_of
+from dango.config.source_datasets import pipeline_name_of, schemas_of
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["shared_dataset_refusal", "shared_dataset_warnings"]
+__all__ = ["shared_dataset_refusal", "shared_dataset_warnings", "shared_pipeline_warnings"]
 
 _RENAME = (
     "Only a dlt_native source can set a dataset_name: give these sources names that lead to "
@@ -164,6 +164,30 @@ def shared_dataset_warnings(sources: Iterable[DataSource]) -> list[tuple[str, st
                 f"Sources '{first.name}' and '{second.name}' share the dataset {dataset}. A plain "
                 "sync of one can change the other's rows, and `dango sync --full-refresh` of "
                 f"either is refused once the tables it would replace exist there. {advice}",
+            )
+        )
+    return found
+
+
+def shared_pipeline_warnings(sources: Iterable[DataSource]) -> list[tuple[str, str]]:
+    """``(source, warning)`` for each pair of sources that use one dlt pipeline name.
+
+    Case is ignored: on macOS and Windows ``KEPT`` and ``kept`` are one pipeline folder.
+    """
+    named = [(source.name, pipeline_name_of(source)) for source in sources]
+    found = []
+    for (first, pipeline), (second, other) in combinations(sorted(named, key=lambda n: n[0]), 2):
+        if pipeline is None or other is None or pipeline.casefold() != other.casefold():
+            continue
+        found.append(
+            (
+                first,
+                f"Sources '{first}' and '{second}' use the same dlt pipeline name '{pipeline}', so "
+                "they share saved positions and rows waiting to load. Give each its own "
+                "pipeline_name. A source whose pipeline name changes starts without its saved "
+                "position, so a plain sync would load its rows a second time: sync both "
+                "successfully first, then run `dango sync <source> --full-refresh` for the renamed "
+                "one before any other sync of it, if it can return its full history.",
             )
         )
     return found
