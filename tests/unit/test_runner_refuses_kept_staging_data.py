@@ -184,6 +184,15 @@ class TestAMergeSyncIsRefused:
         assert ids_in(root, "raw_b") == ONE_TO_FIVE
         assert ids_in(root, "raw_a_staging", "mine") == [1]
 
+    def test_a_replace_sync(self, tmp_path: Path, method: str) -> None:
+        """A replace table loads into the staging schema first, then into the live table."""
+        root = removed_source(tmp_path, method)
+
+        error = assert_refused(sync_all(root, [source_of(method, "a")], disposition="replace"))
+
+        assert "drop the schema raw_a_staging, then sync again" in error
+        assert ids_in(root, "raw_a_staging") == ONE_TO_NINE
+
     def test_a_replace_that_inserts_from_staging(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
     ) -> None:
@@ -417,13 +426,10 @@ class TestANormalProjectIsNeverRefused:
 
         assert merge(root, method)["success_sources"] == ["a"]
 
-    @pytest.mark.parametrize("disposition", ["append", "replace"])
-    def test_a_load_that_does_not_use_the_staging_schema(
-        self, tmp_path: Path, method: str, disposition: str
-    ) -> None:
+    def test_a_load_that_does_not_use_the_staging_schema(self, tmp_path: Path, method: str) -> None:
         root = removed_source(tmp_path, method)
 
-        summary = sync_all(root, [source_of(method, "a")], disposition=disposition)
+        summary = sync_all(root, [source_of(method, "a")], disposition="append")
 
         assert summary["success_sources"] == ["a"], summary
         assert ids_in(root, "raw_a_staging") == ONE_TO_NINE

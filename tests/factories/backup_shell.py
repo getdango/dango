@@ -34,6 +34,7 @@ from tests.factories.server_sync_locks import (
 #: Command prefixes that need a real server; they are recorded and reported as successful.
 _STUBBED_PREFIXES = (
     "systemctl",
+    "systemd-run",  # the restart guard's timer: never armed on the test host
     "docker",
     "curl",
     "chown",

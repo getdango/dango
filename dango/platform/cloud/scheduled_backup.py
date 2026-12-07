@@ -889,13 +889,14 @@ def _check_spaces_reuse(
     _warn_spaces_reuse(spaces_config, daily_ret, weekly_ret, monthly_ret)
     try:
         MARKER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MARKER_FILE.write_text(
+        _replace_file(
+            MARKER_FILE,
             json.dumps(
                 {
                     "initialized": True,
                     "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                 }
-            )
+            ),
         )
     except OSError:  # noqa: BLE001
         pass  # Best-effort — never fail backup for marker file write
@@ -994,7 +995,27 @@ def _write_health_status(success: bool, error: str | None = None) -> None:
             "last_error": error,
             "consecutive_failures": existing.get("consecutive_failures", 0) + 1,
         }
-    HEALTH_FILE.write_text(json.dumps(status, indent=2))
+    _replace_file(HEALTH_FILE, json.dumps(status, indent=2))
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """Write *text* to *path* through a temporary file and a rename (mode 0644).
+
+    A write cut off by a full disk or a kill leaves the previous file whole (never an empty or
+    half-written one) and removes the temporary file when it can.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _raise_system_exit_on_sigterm(_signum: int, _frame: object) -> None:

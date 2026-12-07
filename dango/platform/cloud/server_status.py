@@ -305,9 +305,10 @@ def _get_services(ssh: Any) -> list[ServiceInfo]:
 
     for unit in ("dango-web", "caddy"):
         result = ssh.exec_command(f"systemctl is-active {unit} 2>/dev/null")
-        status = result.stdout.strip() if result.success else "not-found"
-        if not status:
-            status = "not-found"
+        # is-active prints the state and exits non-zero for every state but "active";
+        # exit 4 means there is no such unit (it still prints "inactive").
+        missing = result.exit_code == 4 or not result.stdout.strip()
+        status = "not-found" if missing else result.stdout.strip()
         services.append(ServiceInfo(name=unit, status=status))
 
     # Metabase runs as a Docker container — use docker ps with name filter

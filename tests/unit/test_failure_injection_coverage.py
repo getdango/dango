@@ -56,9 +56,6 @@ NOT_REACHED = {
     "dango.cli.commands.local_backup._checkpoint_database": (
         "runs only when the warehouse has a live WAL file; the scenarios close DuckDB cleanly"
     ),
-    "dango.cli.commands.local_backup._create_safety_backup": (
-        "its only delete removes the safety archive it was writing when that write failed"
-    ),
     "dango.ingestion.csv_loader._empty_replace_block": (
         "undoes this run's added columns when every file is gone and the schema had changed"
     ),
@@ -131,7 +128,7 @@ def test_every_write_site_is_reached_or_explained(tmp_path: Path) -> None:
 def test_the_site_scan_finds_known_writes() -> None:
     """Positive control: the scan sees writes of each kind it looks for."""
     sites = write_sites()
-    assert "sql:ALTER" in sites["dango.ingestion.file_refresh.begin_full_refresh"]
+    assert "sql:ALTER" in sites["dango.ingestion.refresh_outcome._swap"]
     assert "file:rmtree" in sites["dango.ingestion.dlt_runner._cleanup_state_backup"]
     assert "step:load" in sites["dango.ingestion.dlt_runner._load_with_lock"]
     assert "file:replace" in sites["dango.cli.commands.local_backup_files.replace_file"]

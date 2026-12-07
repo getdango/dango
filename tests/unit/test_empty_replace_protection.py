@@ -811,7 +811,7 @@ class TestSchemaInteraction:
         assert "if not uses_replace_mode:" in source
 
         staging_source = inspect.getsource(DltPipelineRunner._full_refresh_via_staging)
-        assert "DROP SCHEMA" in staging_source
+        assert "drop_refresh_staging_schemas(" in staging_source
 
     def test_merge_source_full_refresh_drops_schema(self, tmp_path):
         """Merge source full refresh delegates to _full_refresh_via_staging (updated
@@ -876,8 +876,7 @@ class TestSchemaInteraction:
                 "dango.ingestion.dlt_runner", fromlist=["DltPipelineRunner"]
             ).DltPipelineRunner._full_refresh_via_staging
         )
-        assert "DROP SCHEMA" in staging_source_code
-        assert "CASCADE" in staging_source_code
+        assert "drop_refresh_staging_schemas(" in staging_source_code
 
     def test_replace_source_full_refresh_skips_schema_drop(self, tmp_path):
         """Replace source full refresh does NOT call duckdb to drop schema."""
@@ -1354,8 +1353,8 @@ class TestDropSchemaPresent:
         )
 
         staging_source = inspect.getsource(DltPipelineRunner._full_refresh_via_staging)
-        assert "DROP SCHEMA" in staging_source, (
-            "_full_refresh_via_staging missing DROP SCHEMA CASCADE for staging cleanup"
+        assert "drop_refresh_staging_schemas(" in staging_source, (
+            "_full_refresh_via_staging missing the staging schema cleanup"
         )
 
 

@@ -11,7 +11,8 @@ import yaml
 from rich.console import Console
 from rich.markup import escape
 
-from dango.config.comment_backup import CommentCopyError, keep_comment_copy
+from dango.config.comment_backup import CommentCopyError
+from dango.config.transaction import config_transaction, write_config_text
 from dango.utils.dbt_escaping import needs_identifier_quoting, neutralize_jinja
 
 console = Console()
@@ -33,20 +34,27 @@ class SchemaManager:
         self.dbt_dir = project_root / "dbt"
         self.models_dir = self.dbt_dir / "models"
 
-    def update_schemas_for_models(self, model_names: list[str]) -> None:
+    def update_schemas_for_models(self, model_names: list[str]) -> list[str]:
         """
         Update schema.yml files for list of models
 
         Args:
             model_names: List of model names that were run
+
+        Returns:
+            The models whose schema.yml could not be saved (full disk, read-only file, ...).
+            Each of those files is unchanged.
         """
+        unsaved: list[str] = []
         # Filter to only intermediate/marts models
         for model_name in model_names:
             # Determine layer from manifest or file location
             layer = self._get_model_layer(model_name)
 
             if layer in ["intermediate", "marts"]:
-                self._update_schema_for_model(model_name, layer)
+                if not self._update_schema_for_model(model_name, layer):
+                    unsaved.append(model_name)
+        return unsaved
 
     def _get_model_layer(self, model_name: str) -> str | None:
         """
@@ -66,51 +74,68 @@ class SchemaManager:
             return None
         return found[1] if found else None
 
-    def _update_schema_for_model(self, model_name: str, layer: str) -> None:
+    def _update_schema_for_model(self, model_name: str, layer: str) -> bool:
         """
         Update schema.yml for a specific model
 
         Args:
             model_name: Name of the model
             layer: Layer (intermediate or marts)
+
+        Returns:
+            False when the file could not be saved; True otherwise (also when nothing changed)
         """
         # Get actual columns from DuckDB
         columns = self._introspect_model_columns(model_name, layer)
 
         if not columns:
             # Model doesn't exist in DB yet (run failed?)
-            return
+            return True
 
         # Schema.yml path: the file already documenting this model (may be hand-made or
         # nested), else the layer default
         from dango.transformation.model_docs import resolve_docs_path
         from dango.transformation.model_service import ModelServiceError
 
-        try:
-            schema_path = resolve_docs_path(self.project_root, layer, model_name)
-        except ModelServiceError as e:
-            console.print(
-                f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
+        # The file is read, changed and written as one step (the DuckDB lookup above is not
+        # inside it): the MCP doc tools write the same file, and a change they saved while this
+        # build finished must not be undone.
+        with config_transaction(self.project_root):
+            try:
+                schema_path = resolve_docs_path(self.project_root, layer, model_name)
+            except ModelServiceError as e:
+                console.print(
+                    f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
+                )
+                return True
+
+            # Load existing schema.yml or create new
+            existing_schema = self._load_schema_yml(schema_path)
+
+            # Merge schemas
+            updated_schema, changes = self._merge_schema(
+                model_name, columns, existing_schema, layer
             )
-            return
 
-        # Load existing schema.yml or create new
-        existing_schema = self._load_schema_yml(schema_path)
-
-        # Merge schemas
-        updated_schema, changes = self._merge_schema(model_name, columns, existing_schema, layer)
-
-        # Write updated schema
-        try:
-            self._write_schema_yml(schema_path, updated_schema)
-        except CommentCopyError as e:
-            console.print(
-                f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
-            )
-            return
+            # Write updated schema
+            try:
+                self._write_schema_yml(schema_path, updated_schema)
+            except CommentCopyError as e:
+                console.print(
+                    f"[yellow]⚠️[/yellow]  Skipping schema.yml for {model_name}: {escape(str(e))}"
+                )
+                return True
+            except OSError as e:
+                # Full disk, read-only file, ...: the file is unchanged; the other models go on
+                console.print(
+                    f"[yellow]⚠️[/yellow]  Could not update schema.yml for {model_name}: "
+                    f"{escape(str(e))}"
+                )
+                return False
 
         # Notify user of changes
         self._report_changes(model_name, changes, schema_path)
+        return True
 
     def _introspect_model_columns(self, model_name: str, layer: str) -> list[dict[str, str]]:
         """
@@ -290,9 +315,7 @@ class SchemaManager:
         schema_path.parent.mkdir(parents=True, exist_ok=True)
 
         text = yaml.dump(schema, default_flow_style=False, sort_keys=False, allow_unicode=True)
-        keep_comment_copy(schema_path, text)
-        with open(schema_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        write_config_text(self.project_root, schema_path, text)
 
     def _report_changes(self, model_name: str, changes: dict[str, Any], schema_path: Path) -> None:
         """
@@ -343,13 +366,16 @@ class SchemaManager:
             )
 
 
-def update_model_schemas(project_root: Path, model_names: list[str]) -> None:
+def update_model_schemas(project_root: Path, model_names: list[str]) -> list[str]:
     """
     Update schema.yml files for models after successful dbt run
 
     Args:
         project_root: Path to project root
         model_names: List of model names that were run
+
+    Returns:
+        The models whose schema.yml could not be saved (each file is unchanged)
     """
     from dango.config import ConfigLoader
 
@@ -359,4 +385,4 @@ def update_model_schemas(project_root: Path, model_names: list[str]) -> None:
     duckdb_path = project_root / config.platform.duckdb_path
 
     manager = SchemaManager(project_root, duckdb_path)
-    manager.update_schemas_for_models(model_names)
+    return manager.update_schemas_for_models(model_names)

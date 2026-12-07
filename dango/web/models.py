@@ -40,6 +40,8 @@ class SourceStatus(BaseModel):
     needs_attention: bool = False  # Whether source has unresolved breaking drift
     attention_reason: str | None = None  # Why source needs attention
     last_sync_duration_seconds: float | None = None  # Duration of last sync
+    possible_duplicates: list[str] | None = None  # Tables whose rows may be loaded twice
+    possible_duplicates_message: str | None = None  # What to check and how to clear it
 
 
 class ServiceHealth(BaseModel):
@@ -172,6 +174,18 @@ class AcceptInviteRequest(BaseModel):
 
     token: str = Field(max_length=1024)
     password: str = Field(max_length=1024)
+
+
+class InviteTokenRequest(BaseModel):
+    """An invite token, posted so that it never appears in a URL."""
+
+    token: str = Field(max_length=1024)
+
+
+class InviteInfoResponse(BaseModel):
+    """The email address a valid, unexpired invite token belongs to."""
+
+    email: str
 
 
 class ChangeRoleRequest(BaseModel):

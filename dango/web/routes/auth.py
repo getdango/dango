@@ -38,6 +38,7 @@ from dango.auth.oauth_login import (
     get_provider,
 )
 from dango.auth.password_gate import PasswordCheck, check_current_password
+from dango.auth.password_reset import reset_user_password
 from dango.auth.security import (
     check_password_strength,
     hash_password,
@@ -51,9 +52,7 @@ from dango.auth.sessions import (
     ENROLLMENT_SESSION_TIMEOUT_MINUTES,
     create_api_key,
     create_session,
-    invalidate_all_sessions,
     invalidate_session,
-    revoke_all_api_keys,
     revoke_api_key,
 )
 from dango.config.models import AuthConfig, OAuthProviderConfig
@@ -477,13 +476,19 @@ async def change_password(request: Request) -> JSONResponse:
             content={"message": "New password must be different from current password"},
         )
 
-    # Update password, clear must_change_password, and record change timestamp
-    set_password(user.email, data.new_password, db_path)
-
-    # Invalidate all sessions and API keys, then create a fresh session: a credential that
-    # was captured before the change must not outlive it
-    invalidate_all_sessions(db_path, user.id)
-    revoke_all_api_keys(db_path, user.id)
+    # One transaction: set the password, clear must_change_password, record the change time, and
+    # end all sessions and API keys (a credential that was captured before the change must not
+    # outlive it). Either everything is saved or nothing is.
+    try:
+        reset_user_password(
+            db_path, user.id, hash_password(data.new_password), must_change_password=False
+        )
+    except Exception:
+        logger.exception("password_change_failed", user_id=user.id)
+        return JSONResponse(
+            status_code=500,
+            content={"message": "The password was not changed. Nothing was changed; try again."},
+        )
     ws_manager.request_recheck(user.id)
 
     auth_config = _get_auth_config(request)
