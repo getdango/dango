@@ -22,13 +22,15 @@ source's files:
   (``_temp_schema_*`` names no source, so its files must also be recorded for no other source);
 - the proof: every row of it is already in ``raw_<source>.<source>``, each repeat counted
   (``EXCEPT ALL`` over every column except ``_dango_loaded_at`` and ``_dango_file_mtime``, which
-  each load sets anew, leaves nothing). Each column must be in that table with the same type.
+  each load sets anew, leaves nothing). Each column must be in that table with the same type,
+  both must be tables of this database (not views), and neither may use a collation.
   The checks above only pick out candidates: a user's own table can pass them all, but then
   nothing is lost when it is dropped, because all its rows are in the source's table. A check
   that fails or cannot run keeps the table.
 
 A view, a table elsewhere, another source's copy, a copy that is not one load's, or a copy with a
-row the source's table does not have is never changed. A kept copy of one load that is named for
+row the source's table does not have is never changed. A dropped copy gets one line in the sync
+output. A kept copy of one load that is named for
 this source, or holds this source's files, gets a note with the statement that deletes it; any
 other kept table gets no note.
 """
@@ -116,6 +118,17 @@ def _rows_all_loaded(conn: duckdb.DuckDBPyConnection, table: str, source_name: s
     """Whether every row of the copy, each repeat counted, is in ``raw_<source>.<source>``."""
     try:
         schema = f"raw_{source_name}"
+        # Both must be tables of this database: a view named like the source's table can read
+        # the copy itself. A column with a collation (COLLATE NOCASE) compares 'A' equal to 'a',
+        # and duckdb_columns() does not show it, so the statement that made the table is read.
+        made_by = conn.execute(
+            "SELECT sql FROM duckdb_tables() WHERE database_name = current_database() AND NOT "
+            "temporary AND ((schema_name = ? AND table_name = ?) OR (schema_name = 'main' AND "
+            "table_name = ?))",
+            [schema, source_name, table],
+        ).fetchall()
+        if len(made_by) != 2 or any("collate" in (sql or "").lower() for (sql,) in made_by):
+            return False
         loaded = dict(_columns(conn, schema, source_name))
         compared = [(n, t) for n, t in _columns(conn, "main", table) if n not in _SET_BY_EACH_LOAD]
         if any(loaded.get(n) != t for n, t in compared):
@@ -155,7 +168,7 @@ def _proven(table: str, files: set[str | None], source_name: str, recorded: dict
 
 
 def sweep_temp_leftovers(conn: duckdb.DuckDBPyConnection, source_name: str) -> list[str]:
-    """Drop this source's proven leftover copies; return a note for each one that is kept.
+    """Drop this source's proven leftover copies; return a line for each one dropped or kept.
 
     The caller holds the dbt lock and has just synced *source_name* successfully. Never raises
     except for an interrupt: a failure is logged and leaves every table as it was.
@@ -175,6 +188,10 @@ def sweep_temp_leftovers(conn: duckdb.DuckDBPyConnection, source_name: str) -> l
             ):
                 conn.execute(f"DROP TABLE main.{quote_identifier(table)}")
                 logger.info("temp_leftover_dropped", source=source_name, table=table)
+                notes.append(
+                    f"Removed main.{table}, a copy an older Dango version's file load left; "
+                    f"all of its rows are in raw_{source_name}.{source_name}."
+                )
             elif table.startswith(f"_temp_{source_name}_") or files & recorded.get(
                 source_name, set()
             ):
