@@ -15,8 +15,16 @@ from typing import Any
 import requests
 import yaml
 
-from dango.security.metabase_config import load_metabase_admin_credentials, write_metabase_metadata
-from dango.security.metabase_credentials import MetabaseCredentialStore
+from dango.security.metabase_config import (
+    load_metabase_admin_credentials,
+    update_metabase_metadata,
+    write_metabase_metadata,
+)
+from dango.security.metabase_credentials import (
+    MetabaseCredentialStore,
+    MetabaseCredentialStoreError,
+)
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR
 from dango.visualization.metabase_connection_lock import apply_lock_catchup, locked_duckdb_details
 
@@ -505,8 +513,8 @@ def _apply_metabase_site_url_catchup(
         )
         if applied:
             creds["site_url_set"] = True
-            with open(creds_file, "w", encoding="utf-8", newline="\n") as f:
-                yaml.safe_dump(creds, f, default_flow_style=False)
+            # Atomic (temporary file, then replace): a cut-off write must not leave an empty file
+            update_metabase_metadata(project_root, creds)
     except Exception as e:  # noqa: BLE001
         logger.debug(f"metabase_site_url_catchup_failed: {e}")
 
@@ -1202,7 +1210,20 @@ def setup_metabase(
             else:
                 # Retain the existing initialized-volume/reset behavior when
                 # there is no protected recovery candidate.
-                print("  ⚠ Metabase already initialized, using default credentials")
+                #
+                # A first setup that stopped after the verified password became active but
+                # before metabase.yml was written has no candidate left, only the active
+                # credential. Try that one (a freshly generated password cannot be the
+                # administrator's): the rest of setup then finishes the interrupted save.
+                try:
+                    saved_password = credential_store.load()
+                except (MetabaseCredentialStoreError, OSError):  # unreadable store: old path
+                    saved_password = None
+                if isinstance(saved_password, str) and saved_password:
+                    admin_password = saved_password
+                    print("  ⚠ Metabase already initialized, trying the saved admin credential")
+                else:
+                    print("  ⚠ Metabase already initialized, using default credentials")
 
                 # Try to login with default credentials to verify they work
                 try:
@@ -1214,7 +1235,11 @@ def setup_metabase(
 
                     if login_response.status_code == 200:
                         session_token = login_response.json().get("id")
-                        print("  ✓ Login successful with default credentials")
+                        print(
+                            "  ✓ Signed in to the existing Metabase with the saved admin credential"
+                            if admin_password == saved_password
+                            else "  ✓ Login successful with default credentials"
+                        )
 
                         summary["admin_created"] = True  # Already existed
 
@@ -1958,7 +1983,7 @@ def set_metabase_telemetry(
         try:
             state_file = project_root / ".dango" / "metabase_telemetry_state"
             state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text("true" if enabled else "false", encoding="utf-8", newline="\n")
+            write_text_atomic(state_file, "true" if enabled else "false")
         except Exception:
             logger.warning(
                 "Metabase telemetry set to %s via API, but failed to write "

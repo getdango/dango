@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from dango.utils.atomic_files import is_blank_file
+
 # Exact column names treated as record keys (a trailing "_id" is a foreign key, not a key).
 KEY_COLUMN_NAMES = frozenset({"id", "uuid", "key"})
 
@@ -80,9 +82,12 @@ def failures_are_only_staging_not_null(project_root: Path, failed: list[dict[str
 
 
 def is_customized_model(staging_dir: Path, model_name: str) -> bool:
-    """True when the model's SQL exists and no longer carries the auto-generated marker."""
+    """True when the model's SQL exists and no longer carries the auto-generated marker.
+
+    An empty file is not customized: an interrupted write left it, and it is generated again.
+    """
     sql_path = staging_dir / f"{model_name}.sql"
-    if not sql_path.exists():
+    if not sql_path.exists() or is_blank_file(sql_path):
         return False
     try:
         return AUTOGEN_MARKER not in sql_path.read_text(encoding="utf-8")[:500]

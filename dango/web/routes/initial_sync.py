@@ -30,6 +30,7 @@ from dango.auth.audit import AuditEvent, log_auth_event
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.redact import redact_error_fields, redact_project_text
 from dango.web.helpers import get_project_root
 from dango.web.routes.websocket import ws_manager
@@ -97,7 +98,7 @@ def _save_state() -> None:
     """Persist current state to disk."""
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_sync_state.to_dict(), indent=2), encoding="utf-8", newline="\n")
+    write_text_atomic(path, json.dumps(_sync_state.to_dict(), indent=2))
 
 
 def _load_state() -> None:

@@ -1,7 +1,7 @@
 """tests/unit/test_failure_injection_file_kills.py
 
-A file-source sync killed hard (no cleanup runs) at any write loses no row, and the next sync
-ends as it would without the kill. The kill happens in a child process.
+A file-source sync or full refresh killed hard (no cleanup runs) at any write loses no row, and
+the next sync ends as it would without the kill. The kill happens in a child process.
 """
 
 from __future__ import annotations
@@ -20,6 +20,10 @@ CASES = [
     ("csv-plain-sync", KILL),
     ("csv-plain-sync-no-removal", KILL),
     ("local_files-plain-sync", KILL),
+    ("csv-full-refresh", KILL),
+    ("csv-full-refresh-allow-empty", KILL),
+    ("local_files-full-refresh", KILL),
+    ("local_files-full-refresh-allow-empty", KILL),
 ]
 
 

@@ -25,6 +25,7 @@ from rich.markup import escape
 
 from dango.config.loader import ConfigLoader
 from dango.config.models import (
+    CSVSourceConfig,
     DataSource,
     PlatformSettings,
     SourceType,
@@ -34,18 +35,22 @@ from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError, Syn
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.empty_guard import (
+    EmptyReplaceRefused,
     disposition_name,
     mixes_replace_with_append_or_merge,
     replace_protected_tables,
+    tables_emptied,
     tables_run_can_write,
     truncate_message,
+    unknown_count_message,
     zero_rows_message,
 )
 from dango.ingestion.file_refresh import (
-    RefreshState,
+    FileRefresh,
     begin_full_refresh,
+    drop_build,
     finish_aborted_refresh,
-    restore_refresh_backup,
+    forget_build,
     run_in_write_window,
 )
 from dango.ingestion.interrupts import (
@@ -53,11 +58,14 @@ from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
     sigterm_as_interrupt,
 )
-from dango.ingestion.refresh_outcome import (
-    empty_result_error,
-    is_unwanted_empty_result,
-    settle_refresh_backup,
+from dango.ingestion.possible_duplicates import (
+    WarningNotSaved,
+    apply_to_result,
+    check_before_load,
+    upsert_tables,
+    verify_after_load,
 )
+from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
@@ -72,11 +80,13 @@ from dango.ingestion.staging_cleanup import (
     staging_schemas_to_drop,
 )
 from dango.ingestion.status_codes import has_status_code
+from dango.utils.dlt_data_error_text import error_text
 from dango.utils.dlt_error_text import rewrite_dlt_advice
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_skipped
 from dango.utils.duckdb_lock_text import is_lock_error_text, rewrite_lock_text
 from dango.utils.error_text import redacted_error_text, rich_error_text
 from dango.utils.redact import redact_project_text
+from dango.utils.stdio import utf8_stdio_env
 from dango.utils.tls_errors import print_guidance_for_install_failure
 
 if TYPE_CHECKING:
@@ -475,7 +485,7 @@ class DltPipelineRunner:
 
     def _failure_text(self, error: object, source_name: str) -> str:
         """Stored text of a failed source; dlt's raw advice (if any) goes to the debug log once."""
-        redacted = redact_project_text(self.project_root, str(error))
+        redacted = redact_project_text(self.project_root, error_text(error))
         text = rewrite_dlt_advice(redacted, source_name)
         if text != redacted:
             _logging.getLogger(__name__).debug(
@@ -703,6 +713,12 @@ class DltPipelineRunner:
         if env_error is not None:
             return self._env_file_failure(source_name, env_error, full_refresh, start_time)
 
+        from dango.utils.restore_marker import unfinished_restore_refusal
+
+        restore_refusal = unfinished_restore_refusal(self.project_root)
+        if restore_refusal is not None:
+            return self.refuse_source(source_name, restore_refusal, full_refresh)
+
         # Check pip dependencies before sync
         deps_ok, missing_deps = self._check_dependencies(source_type.value)
         if not deps_ok:
@@ -739,6 +755,7 @@ class DltPipelineRunner:
             try:
                 install = subprocess.run(
                     [sys.executable, "-m", "pip", "install", *pip_packages],
+                    env=utf8_stdio_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -909,12 +926,13 @@ class DltPipelineRunner:
                         message=f"Sync timeout: {error_message}",
                     )
 
-                    return {
+                    timed_out = {
                         "status": "failed",
                         "source": source_name,
                         "error": error_message,
                         "rows_loaded": 0,
                     }
+                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
             # All other sources: dlt pipelines with timeout
             else:
                 try:
@@ -953,15 +971,17 @@ class DltPipelineRunner:
                         message=f"Sync timeout: {error_message}",
                     )
 
-                    return {
+                    timed_out = {
                         "status": "failed",
                         "source": source_name,
                         "error": error_message,
                         "rows_loaded": 0,
                     }
+                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
 
             # Calculate duration
             duration = (datetime.now(tz=timezone.utc) - start_time).total_seconds()
+            self._show_possible_duplicates(source_name, result, full_refresh)
 
             # Save sync history and log result
             result_status = result.get("status", "failed")
@@ -992,6 +1012,9 @@ class DltPipelineRunner:
                 "error_message": error_message,
                 "start_date": effective_start,
             }
+            if isinstance(result.get("date_warnings"), list):
+                # [] when the sync looked at CSV files and found nothing: it ends an old notice
+                history_entry["date_warnings"] = list(result["date_warnings"])
             save_sync_history_entry(self.project_root, source_name, history_entry)
 
             if result_status == "partial":
@@ -1077,12 +1100,25 @@ class DltPipelineRunner:
                 message=f"Sync failed: {error_message}",
             )
 
-            return {
+            failed = {
                 "status": "failed",
                 "source": source_name,
                 "error": error_message,
                 "rows_loaded": 0,
             }
+            return self._show_possible_duplicates(source_name, failed, full_refresh)
+
+    def _show_possible_duplicates(
+        self, source_name: str, result: dict[str, Any], full_refresh: bool
+    ) -> dict[str, Any]:
+        """Add an active "rows may be loaded twice" warning to *result* and print it.
+
+        A successful full refresh clears the warning instead. Returns *result*.
+        """
+        text = apply_to_result(self.project_root, source_name, result, full_refresh)
+        if text:
+            console.print(f"\n[yellow]{escape(text)}[/yellow]", soft_wrap=True, highlight=False)
+        return result
 
     def _run_csv_source(
         self,
@@ -1121,66 +1157,102 @@ class DltPipelineRunner:
         """The CSV sync itself; the caller holds the dbt lock."""
         if not source_config.csv:  # checked by the caller; narrows the type
             raise ValueError(f"CSV config missing for source: {source_config.name}")
+        return self._run_file_source_locked(
+            source_config, source_config.csv, "csv", full_refresh, allow_empty_replace
+        )
 
-        target_schema = f"raw_{source_config.name}"
+    def _run_file_source_locked(
+        self,
+        source_config: DataSource,
+        file_config: CSVSourceConfig,
+        label: str,
+        full_refresh: bool,
+        allow_empty_replace: bool,
+    ) -> dict[str, Any]:
+        """A csv / local_files sync; the caller holds the dbt lock.
 
-        # Capture pre-refresh row count for empty replace protection
-        pre_refresh_rows = self._get_csv_table_rows(source_config.name)
+        A full refresh loads the files into a build table and swaps it in only when it may replace
+        the live table (``file_refresh`` / ``refresh_outcome``); the live table and its file
+        records are untouched until then, and the build is dropped when it is not swapped in.
+        """
+        name = source_config.name
+        target_schema = f"raw_{name}"
 
-        # Duplicate file names are refused; check before a full refresh drops anything
+        # Read before the window's handler, as every sync did: an interrupt here propagates
+        pre_refresh_rows = self._get_csv_table_rows(name)
+
+        # Duplicate file names are refused; check before a full refresh builds anything
         dup_err = (
-            check_duplicate_filenames(self.project_root, source_config.csv)
-            if full_refresh
-            else None
+            check_duplicate_filenames(self.project_root, file_config) if full_refresh else None
         )
         if dup_err:
-            return {
-                **dup_err,
-                "source": source_config.name,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
+            return {**dup_err, "source": name, "rows_loaded": 0, "uses_replace_mode": True}
 
-        # Full refresh: back up (or drop) the existing table; put back if the refresh does not finish
-        refresh = RefreshState()
+        refresh: FileRefresh | None = None
+        # Not when the table exists in a dataset another source loads into as well
+        guard = partial(self._shared_table_refusal, name, target_schema, {name}, True)
         loader = CSVLoader(self.project_root, self.duckdb_path)
         try:
             if full_refresh:
-                # Not when the table exists in a dataset another source loads into as well
-                refused = begin_full_refresh(
-                    refresh,
+                prepared = begin_full_refresh(
+                    project_root=self.project_root,
                     duckdb_path=self.duckdb_path,
-                    source_name=source_config.name,
+                    source_name=name,
                     target_schema=target_schema,
-                    label="csv",
+                    label=label,
                     pre_refresh_rows=pre_refresh_rows,
-                    allow_empty_replace=allow_empty_replace,
-                    rich_err=self._rich_err,
-                    guard=partial(
-                        self._shared_table_refusal,
-                        source_config.name,
-                        target_schema,
-                        {source_config.name},
-                        True,
-                    ),
+                    guard=guard,
                 )
-                if refused is not None:
-                    return refused
+                if isinstance(prepared, dict):
+                    return prepared
+                refresh = prepared
             result = loader.load(
-                source_name=source_config.name,
-                config=source_config.csv,
+                source_name=name,
+                config=file_config,
                 target_schema=target_schema,
                 allow_schema_changes=getattr(self, "allow_schema_changes", False),
                 allow_empty_replace=allow_empty_replace,
+                table_name=refresh.build_name if refresh else None,
+                record_as=refresh.build_name if refresh else None,
             )
+            merged = {
+                **result,
+                "status": result.get("status", "success"),
+                "source": name,
+                "rows_loaded": result.get("total_rows", 0),
+                "files_processed": result.get("new", 0) + result.get("updated", 0),
+                "uses_replace_mode": True,  # file sources always replace by file
+            }
+            replacement: dict[str, Any] | None = None
+            if (
+                refresh is not None
+                and result.get("error_type") != EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+            ):
+                swapped, replacement = settle_full_refresh(
+                    refresh,
+                    merged,
+                    duckdb_path=self.duckdb_path,
+                    label=label,
+                    allow_empty_replace=allow_empty_replace,
+                    guard=guard,
+                )
+                if not swapped:
+                    drop_build(
+                        refresh,
+                        project_root=self.project_root,
+                        duckdb_path=self.duckdb_path,
+                        label=label,
+                    )
+                else:
+                    forget_build(self.project_root, name, refresh.build_name)
         except BaseException as exc:
             aborted = finish_aborted_refresh(
                 exc,
                 refresh,
+                project_root=self.project_root,
                 duckdb_path=self.duckdb_path,
-                source_name=source_config.name,
-                target_schema=target_schema,
-                label="csv",
+                source_name=name,
+                label=label,
             )
             if aborted is not None:
                 return aborted
@@ -1188,57 +1260,23 @@ class DltPipelineRunner:
 
         if result.get("error_type") == EMPTY_REPLACE_PROTECTION_ERROR_TYPE:
             # Loader refused to empty the table (all files gone); nothing was changed.
+            if refresh is not None:
+                drop_build(
+                    refresh,
+                    project_root=self.project_root,
+                    duckdb_path=self.duckdb_path,
+                    label=label,
+                )
             return {
                 "status": "failed",
-                "source": source_config.name,
+                "source": name,
                 "error": result["error"],
                 "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
                 "rows_loaded": 0,
                 "uses_replace_mode": True,
             }
-
-        merged = {
-            **result,
-            "status": result.get("status", "success"),
-            "source": source_config.name,
-            "rows_loaded": result.get("total_rows", 0),
-            "files_processed": result.get("new", 0) + result.get("updated", 0),
-            "uses_replace_mode": True,  # CSV sources always do full refresh
-        }
-
-        # Empty replace protection: no files, or files read as empty and that was not asked for
-        if refresh.has_backup and is_unwanted_empty_result(merged, allow_empty_replace):
-            restore_refresh_backup(
-                self.duckdb_path,
-                source_config.name,
-                target_schema,
-                refresh.metadata_backup,
-                "csv-empty-replace-restore",
-                refresh.backup_name,
-            )
-            error_msg = empty_result_error(refresh, merged, allow_empty_replace)
-            console.print(f"  [red]❌ {error_msg}[/red]")
-            return {
-                "status": "failed",
-                "source": source_config.name,
-                "error": error_msg,
-                "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        # Drop the backup, or put it back unless the new table can replace the previous one
-        kept = settle_refresh_backup(
-            refresh,
-            merged,
-            duckdb_path=self.duckdb_path,
-            source_name=source_config.name,
-            target_schema=target_schema,
-            label="csv",
-            allow_empty_replace=allow_empty_replace,
-        )
-        if kept is not None:
-            return kept
+        if replacement is not None:
+            return replacement
 
         # No files found, no data loaded, no deletions → error
         if (
@@ -1291,136 +1329,13 @@ class DltPipelineRunner:
         """The local files sync itself; the caller holds the dbt lock."""
         if not source_config.local_files:  # checked by the caller; narrows the type
             raise ValueError(f"local_files config missing for source: {source_config.name}")
-
-        target_schema = f"raw_{source_config.name}"
-
-        # Capture pre-refresh row count for empty replace protection
-        pre_refresh_rows = self._get_csv_table_rows(source_config.name)
-
-        # Duplicate file names are refused; check before a full refresh drops anything
-        dup_err = (
-            check_duplicate_filenames(self.project_root, source_config.local_files)
-            if full_refresh
-            else None
+        return self._run_file_source_locked(
+            source_config,
+            source_config.local_files,
+            "local-files",
+            full_refresh,
+            allow_empty_replace,
         )
-        if dup_err:
-            return {
-                **dup_err,
-                "source": source_config.name,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        # Full refresh: back up (or drop) the existing table; put back if the refresh does not finish
-        refresh = RefreshState()
-        loader = CSVLoader(self.project_root, self.duckdb_path)
-        try:
-            if full_refresh:
-                # Not when the table exists in a dataset another source loads into as well
-                refused = begin_full_refresh(
-                    refresh,
-                    duckdb_path=self.duckdb_path,
-                    source_name=source_config.name,
-                    target_schema=target_schema,
-                    label="local-files",
-                    pre_refresh_rows=pre_refresh_rows,
-                    allow_empty_replace=allow_empty_replace,
-                    rich_err=self._rich_err,
-                    guard=partial(
-                        self._shared_table_refusal,
-                        source_config.name,
-                        target_schema,
-                        {source_config.name},
-                        True,
-                    ),
-                )
-                if refused is not None:
-                    return refused
-            result = loader.load(
-                source_name=source_config.name,
-                config=source_config.local_files,
-                target_schema=target_schema,
-                allow_schema_changes=getattr(self, "allow_schema_changes", False),
-                allow_empty_replace=allow_empty_replace,
-            )
-        except BaseException as exc:
-            aborted = finish_aborted_refresh(
-                exc,
-                refresh,
-                duckdb_path=self.duckdb_path,
-                source_name=source_config.name,
-                target_schema=target_schema,
-                label="local-files",
-            )
-            if aborted is not None:
-                return aborted
-            raise
-
-        if result.get("error_type") == EMPTY_REPLACE_PROTECTION_ERROR_TYPE:
-            # Loader refused to empty the table (all files gone); nothing was changed.
-            return {
-                "status": "failed",
-                "source": source_config.name,
-                "error": result["error"],
-                "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        merged = {
-            **result,
-            "status": result.get("status", "success"),
-            "source": source_config.name,
-            "rows_loaded": result.get("total_rows", 0),
-            "files_processed": result.get("new", 0) + result.get("updated", 0),
-            "uses_replace_mode": True,  # Local file sources always do full refresh
-        }
-
-        # Empty replace protection: no files, or files read as empty and that was not asked for
-        if refresh.has_backup and is_unwanted_empty_result(merged, allow_empty_replace):
-            restore_refresh_backup(
-                self.duckdb_path,
-                source_config.name,
-                target_schema,
-                refresh.metadata_backup,
-                "local-files-empty-replace-restore",
-                refresh.backup_name,
-            )
-            error_msg = empty_result_error(refresh, merged, allow_empty_replace)
-            console.print(f"  [red]❌ {error_msg}[/red]")
-            return {
-                "status": "failed",
-                "source": source_config.name,
-                "error": error_msg,
-                "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
-                "rows_loaded": 0,
-                "uses_replace_mode": True,
-            }
-
-        # Drop the backup, or put it back unless the new table can replace the previous one
-        kept = settle_refresh_backup(
-            refresh,
-            merged,
-            duckdb_path=self.duckdb_path,
-            source_name=source_config.name,
-            target_schema=target_schema,
-            label="local-files",
-            allow_empty_replace=allow_empty_replace,
-        )
-        if kept is not None:
-            return kept
-
-        # No files found, no data loaded, no deletions → error
-        if (
-            merged["status"] == "success"
-            and merged["rows_loaded"] == 0
-            and merged["files_processed"] == 0
-            and merged.get("deleted", 0) == 0
-        ):
-            merged["status"] = "error"
-            merged["error"] = "No files found to load"
-
-        return merged
 
     def _run_dlt_native_source(
         self,
@@ -1669,14 +1584,7 @@ class DltPipelineRunner:
                 staged_counts = {
                     k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")
                 }
-                would_truncate: list[tuple[str, int]] = []
-                for table_name, pre_count in pre_table_counts.items():
-                    if (
-                        pre_count > 0
-                        and table_name in protected_tables
-                        and staged_counts.get(table_name, 0) == 0
-                    ):
-                        would_truncate.append((table_name, pre_count))
+                would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
                     _drop_packages_of_this_run(pipeline, packages_before)
                     self._restore_dlt_state(state_backup)
@@ -1693,9 +1601,25 @@ class DltPipelineRunner:
                         "uses_replace_mode": uses_replace_mode,
                     }
 
+            # The count above failed (another process was writing): count again under the lock
+            recounted: list[dict[str, int]] = []
+            before_load = (
+                partial(
+                    self._recount_under_lock, source, pipeline, source_name, norm_info, recounted
+                )
+                if pre_table_counts is None and uses_replace_mode and not allow_empty_replace
+                else None
+            )
+
             # Phase 3: Load (DuckDB write, UNDER LOCK)
             console.print("  ⏳ Loading data to DuckDB...")
-            load_info = self._load_with_lock(pipeline, source_name, max_lock_wait)
+            load_info = self._load_with_lock(
+                pipeline, source_name, max_lock_wait, before_load=before_load
+            )
+            if recounted:
+                # the checks below use the count taken under the lock
+                pre_table_counts = recounted[0]
+                protected_tables = replace_protected_tables(source, pipeline, pre_table_counts)
 
             # Extract load statistics
             stats = self._extract_load_stats(load_info)
@@ -1804,8 +1728,13 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
-        except MergeStagingRefused as refusal:
+        except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
+                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+            )
+
+        except EmptyReplaceRefused as refusal:
+            return self._empty_replace_refused(
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
 
@@ -1821,9 +1750,62 @@ class DltPipelineRunner:
                 self._state_outcome = "restored"
             raise
 
+    def _recount_under_lock(
+        self,
+        source: Any,
+        pipeline: Any,
+        source_name: str,
+        norm_info: Any,
+        recounted: list[dict[str, int]],
+    ) -> None:
+        """Run under the dbt lock just before a replace load that has no usable count yet.
+
+        Used when the count before extract failed, and by the retry without a failing resource
+        (which has no other check). Counts the source's tables and appends the counts to
+        *recounted* (no warehouse file yet: no rows). Raises `EmptyReplaceRefused`, so nothing is loaded, when the count still
+        fails (a writer that does not take the dbt lock) or when a replace-mode table with rows
+        would get none this run.
+        """
+        counts = (
+            self._get_source_table_rows(source_name, schema_name=_written_dataset(pipeline))
+            if self.duckdb_path.exists()
+            else {}
+        )
+        if counts is None:
+            raise EmptyReplaceRefused(unknown_count_message(source_name))
+        staged = {k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")}
+        protected = replace_protected_tables(source, pipeline, counts)
+        emptied = tables_emptied(counts, protected, staged)
+        if emptied:
+            raise EmptyReplaceRefused(truncate_message(source_name, emptied))
+        recounted.append(counts)
+
+    def _empty_replace_refused(
+        self,
+        refusal: EmptyReplaceRefused,
+        pipeline: Any,
+        source_name: str,
+        state_backup: Path | None,
+        packages_before: frozenset[str] | None,
+        uses_replace_mode: bool,
+    ) -> dict[str, Any]:
+        """Failed result of a replace load refused under the lock: the same as the pre-load guard."""
+        _drop_packages_of_this_run(pipeline, packages_before)
+        self._restore_dlt_state(state_backup)
+        error_msg = redacted_error_text(self.project_root, str(refusal))
+        console.print(f"  [red]❌ {self._rich_err(error_msg)}[/red]")
+        return {
+            "status": "failed",
+            "source": source_name,
+            "error": error_msg,
+            "error_type": EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
+
     def _merge_staging_refused(
         self,
-        refusal: MergeStagingRefused,
+        refusal: MergeStagingRefused | WarningNotSaved,
         pipeline: Any,
         source_name: str,
         state_backup: Path | None,
@@ -2203,14 +2185,7 @@ class DltPipelineRunner:
                 staged_counts = {
                     k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")
                 }
-                would_truncate: list[tuple[str, int]] = []
-                for table_name, pre_count in pre_table_counts.items():
-                    if (
-                        pre_count > 0
-                        and table_name in protected_tables
-                        and staged_counts.get(table_name, 0) == 0
-                    ):
-                        would_truncate.append((table_name, pre_count))
+                would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
                     _drop_packages_of_this_run(pipeline, packages_before)
                     self._restore_dlt_state(state_backup)
@@ -2227,9 +2202,25 @@ class DltPipelineRunner:
                         "uses_replace_mode": uses_replace_mode,
                     }
 
+            # The count above failed (another process was writing): count again under the lock
+            recounted: list[dict[str, int]] = []
+            before_load = (
+                partial(
+                    self._recount_under_lock, source, pipeline, source_name, norm_info, recounted
+                )
+                if pre_table_counts is None and uses_replace_mode and not allow_empty_replace
+                else None
+            )
+
             # Phase 3: Load (DuckDB write, UNDER LOCK)
             console.print("  ⏳ Loading data to DuckDB...")
-            load_info = self._load_with_lock(pipeline, source_name, max_lock_wait)
+            load_info = self._load_with_lock(
+                pipeline, source_name, max_lock_wait, before_load=before_load
+            )
+            if recounted:
+                # the checks below use the count taken under the lock
+                pre_table_counts = recounted[0]
+                protected_tables = replace_protected_tables(source, pipeline, pre_table_counts)
 
             # Extract load statistics
             stats = self._extract_load_stats(load_info)
@@ -2356,8 +2347,13 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
 
-        except MergeStagingRefused as refusal:
+        except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
+                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+            )
+
+        except EmptyReplaceRefused as refusal:
+            return self._empty_replace_refused(
                 refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
             )
 
@@ -2432,9 +2428,24 @@ class DltPipelineRunner:
                         # Split phases: extract, normalize, lock+load
                         with interrupts_stay_interrupts():
                             pipeline.extract(partial_source)
-                            pipeline.normalize()
+                            partial_norm = pipeline.normalize()
                         self._run_load.normalized(_pending_package_ids(pipeline))
-                        load_info = self._load_with_lock(pipeline, source_name, max_lock_wait)
+                        # This retry has no check of its own: count under the lock, every time
+                        retry_check = (
+                            partial(
+                                self._recount_under_lock,
+                                partial_source,
+                                pipeline,
+                                source_name,
+                                partial_norm,
+                                [],
+                            )
+                            if uses_replace_mode and not allow_empty_replace
+                            else None
+                        )
+                        load_info = self._load_with_lock(
+                            pipeline, source_name, max_lock_wait, before_load=retry_check
+                        )
                         stats = self._extract_load_stats(load_info)
                         self._cleanup_state_backup(state_backup)
                         console.print(
@@ -2461,8 +2472,17 @@ class DltPipelineRunner:
                             "rows_loaded": 0,
                             "uses_replace_mode": uses_replace_mode,
                         }
-                    except MergeStagingRefused as refusal:
+                    except (MergeStagingRefused, WarningNotSaved) as refusal:
                         return self._merge_staging_refused(
+                            refusal,
+                            pipeline,
+                            source_name,
+                            state_backup,
+                            packages_before,
+                            uses_replace_mode,
+                        )
+                    except EmptyReplaceRefused as refusal:
+                        return self._empty_replace_refused(
                             refusal,
                             pipeline,
                             source_name,
@@ -2989,8 +3009,10 @@ class DltPipelineRunner:
     ) -> dict[str, int] | None:
         """Get per-table row counts for a source's raw schema.
 
-        Returns dict of {table_name: row_count}, or None on error.
-        Excludes dlt internal tables (_dlt_*).
+        Returns dict of {table_name: row_count}, or None on error (e.g. another process holds
+        the warehouse for writing, or there is no warehouse file yet).
+        Excludes dlt internal tables (_dlt_*) and views: dlt writes only base tables, and a
+        hand-made view that cannot be read must not make the count fail.
         """
         import duckdb
 
@@ -3001,7 +3023,8 @@ class DltPipelineRunner:
             try:
                 tables = conn.execute(
                     "SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = ? AND table_name NOT LIKE '\\_dlt\\_%' ESCAPE '\\'",
+                    "WHERE table_schema = ? AND table_type = 'BASE TABLE' "
+                    "AND table_name NOT LIKE '\\_dlt\\_%' ESCAPE '\\'",
                     [schema],
                 ).fetchall()
                 table_counts: dict[str, int] = {}
@@ -3321,9 +3344,16 @@ Need help? Visit: https://github.com/getdango/dango/issues
 """
 
     def _load_with_lock(
-        self, pipeline: dlt.Pipeline, source_name: str, max_lock_wait: int = 300
+        self,
+        pipeline: dlt.Pipeline,
+        source_name: str,
+        max_lock_wait: int = 300,
+        before_load: Callable[[], None] | None = None,
     ) -> LoadInfo:
         """Load data under DbtLock to serialize DuckDB writes.
+
+        ``before_load`` runs first under the lock (the replace recount); what it raises stops the
+        load before anything is written.
 
         The lock is acquired only for the DuckDB write phase (pipeline.load()).
         Extraction (API calls) and normalization run outside the lock so
@@ -3348,6 +3378,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
             try:
                 lock.acquire(timeout=max_lock_wait)
                 console.print("  [dim]🔒 Lock acquired for write phase[/dim]")
+                if before_load is not None:
+                    before_load()
 
                 # dlt must not use a staging schema that holds anything but its own merge staging
                 refusal = merge_staging_refusal(
@@ -3360,6 +3392,16 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 )
                 if refusal is not None:
                     raise MergeStagingRefused(refusal)
+                # A resumed job may write rows a second time: save the warning first
+                check_before_load(
+                    self.project_root,
+                    source_name,
+                    pipeline,
+                    _written_dataset(pipeline),
+                    lambda: _connect_with_lock_retry(
+                        self.duckdb_path, source_name, "possible-duplicates-check"
+                    ),
+                )
 
                 _LOCK_MAX_RETRIES = 5
                 _LOCK_RETRY_WAIT = 10  # seconds
@@ -3370,6 +3412,16 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         if (run_load := getattr(self, "_run_load", None)) is not None:
                             run_load.loaded(load_info)
                         _prune_loaded_packages(pipeline)
+                        if not load_info.has_failed_jobs:
+                            # Merge tables of the warning whose rows are not stored twice leave it
+                            verify_after_load(
+                                self.project_root,
+                                source_name,
+                                lambda: _connect_with_lock_retry(
+                                    self.duckdb_path, source_name, "possible-duplicates-check"
+                                ),
+                                upsert_tables(pipeline),
+                            )
                         return load_info
                     except PipelineStepFailed as _exc:
                         # pipeline.load() always wraps step exceptions in
