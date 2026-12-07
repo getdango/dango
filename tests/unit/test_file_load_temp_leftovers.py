@@ -454,3 +454,17 @@ def test_a_copy_that_differs_from_the_sources_rows_is_kept(root: Path, rows_sql:
     assert _sync(root)["status"] == "success"
 
     assert f"main.{copy}" in _main_tables(root)
+
+
+def test_a_name_with_a_huge_number_is_kept_and_does_not_stop_the_clean_up(root: Path) -> None:
+    assert _sync(root)["status"] == "success"
+    huge = f"_temp_{NAME}_1{'0' * 400}"  # sorts before the real leftover
+    real = f"_temp_{NAME}_{int(time.time())}"
+    data = (root / "uploads" / "a.csv").as_posix()
+    _old_loader_copy(root, huge, f"SELECT * FROM read_csv('{data}')")
+    _old_loader_copy(root, real, f"SELECT * FROM read_csv('{data}')")
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main.{huge}" in _main_tables(root)
+    assert f"main.{real}" not in _main_tables(root)
