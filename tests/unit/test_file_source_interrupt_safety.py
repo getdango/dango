@@ -132,17 +132,24 @@ def _interrupt_on_call(monkeypatch: pytest.MonkeyPatch, shape: str, call_number:
 
 
 def _partial_then_raise(exc: BaseException):
-    """A loader that leaves a partial live table and metadata row behind, then raises."""
+    """A loader that leaves a partial table and metadata row behind, then raises.
+
+    It writes where the real loader would: the table and record name it is given (a full refresh
+    passes its build table), else the source's own.
+    """
 
     def fake(self, **kwargs):
+        table = kwargs.get("table_name") or NAME
+        record = kwargs.get("record_as") or NAME
         conn = duckdb.connect(str(self.duckdb_path))
         try:
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {SCHEMA}")
-            conn.execute(f"CREATE TABLE {SCHEMA}.{NAME} AS SELECT 99 AS id, 'partial' AS item")
+            conn.execute(f"CREATE TABLE {SCHEMA}.{table} AS SELECT 99 AS id, 'partial' AS item")
             conn.execute(
                 "INSERT INTO _dango_file_metadata (source_name, file_path, file_size, "
                 "file_mtime, rows_loaded, status, loaded_at) VALUES "
-                "('orders', 'partial.csv', 1, now(), 1, 'loaded', now())"
+                "(?, 'partial.csv', 1, now(), 1, 'loaded', now())",
+                [record],
             )
         finally:
             conn.close()
@@ -214,19 +221,20 @@ def test_failed_full_refresh_restores_table_and_metadata(
     assert f"{SCHEMA}.{BACKUP}" not in _tables(runner)
 
 
-def test_failed_restore_never_masks_the_original_error(
+def test_a_build_that_cannot_be_dropped_never_masks_the_original_error(
     kind, tmp_path, uploads, runner, monkeypatch, caplog, capsys
 ):
     from dango.ingestion import dlt_runner
 
     src = _seed(kind, tmp_path, uploads, runner)
+    before_meta = _metadata(runner)
     monkeypatch.setattr(CSVLoader, "load", _partial_then_raise(OSError("disk full")))
     real_connect = dlt_runner._connect_with_lock_retry
     operations: list[str] = []
 
     def connect(duckdb_path, source_name, operation, project_root=None):
         operations.append(operation)
-        if "restore" in operation:
+        if operation.endswith("drop-build"):
             raise RuntimeError("secret-detail-xyz")
         return real_connect(duckdb_path, source_name, operation, project_root)
 
@@ -235,37 +243,51 @@ def test_failed_restore_never_masks_the_original_error(
     with caplog.at_level(logging.WARNING), pytest.raises(OSError, match="disk full"):
         _sync(runner, src, full_refresh=True)
 
-    assert any("restore" in op for op in operations)
+    assert any(op.endswith("drop-build") for op in operations)
     shown = caplog.text + capsys.readouterr().out
     assert "RuntimeError" in shown
     assert "secret-detail-xyz" not in shown
-    assert f"{SCHEMA}.{BACKUP}" in _tables(runner)  # the previous data is still kept
+    assert _rows(runner) == ORIGINAL  # the previous data was never touched
+    assert [
+        r for r in _metadata(runner) if r[0] == NAME
+    ] == before_meta  # the build's own rows stay with it
 
 
-def test_interrupt_between_rename_and_metadata_snapshot_keeps_the_file_metadata(
-    kind, tmp_path, uploads, runner, monkeypatch
+@pytest.mark.parametrize("statement", ["DROP TABLE", "ALTER TABLE", "DELETE FROM", "UPDATE"])
+def test_an_interrupt_at_each_swap_step_keeps_the_previous_data(
+    kind, tmp_path, uploads, runner, monkeypatch, statement
 ):
-    """The table is renamed but the metadata rows are not snapshotted (or cleared) yet."""
-    from dango.ingestion import file_refresh
+    from dango.ingestion import dlt_runner
 
     src = _seed(kind, tmp_path, uploads, runner)
     before_meta = _metadata(runner)
-    real_print = file_refresh.console.print
+    real_connect = dlt_runner._connect_with_lock_retry
 
-    def print_then_interrupt(*args, **kwargs):
-        if "existing data backed up" in str(args[0]):
-            raise KeyboardInterrupt
-        return real_print(*args, **kwargs)
+    class StopAt:
+        def __init__(self, conn):
+            self.conn = conn
 
-    monkeypatch.setattr(file_refresh.console, "print", print_then_interrupt)
+        def execute(self, sql, *args):
+            if sql.lstrip().upper().startswith(statement):
+                raise KeyboardInterrupt
+            return self.conn.execute(sql, *args)
+
+        def close(self):
+            self.conn.close()
+
+    def connect(duckdb_path, source_name, operation, project_root=None):
+        conn = real_connect(duckdb_path, source_name, operation, project_root)
+        return StopAt(conn) if operation.endswith("full-refresh-swap") else conn
+
+    monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
 
     result = _sync_result(runner, src, full_refresh=True)
 
-    monkeypatch.setattr(file_refresh.console, "print", real_print)
+    monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", real_connect)
     assert result["status"] == "interrupted"
     assert _rows(runner) == ORIGINAL
     assert _metadata(runner) == before_meta
-    assert f"{SCHEMA}.{BACKUP}" not in _tables(runner)
+    assert {t for t in _tables(runner) if t.startswith(f"{SCHEMA}.")} == {f"{SCHEMA}.{NAME}"}
     assert _sync(runner, src)["status"] == "success"  # the next plain sync loads nothing twice
     assert not _query(runner, f"SELECT id FROM {SCHEMA}.{NAME} GROUP BY id HAVING count(*) > 1")
 

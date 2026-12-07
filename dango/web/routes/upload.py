@@ -218,7 +218,12 @@ async def upload_csv_to_source(
         # Only trigger sync if explicitly requested (for batch upload optimization)
         if trigger_sync and background_tasks:
             background_tasks.add_task(
-                run_sync_task, source_name, full_refresh=False, start_date=None, end_date=None
+                run_sync_task,
+                source_name,
+                full_refresh=False,
+                start_date=None,
+                end_date=None,
+                rerun_if_busy=True,
             )
             logger.info(f"Triggered immediate sync for source '{source_name}'")
 
@@ -769,13 +774,16 @@ async def run_dbt_after_delete(source_name: str):
             }
             save_sync_history_entry(source_name, history_entry)
         else:
-            # Log failure - dbt_output already contains "dbt run failed:" prefix
+            from dango.transformation.failure_report import STORED_REASON_CHARS, reason_line
+
+            # stored text names the failed models and error kinds only (no row values)
+            reason = reason_line(project_root, dbt_output, limit=STORED_REASON_CHARS)
             append_log_entry(
                 {
                     "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                     "level": "error",
                     "source": f"dbt (triggered by {source_name} delete)",
-                    "message": dbt_output,  # Don't add extra "dbt run failed:" prefix
+                    "message": f"dbt run failed: {reason}",
                 }
             )
 
@@ -797,12 +805,15 @@ async def run_dbt_after_delete(source_name: str):
                 "duration_seconds": round(duration, 2),
                 "rows_processed": 0,
                 "full_refresh": False,
-                "error_message": dbt_output,
+                "error_message": reason,
             }
             save_sync_history_entry(source_name, history_entry)
 
     except Exception as e:
-        logger.error(f"Error running dbt after delete: {e}")
+        from dango.transformation.failure_report import STORED_REASON_CHARS, exception_line
+
+        error_line = exception_line(project_root, e, limit=STORED_REASON_CHARS)
+        logger.error(f"Error running dbt after delete: {error_line}")
         duration = time.time() - start_time
 
         append_log_entry(
@@ -810,7 +821,7 @@ async def run_dbt_after_delete(source_name: str):
                 "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                 "level": "error",
                 "source": f"dbt (triggered by {source_name} delete)",
-                "message": f"Error running dbt: {str(e)}",
+                "message": f"Error running dbt: {error_line}",
             }
         )
 
@@ -821,7 +832,7 @@ async def run_dbt_after_delete(source_name: str):
             "duration_seconds": round(duration, 2),
             "rows_processed": 0,
             "full_refresh": False,
-            "error_message": str(e),
+            "error_message": error_line,
         }
         save_sync_history_entry(source_name, history_entry)
     finally:

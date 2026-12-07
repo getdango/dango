@@ -40,6 +40,7 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
 
     from dango.transformation import _dbt_telemetry_env, _get_dbt_executable
     from dango.transformation.build_finalize import finalize_dbt_build, summarize_run_results
+    from dango.transformation.build_outcome import stop_signal
     from dango.utils import DbtLock, DbtLockError
     from dango.utils.inferred_tests import failures_are_only_staging_not_null
 
@@ -121,6 +122,13 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
 
         if not build_ok:
             console.print(f"\n[red]dbt build failed with exit code {result.returncode}[/red]")
+            if (stopped_by := stop_signal(result.returncode)) is not None:
+                console.print(
+                    f"[yellow]dbt was stopped by the system (signal {stopped_by}), often because "
+                    "the computer ran out of memory. This does not point to a problem in your "
+                    "models. Close other programs to free memory, then run dango run again."
+                    "[/yellow]"
+                )
             if busy := lock_message_since(dbt_dir, log_offset):
                 console.print(f"[yellow]{escape(busy)}[/yellow]")
             failed = (summarize_run_results(project_root, since=build_started) or {}).get(
@@ -387,12 +395,17 @@ def generate(ctx: click.Context, models: bool, generate_all: bool, force: bool) 
                 console.print(f"  • {item['source']}: {item['reason']}")
             console.print()
 
-        report_source_notices(console, project_root, summary.get("source_notices", []))
+        # A generation error is printed once, in the Errors list below
+        report_source_notices(
+            console,
+            project_root,
+            [n for n in summary.get("source_notices", []) if "error" not in n],
+        )
 
         if summary["errors"]:
             console.print("[red]❌ Errors:[/red]\n")
             for item in summary["errors"]:
-                console.print(f"  • {item['source']}: {item['error']}")
+                console.print(f"  • {item['source']}: {escape(str(item['error']))}")
             console.print()
 
         # Summary

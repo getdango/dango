@@ -31,7 +31,7 @@ CASES = [
 ] + [
     (f"{kind}-{name}", PERSISTENT)
     for kind in ("csv", "local_files")
-    for name in ("plain-sync-no-removal", "full-refresh")
+    for name in ("plain-sync-no-removal", "full-refresh", "full-refresh-allow-empty")
 ]
 
 

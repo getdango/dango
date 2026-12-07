@@ -2336,6 +2336,17 @@ async function openSourceDetail(sourceName) {
             document.getElementById('detail-error-alert')?.classList.add('hidden');
         }
 
+        // Saved warning that some rows may be loaded twice (plain text, never HTML)
+        const duplicatesText = details.possible_duplicates_message || '';
+        const duplicatesMessage = document.getElementById('detail-duplicates-message');
+        if (duplicatesMessage) {
+            duplicatesMessage.textContent = duplicatesText;
+        }
+        const duplicatesAlert = document.getElementById('detail-duplicates-alert');
+        if (duplicatesAlert) {
+            duplicatesAlert.classList.toggle('hidden', !duplicatesText);
+        }
+
         // Display configuration with custom rendering for different source types
         const configElement = document.getElementById('detail-config');
         if (!configElement) {

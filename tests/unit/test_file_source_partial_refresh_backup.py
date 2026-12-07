@@ -26,8 +26,6 @@ from tests.factories.partial_file_source import (
 pytestmark = pytest.mark.unit
 
 LIVE = f"{SCHEMA}.{NAME}"
-BACKUP = f"{NAME}_pre_refresh_backup"
-KEPT = f"{SCHEMA}.{BACKUP}"
 ORIGINAL = [1, 2, 3, 4]
 
 
@@ -89,7 +87,7 @@ def _seed(kind: str, uploads: Path, runner: DltPipelineRunner):
 def _assert_previous_data_kept(result: dict[str, Any], runner: DltPipelineRunner) -> None:
     assert result["status"] == "failed"
     assert result["rows_loaded"] == 0
-    assert "previous data was restored" in result["error"]
+    assert "previous data was not changed" in result["error"]
     assert f"dango sync {NAME} --full-refresh" in result["error"]
     assert result["error"].isascii() and "\n" not in result["error"]
     assert _ids(runner) == ORIGINAL
@@ -150,31 +148,32 @@ def test_after_the_file_is_fixed_the_full_refresh_needs_no_other_step(kind, uplo
     assert _tables(runner) == [NAME]
 
 
-def test_a_restore_that_fails_keeps_the_backup_and_says_so(kind, uploads, runner, monkeypatch):
+def test_a_build_that_cannot_be_dropped_never_hides_the_cause(kind, uploads, runner, monkeypatch):
     src = _seed(kind, uploads, runner)
     write_latin1(uploads / "b.csv")
     real_connect = dlt_runner._connect_with_lock_retry
 
-    def no_restore(duckdb_path, source_name, operation, project_root=None):
-        if "restore" in operation:
+    def no_drop(duckdb_path, source_name, operation, project_root=None):
+        if operation.endswith("drop-build"):
             raise OSError("cannot open")
         return real_connect(duckdb_path, source_name, operation, project_root)
 
     with monkeypatch.context() as broken:
-        broken.setattr(dlt_runner, "_connect_with_lock_retry", no_restore)
+        broken.setattr(dlt_runner, "_connect_with_lock_retry", no_drop)
         result = run_method(runner, src, full_refresh=True)
 
     assert result["status"] == "failed"
-    assert f"kept in {KEPT}" in result["error"]
-    assert "previous data was restored" not in result["error"]
-    assert _ids(runner, KEPT) == ORIGINAL
-    assert _ids(runner) == [1, 2]
-    again = run_method(runner, src, full_refresh=True)
-    assert f"{KEPT} already exists" in again["error"]
-    assert _ids(runner, KEPT) == ORIGINAL
+    assert "b.csv" in result["error"]
+    assert "previous data was not changed" in result["error"]
+    assert _ids(runner) == ORIGINAL
+    # the next full refresh removes the build this one could not
+    write_good(uploads / "b.csv", ["9,b"])
+    assert run_method(runner, src, full_refresh=True)["status"] == "success"
+    assert _ids(runner) == [1, 2, 9]
+    assert _tables(runner) == [NAME]
 
 
-def test_an_interrupt_while_comparing_keeps_the_backup(kind, uploads, runner, monkeypatch):
+def test_an_interrupt_while_comparing_keeps_the_previous_data(kind, uploads, runner, monkeypatch):
     src = _seed(kind, uploads, runner)
     write_latin1(uploads / "b.csv")
     real_connect = dlt_runner._connect_with_lock_retry
@@ -193,15 +192,15 @@ def test_an_interrupt_while_comparing_keeps_the_backup(kind, uploads, runner, mo
 
     def connect(duckdb_path, source_name, operation, project_root=None):
         conn = real_connect(duckdb_path, source_name, operation, project_root)
-        return Interrupted(conn) if operation.endswith("backup-cleanup") else conn
+        return Interrupted(conn) if operation.endswith("full-refresh-swap") else conn
 
     monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
 
-    # reported as every other interrupt in the loader is
-    with pytest.raises(KeyboardInterrupt):
-        run_method(runner, src, full_refresh=True)
+    # reported as every other interrupt of a full refresh is
+    assert run_method(runner, src, full_refresh=True)["status"] == "interrupted"
 
-    assert _ids(runner, KEPT) == ORIGINAL
+    assert _ids(runner) == ORIGINAL
+    assert _tables(runner) == [NAME]
 
 
 def test_history_and_summary_report_a_failure(kind, uploads, runner, tmp_path):
@@ -211,7 +210,7 @@ def test_history_and_summary_report_a_failure(kind, uploads, runner, tmp_path):
     assert runner.run_source(src, full_refresh=True)["status"] == "failed"
     last = load_sync_history(tmp_path, NAME, limit=1)[0]
     assert last["status"] == "failed"
-    assert "previous data was restored" in last["error_message"]
+    assert "previous data was not changed" in last["error_message"]
 
     summary = run_sync(tmp_path, [src], full_refresh=True, skip_dbt=True)
 
@@ -291,24 +290,6 @@ def test_a_count_that_cannot_be_made_at_all_touches_nothing(kind, uploads, runne
 
     assert _ids(runner) == ORIGINAL
     assert _tables(runner) == [NAME]
-
-
-def test_a_refresh_whose_rename_failed_changes_nothing(kind, uploads, runner):
-    src = _seed(kind, uploads, runner)
-    # an index blocks the rename: no backup can be made, so nothing is loaded
-    _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")
-    before = _metadata(runner)
-    write_good(uploads / "c.csv", ["5,c"])
-    write_latin1(uploads / "d.csv")
-
-    result = run_method(runner, src, full_refresh=True)
-
-    assert result["status"] == "failed"
-    assert result["rows_loaded"] == 0
-    assert "nothing was dropped or loaded" in result["error"]
-    assert _ids(runner) == ORIGINAL
-    assert _tables(runner) == [NAME]
-    assert _metadata(runner) == before
 
 
 # Controls: green before and after the change.

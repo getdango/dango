@@ -1,6 +1,6 @@
 """tests/unit/test_file_source_refresh_not_renamed.py
 
-A csv / local_files --full-refresh whose table cannot be renamed to a backup (real DuckDB).
+A csv / local_files --full-refresh of a table with indexes or keys on it (real DuckDB).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.partial_file_source import (
     NAME,
     SCHEMA,
+    bump_mtime,
     make_source,
     run_method,
     write_good,
@@ -96,16 +97,30 @@ def _types_differ(uploads: Path) -> None:
     write_good(uploads / "b.csv", ["zz,x"])
 
 
+def _change_b(uploads: Path) -> None:
+    write_good(uploads / "b.csv", ["3,b", "4,b", "5,b"])
+    bump_mtime(uploads / "b.csv")
+
+
 def _no_files(uploads: Path) -> None:
     (uploads / "a.csv").unlink()
     (uploads / "b.csv").unlink()
 
 
-def _assert_not_renamed(result: dict[str, Any], runner: DltPipelineRunner, before) -> None:
+def _indexes(runner: DltPipelineRunner) -> list[str]:
+    rows = _sql(
+        runner,
+        f"SELECT index_name FROM duckdb_indexes() WHERE schema_name = '{SCHEMA}' "
+        f"AND table_name = '{NAME}' ORDER BY 1",
+    )
+    return [r[0] for r in rows]
+
+
+def _assert_not_replaced(result: dict[str, Any], runner: DltPipelineRunner, before) -> None:
     assert result["status"] == "failed"
     assert result["rows_loaded"] == 0
-    assert f"{LIVE} could not be renamed to a backup" in result["error"]
-    assert "nothing was dropped or loaded" in result["error"]
+    assert f"the new table could not replace {LIVE}" in result["error"]
+    assert "the previous data was not changed" in result["error"]
     assert _ids(runner) == ORIGINAL
     assert NAME in _tables(runner)
     assert not any("pre_refresh_backup" in t for t in _tables(runner))
@@ -114,33 +129,40 @@ def _assert_not_renamed(result: dict[str, Any], runner: DltPipelineRunner, befor
 
 @pytest.mark.parametrize("allow", [False, True])
 @pytest.mark.parametrize("change", [_header_only, _types_differ, _no_files])
-def test_a_table_that_cannot_be_renamed_is_left_alone(kind, uploads, runner, change, allow):
+def test_an_index_does_not_change_what_the_refresh_does(kind, uploads, runner, change, allow):
     src = _seed(kind, uploads, runner)
     _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")
     before = _metadata(runner)
     change(uploads)
 
-    _assert_not_renamed(_full(runner, src, allow=allow), runner, before)
+    result = _full(runner, src, allow=allow)
+
+    assert _indexes(runner) == ["by_id"]
+    assert not any("pre_refresh_backup" in t for t in _tables(runner))
+    if change is _header_only and allow:
+        # the empty result that was asked for
+        assert result["status"] == "success"
+        assert _ids(runner) == []
+    else:
+        assert result["status"] in ("failed", "error")
+        assert _ids(runner) == ORIGINAL
+        assert _metadata(runner) == before
 
 
-def test_the_statements_for_the_indexes_clear_the_way(kind, uploads, runner):
+def test_the_indexes_on_the_table_are_kept(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
     _sql(
         runner,
         f"CREATE INDEX by_id ON {LIVE}(id)",
         f'CREATE UNIQUE INDEX "My Item Index" ON {LIVE}(id, item)',
     )
-    before = _metadata(runner)
 
     result = _full(runner, src, allow=False)
 
-    _assert_not_renamed(result, runner, before)
-    assert "create the index again" in result["error"]
-    statements = re.findall(r'DROP INDEX "[^"]+"\."[^"]+"', result["error"])
-    assert len(statements) == 2
-    _sql(runner, *statements)
-    assert _full(runner, src, allow=False)["status"] == "success"
+    assert result["status"] == "success"
     assert _ids(runner) == ORIGINAL
+    assert _indexes(runner) == ["My Item Index", "by_id"]
+    assert _tables(runner) == [NAME]
 
 
 def test_the_statements_for_a_foreign_key_keep_the_rows_and_clear_the_way(kind, uploads, runner):
@@ -155,7 +177,7 @@ def test_the_statements_for_a_foreign_key_keep_the_rows_and_clear_the_way(kind, 
 
     result = _full(runner, src, allow=False)
 
-    _assert_not_renamed(result, runner, before)
+    _assert_not_replaced(result, runner, before)
     assert f"{SCHEMA}.notes has a foreign key" in result["error"]
     copy = re.search(r'CREATE TABLE "[^"]+"\."[^"]+" AS FROM "[^"]+"\."[^"]+"', result["error"])
     drop = re.search(r'DROP TABLE "[^"]+"\."[^"]+"', result["error"])
@@ -166,7 +188,7 @@ def test_the_statements_for_a_foreign_key_keep_the_rows_and_clear_the_way(kind, 
     assert _ids(runner, f"{SCHEMA}.notes") == [1]
 
 
-def test_a_key_on_the_table_itself_is_not_listed_as_a_blocker(kind, uploads, runner):
+def test_a_key_on_the_table_itself_does_not_block(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
     _sql(
         runner,
@@ -181,14 +203,14 @@ def test_a_key_on_the_table_itself_is_not_listed_as_a_blocker(kind, uploads, run
 
     result = _full(runner, src, allow=False)
 
-    assert result["status"] == "failed"
-    assert 'DROP INDEX "raw_sales"."by_item"' in result["error"]
-    assert "DROP TABLE" not in result["error"]
+    # the new table is built from the files, as before: keys made by hand are not carried over
+    assert result["status"] == "success"
     assert _ids(runner) == ORIGINAL
+    assert _indexes(runner) == ["by_item"]
 
 
 @pytest.mark.parametrize("lookup_fails", [False, True])
-def test_a_rename_that_fails_for_another_reason_says_what_duckdb_said(
+def test_a_swap_that_fails_for_another_reason_says_what_duckdb_said(
     kind, uploads, runner, monkeypatch, lookup_fails
 ):
     src = _seed(kind, uploads, runner)
@@ -202,7 +224,7 @@ def test_a_rename_that_fails_for_another_reason_says_what_duckdb_said(
         def execute(self, sql, *args):
             if " RENAME TO " in sql:
                 raise duckdb.IOException("disk is full")
-            if lookup_fails and "duckdb_indexes" in sql:
+            if lookup_fails and "duckdb_constraints" in sql:
                 raise duckdb.IOException("cannot list")
             return self.conn.execute(sql, *args)
 
@@ -211,12 +233,14 @@ def test_a_rename_that_fails_for_another_reason_says_what_duckdb_said(
 
     def connect(duckdb_path, source_name, operation, project_root=None):
         conn = real_connect(duckdb_path, source_name, operation, project_root)
-        return NoRename(conn) if operation.endswith("full-refresh-drop") else conn
+        return NoRename(conn) if operation.endswith("full-refresh-swap") else conn
 
     monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
 
+    _change_b(uploads)
     result = _full(runner, src, allow=False)
 
-    _assert_not_renamed(result, runner, before)
-    assert "disk is full" in result["error"]
+    _assert_not_replaced(result, runner, before)
+    assert "IOException" in result["error"]
+    assert "disk is full" not in result["error"]  # DuckDB's own text can quote row values
     assert "DROP" not in result["error"]

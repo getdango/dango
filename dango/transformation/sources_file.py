@@ -222,7 +222,7 @@ def apply_registry_descriptions(
 def report_source_notices(
     console: Console, project_root: Path, notices: list[dict[str, Any]]
 ) -> None:
-    """Print what was added to a sources file, or what the user has to add to it."""
+    """Print what was added to a sources file or has to be added; or why a source's models failed."""
     from dango.utils.activity_log import log_activity
 
     def out(text: str, style: str | None = None) -> None:
@@ -230,6 +230,18 @@ def report_source_notices(
         console.print(text, style=style, markup=False, highlight=False, soft_wrap=True)
 
     for notice in notices:
+        if "error" in notice:
+            # Generation failed for this source: no staging model was written for it.
+            from dango.utils.error_text import redacted_error_text
+
+            source = notice["source"]
+            reason = redacted_error_text(project_root, notice["error"])
+            out(f"Could not generate staging models for {source}: {reason}", "red")
+            out(f"  Fix the cause, then run: dango generate   (or: dango sync {source})")
+            log_activity(
+                project_root, "error", source, f"Could not generate staging models: {reason}"
+            )
+            continue
         source, path = notice["source"], notice["file"]
         if notice["added"]:
             out(f"Added to {path}: {', '.join(notice['added'])}", "dim")
