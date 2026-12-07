@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -69,6 +70,7 @@ from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
 from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError, fired_in
 from dango.platform.compose_exec import EXIT_BUSY
 from dango.platform.docker import _legacy_path_hash
+from dango.utils.link_safe_read import read_text_refusing_links
 
 _logger = get_logger(__name__)
 
@@ -291,13 +293,24 @@ def _sanitized_metabase_yaml_text(raw_config: str) -> str:
 METABASE_CONFIG_MAX_BYTES = 1024 * 1024
 
 
+def _read_config_windows(source: Path) -> str:
+    """:func:`_read_config_nofollow` where there is no ``O_NOFOLLOW`` or ``dir_fd``."""
+    try:
+        return read_text_refusing_links(source, METABASE_CONFIG_MAX_BYTES)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid Metabase config: {exc}") from exc
+
+
 def _read_config_nofollow(source: Path) -> str:
     """Read *source* without following a link at its name or in its directory.
 
     Root reads files in a tree the service user controls, so neither the file
     nor its parent directory may be a link, and the file must be a modest regular
-    file.  Raises ``ValueError`` otherwise.
+    file.  Raises ``ValueError`` otherwise.  ``dango upgrade`` and the local restore also run
+    this on Windows.
     """
+    if sys.platform == "win32":
+        return _read_config_windows(source)
     dir_fd = -1
     fd = -1
     try:

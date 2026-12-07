@@ -92,14 +92,25 @@ def _unlock(fd: int) -> None:
         pass
 
 
+def _open_in(target: Path | str, flags: int, dir_fd: int | None) -> int:
+    """``os.open`` (mode 0o666), inside the folder *dir_fd* when there is one.
+
+    Only root on POSIX has a *dir_fd* (``_open_lock_dir``). Windows has none, and its ``os.open``
+    takes no ``dir_fd``, so it opens *target* as given.
+    """
+    if sys.platform == "win32":
+        return os.open(target, flags, 0o666)
+    return os.open(target, flags, 0o666, dir_fd=dir_fd)
+
+
 def _open_lock_file(path: Path, dir_fd: int | None = None) -> int:
     """Open (and make) the lock file, inside the folder *dir_fd* when there is one."""
     target = path if dir_fd is None else path.name
     try:
-        return os.open(target, os.O_RDWR | os.O_CREAT | _NOFOLLOW, 0o666, dir_fd=dir_fd)
+        return _open_in(target, os.O_RDWR | os.O_CREAT | _NOFOLLOW, dir_fd)
     except PermissionError:
         # made by another user of the project (a sync run with sudo): reading is enough to lock
-        return os.open(target, os.O_RDONLY | _NOFOLLOW, dir_fd=dir_fd)
+        return _open_in(target, os.O_RDONLY | _NOFOLLOW, dir_fd)
 
 
 def _open_lock_dir(lock_dir: Path) -> int | None:
@@ -144,9 +155,7 @@ def _write_holder(path: Path, operation: str, dir_fd: int | None = None) -> None
     holder = {"pid": os.getpid(), "started_at": started, "operation": operation}
     try:
         target = path if dir_fd is None else path.name
-        fd = os.open(
-            target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o666, dir_fd=dir_fd
-        )
+        fd = _open_in(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, dir_fd)
         if dir_fd is not None:
             _give_to_project_user(fd, path.parent.parent)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
