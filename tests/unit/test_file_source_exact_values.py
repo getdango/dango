@@ -1,0 +1,268 @@
+"""tests/unit/test_file_source_exact_values.py
+
+Every loaded value is the file's own value: a column whose files do not all fit one type is text.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
+
+from dango.config.models import CSVSourceConfig
+from dango.ingestion.csv_loader import CSVLoader
+
+ROWS = 25000  # past DuckDB's 20,480-row type sample
+BIG_IDS = [9007199254740993 + 2 * i for i in range(ROWS)]  # above 2^53: DOUBLE cannot hold them
+
+
+class Env:
+    """A loader, a data directory and a warehouse in a temp folder."""
+
+    def __init__(self, root: Path, pattern: str = "*") -> None:
+        self.db = root / "data" / "warehouse.duckdb"
+        self.db.parent.mkdir(parents=True)
+        self.dir = root / "files"
+        self.dir.mkdir()
+        self.loader = CSVLoader(root, self.db)
+        self.config = CSVSourceConfig(directory=self.dir, file_pattern=pattern)
+
+    def put(self, name: str, text: str) -> None:
+        (self.dir / name).write_text(text, encoding="utf-8")
+
+    def sync(self, **kw: Any) -> dict[str, Any]:
+        return self.loader.load("x", self.config, "raw_x", **kw)
+
+    def build(self) -> dict[str, Any]:
+        """Load the way a full refresh does: into a build table beside the live one."""
+        return self.sync(table_name="x_build", record_as="x_build")
+
+    def query(self, sql: str) -> list[tuple[Any, ...]]:
+        con = duckdb.connect(str(self.db), read_only=True)
+        try:
+            return con.execute(sql).fetchall()
+        finally:
+            con.close()
+
+    def type_of(self, column: str, table: str = "x") -> str:
+        rows = self.query(f"DESCRIBE raw_x.{table}")
+        return str(next(r[1] for r in rows if r[0] == column))
+
+    def values(self, column: str, table: str = "x") -> list[str | None]:
+        """The column's values as text, in file order (one file's rows after another's)."""
+        rows = self.query(
+            f'SELECT CAST("{column}" AS VARCHAR) FROM raw_x.{table} ORDER BY _dango_filename, rowid'
+        )
+        return [r[0] for r in rows]
+
+
+def lines(header: str, values: list[Any]) -> str:
+    return header + "\n" + "".join(f"{v}\n" for v in values)
+
+
+@pytest.mark.unit
+class TestNumbersDoubleCannotHold:
+    """Whole numbers above 2^53 are never rounded, on any path (review r3 H1)."""
+
+    @pytest.mark.parametrize("late", ["12345678901234567891", "18446744073709551615"])
+    def test_a_late_number_too_big_for_bigint_stays_exact(self, tmp_path: Path, late: str) -> None:
+        env = Env(tmp_path)
+        values = [*range(ROWS), late]
+        env.put("a.csv", lines("v", values))
+        assert env.sync()["status"] == "success"
+        assert env.values("v") == [str(v) for v in values]
+
+    def test_a_later_file_of_twenty_digit_ids_stays_exact(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "v\n1\n2\n")
+        env.put("b.csv", "v\n12345678901234567891\n12345678901234567893\n")
+        assert env.sync()["status"] == "success"
+        assert env.values("v") == ["1", "2", "12345678901234567891", "12345678901234567893"]
+
+    def test_a_full_refresh_with_twenty_digit_ids_stays_exact(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "v\n1\n2\n")
+        assert env.sync()["status"] == "success"
+        env.put("b.csv", "v\n12345678901234567891\n12345678901234567893\n")
+        assert env.sync()["status"] == "error"
+        assert env.build()["status"] == "success"
+        assert env.values("v", "x_build") == [
+            "1",
+            "2",
+            "12345678901234567891",
+            "12345678901234567893",
+        ]
+
+    @pytest.mark.parametrize("name", ["a.csv", "0.csv"])
+    def test_one_late_fraction_does_not_change_the_big_ids(self, tmp_path: Path, name: str) -> None:
+        env = Env(tmp_path)
+        env.put("b.csv", "v\n1\n2\n")
+        env.put(name, lines("v", [*BIG_IDS, "0.5"]))
+        assert env.sync()["status"] == "success"
+        expected = {"1", "2", "0.5", *(str(i) for i in BIG_IDS)}
+        assert set(env.values("v")) == expected
+
+    @pytest.mark.parametrize("size", [3, ROWS])
+    def test_jsonl_big_ids_with_a_fraction_stay_exact(self, tmp_path: Path, size: int) -> None:
+        env = Env(tmp_path)
+        ids = BIG_IDS[:size]
+        rows = [{"id": i, "v": v} for i, v in enumerate(ids)] + [{"id": -1, "v": 0.5}]
+        env.put("a.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+        assert env.sync()["status"] == "success"
+        got = dict(env.query("SELECT id, CAST(v AS VARCHAR) FROM raw_x.x"))
+        assert got[0] == str(ids[0])
+        assert got[size - 1] == str(ids[size - 1])
+        assert got[-1] == "0.5"
+
+
+@pytest.mark.unit
+class TestMixedFilesLoadAsText:
+    """Files that disagree on a column's type load it as text, exactly as written."""
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [
+            (["10", "20"], ["10.50", "1.25"]),
+            (["2026-01-01"], ["2026-01-02 10:30:00"]),
+        ],
+    )
+    @pytest.mark.parametrize("order", ["a.csv", "0.csv"])
+    def test_every_value_is_the_text_of_the_file(
+        self, tmp_path: Path, first: list[str], second: list[str], order: str
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("b.csv", lines("v", first))
+        env.put(order, lines("v", second))
+        assert env.sync()["status"] == "success"
+        assert env.type_of("v") == "VARCHAR"
+        assert sorted(str(v) for v in env.values("v")) == sorted(first + second)
+
+    def test_a_late_fraction_makes_a_lone_file_text_not_rounded(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        values = [*range(ROWS), "2.5"]
+        env.put("a.csv", lines("v", values))
+        assert env.sync()["status"] == "success"
+        assert env.values("v") == [str(v) for v in values]
+
+    def test_a_late_time_makes_a_date_column_text(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        values = ["2026-01-01"] * ROWS + ["2026-01-02 10:30:00"]
+        env.put("a.csv", lines("d", values))
+        assert env.sync()["status"] == "success"
+        assert env.values("d") == values
+
+    def test_a_later_file_into_a_text_column_keeps_its_text(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "v\nzz\n")
+        assert env.sync()["status"] == "success"
+        env.put("b.csv", "v\n1.50\n2.25\n")
+        assert env.sync()["status"] == "success"
+        assert env.values("v") == ["zz", "1.50", "2.25"]
+
+
+@pytest.mark.unit
+class TestOneBadFileDoesNotBlameAGoodOne:
+    """A late value in one file and a decimal in another (review r3 M1)."""
+
+    def _put(self, env: Env) -> None:
+        env.put("a.csv", "v\n1\n2\n")
+        env.put("b.csv", lines("v", [*range(30000), "N/A"]))
+        env.put("c.csv", "v\n10.5\n")
+
+    def test_the_first_sync_loads_every_file_exactly(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        self._put(env)
+        assert env.sync()["status"] == "success"
+        values = env.values("v")
+        assert values[:2] == ["1", "2"]
+        assert values[-1] == "10.5"
+        assert "N/A" in values
+
+    def test_a_full_refresh_build_loads_every_file_exactly(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "v\n1\n2\n")
+        assert env.sync()["status"] == "success"
+        self._put(env)
+        assert env.build()["status"] == "success"
+        assert env.values("v", "x_build")[-1] == "10.5"
+
+
+@pytest.mark.unit
+class TestNewColumnWithTheFlag:
+    """--allow-schema-changes: a new column that two files type differently (review r3 M2)."""
+
+    @pytest.mark.parametrize(
+        ("column", "first", "second"),
+        [
+            ("amount", "10.5", "7"),
+            ("zip", "01234", "12345"),
+            ("t", "2026-01-02 10:30:00", "2026-01-03"),
+        ],
+    )
+    def test_no_value_is_converted(
+        self, tmp_path: Path, column: str, first: str, second: str
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "id\n1\n")
+        assert env.sync()["status"] == "success"
+        env.put("b.csv", f"id,{column}\n2,{first}\n")
+        env.put("c.csv", f"id,{column}\n3,{second}\n")
+        result = env.sync(allow_schema_changes=True)
+        loaded = dict(env.query(f"SELECT id, CAST({column} AS VARCHAR) FROM raw_x.x"))
+        assert result["status"] == "success"
+        assert loaded == {1: None, 2: first, 3: second}
+
+
+@pytest.mark.unit
+class TestTypeChangeLines:
+    def test_a_build_names_a_changed_column_when_the_odd_file_sorts_first(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "id\n9\n10\n")
+        assert env.sync()["status"] == "success"
+        env.put("0.csv", "id\nzz\n")
+        capsys.readouterr()
+        result = env.build()
+        shown = capsys.readouterr().out
+        assert result["status"] == "success"
+        assert result["type_changes"] == ["id: BIGINT -> VARCHAR"]
+        assert shown.count("Column type changed") == 1
+
+    def test_a_struct_key_that_looks_like_markup_is_printed_safely(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.jsonl", '{"s": {"a": 1}}\n')
+        env.put("b.jsonl", '{"s": {"a": 2, "[/yellow]": 3}}\n')
+        assert env.build()["status"] == "success"
+
+    def test_three_types_in_one_column_give_one_text_column(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", "v\n1\n")
+        assert env.sync()["status"] == "success"
+        env.put("b.csv", "v\n10.50\n")
+        env.put("c.csv", "v\nzz\n")
+        capsys.readouterr()
+        result = env.build()
+        shown = capsys.readouterr().out
+        assert result["type_changes"] == ["v: BIGINT -> VARCHAR"]
+        assert env.values("v", "x_build") == ["1", "10.50", "zz"]
+        assert "DOUBLE" not in shown
+
+
+@pytest.mark.unit
+class TestJsonNumbersAreNotWidened:
+    """JSON values carry their own types: a file of another number type is refused by name."""
+
+    def test_a_decimal_file_after_a_whole_number_file_is_refused(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.jsonl", '{"v": 1}\n{"v": 2}\n')
+        env.put("b.jsonl", '{"v": 1.5}\n')
+        result = env.sync()
+        assert result["status"] == "error"
+        assert "b.jsonl" in result["error"]
+        assert env.values("v") == ["1", "2"]
