@@ -1129,7 +1129,7 @@ class DltPipelineRunner:
     ) -> dict[str, Any]:
         """Add an active "rows may be loaded twice" warning to *result* and print it.
 
-        A successful full refresh clears the warning instead. Returns *result*.
+        A successful full refresh clears the tables it reloaded first. Returns *result*.
         """
         text = apply_to_result(self.project_root, source_name, result, full_refresh)
         if text:
@@ -3957,6 +3957,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 "rows_loaded": rows_loaded,
                 "uses_replace_mode": uses_replace_mode,
                 **stats,
+                # The tables swapped in: a possible-duplicates warning on them is cleared
+                "_refreshed": {"dataset": dataset_name, "tables": sorted(replaced)},
             }
             if getattr(self, "_current_oauth_warning", None):
                 result["oauth_warning"] = self._current_oauth_warning

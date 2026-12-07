@@ -193,6 +193,22 @@ def test_refresh_that_reloaded_no_warned_table_clears_nothing(
     assert saved is not None and saved["tables"] == {"log": ["1"]}
 
 
+@pytest.mark.parametrize(("status", "full_refresh"), [("failed", True), ("success", False)])
+def test_only_a_successful_full_refresh_clears_tables(
+    tmp_path: Path, status: str, full_refresh: bool
+) -> None:
+    from dango.ingestion.possible_duplicates import apply_to_result
+
+    write_record(tmp_path, {"dataset": "raw_ev", "tables": {"log": ["1"]}})
+    result = {**success("raw_ev", ["log"]), "status": status}
+
+    apply_to_result(tmp_path, scenarios.NAME, result, full_refresh=full_refresh)
+
+    saved = record(tmp_path)
+    assert saved is not None and saved["tables"] == {"log": ["1"]}
+    assert "_refreshed" not in result
+
+
 def test_unreadable_warning_stays_after_a_full_refresh(tmp_path: Path) -> None:
     from dango.ingestion.possible_duplicates import apply_to_result
 

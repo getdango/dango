@@ -30,10 +30,12 @@ never checked this way: dlt's upsert gives both copies of a row the newer load i
 when the source sends that key again, so their query checks the whole table instead. A table that
 is upsert in the pipeline's current schema (``upsert_tables()``; the user may have switched it since
 the warning was saved) is moved for good to the whole-table list before anything is checked. Append
-and upsert tables are only removed by the clear command or a full refresh.
+and upsert tables are only removed by the clear command or a full refresh that reloads them.
 A sync timeout or an interrupt during either check is raised as it came, as in the rest of the load.
-``apply_to_result()`` runs after each source sync: a successful full refresh clears the warning;
-otherwise an active warning is added to the result and its message returned for printing. The saved
+``apply_to_result()`` runs after each source sync. A successful full refresh clears the tables it
+reloaded: the staged reload names them in the result's private ``_refreshed`` key, which is removed
+here. A warned table it did not reload stays. What is left of the warning is added to the result
+and its message returned for printing. The saved
 record and the message are in ``dango/utils/possible_duplicates.py``. Local code: runs on Windows,
 macOS and Linux.
 """
@@ -48,9 +50,9 @@ from typing import Any, NamedTuple
 
 from dango.ingestion.interrupts import find_sync_timeout, reraise_if_interrupt
 from dango.utils.possible_duplicates import (
-    clear_warning,
     qualified_tables,
     read_warning,
+    remove_refreshed,
     remove_tables,
     save_warning,
     table_query,
@@ -355,15 +357,17 @@ def verify_after_load(
 def apply_to_result(
     project_root: Path, source_name: str, result: dict[str, Any], full_refresh: bool
 ) -> str | None:
-    """Clear the warning after a successful full refresh; else add it to *result*.
+    """Clear the tables a successful full refresh reloaded; add what is left of the warning to *result*.
 
     Returns the message to print, or None. Never raises: a warning that cannot be read or cleared
     is logged and left as it is.
     """
+    refreshed = result.pop("_refreshed", None)  # the tables the staged reload swapped in
     try:
-        if full_refresh and result.get("status") == "success":
-            clear_warning(project_root, source_name)
-            return None
+        if full_refresh and result.get("status") == "success" and refreshed:
+            remove_refreshed(
+                project_root, source_name, refreshed["dataset"], set(refreshed["tables"])
+            )
         warning = read_warning(project_root, source_name)
     except Exception as exc:
         logger.warning("possible_duplicates_not_applied: %s", type(exc).__name__)
