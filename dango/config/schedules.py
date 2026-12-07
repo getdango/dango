@@ -60,8 +60,6 @@ _SLUG_RE = re.compile(r"[a-z][a-z0-9_]*")
 
 _VALID_NOTIFY_ON = frozenset({"failure", "success", "stale"})
 
-_RELOAD_KWARGS_EXCLUDE = frozenset({"_timeout_minutes"})
-
 
 def get_schedule_job_id(schedule_name: str) -> str:
     """Return the APScheduler job ID for a schedule name.
@@ -467,12 +465,15 @@ def _install_script_dependencies(project_root: Path) -> None:
     import subprocess
     import sys
 
+    from dango.utils.stdio import utf8_stdio_env
+
     req_file = project_root / "scripts" / "requirements.txt"
     if not req_file.exists():
         return
     try:
         result = subprocess.run(
             [sys.executable, "-m", "pip", "install", "-r", str(req_file)],
+            env=utf8_stdio_env(),
             capture_output=True,
             text=True,
             timeout=120,
@@ -663,16 +664,14 @@ def reload_schedules(
                 getattr(existing_trigger, "timezone", None)
             ) != str(getattr(trigger, "timezone", None))
 
-            # Compare func_kwargs, excluding runtime-only keys like _timeout_minutes.
-            # Old persisted jobs won't have _timeout_minutes, so comparing it would
-            # mark every existing job as changed on first reload after this fix ships.
-            existing_kwargs = {
-                k: v
-                for k, v in (getattr(existing_job, "kwargs", None) or {}).items()
-                if k not in _RELOAD_KWARGS_EXCLUDE
-            }
-            new_kwargs = {k: v for k, v in func_kwargs.items() if k not in _RELOAD_KWARGS_EXCLUDE}
-            kwargs_changed = existing_kwargs != new_kwargs
+            # Compare every kwarg, the timeout too: the job runs with the timeout stored in its
+            # own kwargs, so a changed timeout_minutes has to replace the stored job. A job stored
+            # before the key existed has no timeout: that is "no value", so it is replaced once
+            # when the schedule gives one. Replacing keeps next_run_time (below) and does not
+            # touch a run that is already going.
+            existing_kwargs = dict(getattr(existing_job, "kwargs", None) or {})
+            existing_kwargs.setdefault("_timeout_minutes", None)
+            kwargs_changed = existing_kwargs != func_kwargs
             legacy_script_timeout = (
                 sched.type == ScheduleType.SCRIPT
                 and "_timeout_minutes" not in (getattr(existing_job, "kwargs", None) or {})

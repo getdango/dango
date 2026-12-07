@@ -30,7 +30,7 @@ from tests.integration.dbt_outcome_support import make_csv_project
 pytestmark = pytest.mark.integration
 
 HOLDER = Path(__file__).with_name("lock_holder_process.py")
-QUEUE_MESSAGE = "Sync queue timeout. Another sync is still running."
+QUEUE_MESSAGE = "Sync queue timeout. Another sync is still running"
 RAW_DUCKDB_LOCK_TEXT = ("Could not set lock", "Conflicting lock", "write lock held")
 CLEAN_CSV = "id,name\n1,a\n2,b\n3,c\n"
 

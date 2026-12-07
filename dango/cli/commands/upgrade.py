@@ -17,13 +17,14 @@ from rich.markup import escape
 from dango.cli import console
 from dango.cli.utils import safe_confirm
 from dango.utils.redact import redact_patterns
+from dango.utils.stdio import utf8_stdio_env
 from dango.utils.tls_errors import is_certificate_error_text, print_certificate_guidance
 
 _VERSION_CACHE_TTL = 86400  # 24 hours in seconds
 _NEGATIVE_CACHE_TTL = 300  # 5 minutes — avoid hammering a down PyPI
 
 
-def get_latest_version_cached(project_root: Path) -> str | None:
+def get_latest_version_cached(project_root: Path, *, force_refresh: bool = False) -> str | None:
     """Check PyPI for the latest getdango version, with 24h file cache.
 
     Returns the latest version string, or ``None`` if the check fails.
@@ -31,6 +32,9 @@ def get_latest_version_cached(project_root: Path) -> str | None:
 
     Negative results (PyPI unreachable) are cached for 5 minutes to avoid
     repeated slow network calls on every ``dango status`` invocation.
+
+    ``force_refresh`` (``dango upgrade``) ignores the cache and always asks PyPI. A successful
+    answer refreshes the cache; a failed one leaves it as it was.
     """
     import json
     from datetime import datetime, timezone
@@ -38,7 +42,7 @@ def get_latest_version_cached(project_root: Path) -> str | None:
     cache_path = project_root / ".dango" / "state" / "version_check.json"
 
     # Try cache first
-    if cache_path.exists():
+    if cache_path.exists() and not force_refresh:
         try:
             data = json.loads(cache_path.read_text(encoding="utf-8"))
             checked_at = datetime.fromisoformat(data["checked_at"])
@@ -54,6 +58,8 @@ def get_latest_version_cached(project_root: Path) -> str | None:
     from dango.platform.cloud.server_status import check_latest_pypi_version
 
     latest = check_latest_pypi_version(certificate_hint=True)
+    if latest is None and force_refresh:
+        return None  # keep the cached answer for the passive update notice
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(
@@ -214,7 +220,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
     # Determine target version
     if target_version is None:
         console.print("[bold]Checking for updates...[/bold]")
-        latest = get_latest_version_cached(project_root)
+        latest = get_latest_version_cached(project_root, force_refresh=True)
         if latest is None:
             console.print(
                 "[red]Error:[/red] Could not determine latest version from PyPI.\n"
@@ -246,6 +252,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
     try:
         subprocess.run(
             [sys.executable, "-m", "pip", "--version"],
+            env=utf8_stdio_env(),
             capture_output=True,
             check=True,
             timeout=10,
@@ -311,6 +318,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
     try:
         pip_result = subprocess.run(
             [sys.executable, "-m", "pip", "install", f"getdango=={target_version}", "--quiet"],
+            env=utf8_stdio_env(),
             capture_output=True,
             text=True,
             timeout=300,

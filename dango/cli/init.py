@@ -318,6 +318,8 @@ dango-backup-*
 .dango/credentials
 .dlt/.encryption_key
 .env*.backup
+.env*.tmp
+.dlt/*.tmp
 .dango/dev/
 .dango/snapshots/
 .dango/*.pid

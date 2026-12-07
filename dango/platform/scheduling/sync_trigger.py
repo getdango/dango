@@ -14,6 +14,9 @@ Usage (subprocess from web UI / scheduler)::
     python -m dango.platform.scheduling.sync_trigger \
         '{"sources":["x"],"full_refresh":false,"write_progress":true,"source_label":"ui"}'
 
+As a subprocess, everything it writes to stdout and stderr (the sync log file) has secrets
+masked as it is written (``dango.utils.log_redaction``).
+
 Prints a JSON result line to stdout on completion::
 
     {"record_id": 1, "status": "success", "duration_seconds": 42.1}
@@ -169,6 +172,7 @@ def run_manual_sync(
                 message=message,
                 sources=sources,
                 source_label=source_label,
+                record_id=record_id,
                 started_at=datetime.fromtimestamp(start_time, tz=timezone.utc).isoformat(),
                 elapsed_seconds=round(time.time() - start_time, 1),
                 **extra,
@@ -377,8 +381,11 @@ def run_manual_sync(
 if __name__ == "__main__":
     from dango.ingestion.interrupts import sigterm_as_interrupt
     from dango.logging import configure_logging
+    from dango.utils.log_redaction import redact_standard_streams
+    from dango.utils.stdio import ensure_safe_stdio
 
-    configure_logging()
+    # Before any output: over SSH, or run by hand, nothing has set the stream encoding.
+    ensure_safe_stdio()
 
     if len(sys.argv) < 2:
         print(
@@ -389,6 +396,10 @@ if __name__ == "__main__":
 
     args: dict[str, Any] = json.loads(sys.argv[1])
     project_root = Path(args.get("project_root", "/srv/dango/project"))
+    # Our stdout and stderr are the sync log file (or the SSH caller): mask secrets as written.
+    # Before configure_logging, so that its console handler writes through the masking stream.
+    out, err = redact_standard_streams(project_root)
+    configure_logging()
     # A stop signal (scheduler timeout, ``dango stop``, a service restart) unwinds like Ctrl+C,
     # so the lock, Metabase and pipeline state are dealt with before the process ends.
     with sigterm_as_interrupt():
@@ -407,4 +418,8 @@ if __name__ == "__main__":
             record_id=args.get("record_id"),
             allow_empty_replace=args.get("allow_empty_replace", None),
         )
-    print(json.dumps(result))
+    out.finish()
+    err.finish()
+    # The result line goes to the stream as it was: its error text is already redacted, and a
+    # secret value that happens to occur in a field name must not break the caller's JSON.
+    print(json.dumps(result), file=sys.__stdout__)

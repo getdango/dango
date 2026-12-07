@@ -6,8 +6,9 @@ The lock is ``flock`` (POSIX) or ``msvcrt.locking`` (Windows) on
 ``.dango/state/sync_locks/source_<name>.lock``. The operating system drops it when the holding
 process ends, however it ends, so a dead sync never blocks the next one. The lock files are never
 unlinked: a lock is on the file itself, and a new file under the same name would be a second lock.
-Only a lock that another sync holds refuses; a lock that cannot be made or taken for any other
-reason is logged and the sync runs.
+Only a lock that someone else holds refuses; a lock that cannot be made or taken for any other
+reason is logged and the sync runs. A local restore holds the lock of every source while it runs
+(``every_source_sync_lock``), so it never overlaps a sync.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import json
 import os
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,8 +27,12 @@ from dango.utils.safe_names import contained_child
 
 logger = get_logger(__name__)
 
-# error_type of a source that was not synced because a sync of it was already running
+# The words of the refusal text that name this cause, for code that only sees a sync's printed output
+ALREADY_RUNNING_PHRASE = "a sync of this source is already running"
+
+# error_type of a source that was not synced because its lock was held (a sync or a restore)
 ALREADY_RUNNING_ERROR_TYPE = "already_running"
+_SYNC, _RESTORE = "sync", "restore"
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -94,9 +99,10 @@ def _open_lock_file(path: Path) -> int:
         return os.open(path, os.O_RDONLY | _NOFOLLOW)
 
 
-def _write_holder(path: Path) -> None:
-    """Note who holds the lock, for the message of a refused sync (best effort)."""
-    holder = {"pid": os.getpid(), "started_at": datetime.now(tz=timezone.utc).isoformat()}
+def _write_holder(path: Path, operation: str) -> None:
+    """Note who holds the lock, for the message of whoever is refused (best effort)."""
+    started = datetime.now(tz=timezone.utc).isoformat()
+    holder = {"pid": os.getpid(), "started_at": started, "operation": operation}
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o666)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
@@ -105,42 +111,69 @@ def _write_holder(path: Path) -> None:
         logger.debug("source_sync_holder_not_written", error_type=type(exc).__name__)
 
 
-def _already_running_message(source_name: str, holder_path: Path) -> str:
-    who = ""
+def _holder(holder_path: Path) -> tuple[str, str]:
+    """(operation, " (process N, started T)") of the lock's holder, as far as it can be read."""
     try:
         holder = json.loads(holder_path.read_text(encoding="utf-8"))
-        who = f" (process {int(holder['pid'])}, started {holder['started_at']})"
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+        operation = str(holder.get("operation", _SYNC))
+        return operation, f" (process {int(holder['pid'])}, started {holder['started_at']})"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return _SYNC, ""
+
+
+def _already_running_message(source_name: str, holder_path: Path) -> str:
+    operation, who = _holder(holder_path)
+    running = ALREADY_RUNNING_PHRASE
+    if operation == _RESTORE:
+        running = "a `dango backup restore` is running"
     return (
-        f"Source '{source_name}' was not synced: a sync of this source is already running{who}. "
-        "Nothing was loaded or changed. Run it again when that sync has finished. If that process "
+        f"Source '{source_name}' was not synced: {running}{who}. "
+        "Nothing was loaded or changed. Run it again when that has finished. If that process "
         "is stuck, ending it releases the source."
     )
 
 
+def _restore_refused_message(source_name: str, holder_path: Path) -> str:
+    operation, who = _holder(holder_path)
+    running = f"A sync of '{source_name}' is running{who}"
+    if operation == _RESTORE:
+        running = f"Another `dango backup restore` of this project is running{who}"
+    return (
+        f"{running}. Wait for it to finish (or stop that process), then run the restore again. "
+        "Nothing was restored."
+    )
+
+
 @contextmanager
-def source_sync_lock(project_root: Path, source_name: str) -> Iterator[str | None]:
+def source_sync_lock(
+    project_root: Path, source_name: str, operation: str = _SYNC
+) -> Iterator[str | None]:
     """Hold the sync lock of *source_name* for the block, without waiting for it.
 
-    Yields None when the source may sync (the lock is held, or could not be used at all), or the
-    message saying why it must not: another sync of it, in this process or another, holds the lock.
+    Yields None when the caller may go on (the lock is held, or could not be used at all), or the
+    message saying why it must not: someone else, in this process or another, holds the lock.
+    *operation* is what the caller is doing: a sync, or a restore (``every_source_sync_lock``).
     """
     fd: int | None = None
     holder_path: Path | None = None
     refusal: str | None = None
+    locked = False
     try:
         try:
-            lock_dir = Path(project_root) / ".dango" / "state" / "sync_locks"
+            lock_dir = _lock_dir(project_root)
             lock_dir.mkdir(parents=True, exist_ok=True)
             lock_path = contained_child(lock_dir, f"source_{source_name}.lock", "source name")
             holder_path = lock_path.with_suffix(".holder.json")
             fd = _open_lock_file(lock_path)
             _held.add(fd)
             if _try_lock(fd):
-                _write_holder(holder_path)
+                locked = True
+                _write_holder(holder_path, operation)
             else:
-                refusal = _already_running_message(source_name, holder_path)
+                message = _restore_refused_message
+                if operation == _SYNC:
+                    message = _already_running_message
+                refusal = message(source_name, holder_path)
         except (OSError, ValueError) as exc:
             logger.warning(
                 "source_sync_lock_unavailable", source=source_name, error_type=type(exc).__name__
@@ -149,6 +182,60 @@ def source_sync_lock(project_root: Path, source_name: str) -> Iterator[str | Non
     finally:
         if fd is not None and fd in _held:  # not in a forked child, which closed it already
             _held.discard(fd)
+            if locked and operation == _RESTORE and holder_path is not None:
+                # while still locked: the next sync must not be told that a restore is running
+                with suppress(OSError):
+                    holder_path.unlink(missing_ok=True)
             if refusal is None:
                 _unlock(fd)
             os.close(fd)
+
+
+def _lock_dir(project_root: Path) -> Path:
+    return Path(project_root) / ".dango" / "state" / "sync_locks"
+
+
+def _every_source_name(project_root: Path) -> list[str]:
+    """Names in sources.yml, and of every lock file (a removed source may still be syncing)."""
+    from dango.config.loader import ConfigLoader
+
+    names: set[str] = set()
+    try:
+        names.update(
+            source.name for source in ConfigLoader(project_root).load_sources_config().sources
+        )
+    except Exception as exc:  # an unreadable file must not stop a restore that would replace it
+        logger.warning("restore_lock_sources_unreadable", error_type=type(exc).__name__)
+    try:
+        found = _lock_dir(project_root).glob("source_*.lock")
+        names.update(path.name[len("source_") : -len(".lock")] for path in found)
+    except OSError as exc:
+        logger.warning("restore_lock_files_unreadable", error_type=type(exc).__name__)
+    return sorted(names)
+
+
+@contextmanager
+def every_source_sync_lock(project_root: Path) -> Iterator[str | None]:
+    """Hold the sync lock of every source of the project for a restore, without waiting.
+
+    Yields None when all are held (or could not be used at all), or the message saying why the
+    restore must not run; the caller then changes nothing. All are released after the block.
+    """
+    with ExitStack() as locks:
+        taken: set[tuple[int, int]] = set()
+        refusal: str | None = None
+        for name in _every_source_name(project_root):
+            try:
+                found = os.stat(_lock_dir(project_root) / f"source_{name}.lock")
+                # two spellings of a name are one file where case is ignored: lock it once
+                if (found.st_dev, found.st_ino) in taken:
+                    continue
+            except (OSError, ValueError):
+                pass
+            refusal = locks.enter_context(source_sync_lock(project_root, name, _RESTORE))
+            if refusal is not None:
+                break
+            with suppress(OSError, ValueError):
+                made = os.stat(_lock_dir(project_root) / f"source_{name}.lock")
+                taken.add((made.st_dev, made.st_ino))
+        yield refusal

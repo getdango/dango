@@ -11,7 +11,9 @@ User authentication and access control for Dango. Handles password-based login w
 | `__init__.py` | 244 | Re-exports 96 public symbols | All public API |
 | `models.py` | 172 | Pydantic models | `Role`, `User`, `UserCreate`, `UserUpdate`, `UserResponse`, `Session`, `APIKey` |
 | `database.py` | 531 | SQLite CRUD (WAL mode, FK enforcement) | `create_user()`, `get_user_by_*()`, `list_users()`, `update_user()`, `create_session()`, `get_session_by_token()`, `create_api_key()` |
+| `password_reset.py` | 62 | Password reset or own-password change in one SQLite transaction (new hash, end sessions, revoke API keys; all or nothing; `must_change_password=` False for a self-service change) | `reset_user_password()` |
 | `security.py` | 389 | Pure crypto utilities | `hash_password()`, `verify_password()`, `check_password_strength()`, `generate_session_token()`, `generate_api_key()`, `generate_invite_token()`, `generate_recovery_codes()` |
+| `invites.py` | ~30 | The user a pending invite token belongs to (valid, not expired); used by the invite page and `POST /api/auth/invite-info` | `pending_invite_user()`, `INVALID_INVITE` |
 | `sessions.py` | 289 | High-level session + API key lifecycle | `create_session()`, `validate_session()`, `validate_partial_session()`, `create_api_key()`, `validate_api_key()` |
 | `permissions.py` | 212 | 29 permissions, 3 role mappings; `require_permission()` returns a synthetic local admin when `request.state.auth_disabled` is set, except for `users.manage` | `PERMISSIONS`, `ROLE_PERMISSIONS`, `has_permission()`, `require_permission()` |
 | `lockout.py` | 459 | Brute-force protection (5 attempts / 15-min, IP-based + user-based) | `record_failed_login()`, `check_account_locked()`, `unlock_account()`, `cleanup_expired_login_attempts()` |
@@ -82,10 +84,12 @@ Admin: POST /api/users (with send_invite=true)
   │
   ├─ security.generate_invite_token() → (raw_token, token_hash)
   ├─ database.create_user() with invite_token_hash, invite_expires_at
-  └─ Return invite URL: /invite/{raw_token}
+  └─ Return invite URL: security.invite_link() → /invite/#{raw_token}
+     (the token is in the fragment: browsers never send it, so no access log or Referer has it)
 
-User visits: GET /invite/{token}
-  └─ Renders password-setup form
+User visits: GET /invite/  (older links: GET /invite/{token}, still accepted until they expire)
+  ├─ Page reads the token from location.hash
+  └─ POST /api/auth/invite-info {token} → email (400 if invalid/expired) → password-setup form
 
 User submits: POST /api/auth/accept-invite
   │
