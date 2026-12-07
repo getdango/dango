@@ -109,8 +109,11 @@ def _match(directory: Path, pattern: str) -> list[str]:
 
 def _through_link(path: str, directory: Path) -> bool:
     """True if *path* reaches its file through a link to a folder below *directory*."""
-    logical = os.path.relpath(path, directory)
-    actual = os.path.relpath(os.path.realpath(path), os.path.realpath(directory))
+    try:
+        logical = os.path.relpath(path, directory)
+        actual = os.path.relpath(os.path.realpath(path), os.path.realpath(directory))
+    except ValueError:  # Windows: the file is on another drive than the folder, so it is a link
+        return True
     return logical != actual
 
 
