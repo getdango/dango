@@ -6,7 +6,9 @@ Symlink-safe file copying for notebook files.
 be a symlink planted to redirect a read or a write. These helpers never follow
 a symlink at the final path component, and optionally refuse symlinked
 directory components below a given root. On Windows ``O_NOFOLLOW`` is
-unavailable, so the ``lstat`` pre-check is the only symlink guard on the source side.
+unavailable, so the ``lstat`` pre-checks are the only symlink guards there: on the
+source side, and on the destination side (a Windows create follows a link at the name).
+Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -74,6 +76,10 @@ def copy_regular_file(
 
     if not stat.S_ISREG(os.lstat(src).st_mode):
         raise UnsafeFileError(errno.EPERM, "Source is not a regular file")
+    # Windows has no O_NOFOLLOW, and there O_CREAT | O_EXCL on a link whose target is missing
+    # creates the target. Refuse anything already at dst, a dangling link included.
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, "Destination already exists", str(dst))
 
     try:
         src_fd = os.open(
