@@ -25,7 +25,7 @@ def clear_duplicate_warning(ctx: click.Context, source_name: str) -> None:
     Run it after you have checked the tables the warning names (the warning
     shows a read-only query that lists rows stored more than once). It changes
     no data. A successful 'dango sync SOURCE_NAME --full-refresh' also clears
-    the warning.
+    the tables it reloads.
 
     Example:
       dango source clear-duplicate-warning stripe

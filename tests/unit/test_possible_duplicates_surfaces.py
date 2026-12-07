@@ -91,11 +91,14 @@ class TestSyncOutputAndHistory:
 
     def test_successful_full_refresh_clears_it(self, tmp_path: Path) -> None:
         save_record(tmp_path)
-        result, _ = run_source(tmp_path, dict(SUCCESS), full_refresh=True)
+        # A staged full refresh names the tables it reloaded (here, the warned table)
+        refreshed = {**SUCCESS, "_refreshed": {"dataset": "raw_ev", "tables": ["log"]}}
+        result, _ = run_source(tmp_path, refreshed, full_refresh=True)
 
         assert result["status"] == "success"
         assert not (tmp_path / RECORD).exists()
         assert "possible_duplicates" not in result
+        assert "_refreshed" not in history(tmp_path)[-1]
         assert "possible_duplicates" not in history(tmp_path)[-1]
 
     @pytest.mark.parametrize("status", ["failed", "partial", "interrupted"])

@@ -11,7 +11,8 @@ removes the table when it finds no row stored twice (``remove_tables``). ``whole
 tables: their query checks the whole table, because dlt's upsert gives both copies of a row the
 newer load id and parent id when the source sends that key again. Upsert tables, append tables and
 tables saved over a file that could not be read are never removed that way. The rest stays until
-``dango source clear-duplicate-warning <source>`` or a successful full refresh of the source.
+``dango source clear-duplicate-warning <source>``, or a successful full refresh that reloads the
+table (``remove_refreshed``).
 A file that cannot be read still counts as a warning (with the tables unknown). Level 0.
 Local code: runs on Windows, macOS and Linux.
 """
@@ -157,12 +158,29 @@ def remove_tables(project_root: Path, source_name: str, tables: set[str]) -> Non
     Raises:
         OSError: the file could not be written or removed (it is unchanged).
     """
+    warning = read_warning(project_root, source_name)
+    if warning is not None:
+        _drop(project_root, source_name, warning, tables & set(warning["verify"]))
+
+
+def remove_refreshed(project_root: Path, source_name: str, dataset: str, tables: set[str]) -> None:
+    """Remove *tables* from the warning after a full refresh reloaded them in *dataset*.
+
+    Only when the warning is about *dataset*. A warning whose tables are not known (its file could
+    not be read) stays. No table left: no file.
+
+    Raises:
+        OSError: the file could not be written or removed (it is unchanged).
+    """
+    warning = read_warning(project_root, source_name)
+    if warning is not None and warning["dataset"] == dataset:
+        _drop(project_root, source_name, warning, tables & set(warning["tables"]))
+
+
+def _drop(project_root: Path, source_name: str, warning: dict[str, Any], gone: set[str]) -> None:
+    """Write *warning* without the tables *gone*; with no table left, remove the file."""
     from dango.utils.private_files import write_private_text
 
-    warning = read_warning(project_root, source_name)
-    if warning is None:
-        return
-    gone = tables & set(warning["verify"])
     if not gone:
         return
     left = {t: ids for t, ids in warning["tables"].items() if t not in gone}
@@ -275,8 +293,11 @@ def warning_text(warning: dict[str, Any]) -> str:
         "Identical rows are sometimes legitimate (for example, when the source itself sends the",
         "same record twice or sets its own row ids), so check before removing any.",
         f"When you have checked, run: {CLEAR_COMMAND} {source}",
-        f"(a successful 'dango sync {source} --full-refresh' also clears it).",
     ]
+    if tables:
+        lines.append(
+            f"(a successful 'dango sync {source} --full-refresh' also clears the tables it reloads)."
+        )
     return "\n".join(lines)
 
 
