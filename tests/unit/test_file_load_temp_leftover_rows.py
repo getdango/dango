@@ -187,3 +187,59 @@ def test_a_real_leftover_is_kept_when_its_rows_cannot_be_compared(
     assert _sync(root)["status"] == "success"
 
     assert f"main.{copy}" in _main_tables(root)
+
+
+def test_a_copy_is_kept_when_the_sources_table_is_a_view_over_it(root: Path) -> None:
+    (root / "uploads" / "b.csv").unlink()
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{load_second(root, 'a.csv')}"
+    _sql(root, f"CREATE TABLE main.{copy} AS SELECT * FROM {SCHEMA}.{NAME}")
+    _sql(
+        root,
+        f"DROP TABLE {SCHEMA}.{NAME}; CREATE VIEW {SCHEMA}.{NAME} AS SELECT * FROM main.{copy}",
+    )
+
+    assert _sync(root)["status"] == "success"  # the file is unchanged, so nothing is loaded
+
+    assert f"main.{copy}" in _main_tables(root)
+    assert _sql(root, f"SELECT COUNT(*) FROM {SCHEMA}.{NAME}") == [(2,)]  # the view still works
+
+
+_NOCASE_COLUMNS = (
+    "(id BIGINT, item VARCHAR{collate}, _dango_filename VARCHAR, _dango_file_mtime TIMESTAMP, "
+    "_dango_loaded_at TIMESTAMP WITH TIME ZONE, _dango_deleted BOOLEAN)"
+)
+
+
+def test_a_copy_with_a_case_blind_column_is_kept(root: Path) -> None:
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{int(time.time())}"
+    data = (root / "uploads" / "a.csv").as_posix()
+    _sql(
+        root,
+        f"CREATE TABLE main.{copy} {_NOCASE_COLUMNS.format(collate=' COLLATE NOCASE')}; "
+        f"INSERT INTO main.{copy} SELECT id, upper(item), 'a.csv', TIMESTAMP '2026-01-01', "
+        f"CURRENT_TIMESTAMP, false FROM read_csv('{data}')",
+    )
+
+    assert _sync(root)["status"] == "success"
+
+    assert _sql(root, f"SELECT item FROM main.{copy} ORDER BY id") == [("A",), ("B",)]
+
+
+def test_the_sync_output_names_a_copy_it_removes(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _sync(root)["status"] == "success"
+    copy = f"_temp_{NAME}_{int(time.time())}"
+    old_loader_copy(
+        root, copy, f"SELECT * FROM read_csv('{(root / 'uploads' / 'a.csv').as_posix()}')"
+    )
+    capsys.readouterr()
+
+    assert _sync(root)["status"] == "success"
+
+    assert f"main.{copy}" not in _main_tables(root)
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Removed main.{copy}" in out
+    assert f"all of its rows are in {SCHEMA}.{NAME}" in out
