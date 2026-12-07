@@ -31,6 +31,7 @@ from dango.platform import compose_exec
 from dango.platform.common import metabase_credential_migration as _migration
 from dango.security.metabase_config import load_metabase_metadata
 from dango.security.metabase_credentials import MetabaseCredentialStore
+from dango.utils.atomic_files import write_text_atomic
 
 _logger = get_logger(__name__)
 
@@ -362,7 +363,7 @@ def _failed(root: Path, reason: str) -> dict[str, object]:
     try:
         path = _state_path(root)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
+        write_text_atomic(path, json.dumps(state))
     except OSError:
         pass
     return {"status": "failed", "reason": reason}

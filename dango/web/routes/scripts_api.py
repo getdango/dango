@@ -18,6 +18,7 @@ from dango.auth.audit import AuditEvent
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
 from dango.platform import run_as, script_launch
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.redact import redact_project_text
 from dango.web.helpers import append_log_entry, get_project_root
 from dango.web.routes.scripts_helpers import (
@@ -228,9 +229,7 @@ async def run_script(
                 "error": error,
                 **isolation_note,
             }
-            (log_dir / "meta.json").write_text(
-                json.dumps(meta_update), encoding="utf-8", newline="\n"
-            )
+            write_text_atomic(log_dir / "meta.json", json.dumps(meta_update))
 
             _append_history(project_root, name, meta_update)
             _running_processes.pop(name, None)

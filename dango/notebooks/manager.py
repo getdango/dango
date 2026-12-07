@@ -39,6 +39,7 @@ from dango.utils.process import (
     read_pid_record,
     write_pid_record,
 )
+from dango.utils.stdio import utf8_stdio_env
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +219,7 @@ def _start_marimo_locked(
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             **process_group.detach_kwargs(),
-            env=launch.env,
+            env=utf8_stdio_env(launch.env),
         )
 
         # Wait for Marimo to start responding (poll until ready, dead, or

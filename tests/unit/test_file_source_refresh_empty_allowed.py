@@ -204,7 +204,7 @@ def test_allowed_empty_with_no_files_says_how_to_remove_the_rows(kind, uploads, 
 
 
 def _keep_the_file_records(monkeypatch) -> None:
-    """Make the full refresh fail to clear the source's file records."""
+    """Make the full refresh fail to replace the source's file records (done in the swap)."""
     real_connect = dlt_runner._connect_with_lock_retry
 
     class KeepsRecords:
@@ -221,7 +221,7 @@ def _keep_the_file_records(monkeypatch) -> None:
 
     def connect(duckdb_path, source_name, operation, project_root=None):
         conn = real_connect(duckdb_path, source_name, operation, project_root)
-        return KeepsRecords(conn) if operation.endswith("full-refresh-drop") else conn
+        return KeepsRecords(conn) if operation.endswith("full-refresh-swap") else conn
 
     monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", connect)
 
@@ -231,7 +231,7 @@ def _keep_the_file_records(monkeypatch) -> None:
 def test_files_that_were_not_read_again_are_not_an_empty_result(
     kind, uploads, runner, monkeypatch, new_empty_file, allow
 ):
-    """The file records could not be cleared, so the old files count as already loaded."""
+    """The file records could not be replaced, so the new table is not swapped in."""
     src = _seed(kind, uploads, runner)
     if new_empty_file:
         write_good(uploads / "c.csv", [])
@@ -313,44 +313,20 @@ def test_an_empty_result_restores_the_current_rows_not_the_leftover(kind, upload
     assert _tables(runner) == [NAME, BACKUP]
 
 
-def test_both_backup_names_taken_refuses_and_touches_nothing(kind, uploads, runner):
+def test_both_old_backup_names_taken_do_not_block_and_are_not_touched(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
     _sql(
         runner,
         f"CREATE TABLE {SCHEMA}.{BACKUP} AS SELECT 77 AS id",
         f"CREATE TABLE {SCHEMA}.{SECOND} AS SELECT 88 AS id",
     )
-    before = _metadata(runner)
 
     result = _full(runner, src, allow=True)
 
-    assert result["status"] == "failed"
-    assert f"{SCHEMA}.{BACKUP} already exists" in result["error"]
+    assert result["status"] == "success"
     assert _ids(runner) == ORIGINAL
     assert _ids(runner, f"{SCHEMA}.{BACKUP}") == [77]
     assert _ids(runner, f"{SCHEMA}.{SECOND}") == [88]
-    assert _metadata(runner) == before
-
-
-def test_a_failed_restore_names_the_table_that_holds_the_rows(kind, uploads, runner, monkeypatch):
-    src = _seed(kind, uploads, runner)
-    _sql(runner, f"CREATE TABLE {SCHEMA}.{BACKUP} AS SELECT 77 AS id")
-    _one_unreadable_file(uploads)
-    real_connect = dlt_runner._connect_with_lock_retry
-
-    def no_restore(duckdb_path, source_name, operation, project_root=None):
-        if "restore" in operation:
-            raise OSError("cannot open")
-        return real_connect(duckdb_path, source_name, operation, project_root)
-
-    monkeypatch.setattr(dlt_runner, "_connect_with_lock_retry", no_restore)
-
-    result = _full(runner, src, allow=True)
-
-    assert result["status"] == "failed"
-    assert f"kept in {SCHEMA}.{SECOND}" in result["error"]
-    assert _ids(runner, f"{SCHEMA}.{SECOND}") == ORIGINAL
-    assert _ids(runner, f"{SCHEMA}.{BACKUP}") == [77]
 
 
 # --- the flag is only advised when the files really were read and empty --------------------
@@ -372,7 +348,7 @@ def test_a_load_failure_is_reported_as_one(kind, uploads, runner, change, cause)
 
     assert result["status"] == "failed"
     assert cause in result["error"]
-    assert "previous data was restored" in result["error"]
+    assert "previous data was not changed" in result["error"]
     assert FLAG not in result["error"]
     assert "returned 0 rows" not in result["error"]
     assert result.get("error_type") != EMPTY_REPLACE_PROTECTION_ERROR_TYPE

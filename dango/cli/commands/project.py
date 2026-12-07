@@ -128,8 +128,10 @@ def rename(ctx: click.Context, new_name: str) -> None:
 
         # Step 1: Update config.yml
         console.print("[cyan]1/6[/cyan] Updating project configuration...")
-        config.project.name = new_name
-        config_loader.save_config(config)
+        with config_loader.config_lock():  # a fresh read, so other changes are kept
+            config = config_loader.load_config()
+            config.project.name = new_name
+            config_loader.save_config(config)
         console.print("[green]✓[/green] Updated .dango/project.yml")
 
         # Step 2: Update routing.json

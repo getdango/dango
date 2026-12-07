@@ -32,7 +32,7 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 | `templates/change_password.html` | First-login password change (forced by `must_change_password` flag) | — |
 | `templates/admin_users.html` | Admin user management page — invite, edit roles, deactivate | Alpine.js with modal dialogs |
 | `templates/account.html` | User account settings — change password, sessions, API keys, 2FA | Alpine.js `accountPage()` component |
-| `templates/invite.html` | Invite acceptance page — set password for invited users | — |
+| `templates/invite.html` | Invite acceptance page — set password for invited users. For a link with the token after `#` it reads `location.hash` and checks it with `POST /api/auth/invite-info` before showing the form | — |
 | `templates/secrets.html` | Secrets management page (env vars + OAuth credentials) | — |
 | `templates/telemetry.html` | Telemetry settings page (4-provider toggle table, 1.0.8-U) | Alpine.js `telemetryPage()` component |
 | `routes/__init__.py` | Package marker | — |
@@ -42,12 +42,12 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 | `routes/health.py` | `/api/health` (public, Dango's own state + coarse Metabase/Docker component states; logic in `health_probe.py`), `/api/status`, `/api/watcher/status`, `/api/health/platform` (incl. DuckDB capacity gauge, OAuth token health, credential health, component disk breakdown, cloud resource metrics, backup staleness, deployment info), `/api/deployments/history` (admin-only) | — |
 | `routes/config.py` | `/api/config`, `/api/metabase-config` | — |
 | `routes/sources.py` | `/api/sources`, `/api/sources/{name}/details` | — |
-| `routes/sync.py` | `/api/sources/{name}/sync`, `/api/sync/trigger` (remote), `/api/sync/status/{id}` + subprocess-based `run_sync_task()` (~370 lines) | `run_sync_task()` |
+| `routes/sync.py` | `/api/sources/{name}/sync`, `/api/sync/trigger` (remote), `/api/sync/status/{id}` + subprocess-based `run_sync_task()` (~370 lines) | `run_sync_task()` (`rerun_if_busy=True`, passed by the upload route only: a plain sync refused as already running is run once more when the source is free) |
 | `routes/logs.py` | `/api/logs`, `/api/sources/{name}/logs` | Responses pass through `utils/redact.py` (known secret values + patterns) |
 | `routes/dbt.py` | `/api/dbt/models`, `/api/dbt/models/{name}/run` + dbt docs proxy (`/manifest.json`, `/catalog.json`, `/dbt-docs/*`) | `run_dbt_model_task()` |
 | `routes/upload.py` | CSV upload/list/delete + background `run_dbt_after_delete()` | `run_dbt_after_delete()` |
 | `routes/websocket.py` | `ConnectionManager`, `ws_manager` singleton, `/ws` endpoint (auth in middleware; slot reserved before `accept()`, capped at `MAX_WS_CONNECTIONS` total and `MAX_WS_CONNECTIONS_PER_IDENTITY` per user, close 1013; a connection authenticated by a session or API key re-checks that credential every `WS_REVALIDATE_INTERVAL_SECONDS` and at once on `ws_manager.request_recheck(user_id)`, called by the logout, password, session, API key and user-admin handlers, and is closed with 1008 when it is no longer valid; a failing check keeps the connection) | `ConnectionManager`, `ws_manager`, `WS_REVALIDATE_INTERVAL_SECONDS` |
-| `routes/ui.py` | `/`, `/sources`, `/models`, `/health`, `/logs`, `/api`, `/api/docs`, `/api/redoc`, `/login`, `/account`, `/admin/users`, `/invite/{token}` | `templates`, `_render_template()` |
+| `routes/ui.py` | `/`, `/sources`, `/models`, `/health`, `/logs`, `/api`, `/api/docs`, `/api/redoc`, `/login`, `/account`, `/admin/users`, `/invite/` (token in the fragment), `/invite/{token}` (older links), `POST /api/auth/invite-info` (email of a pending invite token; the token is posted so it is in no URL) | `templates`, `_render_template()` |
 | `routes/metabase_proxy.py` | All Metabase proxy routes + SSO session state | `proxy_to_metabase()`, `get_metabase_session()` |
 | `routes/metabase_cookies.py` | Reads the `metabase.SESSION` Set-Cookie (value, expiry) from a Metabase response; used to keep a local sign-in-off manual Metabase login in the browser's own cookie | `upstream_session_cookie()` |
 | `routes/secrets.py` | Secrets and OAuth credential management (admin-only, .env + .dlt/secrets.toml CRUD); an unreadable `.env` (not UTF-8) answers 422 through the `DangoError` handler with a fixed message and no server path. OAuth disconnect answers 500 without an audit event when `OAuthStorage.delete()` returns False. OAuth failures are logged with `error_type` only, never `exc_info` (the message can quote `secrets.toml` or a token) | `router` |
@@ -118,6 +118,7 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 - **Target table cells via `data-column` attributes, not `nth-child()`.** Positional selectors silently break when column order changes. See `renderDbtModelsTable()` / `updateDbtModelStatus()` in app.js. (The Sources table uses the equivalent `data-col` attribute.)
 - **Sync history badges go through `syncStatusBadge()`** in app.js (popup and source detail table): `success`, `partial` and `interrupted` have their own labels; anything else is a failure. Add a new status there.
 - **A full refresh started from the web asks first.** `triggerFullRefresh()` in app.js shows a `confirm()` saying that rows the source can no longer return are lost; any new control that starts a full refresh goes through it.
+- **Possible-duplicates warning:** `SourceStatus.possible_duplicates` / `possible_duplicates_message`, and the same keys in `/api/sources/{name}/details`, come from `helpers.possible_duplicates_of()` (the saved warning in `utils/possible_duplicates.py`); a source with one also gets `needs_attention`. The source detail modal shows the message in `#detail-duplicates-alert` using `textContent` only.
 - **Sync history error text is stored under `error_message`** (not `error`); `load_sync_history()` returns it already redacted.
 
 ## Sort/Filter Patterns
