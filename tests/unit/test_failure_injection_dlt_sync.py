@@ -17,6 +17,9 @@ from tests.factories.failure_injection import EXCEPTION, INTERRUPT, first_occurr
 pytestmark = pytest.mark.unit
 
 CASES = [
+    ("dlt-plain-sync", EXCEPTION),
+    ("dlt-plain-sync", INTERRUPT),
+    ("native-plain-sync", INTERRUPT),
     ("dlt-incremental-plain-sync", EXCEPTION),
     ("dlt-incremental-plain-sync", INTERRUPT),
     ("native-incremental-plain-sync", INTERRUPT),
