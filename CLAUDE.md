@@ -355,7 +355,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `cli/commands/oauth.py` | 940 | — (renamed from auth.py by TASK-093) |
 | `web/app.py` | 580 | — (background Metabase sync in v1.0.1) |
 | `web/helpers.py` | 1153 | — (extracted from app.py by TASK-085) |
-| `ingestion/csv_loader.py` | 1282 | — |
+| `ingestion/csv_loader.py` | 1476 | — |
 | `platform/sync_process.py` | 682 | — (subprocess launch + crash handling) |
 | `platform/scheduling/jobs.py` | 1654 | — (module-level job functions) |
 | `utils/db_health.py` | 654 | — (R5-N5: unified orphan detection from cli/db_helpers.py) |
@@ -366,12 +366,12 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `web/routes/upload.py` | 778 | — (extracted from app.py by TASK-085) |
 | `oauth/providers.py` | 762 | — |
 | `platform/cloud/ssh.py` | 910 | — (SSH key mgmt, TOFU, exec/SFTP) |
-| `cli/commands/source.py` | 1139 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |
+| `cli/commands/source.py` | 1271 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |
 | `cli/commands/remote.py` | 760 | — (remote group + push/rollback/firewall/domain) |
 | `cli/commands/remote_mgmt.py` | 645 | — (remote status/logs/ssh/query + deployment history) |
 | `platform/cloud/deployer.py` | 761 | — (push deploy workflow + deploy lock + journal) |
 | `cli/validate.py` | 1182 | — |
-| `config/models.py` | 662 | — (Pydantic config models) |
+| `config/models.py` | 752 | — (Pydantic config models) |
 | `cli/commands/deploy.py` | 1071 | — (deploy group with DO + BYOS routing, destroy command) |
 | `cli/commands/deploy_wizard.py` | 1322 | — (interactive deploy wizard + BYOS) |
 | `transformation/generator.py` | 849 | — |

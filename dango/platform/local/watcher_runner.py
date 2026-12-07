@@ -6,9 +6,11 @@ Background process that monitors file changes and triggers sync/dbt operations. 
 
 from __future__ import annotations
 
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -35,13 +37,24 @@ def _stderr_excerpt(project_root: Path, stderr: str) -> str:
     return redact_project_text(project_root, stderr)[:500]
 
 
-def run_sync_command(project_root: Path) -> bool:
-    """Execute dango sync command"""
+def _refused_sources(printed: str) -> list[str]:
+    """Names of the sources a sync did not run because a sync of them was already running."""
+    from dango.ingestion.source_lock import ALREADY_RUNNING_PHRASE
+
+    pattern = rf"Source '([^']+)' was not synced: {re.escape(ALREADY_RUNNING_PHRASE)}"
+    return sorted(set(re.findall(pattern, printed)))
+
+
+def _run_sync_once(project_root: Path, source: str | None = None) -> tuple[bool, list[str]]:
+    """Run ``dango sync`` (all sources, or just *source*) once.
+
+    Returns (succeeded, names of the sources refused because a sync of them was already running).
+    """
     print(f"[FileWatcher] Triggering sync at {datetime.now().isoformat()}")
 
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "dango.cli.main", "sync"],
+            [sys.executable, "-m", "dango.cli.main", "sync", *([source] if source else [])],
             cwd=project_root,
             capture_output=True,
             text=True,
@@ -52,19 +65,94 @@ def run_sync_command(project_root: Path) -> bool:
 
         if result.returncode == 0:
             print("[FileWatcher] Sync completed successfully")
-            return True
-        else:
-            print(f"[FileWatcher] Sync failed with code {result.returncode}")
-            if result.stderr:
-                print(f"[FileWatcher] Error: {_stderr_excerpt(project_root, result.stderr)}")
-            return False
+            return True, []
+        print(f"[FileWatcher] Sync failed with code {result.returncode}")
+        if result.stderr:
+            print(f"[FileWatcher] Error: {_stderr_excerpt(project_root, result.stderr)}")
+        # the printed reason may wrap lines: read it with the whitespace collapsed
+        printed = " ".join(f"{result.stdout or ''} {result.stderr or ''}".split())
+        return False, _refused_sources(printed)
 
     except subprocess.TimeoutExpired:
         print("[FileWatcher] Sync timed out after 1 hour")
-        return False
+        return False, []
     except Exception as e:
         print(f"[FileWatcher] Sync error: {e}")
-        return False
+        return False, []
+
+
+def run_sync_command(project_root: Path) -> bool:
+    """Execute dango sync command"""
+    return _run_sync_once(project_root)[0]
+
+
+def _source_is_syncing(project_root: Path, source_name: str) -> bool:
+    """True while a sync of *source_name* holds its lock (looks without taking it for long)."""
+    from dango.ingestion.source_lock import source_sync_lock
+
+    with source_sync_lock(project_root, source_name) as busy:
+        return busy is not None
+
+
+class SyncWithRerun:
+    """Runs the watcher's sync, and syncs a source once more when it was refused as busy.
+
+    A source that is already syncing refuses a second sync. If that sync had listed its files
+    before the new file arrived, nobody would load the file. So each refused source is waited
+    for and synced on its own, once, as soon as its lock is free: only that source, never the
+    others. A later watcher sync replaces the waiting list with what it was refused itself, and
+    a source that fails for another reason is not tried again.
+    """
+
+    def __init__(self, project_root: Path, poll_seconds: float) -> None:
+        self.project_root = project_root
+        self.poll_seconds = poll_seconds
+        self._lock = threading.Lock()
+        self._waiting: set[str] = set()
+        self._timer: threading.Timer | None = None
+
+    def run(self) -> bool:
+        """Run the sync once; wait for the sources it was refused, drop the rest."""
+        succeeded, refused = _run_sync_once(self.project_root)
+        with self._lock:
+            self._waiting = set(refused)
+            if not self._waiting:
+                self._cancel_timer()
+        if refused:
+            print(
+                f"[FileWatcher] Already syncing, so not loaded: {', '.join(refused)}. "
+                f"Each is synced once when its sync ends (checked every {int(self.poll_seconds)}s)"
+            )
+            self._arm()
+        return succeeded
+
+    def _cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _arm(self) -> None:
+        with self._lock:
+            if self._timer is not None or not self._waiting:
+                return
+            self._timer = threading.Timer(self.poll_seconds, self._check)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _check(self) -> None:
+        with self._lock:
+            self._timer = None
+            waiting = sorted(self._waiting)
+        for name in waiting:
+            if _source_is_syncing(self.project_root, name):
+                continue
+            with self._lock:
+                self._waiting.discard(name)
+            print(f"[FileWatcher] {name} is free: running its queued sync")
+            _, refused = _run_sync_once(self.project_root, name)
+            with self._lock:
+                self._waiting.update(refused)
+        self._arm()
 
 
 def run_dbt_command(project_root: Path, changed_files: list[Any] | None = None) -> bool:
@@ -252,12 +340,13 @@ def main() -> None:
 
     # Target 1: Data files → sync (auto-generates staging + dbt)
     if platform.auto_sync:
+        syncer = SyncWithRerun(project_root, 15.0)
 
         def file_callback(event_data: dict) -> None:
             """Data file changes → trigger sync"""
             files = event_data["files"]
             print(f"[FileWatcher] File changes detected, triggering sync for {len(files)} files")
-            run_sync_command(project_root)
+            syncer.run()
 
         multi_watcher.add_watch_target(
             name="file_sync",

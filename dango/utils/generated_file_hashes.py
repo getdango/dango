@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 from dango.logging import get_logger
+from dango.utils.file_lock import exclusive_file_lock
 
 logger = get_logger(__name__)
 
@@ -62,20 +63,24 @@ def is_unmodified(project_root: Path, path: Path, *, ignore_line_endings: bool =
 
 
 def record_current(project_root: Path, path: Path, *, ignore_line_endings: bool = False) -> bool:
-    """Record the hash of the file as it is on disk now. Never raises; False if not recorded."""
+    """Record the hash of the file as it is on disk now. Never raises; False if not recorded.
+
+    Under a file lock: two syncs recording at the same moment each keep the other's entries.
+    """
     tmp_name = None
     try:
-        records = _read_records(project_root)
-        records[_key(project_root, path)] = _digest(path, ignore_line_endings)
         target = _sidecar(project_root)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"version": 1, "files": records}, indent=2, sort_keys=True) + "\n"
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", newline="\n", dir=target.parent, suffix=".tmp", delete=False
-        ) as tmp:
-            tmp_name = tmp.name
-            tmp.write(payload)
-        os.replace(tmp_name, target)
+        with exclusive_file_lock(target.with_suffix(".lock")):
+            records = _read_records(project_root)
+            records[_key(project_root, path)] = _digest(path, ignore_line_endings)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"version": 1, "files": records}, indent=2, sort_keys=True) + "\n"
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", newline="\n", dir=target.parent, suffix=".tmp", delete=False
+            ) as tmp:
+                tmp_name = tmp.name
+                tmp.write(payload)
+            os.replace(tmp_name, target)
         return True
     except (OSError, ValueError):
         logger.warning("generated_file_hash_not_recorded", file=str(path), exc_info=True)

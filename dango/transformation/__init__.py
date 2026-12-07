@@ -15,6 +15,7 @@ from pathlib import Path
 from rich.console import Console
 
 from dango.exceptions import format_structured_error
+from dango.utils.dbt_child import record_dbt_child
 from dango.utils.duckdb_lock_text import is_lock_error_text
 
 console = Console()
@@ -111,6 +112,8 @@ def run_dbt_models(
         UNEXPLAINED_NOTE,
         assess_failed_build,
         failure_notes,
+        stop_signal,
+        stopped_note,
         tests_only_note,
     )
     from dango.utils.dbt_status import update_model_status
@@ -131,17 +134,18 @@ def run_dbt_models(
         cmd.append("--full-refresh")
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=dbt_dir,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
-            text=True,
-            timeout=300,  # 5 minute timeout
-            env=_dbt_telemetry_env(),
-            encoding="utf-8",
-            errors="replace",
-        )
+        with record_dbt_child(project_root, cmd):
+            result = subprocess.run(
+                cmd,
+                cwd=dbt_dir,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
+                text=True,
+                timeout=300,  # 5 minute timeout
+                env=_dbt_telemetry_env(),
+                encoding="utf-8",
+                errors="replace",
+            )
 
         output = result.stdout + result.stderr
 
@@ -158,7 +162,17 @@ def run_dbt_models(
             update_model_status(project_root)
             return (True, f"{output}\n{tests_only_note(verdict)}\n")
         output_lower = output.lower()
-        if is_lock_error_text(output) or _is_corruption_text(output_lower):
+        stopped_by = stop_signal(result.returncode)
+        if stopped_by is not None:
+            causes = [
+                f"dbt was stopped by the system (signal {stopped_by}), possibly because it "
+                "ran out of memory"
+            ]
+            fix = (
+                "Close other programs to free memory, then retry: dango run "
+                "(or build fewer models: dango run --select model_name)"
+            )
+        elif is_lock_error_text(output) or _is_corruption_text(output_lower):
             causes = [
                 "DuckDB write lock held by another process",
                 "Database file corrupted",
@@ -189,7 +203,10 @@ def run_dbt_models(
         structured = format_structured_error(
             what_failed="dbt build failed", causes=causes, suggested_fix=fix
         )
-        detail = "\n".join(failure_notes(verdict)) or UNEXPLAINED_NOTE
+        notes = failure_notes(verdict)
+        if stopped_by is not None:
+            notes = [stopped_note(stopped_by), *notes]
+        detail = "\n".join(notes) or UNEXPLAINED_NOTE
         return (False, f"{structured}\n\n{detail}\n\nFull output:\n{output}")
 
     except subprocess.TimeoutExpired:
@@ -224,6 +241,8 @@ def run_dbt_snapshots(
     Returns:
         Tuple of (success, output)
     """
+    from dango.transformation.build_outcome import stop_signal
+
     dbt_dir = project_root / "dbt"
 
     # Get dbt executable path
@@ -235,24 +254,35 @@ def run_dbt_snapshots(
         cmd.extend(["--select", select])
 
     try:
-        result = subprocess.run(
-            cmd,
-            cwd=dbt_dir,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
-            text=True,
-            timeout=300,  # 5 minute timeout
-            env=_dbt_telemetry_env(),
-            encoding="utf-8",
-            errors="replace",
-        )
+        with record_dbt_child(project_root, cmd):
+            result = subprocess.run(
+                cmd,
+                cwd=dbt_dir,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
+                text=True,
+                timeout=300,  # 5 minute timeout
+                env=_dbt_telemetry_env(),
+                encoding="utf-8",
+                errors="replace",
+            )
 
         if result.returncode == 0:
             return (True, result.stdout + result.stderr)
 
         output = result.stdout + result.stderr
         output_lower = output.lower()
-        if "compilation error" in output_lower or "parsing error" in output_lower:
+        stopped_by = stop_signal(result.returncode)
+        if stopped_by is not None:
+            causes = [
+                f"dbt was stopped by the system (signal {stopped_by}), possibly because it "
+                "ran out of memory"
+            ]
+            fix = (
+                "Close other programs to free memory, then retry: dango snapshot run "
+                "(or run fewer snapshots: dango snapshot run --select snapshot_name)"
+            )
+        elif "compilation error" in output_lower or "parsing error" in output_lower:
             causes = [
                 "SQL syntax error in a snapshot file",
                 "Missing source() target",
@@ -306,25 +336,20 @@ def generate_dbt_docs(project_root: Path) -> tuple[bool, str]:
     dbt_cmd = _get_dbt_executable()
 
     try:
-        result = subprocess.run(
-            [
-                dbt_cmd,
-                "docs",
-                "generate",
-                "--project-dir",
-                str(dbt_dir),
-                "--profiles-dir",
-                str(dbt_dir),
-            ],
-            cwd=dbt_dir,
-            capture_output=True,
-            stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
-            text=True,
-            timeout=60,
-            env=_dbt_telemetry_env(),
-            encoding="utf-8",
-            errors="replace",
-        )
+        cmd = [dbt_cmd, "docs", "generate", "--project-dir", str(dbt_dir)]
+        cmd += ["--profiles-dir", str(dbt_dir)]
+        with record_dbt_child(project_root, cmd):
+            result = subprocess.run(
+                cmd,
+                cwd=dbt_dir,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,  # never inherit the MCP server's JSON-RPC stdin
+                text=True,
+                timeout=60,
+                env=_dbt_telemetry_env(),
+                encoding="utf-8",
+                errors="replace",
+            )
 
         return (result.returncode == 0, result.stdout + result.stderr)
 

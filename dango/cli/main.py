@@ -38,6 +38,7 @@ from dango.cli.commands.seed import seed
 from dango.cli.commands.serve import serve
 from dango.cli.commands.snapshot import snapshot
 from dango.cli.commands.source import source, sync
+from dango.cli.commands.source_duplicates import clear_duplicate_warning
 from dango.cli.commands.telemetry import telemetry
 from dango.cli.commands.transform import docs, generate, run
 from dango.cli.commands.upgrade import upgrade
@@ -148,6 +149,7 @@ cli.add_command(doctor)
 cli.add_command(docker_audit)
 
 # --- Register command groups ---
+source.add_command(clear_duplicate_warning)
 cli.add_command(source)
 cli.add_command(config)
 cli.add_command(db)

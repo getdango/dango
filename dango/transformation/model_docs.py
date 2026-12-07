@@ -10,7 +10,9 @@ from typing import Any
 import yaml
 
 from dango.config.comment_backup import keep_comment_copy
+from dango.config.transaction import config_transaction, write_config_text
 from dango.transformation.model_common import ModelServiceError
+from dango.utils.atomic_files import write_bytes_atomic
 
 
 def _err(errors: list[str]) -> Exception:
@@ -82,11 +84,10 @@ def resolve_docs_path(project_root: Path, layer: str, model_name: str) -> Path:
 
 
 def _write_yaml(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Write a docs file through the config transaction (callers hold it from their read)."""
+    root = next((p for p in path.parents if (p / ".dango").is_dir()), path.parent)
     text = yaml.dump(data, default_flow_style=False, sort_keys=False, allow_unicode=True)
-    keep_comment_copy(path, text)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    write_config_text(root, path, text)
 
 
 def validate_column_entries(
@@ -105,6 +106,24 @@ def validate_column_entries(
         raise _err(errors)
 
 
+def merge_column_docs(entry: dict[str, Any], columns: list[dict[str, Any]]) -> None:
+    """Merge column entries into ``entry["columns"]`` by name (supplied keys override)."""
+    existing = entry.get("columns")
+    existing = existing if isinstance(existing, list) else []
+    for col in columns:
+        target = next(
+            (c for c in existing if isinstance(c, dict) and c.get("name") == col["name"]), None
+        )
+        if target is None:
+            existing.append(dict(col))
+        else:
+            if "data_tests" in col or "tests" in col:  # dbt rejects both keys on one column
+                target.pop("tests", None)
+                target.pop("data_tests", None)
+            target.update(col)
+    entry["columns"] = existing
+
+
 def upsert_model_docs(
     project_root: Path,
     layer: str,
@@ -119,6 +138,18 @@ def upsert_model_docs(
     """
     validate_column_entries(columns, description)
 
+    with config_transaction(project_root):  # read, change and write the docs file as one step
+        return _upsert_locked(project_root, layer, model_name, description, columns)
+
+
+def _upsert_locked(
+    project_root: Path,
+    layer: str,
+    model_name: str,
+    description: str | None,
+    columns: list[dict[str, Any]] | None,
+) -> str | None:
+    """The read-change-write of ``upsert_model_docs`` (the caller holds the config lock)."""
     path = resolve_docs_path(project_root, layer, model_name)
     existed = path.exists()
     data = _load_yaml(path) if existed else {"version": 2, "models": []}
@@ -134,22 +165,7 @@ def upsert_model_docs(
     if description is not None:
         entry["description"] = description
     if columns:
-        existing_cols = entry.get("columns")
-        if not isinstance(existing_cols, list):
-            existing_cols = []
-        for col in columns:
-            target = next(
-                (c for c in existing_cols if isinstance(c, dict) and c.get("name") == col["name"]),
-                None,
-            )
-            if target is None:
-                existing_cols.append(dict(col))
-            else:
-                if "data_tests" in col or "tests" in col:  # dbt rejects both keys on one column
-                    target.pop("tests", None)
-                    target.pop("data_tests", None)
-                target.update(col)
-        entry["columns"] = existing_cols
+        merge_column_docs(entry, columns)
 
     if existed and data == original:
         return None
@@ -163,18 +179,96 @@ def remove_model_docs(project_root: Path, layer: str, model_name: str) -> str | 
     The file is deleted only when no models and no other top-level keys remain.
     Returns the project-relative path if changed.
     """
-    path = locate_model_docs(project_root, model_name)
-    if path is None:
-        return None
-    data = _load_yaml(path)
-    models = data["models"]
-    data["models"] = [
-        m for m in models if not (isinstance(m, dict) and m.get("name") == model_name)
-    ]
-    rel = str(path.relative_to(project_root))
-    if not data["models"] and set(data) <= {"version", "models"}:
-        keep_comment_copy(path, "")
-        path.unlink()
-    else:
-        _write_yaml(path, data)
-    return rel
+    with config_transaction(project_root):
+        path = locate_model_docs(project_root, model_name)
+        if path is None:
+            return None
+        data = _load_yaml(path)
+        models = data["models"]
+        data["models"] = [
+            m for m in models if not (isinstance(m, dict) and m.get("name") == model_name)
+        ]
+        rel = str(path.relative_to(project_root))
+        if not data["models"] and set(data) <= {"version", "models"}:
+            keep_comment_copy(path, "")
+            path.unlink()
+        else:
+            _write_yaml(path, data)
+        return rel
+
+
+class DocsMemo:
+    """One model's docs entry as it was before a change, so only that entry can be put back.
+
+    A failed ``update_model`` / ``remove_model`` must not write the whole docs file back: the
+    file holds every model of the layer, and another call may have saved its own entry in
+    the meantime (``dbt parse`` runs for seconds, outside the config lock).
+
+    ``note_written()`` (called under the lock, right after the change) records what this call
+    left in the file. ``restore()`` then
+    - leaves the model's entry alone if it no longer matches that (another call changed it),
+    - writes the original bytes back when the file still matches it exactly (comments and
+      formatting come back), and
+    - otherwise puts back this model's entry only.
+    """
+
+    def __init__(self, project_root: Path, layer: str, model_name: str) -> None:
+        self.project_root = project_root
+        self.model_name = model_name
+        self._noted = False
+        self._written_entry: dict[str, Any] | None = None
+        self._written_data: dict[str, Any] | None = None
+        with config_transaction(project_root):
+            self.path = resolve_docs_path(project_root, layer, model_name)
+            self.file_existed = self.path.exists()
+            self.raw = self.path.read_bytes() if self.file_existed else None
+            self.entry = self._entry_in(_load_yaml(self.path)) if self.file_existed else None
+
+    def _entry_in(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        found = next((m for m in _model_entries(data) if m.get("name") == self.model_name), None)
+        return copy.deepcopy(found)
+
+    def note_written(self) -> None:
+        """Remember what the file holds now (call under the config lock, after the change)."""
+        self._noted = True
+        self._written_data = _load_yaml(self.path) if self.path.exists() else None
+        self._written_entry = self._entry_in(self._written_data) if self._written_data else None
+
+    def restore(self) -> bool:
+        """Undo this call's change to the docs; False if another call changed the entry since."""
+        with config_transaction(self.project_root):
+            exists = self.path.exists()
+            current = _load_yaml(self.path) if exists else None
+            if self._noted:
+                if (self._entry_in(current) if current else None) != self._written_entry:
+                    return False  # another call changed this model's entry: it is theirs now
+                if current == self._written_data and self.raw is not None:
+                    if not exists or self.path.read_bytes() != self.raw:
+                        write_bytes_atomic(self.path, self.raw)  # nobody else wrote: as it was
+                    return True
+            if not exists and self.entry is None:
+                return True
+            data = current if current is not None else {"version": 2, "models": []}
+            original = copy.deepcopy(data)
+            models = data.get("models")
+            models = models if isinstance(models, list) else []
+            kept = [
+                m for m in models if not (isinstance(m, dict) and m.get("name") == self.model_name)
+            ]
+            if self.entry is not None:
+                position = next(
+                    (
+                        i
+                        for i, m in enumerate(models)
+                        if isinstance(m, dict) and m.get("name") == self.model_name
+                    ),
+                    len(kept),
+                )
+                kept.insert(min(position, len(kept)), copy.deepcopy(self.entry))
+            data["models"] = kept
+            if not self.file_existed and not kept and set(data) <= {"version", "models"}:
+                keep_comment_copy(self.path, "")  # the file is new and nothing else is in it
+                self.path.unlink()
+            elif data != original or not exists:
+                _write_yaml(self.path, data)
+            return True

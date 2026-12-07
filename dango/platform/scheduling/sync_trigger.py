@@ -172,6 +172,7 @@ def run_manual_sync(
                 message=message,
                 sources=sources,
                 source_label=source_label,
+                record_id=record_id,
                 started_at=datetime.fromtimestamp(start_time, tz=timezone.utc).isoformat(),
                 elapsed_seconds=round(time.time() - start_time, 1),
                 **extra,

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 import dango
@@ -151,10 +152,37 @@ async def list_secrets(
                     "source": "oauth",
                 }
             )
-    except Exception:
-        logger.warning("secrets_oauth_list_failed", exc_info=True)
+    except Exception as exc:
+        # No traceback: an exception message can quote .dlt/secrets.toml or a token
+        logger.warning("secrets_oauth_list_failed", error_type=type(exc).__name__)
 
     return JSONResponse(content={"env_vars": env_items, "oauth_credentials": oauth_items})
+
+
+def _store_env_var(project_root: Path, key: str, value: str) -> tuple[str, JSONResponse | None]:
+    """Set one variable: read, change and write the ``.env`` as one transaction.
+
+    Returns ``("updated" | "created", failure response or None)``.
+    """
+    from dango.config.transaction import config_transaction
+
+    with config_transaction(project_root):  # another writer's key is kept, not undone
+        env_vars = read_env_file(project_root)
+        action = "updated" if key in env_vars else "created"
+        env_vars[key] = value
+        return action, _try_write_env_file(project_root, env_vars)
+
+
+def _drop_env_var(project_root: Path, key: str) -> tuple[bool, JSONResponse | None]:
+    """Remove one variable in one transaction. Returns (it existed, failure response or None)."""
+    from dango.config.transaction import config_transaction
+
+    with config_transaction(project_root):
+        env_vars = read_env_file(project_root)
+        if key not in env_vars:
+            return False, None
+        del env_vars[key]
+        return True, _try_write_env_file(project_root, env_vars)
 
 
 # ---------------------------------------------------------------------------
@@ -184,10 +212,7 @@ async def set_secret(
         return JSONResponse(status_code=400, content={"message": "Value must be a string."})
 
     project_root: Path = request.app.state.project_root
-    env_vars = read_env_file(project_root)
-    action = "updated" if key in env_vars else "created"
-    env_vars[key] = value
-    failed = _try_write_env_file(project_root, env_vars)
+    action, failed = await run_in_threadpool(_store_env_var, project_root, key, value)
     if failed is not None:
         return failed
 
@@ -218,13 +243,9 @@ async def delete_secret(
 ) -> JSONResponse:
     """Delete an environment variable."""
     project_root: Path = request.app.state.project_root
-    env_vars = read_env_file(project_root)
-
-    if key not in env_vars:
+    found, failed = await run_in_threadpool(_drop_env_var, project_root, key)
+    if not found:
         return JSONResponse(status_code=404, content={"message": f"Key '{key}' not found."})
-
-    del env_vars[key]
-    failed = _try_write_env_file(project_root, env_vars)
     if failed is not None:
         return failed
 
@@ -283,8 +304,9 @@ async def list_oauth_credentials(
             item["valid"] = result.valid
             item["error"] = result.message if not result.valid else None
             item["error_code"] = result.error_code
-    except Exception:
-        logger.warning("secrets_oauth_list_failed", exc_info=True)
+    except Exception as exc:
+        # No traceback: an exception message can quote .dlt/secrets.toml or a token
+        logger.warning("secrets_oauth_list_failed", error_type=type(exc).__name__)
 
     return JSONResponse(content=items)
 
@@ -313,9 +335,19 @@ async def disconnect_oauth(
                 content={"message": f"No OAuth credentials for '{source_type}'."},
             )
 
-        storage.delete(source_type)
-    except Exception:
-        logger.warning("secrets_oauth_disconnect_failed", source_type=source_type, exc_info=True)
+        # delete() reports its own failures by returning False rather than raising
+        deleted = storage.delete(source_type)
+        if not deleted:
+            logger.warning("secrets_oauth_disconnect_failed", source_type=source_type)
+    except Exception as exc:
+        # No traceback: a TOML parse error quotes .dlt/secrets.toml
+        logger.warning(
+            "secrets_oauth_disconnect_failed",
+            source_type=source_type,
+            error_type=type(exc).__name__,
+        )
+        deleted = False
+    if not deleted:
         return JSONResponse(
             status_code=500,
             content={"message": "Failed to disconnect OAuth credentials."},

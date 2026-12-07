@@ -12,9 +12,32 @@ import toml
 from rich.console import Console
 
 from dango.config.comment_backup import keep_comment_copy
+from dango.config.transaction import config_transaction
 from dango.utils.private_files import write_private_text
 
 console = Console()
+
+
+def _stored_expiry(meta: dict[str, Any]) -> datetime | None:
+    """Stored ``expires_at`` as a UTC datetime, or None when the connection has no expiry.
+
+    ``google`` connections hold a refresh token, which has no fixed expiry. The web sign-in in
+    1.0.14 and earlier stored the access token's lifetime for them, so that value is ignored.
+    A value without a timezone was written as the local time of the machine that saved it.
+    """
+    if meta.get("provider") == "google" or not meta.get("expires_at"):
+        return None
+    return datetime.fromisoformat(meta["expires_at"]).astimezone(timezone.utc)
+
+
+def _failure_text(exc: Exception) -> str:
+    """Describe a storage failure without the exception message, which can quote secrets.toml."""
+    if isinstance(exc, toml.TomlDecodeError):
+        line, column = getattr(exc, "lineno", "?"), getattr(exc, "colno", "?")
+        return f".dlt/secrets.toml is not valid TOML (line {line}, column {column})"
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    return type(exc).__name__
 
 
 @dataclass
@@ -86,8 +109,9 @@ class OAuthStorage:
         self.dlt_dir.mkdir(parents=True, exist_ok=True)
 
         # Create secrets.toml if it doesn't exist
-        if not self.secrets_file.exists():
-            write_private_text(self.secrets_file, "")
+        with config_transaction(self.project_root):  # checked again under the lock
+            if not self.secrets_file.exists():
+                write_private_text(self.secrets_file, "")
 
     def _load_secrets(self) -> dict[str, Any]:
         """Load secrets.toml"""
@@ -99,8 +123,9 @@ class OAuthStorage:
     def _save_secrets(self, secrets: dict[str, Any]) -> None:
         """Save secrets.toml (owner-only, replaced atomically)."""
         text = toml.dumps(secrets)
-        keep_comment_copy(self.secrets_file, text)
-        write_private_text(self.secrets_file, text)
+        with config_transaction(self.project_root):  # callers hold it from their read
+            keep_comment_copy(self.secrets_file, text)
+            write_private_text(self.secrets_file, text)
 
     def save(self, oauth_cred: OAuthCredential) -> bool:
         """
@@ -117,84 +142,89 @@ class OAuthStorage:
             True if successful, False otherwise
         """
         try:
-            secrets = self._load_secrets()
+            with config_transaction(self.project_root):  # read, change, write
+                secrets = self._load_secrets()
 
-            # Ensure paths exist
-            if "sources" not in secrets:
-                secrets["sources"] = {}
-            if oauth_cred.source_type not in secrets["sources"]:
-                secrets["sources"][oauth_cred.source_type] = {}
-            if "dango" not in secrets:
-                secrets["dango"] = {}
-            if "oauth" not in secrets["dango"]:
-                secrets["dango"]["oauth"] = {}
+                # Ensure paths exist
+                if "sources" not in secrets:
+                    secrets["sources"] = {}
+                if oauth_cred.source_type not in secrets["sources"]:
+                    secrets["sources"][oauth_cred.source_type] = {}
+                if "dango" not in secrets:
+                    secrets["dango"] = {}
+                if "oauth" not in secrets["dango"]:
+                    secrets["dango"]["oauth"] = {}
 
-            # Write credentials in dlt's expected format
-            #
-            # dlt sources have three credential patterns:
-            # 1. Google OAuth - expects nested 'credentials' object with client_id/secret/refresh_token
-            # 2. Google Service Account - expects full service account JSON (private_key, etc.)
-            # 3. All other sources - use flat parameters (dlt.secrets.value pattern)
-            source_section = secrets["sources"][oauth_cred.source_type]
-            creds = oauth_cred.credentials
+                # Write credentials in dlt's expected format
+                #
+                # dlt sources have three credential patterns:
+                # 1. Google OAuth - expects nested 'credentials' object with client_id/secret/refresh_token
+                # 2. Google Service Account - expects full service account JSON (private_key, etc.)
+                # 3. All other sources - use flat parameters (dlt.secrets.value pattern)
+                source_section = secrets["sources"][oauth_cred.source_type]
+                creds = oauth_cred.credentials
 
-            GOOGLE_OAUTH_SOURCES = {"google_ads", "google_analytics", "google_sheets"}
+                GOOGLE_OAUTH_SOURCES = {"google_ads", "google_analytics", "google_sheets"}
 
-            # Service account credentials: store full key (not extracted fields)
-            if oauth_cred.provider == "google_service_account":
-                # Store entire service account JSON for dlt's GcpServiceAccountCredentials
-                source_section["credentials"] = creds
-                # Google Ads specific sibling fields (per dlt docs)
-                if oauth_cred.source_type == "google_ads":
-                    if creds.get("impersonated_email"):
-                        source_section["impersonated_email"] = creds["impersonated_email"]
-                    if creds.get("dev_token"):
-                        source_section["dev_token"] = creds["dev_token"]
-                    if creds.get("customer_id"):
-                        source_section["customer_id"] = creds["customer_id"]
+                # Service account credentials: store full key (not extracted fields)
+                if oauth_cred.provider == "google_service_account":
+                    # Store entire service account JSON for dlt's GcpServiceAccountCredentials
+                    source_section["credentials"] = creds
+                    # Google Ads specific sibling fields (per dlt docs)
+                    if oauth_cred.source_type == "google_ads":
+                        if creds.get("impersonated_email"):
+                            source_section["impersonated_email"] = creds["impersonated_email"]
+                        if creds.get("dev_token"):
+                            source_section["dev_token"] = creds["dev_token"]
+                        if creds.get("customer_id"):
+                            source_section["customer_id"] = creds["customer_id"]
 
-            elif oauth_cred.source_type in GOOGLE_OAUTH_SOURCES:
-                # Google OAuth: nested credentials object (dlt GcpOAuthCredentials)
-                source_section["credentials"] = {
-                    "client_id": creds.get("client_id"),
-                    "client_secret": creds.get("client_secret"),
-                    "refresh_token": creds.get("refresh_token"),
-                    "project_id": creds.get("project_id", "dango-oauth"),
+                elif oauth_cred.source_type in GOOGLE_OAUTH_SOURCES:
+                    # Google OAuth: nested credentials object (dlt GcpOAuthCredentials)
+                    source_section["credentials"] = {
+                        "client_id": creds.get("client_id"),
+                        "client_secret": creds.get("client_secret"),
+                        "refresh_token": creds.get("refresh_token"),
+                        "project_id": creds.get("project_id", "dango-oauth"),
+                    }
+                    # Google Ads specific sibling fields (per dlt docs)
+                    if oauth_cred.source_type == "google_ads":
+                        if creds.get("impersonated_email"):
+                            source_section["impersonated_email"] = creds["impersonated_email"]
+                        if creds.get("dev_token"):
+                            source_section["dev_token"] = creds["dev_token"]
+                        if creds.get("customer_id"):
+                            source_section["customer_id"] = creds["customer_id"]
+                else:
+                    # All other sources: flat parameters (dlt.secrets.value pattern)
+                    # This covers Facebook, Shopify, Slack, HubSpot, Notion, etc.
+                    for key, value in creds.items():
+                        if value is not None:
+                            source_section[key] = value
+
+                # Write metadata for tracking (not used by dlt)
+                secrets["dango"]["oauth"][oauth_cred.source_type] = {
+                    "provider": oauth_cred.provider,
+                    "identifier": oauth_cred.identifier,
+                    "account_info": oauth_cred.account_info,
+                    "created_at": oauth_cred.created_at.isoformat(),
+                    "expires_at": oauth_cred.expires_at.isoformat()
+                    if oauth_cred.expires_at
+                    else None,
+                    "last_refreshed": oauth_cred.last_refreshed.isoformat()
+                    if oauth_cred.last_refreshed
+                    else None,
+                    "metadata": oauth_cred.metadata,
                 }
-                # Google Ads specific sibling fields (per dlt docs)
-                if oauth_cred.source_type == "google_ads":
-                    if creds.get("impersonated_email"):
-                        source_section["impersonated_email"] = creds["impersonated_email"]
-                    if creds.get("dev_token"):
-                        source_section["dev_token"] = creds["dev_token"]
-                    if creds.get("customer_id"):
-                        source_section["customer_id"] = creds["customer_id"]
-            else:
-                # All other sources: flat parameters (dlt.secrets.value pattern)
-                # This covers Facebook, Shopify, Slack, HubSpot, Notion, etc.
-                for key, value in creds.items():
-                    if value is not None:
-                        source_section[key] = value
 
-            # Write metadata for tracking (not used by dlt)
-            secrets["dango"]["oauth"][oauth_cred.source_type] = {
-                "provider": oauth_cred.provider,
-                "identifier": oauth_cred.identifier,
-                "account_info": oauth_cred.account_info,
-                "created_at": oauth_cred.created_at.isoformat(),
-                "expires_at": oauth_cred.expires_at.isoformat() if oauth_cred.expires_at else None,
-                "last_refreshed": oauth_cred.last_refreshed.isoformat()
-                if oauth_cred.last_refreshed
-                else None,
-                "metadata": oauth_cred.metadata,
-            }
-
-            self._save_secrets(secrets)
-            console.print(f"[green]✓ Saved OAuth credentials for {oauth_cred.source_type}[/green]")
-            return True
+                self._save_secrets(secrets)
+                console.print(
+                    f"[green]✓ Saved OAuth credentials for {oauth_cred.source_type}[/green]"
+                )
+                return True
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to save OAuth credential: {e}[/red]")
+            console.print(f"[red]✗ Failed to save OAuth credential: {_failure_text(e)}[/red]")
             return False
 
     def get(self, source_type: str) -> OAuthCredential | None:
@@ -258,16 +288,17 @@ class OAuthStorage:
                     if meta.get("created_at")
                     else datetime.now(tz=timezone.utc)
                 )
-                expires_at = (
-                    datetime.fromisoformat(meta["expires_at"]) if meta.get("expires_at") else None
-                )
+                expires_at = _stored_expiry(meta)
                 last_refreshed = (
                     datetime.fromisoformat(meta["last_refreshed"])
                     if meta.get("last_refreshed")
                     else None
                 )
             except ValueError as e:
-                console.print(f"[red]✗ Corrupted credential metadata for {source_type}: {e}[/red]")
+                console.print(
+                    f"[red]✗ Corrupted credential metadata for {source_type}: "
+                    f"{_failure_text(e)}[/red]"
+                )
                 return None
 
             return OAuthCredential(
@@ -283,7 +314,10 @@ class OAuthStorage:
             )
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to load OAuth credential for {source_type}: {e}[/red]")
+            console.print(
+                f"[red]✗ Failed to load OAuth credential for {source_type}: "
+                f"{_failure_text(e)}[/red]"
+            )
             return None
 
     def list(self, provider: str | None = None) -> list[OAuthCredential]:
@@ -343,9 +377,7 @@ class OAuthStorage:
                         created_at=datetime.fromisoformat(meta["created_at"])
                         if meta.get("created_at")
                         else datetime.now(tz=timezone.utc),
-                        expires_at=datetime.fromisoformat(meta["expires_at"])
-                        if meta.get("expires_at")
-                        else None,
+                        expires_at=_stored_expiry(meta),
                         last_refreshed=datetime.fromisoformat(meta["last_refreshed"])
                         if meta.get("last_refreshed")
                         else None,
@@ -353,13 +385,15 @@ class OAuthStorage:
                     )
                     credentials.append(cred)
                 except Exception as e:
-                    console.print(f"[yellow]Warning: Could not load {source_type}: {e}[/yellow]")
+                    console.print(
+                        f"[yellow]Warning: Could not load {source_type}: {_failure_text(e)}[/yellow]"
+                    )
                     continue
 
             return credentials
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to list OAuth credentials: {e}[/red]")
+            console.print(f"[red]✗ Failed to list OAuth credentials: {_failure_text(e)}[/red]")
             return []
 
     def delete(self, source_type: str) -> bool:
@@ -373,46 +407,47 @@ class OAuthStorage:
             True if successful, False otherwise
         """
         try:
-            secrets = self._load_secrets()
+            with config_transaction(self.project_root):  # read, change, write
+                secrets = self._load_secrets()
 
-            # Google sources use nested credentials object
-            CREDENTIALS_OBJECT_SOURCES = {"google_ads", "google_analytics", "google_sheets"}
+                # Google sources use nested credentials object
+                CREDENTIALS_OBJECT_SOURCES = {"google_ads", "google_analytics", "google_sheets"}
 
-            # Remove credentials
-            if "sources" in secrets and source_type in secrets["sources"]:
-                if source_type in CREDENTIALS_OBJECT_SOURCES:
-                    # Google: remove nested credentials object
-                    if "credentials" in secrets["sources"][source_type]:
-                        del secrets["sources"][source_type]["credentials"]
-                else:
-                    # Non-Google: remove flat credential keys
-                    CREDENTIAL_KEYS = {
-                        "access_token",
-                        "api_key",
-                        "api_secret",
-                        "refresh_token",
-                        "shop_url",
-                        "private_app_password",
-                    }
-                    for key in CREDENTIAL_KEYS:
-                        if key in secrets["sources"][source_type]:
-                            del secrets["sources"][source_type][key]
+                # Remove credentials
+                if "sources" in secrets and source_type in secrets["sources"]:
+                    if source_type in CREDENTIALS_OBJECT_SOURCES:
+                        # Google: remove nested credentials object
+                        if "credentials" in secrets["sources"][source_type]:
+                            del secrets["sources"][source_type]["credentials"]
+                    else:
+                        # Non-Google: remove flat credential keys
+                        CREDENTIAL_KEYS = {
+                            "access_token",
+                            "api_key",
+                            "api_secret",
+                            "refresh_token",
+                            "shop_url",
+                            "private_app_password",
+                        }
+                        for key in CREDENTIAL_KEYS:
+                            if key in secrets["sources"][source_type]:
+                                del secrets["sources"][source_type][key]
 
-                # Clean up empty source section
-                if not secrets["sources"][source_type]:
-                    del secrets["sources"][source_type]
+                    # Clean up empty source section
+                    if not secrets["sources"][source_type]:
+                        del secrets["sources"][source_type]
 
-            # Remove metadata
-            if "dango" in secrets and "oauth" in secrets["dango"]:
-                if source_type in secrets["dango"]["oauth"]:
-                    del secrets["dango"]["oauth"][source_type]
+                # Remove metadata
+                if "dango" in secrets and "oauth" in secrets["dango"]:
+                    if source_type in secrets["dango"]["oauth"]:
+                        del secrets["dango"]["oauth"][source_type]
 
-            self._save_secrets(secrets)
-            console.print(f"[green]✓ Deleted OAuth credentials for {source_type}[/green]")
-            return True
+                self._save_secrets(secrets)
+                console.print(f"[green]✓ Deleted OAuth credentials for {source_type}[/green]")
+                return True
 
         except Exception as e:
-            console.print(f"[red]✗ Failed to delete OAuth credential: {e}[/red]")
+            console.print(f"[red]✗ Failed to delete OAuth credential: {_failure_text(e)}[/red]")
             return False
 
     def exists(self, source_type: str) -> bool:
