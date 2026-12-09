@@ -149,6 +149,7 @@ class CSVLoader:
         self._text_columns: dict[str, set[str]] = {}
         # CSV files with columns read as the DOUBLE / TIMESTAMP that holds every value unchanged
         self._typed_reads: dict[str, dict[str, str]] = {}
+        self._kept_types: set[str] = set()  # build columns that keep the live table's type
         self._added_columns: set[str] = set()  # columns --allow-schema-changes added this run
         # text columns whose only odd values make the normal read fail (it names the line)
         self._fails_only: dict[str, set[str]] = {}
@@ -399,9 +400,14 @@ class CSVLoader:
             for entry in classified["new"] + classified["updated"]
             if entry[0] not in self._date_failures and entry[0] not in self._blank_files
         ]
-        # one type per column, chosen before any file loads (a column not in the table yet)
+        # one type per column, chosen before any file loads (a column not in the table yet); a
+        # full refresh keeps each live column's type that every new value fits
+        live = self._live_types(conn, target_schema, source_name, table_name)
         settled = self._settle_types(
-            conn, [f for f, _m in files_to_validate], target_table if table_exists else None
+            conn,
+            [f for f, _m in files_to_validate],
+            target_table if table_exists else None,
+            keep=live,
         )
         evolution_columns: dict[str, str] = {}  # new columns to add if evolving
         if files_to_validate:
@@ -454,7 +460,7 @@ class CSVLoader:
                 self._create_table_from_file(conn, readable[0], target_table, source_name)
                 if before != self._snapshot_reads():
                     # a value past the sample changed how the first file is read: choose again
-                    settled = self._settle_types(conn, readable, None)
+                    settled = self._settle_types(conn, readable, None, keep=live)
                 # still empty: each column takes the type chosen for every file
                 self._set_column_types(conn, target_table, settled)
                 self.type_changes = self._report_type_changes(
@@ -803,7 +809,11 @@ class CSVLoader:
         return self._get_read_function(filepath) == "read_csv_auto"
 
     def _settle_types(
-        self, conn: duckdb.DuckDBPyConnection, files: list[str], target_table: str | None
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        files: list[str],
+        target_table: str | None,
+        keep: dict[str, str] | None = None,
     ) -> dict[str, str]:
         """Choose one type for each column not in the table yet; return ``{column: type}``.
 
@@ -815,7 +825,10 @@ class CSVLoader:
         table already holds as text is read as text from every CSV file. A column the table
         holds with another type keeps the file's normal read when its only odd values are ones
         that make that read fail by name; a file's text column whose values all fit the table's
-        DOUBLE or TIMESTAMP unchanged is read as that type. Nothing is loaded.
+        DOUBLE or TIMESTAMP unchanged is read as that type. *keep* (a full refresh: the live
+        table's types) gives a new column the live type when every value fits it unchanged
+        (``_fits_type``); otherwise the type chosen here stays and the change is reported.
+        Nothing is loaded.
         """
         table_types = self._get_table_column_types(conn, target_table) if target_table else {}
         types_of = {f: self._read_types(conn, f) for f in files}
@@ -857,7 +870,51 @@ class CSVLoader:
             for filepath in holders:
                 if lossless_type([shapes.get((filepath, column))]) in FITS[table_types[column]]:
                     self._read_with_type(column, [filepath], table_types[column])
+        self._kept_types = set()
+        for column, kind in (keep or {}).items():
+            holders = [f for f in files if column in types_of[f]]
+            if column in table_types or not holders or settled.get(column) == kind:
+                continue
+            if self._fits_type(conn, column, holders, kind):
+                settled[column] = kind
+                self._kept_types.add(column)
         return settled
+
+    def _live_types(
+        self, conn: duckdb.DuckDBPyConnection, schema: str, source_name: str, table_name: str
+    ) -> dict[str, str]:
+        """The live table's column types when this load builds another table (a full refresh)."""
+        if table_name == source_name or not self._check_table_exists(conn, schema, source_name):
+            return {}
+        live = f"{quote_identifier(schema)}.{quote_identifier(source_name)}"
+        return self._get_table_column_types(conn, live)
+
+    def _fits_type(
+        self, conn: duckdb.DuckDBPyConnection, column: str, files: list[str], kind: str
+    ) -> bool:
+        """True when every value of *column* in *files* is unchanged as *kind* (cast and back).
+
+        Text: a CSV file reads the column as text, exactly as written (set here when it fits).
+        """
+        checked = [f for f in files if kind != TEXT or not self._is_csv(f)]
+        for filepath in checked:
+            now = self._read_types(conn, filepath).get(column)
+            if now is None:
+                return False
+            if now == kind:
+                continue
+            try:
+                verdict = self._column_verdict(conn, filepath, quote_identifier(column), kind, now)
+            except duckdb.Error as exc:
+                reraise_if_interrupt(exc)
+                return False
+            if verdict:
+                return False
+        if kind == TEXT:
+            for filepath in files:
+                if self._is_csv(filepath):
+                    self._text_columns.setdefault(filepath, set()).add(column)
+        return True
 
     def _may_check(self, filepath: str) -> bool:
         """A CSV file read without a declared date format (its values can be checked as text)."""
@@ -1643,7 +1700,7 @@ class CSVLoader:
             )
         text = dict.fromkeys(c for f in files for c in sorted(self._text_columns.get(f, ())))
         for column in text:
-            if column not in changed and now.get(column) == TEXT:
+            if column not in changed and column not in self._kept_types and now.get(column) == TEXT:
                 console.print(
                     f"  [yellow]Column {escape(column)} is text, exactly as written: its values "
                     "do not all fit one type[/yellow]"

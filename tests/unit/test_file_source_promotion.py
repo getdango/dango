@@ -137,6 +137,7 @@ NOT_EXACT = [
     pytest.param([TWO_53 + 1], id="2^53+1"),
     pytest.param([-(TWO_53 + 1)], id="-(2^53+1)"),
     pytest.param(["12345678901234567891"], id="20-digit-id"),
+    pytest.param(["0.00001"], id="prints-back-as-1e-05"),
     pytest.param(["007"], id="leading-zeros"),
     pytest.param(["+5"], id="plus-sign"),
     pytest.param(["1e5"], id="exponent"),
