@@ -13,6 +13,7 @@ import keyring.errors
 import pytest
 import yaml
 
+from tests import windows_exclusions
 from tests.factories.config_factories import (
     make_dango_config,
     make_project_context,
@@ -111,7 +112,9 @@ def _keyring_backend_for_subprocesses():
 @pytest.fixture(autouse=True)
 def _isolate_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
     """`Path.home()` (used by `dango/platform/cloud/ssh.py`, `~/.dango/...`) points at a throwaway dir."""
-    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    home = str(tmp_path_factory.mktemp("home"))
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)  # what `Path.home()` and `~` read on Windows
     monkeypatch.delenv("DIGITALOCEAN_TOKEN", raising=False)  # no test may reach the DO API
     # dlt prefers both over HOME: a test that removes a pipeline dir must never reach real state.
     # A test that needs one sets it itself, inside the test.
@@ -144,6 +147,25 @@ def fresh_dlt_runtime(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(anon_tracker, "_ANON_TRACKER_ENDPOINT", None)
     yield
     _reset()
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """On Windows, do not import the files listed as unable to load there."""
+    if not windows_exclusions.active() or not collection_path.is_relative_to(config.rootpath):
+        return None
+    relative = collection_path.relative_to(config.rootpath).as_posix()
+    return True if relative in windows_exclusions.whole_files() else None
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """On Windows, deselect the tests listed in ``tests/windows_exclusions.yml``."""
+    if not windows_exclusions.active():
+        return
+    ids = windows_exclusions.excluded_ids()
+    dropped = [i for i in items if windows_exclusions.is_excluded(i.nodeid, ids)]
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = [i for i in items if i not in set(dropped)]
 
 
 def pytest_sessionstart(session):

@@ -15,62 +15,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from dango.platform.cloud.ssh import CommandResult
+from tests.factories.guard_script import run_script as _run_script
 
 pytestmark = pytest.mark.unit
 
 
 # ---- the script the timer runs on the server ----------------------------------------------
-
-
-def _run_script(
-    tmp_path: Path, pgrep_answers: list[str], *, always_busy: bool = False, script: str = ""
-) -> tuple[list[str], list[str]]:
-    """Run the guard script with stub ``pgrep``/``sleep``/``systemctl``.
-
-    *pgrep_answers* is consumed one per ``pgrep`` call ("busy" = a step is running); once it is
-    used up every call answers "quiet" (with *always_busy*, every call answers "busy").  The
-    marker goes to ``tmp_path/fired``; ``systemctl`` notes in ``tmp_path/marker_at_start``
-    whether it was there when the site was started.  Returns (pgrep calls, systemctl calls).
-    """
-    from dango.platform.cloud.service_guard import guard_script
-
-    marker = tmp_path / "fired"
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    answers = tmp_path / "answers"
-    answers.write_text("".join(f"{a}\n" for a in pgrep_answers), encoding="utf-8")
-    log = tmp_path / "log"
-    stubs = {
-        "pgrep": (
-            f'echo "pgrep $*" >> "{log}"\n'
-            + (
-                "exit 0\n"
-                if always_busy
-                else (
-                    f'first=$(head -n 1 "{answers}")\n'
-                    f'tail -n +2 "{answers}" > "{answers}.n"; mv "{answers}.n" "{answers}"\n'
-                    '[ "$first" = busy ]\n'
-                )
-            )
-        ),
-        "sleep": f'echo "sleep $*" >> "{log}"\n',
-        "systemctl": (
-            f'echo "systemctl $*" >> "{log}"\n'
-            f'if [ -e "{marker}" ]; then echo yes > "{tmp_path}/marker_at_start"; fi\n'
-        ),
-    }
-    for name, body in stubs.items():
-        path = bin_dir / name
-        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
-        path.chmod(0o755)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
-    command = script or guard_script(str(marker))
-    subprocess.run(["/bin/sh", "-c", command], env=env, check=True, timeout=60)
-    lines = log.read_text(encoding="utf-8").splitlines()
-    return (
-        [line for line in lines if line.startswith("pgrep ")],
-        [line for line in lines if line.startswith("systemctl ")],
-    )
 
 
 def test_the_script_starts_dango_web_once_after_a_quiet_minute(tmp_path: Path) -> None:

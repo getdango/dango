@@ -242,7 +242,10 @@ def test_locked_connection_has_no_allowed_directories(env: dict[str, Path]) -> N
         )
         assert rows["allowed_directories"] == "[]"
         # DuckDB itself allow-lists only the attached warehouse file (and its WAL).
-        paths = [x.strip() for x in rows["allowed_paths"].strip("[]").split(",")]
+        # DuckDB on Windows quotes these and uses forward slashes; str(Path()) is native again.
+        paths = [
+            str(Path(x.strip().strip("'"))) for x in rows["allowed_paths"].strip("[]").split(",")
+        ]
         assert all(x.startswith(str(env["db"])) for x in paths), paths
     finally:
         conn.close()

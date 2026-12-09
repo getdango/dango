@@ -29,7 +29,7 @@ class TestConnectWithLockRetry:
             result = _connect_with_lock_retry(Path("/fake/warehouse.duckdb"), "my_source", "op")
 
         assert result is mock_conn
-        mock_connect.assert_called_once_with("/fake/warehouse.duckdb")
+        mock_connect.assert_called_once_with(str(Path("/fake/warehouse.duckdb")))
         mock_sleep.assert_not_called()
         mock_logging.getLogger.return_value.warning.assert_not_called()
 

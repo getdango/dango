@@ -1,0 +1,724 @@
+# Tests that do not run on Windows, because what they test or what they need does not exist
+# there. Applied on Windows only (tests/conftest.py, through tests/windows_exclusions.py);
+# tests/unit/test_windows_exclusions.py fails when an entry no longer names a test.
+# Tests that fail on Windows for any other reason do not belong here.
+# An entry without [...] covers every parameter of that test.
+whole_files:
+  tests/unit/test_isolated_run_preflight.py: server restricted-user isolation (uid, ACLs, root-owned layout, runtime package); cannot be imported on Windows
+  tests/unit/test_scheduled_backup_no_shell.py: server backup and its schedule (POSIX modes, uid, fcntl, server shell); cannot be imported on Windows
+  tests/unit/test_server_compose.py: server Docker compose helper and render (fcntl, getuid, root-owned files, bash); cannot be imported on Windows
+tests:
+  POSIX signals / SIGALRM / process groups / fork (Windows has none of these):
+    tests/unit/test_dlt_extract_timeout.py:
+    - test_a_timeout_during_extract_ends_the_sync_instead_of_succeeding
+    tests/unit/test_dlt_timeout_thread.py:
+    - test_worker_thread_logs_not_enforced_warning
+    tests/unit/test_dlt_timeout_windows_line.py:
+    - test_with_alarm_present_emits_no_platform_record
+    tests/unit/test_marimo_readiness.py:
+    - test_cloud_readiness_probe_uses_base_path
+    - test_local_readiness_probe_unchanged
+    - test_start_marimo_early_exit_sends_no_group_signal
+    - test_start_marimo_stops_process_when_wait_loop_raises
+    - test_start_marimo_timeout_tolerates_vanished_process_group
+    - test_start_marimo_times_out_and_cleans_up
+    tests/unit/test_marimo_start_lock_platform.py:
+    - test_start_lock_posix_acquires
+    - test_start_lock_posix_other_oserror_propagates
+    - test_start_lock_posix_times_out
+    tests/unit/test_marimo_stop.py:
+    - test_stop_marimo_keeps_pid_file_when_process_survives
+    - test_stop_marimo_malformed_pid_file_never_raises_or_group_signals
+    - test_stop_marimo_never_signals_a_non_leader_group
+    - test_stop_marimo_never_signals_own_process_group
+    - test_stop_marimo_old_format_pid_file_never_group_signals
+    - test_stop_marimo_permission_error_is_not_raised
+    - test_stop_marimo_removes_pid_file_once_group_is_gone
+    - test_stop_marimo_reused_pid_is_not_signalled
+    tests/unit/test_notebook_manager.py:
+    - TestStopMarimo::test_stop_returns_false_if_kill_fails
+    - TestStopMarimo::test_stop_returns_true
+    tests/unit/test_process_group.py:
+    - TestPosix::test_does_not_lead_own_group
+    - TestPosix::test_group_alive_false_when_group_is_gone
+    - TestPosix::test_group_alive_probes_with_signal_zero
+    - TestPosix::test_group_alive_true_when_group_exists_but_is_not_ours
+    - TestPosix::test_group_signal_available
+    - TestPosix::test_leads_own_group
+    - TestPosix::test_leads_own_group_propagates_lookup_error
+    - TestPosix::test_real_child_group_is_terminated_and_no_longer_alive
+    - TestPosix::test_sigkill_is_sigkill
+    - TestPosix::test_signal_group_passes_the_exact_arguments_to_killpg
+    - test_signal_group_does_not_swallow_lookup_errors
+    tests/unit/test_process_group_sites.py:
+    - test_run_as_group_alive_posix_probes_with_signal_zero
+    - test_script_group_present_posix_probes_with_signal_zero
+    - test_source_row_count_posix_arms_a_two_second_alarm
+    - test_stop_marimo_process_posix_sends_term_then_kill_to_the_group
+    - test_stop_unready_process_posix_sends_term_then_kill_to_the_group
+    - test_sync_timeout_posix_arms_and_cancels_the_alarm
+    tests/unit/test_scripts_wait_for_completion.py:
+    - TestWaitForCompletionRace::test_wait_for_completion_requires_kill
+  asserts POSIX file permission bits (Windows has no such modes):
+    tests/unit/test_auth_audit.py:
+    - TestQueryAuditLog::test_unreadable_file_returns_empty
+    tests/unit/test_cloud_credentials.py:
+    - TestSaveDoToken::test_creates_file_with_secure_permissions
+    - TestSaveDoTokenProjectLevel::test_save_to_project_level
+    tests/unit/test_g4f2_metabase_access.py:
+    - TestRecordedSessions::test_state_files_are_not_world_readable
+    tests/unit/test_known_hosts_store.py:
+    - TestVerbatimSave::test_new_file_created_0600
+    - TestVerbatimSave::test_new_pin_keeps_every_other_line_in_place
+    tests/unit/test_marimo_token_hardening.py:
+    - test_existing_world_readable_log_is_tightened
+    - test_log_is_not_written_through_a_symlink
+    - test_log_never_contains_token_and_is_private
+    tests/unit/test_mcp_setup_helpers.py:
+    - TestWriteAndRemoveMcpConfig::test_write_preserves_file_permissions
+    tests/unit/test_metabase_config.py:
+    - TestMetabaseConfig::test_write_metadata_round_trip_preserves_nonsecret_fields_and_mode
+    tests/unit/test_metabase_credential_store.py:
+    - TestMetabaseCredentialStore::test_cloud_uses_cloud_path_without_keyring
+    - TestMetabaseCredentialStore::test_fallback_pending_file_is_private_and_outside_project
+    - TestMetabaseCredentialStore::test_fallback_permissions_are_restricted
+    tests/unit/test_secrets_toml_private.py:
+    - test_a_fresh_init_creates_secrets_toml_owner_only
+    - test_an_existing_loose_file_is_tightened_on_the_next_write_with_its_content
+    - test_init_dlt_directory_creates_it_owner_only
+    - test_oauth_storage_creates_and_saves_owner_only
+    - test_reading_never_changes_the_mode
+    - test_the_source_template_is_appended_owner_only_and_keeps_existing_content
+    tests/unit/test_web_secrets.py:
+    - TestEnvFileHelpers::test_file_permissions_600
+    - TestEnvFileHelpers::test_write_creates_file
+  asserts POSIX permission bits:
+    tests/unit/test_project_env.py:
+    - test_unreadable_file_is_never_rewritten[cp1252-unset]
+    - test_unreadable_file_is_never_rewritten[latin1_value-unset]
+    - test_unreadable_file_is_never_rewritten[utf16_with_bom-set]
+    - test_unreadable_file_is_never_rewritten[utf16_without_bom-set]
+  file name uses characters Windows does not allow:
+    tests/unit/test_scripts_unisolated_label.py:
+    - TestLogPageBadge::test_script_name_stays_escaped
+  install.sh is the POSIX installer; Windows uses install.ps1:
+    tests/unit/test_install_pip_and_source_wording.py:
+    - test_sh_default_messages_do_not_change
+    - test_sh_failure_names_the_spec_when_it_is_set
+    - test_sh_prints_a_spec_with_backslashes_as_typed
+    - test_sh_step_names_the_spec_when_it_is_set
+    - test_sh_upgrades_pip_through_the_interpreter
+    tests/unit/test_install_script_python_range.py:
+    - test_install_sh_syntax_valid
+    tests/unit/test_install_sh_audit.py:
+    - test_a_failed_conflict_check_is_not_silent
+    - test_an_upgrade_in_real_pip_output_is_reported_and_needs_an_answer
+    - test_declining_the_reported_upgrade_cancels_before_installing
+    - test_failed_init_in_a_global_project_prints_what_to_run_and_where_logs_are
+    - test_failed_init_in_a_venv_project_prints_what_to_run_and_where_logs_are
+    - test_failed_venv_creation_keeps_a_directory_that_was_already_there
+    - test_failed_venv_creation_prints_the_exact_fix
+    - test_full_run_with_failing_venv_stops_before_installing
+    - test_global_install_inside_an_active_venv_stops_with_advice
+    - test_global_install_on_an_externally_managed_python_stops_with_advice
+    - test_global_install_only_without_path_explains_the_next_step
+    - test_global_install_without_pip_names_the_package
+    - test_global_project_without_path_does_not_claim_the_install_failed
+    - test_missing_python_prints_the_hint_for_the_detected_system
+    - test_new_packages_and_dango_itself_are_not_conflicts
+    - test_pip_hint_for_a_versioned_python_is_ensurepip_not_the_default_package
+    - test_python_install_hint_is_per_distro
+    - test_the_venv_package_follows_the_python_version
+    - test_too_old_python_is_named_and_the_hint_matches_the_distro
+    - test_typed_name_is_checked_for_an_existing_folder_after_cleanup
+    - test_typed_name_starting_with_a_dash_asks_again
+    - test_typed_name_that_cleans_to_nothing_asks_again
+    - test_typed_name_that_is_fine_is_unchanged
+    - test_ubuntu_22_04_hint_says_python_3_12_is_not_in_its_repositories
+    tests/unit/test_install_sh_hooks.py:
+    - test_full_run_with_spec_installs_the_spec_only
+    - test_invalid_answer_value_fails_naming_the_variable
+    - test_missing_answer_variable_fails_naming_it
+    - test_noninteractive_custom_venv_location
+    - test_noninteractive_existing_project_with_venv
+    - test_noninteractive_existing_project_without_venv_defaults_to_creating_it
+    - test_noninteractive_global_conflicts_can_be_accepted
+    - test_noninteractive_global_install_adds_path_when_asked
+    - test_noninteractive_project_flow_runs_init_without_the_wizard
+    - test_noninteractive_project_name_is_checked_after_the_same_cleanup
+    - test_noninteractive_project_name_that_cleans_to_nothing_fails_naming_it
+    - test_noninteractive_project_name_that_exists_fails_instead_of_looping
+    - test_noninteractive_run_never_touches_the_terminal
+    - test_project_name_cleanup_is_the_interactive_rule
+    - test_single_argument_specs_are_accepted
+    - test_spec_override_reaches_each_pip_install_site
+    - test_spec_with_spaces_or_metacharacters_is_rejected
+    - test_unset_spec_installs_exactly_getdango
+    tests/unit/test_install_sh_review.py:
+    - test_a_shell_config_that_cannot_be_written_is_reported_not_claimed_as_added
+    - test_distro_family_is_read_from_id_and_id_like
+    - test_every_upgraded_package_is_listed
+    - test_failed_venv_creation_keeps_a_dangling_symlink_at_the_path
+    - test_failing_dango_upgrade_says_so_instead_of_exiting_silently
+    - test_failing_pip_upgrade_warns_and_installs_dango_anyway
+    - test_fish_gets_fish_add_path_not_a_bash_export
+    - test_fish_instructions_say_which_fish_version_is_needed
+    - test_global_project_after_adding_to_path_initialises_the_project
+    - test_no_advice_to_add_the_line_that_was_just_added
+    - test_pip_hint_on_debian_for_another_version_is_venv_then_ensurepip
+    - test_pip_hint_on_debian_is_the_distro_package_for_the_distros_own_python
+    - test_pip_too_old_for_dry_run_goes_on_without_the_conflict_check
+    - test_python_hint_has_a_route_when_the_repositories_have_no_supported_python
+  needs POSIX permission bits or a POSIX-only call:
+    tests/unit/test_notebook_symlink_safety.py:
+    - TestCopyLockedNotebook::test_fifo_source_refused
+    - TestCopyLockedNotebook::test_regular_copy_is_regular_file_with_mode
+    - TestCreateNotebook::test_normal_create_is_regular_file_mode_644
+    tests/unit/test_project_env.py:
+    - test_unreadable_file_is_never_rewritten[cp1252-set]
+    - test_unreadable_file_is_never_rewritten[latin1_value-set]
+    - test_unreadable_file_is_never_rewritten[lone_continuation-set]
+    - test_unreadable_file_is_never_rewritten[lone_continuation-unset]
+    - test_unreadable_file_is_never_rewritten[nul_byte-set]
+    - test_unreadable_file_is_never_rewritten[nul_byte-unset]
+    - test_unreadable_file_is_never_rewritten[utf16_with_bom-unset]
+    - test_unreadable_file_is_never_rewritten[utf16_without_bom-unset]
+  needs mkfifo:
+    tests/unit/test_backup_nofollow.py:
+    - TestSpecialAndLinkedFiles::test_fifo_is_refused_without_blocking
+    - TestSpecialAndLinkedFiles::test_remote_script_refuses_fifo_without_blocking
+  scripts that run on the Linux server (bash, root, systemd layout):
+    tests/unit/test_deploy_admin_race.py:
+    - TestAdminScriptMatrix::test_existing_rows_are_unchanged
+    - TestAdminScriptMatrix::test_row1_waits_for_server_to_create_auth_db
+    - TestAdminScriptMatrix::test_row2_existing_users_table_does_not_wait
+    - TestAdminScriptMatrix::test_row3_falls_back_to_migrations_when_table_never_appears
+    - TestAdminScriptMatrix::test_row4_existing_user_gets_password_updated
+    - TestAdminScriptMatrix::test_row5_zero_byte_auth_db_is_not_a_users_table
+    - TestAdminScriptMatrix::test_timeout_with_partial_migrations_applies_the_rest
+    - TestAdminScriptMatrix::test_waits_for_last_migration_not_just_users_table
+    tests/unit/test_env_rewrite_roundtrip.py:
+    - test_the_spaces_script_reader_has_no_dango_import
+    tests/unit/test_g3f1_review1.py:
+    - TestDirectCommand::test_it_refuses_a_planted_link_at_the_directory
+    - TestDirectCommand::test_it_replaces_an_existing_record
+    - TestDirectCommand::test_it_writes_a_private_lowercase_record
+    - TestDirectCommand::test_what_it_writes_is_what_the_server_reads
+    - test_the_preflight_refuses_exactly_what_the_server_would
+    - test_the_probe_counts_the_directories_and_names_only_a_single_one
+    tests/unit/test_g3f3_byos_caddy.py:
+    - TestPreflightScript::test_a_listing_that_cannot_be_read_fails_the_check
+    - TestPreflightScript::test_an_extended_or_default_acl_is_refused
+    - TestPreflightScript::test_directory_of_another_owner_is_refused_and_named
+    - TestPreflightScript::test_group_or_other_writable_is_refused
+    - TestPreflightScript::test_the_parent_is_checked_too
+    - TestPreflightScript::test_the_unsafe_path_is_printed_first_then_its_listing
+    tests/unit/test_g4f1_r2_fixes.py:
+    - TestDeployLockCannotBePlantedThrough::test_a_link_to_a_fifo_planted_during_the_create_is_never_opened
+    - TestDeployLockCannotBePlantedThrough::test_acquire_release_and_force_round_trip
+    - TestDeployLockCannotBePlantedThrough::test_an_entry_created_by_dango_counts_as_held_and_is_never_written
+    - TestDeployLockCannotBePlantedThrough::test_release_if_ours_removes_only_our_lock
+    - TestLinkedDataCopiesOnlyServiceUserEntries::test_a_member_owned_by_someone_else_is_left_out
+    tests/unit/test_g4f1_root_project_paths.py:
+    - TestJournalAppendRunsAsDango::test_append_works_and_keeps_hostile_input_verbatim
+    tests/unit/test_migrate.py:
+    - TestDownloadBackupFromSpaces::test_downloads_and_returns_path
+    - TestUploadBackupToSpaces::test_raises_on_failure
+    - TestUploadBackupToSpaces::test_uploads_and_returns_key
+    tests/unit/test_project_files_staging_cleanup.py:
+    - test_a_failed_write_script_leaves_no_staging_directory
+    tests/unit/test_pushed_requirements_cleanup.py:
+    - test_a_directory_without_the_dango_req_prefix_is_never_removed
+    - test_a_failing_install_keeps_its_status_and_removes_the_directory
+    - test_a_path_that_is_already_gone_is_not_an_error
+    - test_a_signal_during_the_install_still_removes_the_directory
+    - test_a_symlink_at_the_path_is_not_followed_or_removed
+    - test_an_empty_path_removes_nothing_and_keeps_the_status
+    - test_normal_exit_keeps_the_output_and_removes_the_directory
+    - test_only_the_exact_directory_is_removed_not_siblings
+    - test_the_pip_install_runs_inside_a_removal_wrapper
+    tests/unit/test_remote_script_validation.py:
+    - TestRemoteScriptCompilation::test_script_base64_roundtrip[migrate.py:_build_spaces_download_script]
+    - TestRemoteScriptCompilation::test_script_base64_roundtrip[migrate.py:_build_spaces_upload_script]
+    - TestRemoteScriptCompilation::test_script_compiles[migrate.py:_build_spaces_download_script]
+    - TestRemoteScriptCompilation::test_script_compiles[migrate.py:_build_spaces_upload_script]
+    - TestRemoteScriptImports::test_dango_imports_resolve[migrate.py:_build_spaces_download_script]
+    - TestRemoteScriptImports::test_dango_imports_resolve[migrate.py:_build_spaces_upload_script]
+    tests/unit/test_root_python_isolated.py:
+    - test_failed_service_checkpoint_warning_says_writes_may_be_missing
+    - test_scheduled_backup_checkpoints_run_as_dango_not_in_the_root_process
+    - test_scheduled_backup_sqlite_checkpoint_starts_from_root_dir
+    - test_service_checkpoint_uses_runuser_only_as_root
+    tests/unit/test_runtime_ownership_lows.py:
+    - TestTrustProbe::test_probe_keeps_findings_with_many_results
+    - TestTrustProbe::test_probe_script_reports_trusted_and_untrusted_trees
+    tests/unit/test_runtime_ownership_review.py:
+    - TestSymlinkEscapeProbe::test_link_out_of_the_venv_is_reported
+    - TestSymlinkEscapeProbe::test_links_inside_or_to_usr_are_fine
+    - test_generated_probe_and_verify_scripts_execute
+    tests/unit/test_server_python.py:
+    - TestHostDetection::test_first_good_name_wins_and_bad_ones_fall_through
+    - TestHostDetection::test_good_interpreter_is_reported
+    - TestHostDetection::test_in_range_python_without_venv_is_named_but_not_chosen
+    - TestScriptsParse::test_venv_trust_scripts_still_parse
+  sends SIGTERM:
+    tests/unit/test_sync_interrupt_callers.py:
+    - TestRealSigtermToTheSyncSubprocess::test_sigterm_during_load_leaves_a_clean_stopped_sync
+  server Docker compose helper and render (fcntl, getuid, root-owned files, bash):
+    tests/unit/test_compose_exec.py:
+    - TestHelperPath::test_argv_stdin_and_result
+    - TestHelperPath::test_busy_raises
+    - TestHelperPath::test_bytes_when_not_text
+    - TestHelperPath::test_default_sigterm_ends_the_process_after_the_child
+    - TestHelperPath::test_handlers_are_restored
+    - TestHelperPath::test_killed_or_timed_out_raises_timeout
+    - TestHelperPath::test_nonzero_exit_is_returned
+    - TestHelperPath::test_signalled_wrapper_reports_interrupted_not_budget
+    - TestHelperPath::test_works_off_the_main_thread
+    - TestRender::test_force_helper_without_marker
+    - TestRender::test_helper_render_call
+    - TestRender::test_matching_pinned_id_is_silent
+    - TestRender::test_pinned_id_mismatch_warns_and_still_renders
+    - TestRender::test_render_failure_raises_with_helper_message
+    - TestUsesHelper::test_group_or_other_writable
+    - TestUsesHelper::test_root_owned_regular_file
+    - TestUsesHelper::test_symlink_and_directory
+    - TestUsesHelper::test_wrong_owner
+    tests/unit/test_compose_exec_lifetime.py:
+    - test_busy_lock_returns_without_a_queued_helper
+    - test_stubborn_workload_is_gone_when_the_wrapper_returns
+    tests/unit/test_compose_exec_review.py:
+    - TestBoundedWaitAfterSignal::test_sudo_gets_time_to_stop_its_child_before_kill
+    - TestBoundedWaitAfterSignal::test_wait_is_bounded
+    - TestDockerfileReadIsSafe::test_fifo_does_not_block
+    - TestDockerfileReadIsSafe::test_symlink_is_refused
+    - TestInterruptedAtCallSites::test_start_services_reports_and_does_not_continue
+    - TestInterruptedAtCallSites::test_stop_all_reports_failure
+    tests/unit/test_compose_exec_routing.py:
+    - TestDockerManagerWithHelper::test_first_run_when_no_image
+    - TestDockerManagerWithHelper::test_service_status
+    - TestDockerManagerWithHelper::test_start_services
+    - TestDockerManagerWithHelper::test_start_services_busy_is_a_failure_not_a_crash
+    - TestDockerManagerWithHelper::test_start_services_failure_is_reported
+    - TestDockerManagerWithHelper::test_stop_all_projects_is_not_offered
+    - TestDockerManagerWithHelper::test_stop_all_stops_only_the_pinned_project
+    - TestDockerManagerWithHelper::test_stop_services
+    - TestMetabaseLifecycle::test_busy_start_is_reported
+    - TestMetabaseLifecycle::test_busy_stop_is_not_reported_as_stopped
+    - TestMetabaseLifecycle::test_not_applicable_outside_cloud_mode
+    - TestMetabaseLifecycle::test_stop_and_start_go_through_the_helper
+    - TestStartDockerServicesWithHelper::test_no_daemon_check_and_render_goes_through_the_helper
+    - TestStartDockerServicesWithHelper::test_render_failure_does_not_stop_the_start
+    tests/unit/test_compose_helper_followups.py:
+    - test_gap_signal_is_not_flaky
+    - test_helper_does_not_return_before_a_term_ignoring_workload_exits
+    - test_signal_in_the_gap_before_the_pid_is_recorded_stops_the_workload
+    - test_signal_while_the_workload_runs_exits_with_a_signal_status_not_1
+    tests/unit/test_compose_helper_lifetime.py:
+    - test_lock_is_held_until_the_workload_is_gone_after_term
+    - test_rendered_entrypoint_chowns_the_metabase_volume_before_dropping_privileges
+    - test_workload_is_killed_when_the_budget_expires
+    tests/unit/test_compose_helper_lock.py:
+    - test_a_waiting_helper_gives_up_and_leaves_no_process
+    - test_busy_lock_exits_75_after_the_bounded_wait
+    - test_every_verb_runs_under_timeout_and_leaves_nothing_behind
+    - test_exactly_the_mutating_verbs_wait_for_the_lock
+    - test_first_locked_call_creates_dir_0700_and_file_0600
+    - test_unsafe_lock_paths_are_refused
+    tests/unit/test_compose_helper_metabase_pin.py:
+    - test_pin_metabase_grammar_refusals_never_reach_python
+    - test_root_pin_metabase_runs_isolated_python_with_a_clean_environment
+    - test_service_user_cannot_pin_metabase_digest
+    tests/unit/test_compose_helper_review.py:
+    - test_a_failing_chown_stops_the_install
+    - test_concurrent_first_calls_both_succeed
+    - test_killing_the_helper_leaves_no_timeout_flock_or_docker
+    - test_lock_directory_created_by_a_racing_caller_is_accepted
+    - test_metabase_directory_must_be_exactly_private
+    - test_other_docker_group_ids_do_not_block_self_test
+    - test_self_test_and_render_refuse_when_the_host_uses_a_container_id
+    - test_signal_exit_status_is_propagated
+    - test_the_lock_is_not_inherited_by_docker
+    tests/unit/test_compose_helper_sh.py:
+    - test_allowed_verbs_pass_only_fixed_tokens_with_stdin_closed
+    - test_environment_is_cleared_before_docker
+    - test_grammar_refusals_exit_64_and_never_reach_docker
+    - test_image_exists_asks_docker_for_the_project_image_reference
+    - test_pin_project_only_by_root_and_never_silently_replaced
+    - test_project_name_must_be_a_pinned_dango_name
+    - test_ps_does_not_create_the_lock_directory
+    - test_render_runs_isolated_python_from_root_with_a_clean_environment
+    - test_root_only_verbs_are_refused_through_sudo
+    - test_root_verbs_pass_only_fixed_tokens
+    - test_self_test_names_a_missing_flock
+    - test_self_test_names_the_missing_piece
+    - test_self_test_passes_without_a_project_and_runs_python_from_root
+    - test_unowned_inputs_are_refused_by_every_compose_verb
+    - test_volume_path_inspects_the_pinned_volume
+    tests/unit/test_compose_helper_signals.py:
+    - test_a_second_signal_does_not_replace_the_real_status_with_127
+    - test_a_term_the_workload_survives_still_ends_with_status_143
+    - test_budget_expiry_keeps_status_124_or_137
+    - test_hup_and_int_behave_like_term
+    - test_signal_between_the_flag_check_and_the_wait_still_reaches_the_workload
+    - test_term_at_any_moment_ends_the_workload_promptly_with_status_143
+    tests/unit/test_compose_rest_helper.py:
+    - TestAdminRepair::test_busy_stop_skips_the_cli_and_still_brings_metabase_up
+    - TestAdminRepair::test_failed_stop_is_a_cli_failure_not_busy
+    - TestAdminRepair::test_not_running_is_skipped
+    - TestAdminRepair::test_stop_timeout_is_a_cli_failure_not_busy
+    - TestAdminRepair::test_unsupported_email_is_skipped_before_anything_runs
+    - TestAdminRepair::test_verbs_without_local_compose_file
+    - TestH2Size::test_busy_or_failed_leaves_size_empty
+    - TestH2Size::test_h2_size_verb
+    - TestLogReadiness::test_busy_and_missing_line_are_not_ready
+    - TestLogReadiness::test_logs_verb_with_since
+    - TestRefreshMetabaseConnection::test_busy_restart_is_a_plain_failure
+    - TestRefreshMetabaseConnection::test_not_running_is_reported_without_restart
+    - TestRefreshMetabaseConnection::test_ps_restart_logs_only
+    - TestServiceHealth::test_no_sudo_and_no_docker_per_poll
+    tests/unit/test_compose_switch_scripts.py:
+    - test_downgrade_continues_when_the_helper_down_fails
+    - test_downgrade_removes_leftover_helper_labelled_containers
+    - test_downgrade_takes_the_helper_containers_down_while_the_marker_is_still_there
+    - test_drop_group_is_a_noop_for_a_non_member
+    - test_drop_group_removes_a_member
+    - test_fallback_takes_the_helper_containers_down_while_the_marker_is_still_there
+    - test_fallback_without_a_marker_does_not_call_the_helper
+    - test_group_member_probe_script_reports_membership
+    - test_marker_script_writes_marker_and_record
+    - test_record_script_replaces_the_record
+    - test_restore_refuses_to_chown_a_volume_with_driver_options
+    - test_restore_returns_access_before_it_removes_the_helper
+    - test_restore_returns_the_metabase_volume_to_the_old_uid
+    - test_restore_without_a_volume_still_completes
+    - test_self_test_failure_message_reaches_the_caller
+    - test_self_test_passes_when_ok_and_the_root_verb_is_refused
+    - test_terminate_does_not_wait_or_report_when_no_process_holds_the_group
+    - test_terminate_ignores_zombies
+    - test_terminate_kills_in_order_and_reports_survivors
+    - test_terminate_reports_ended_processes_only_when_a_kill_round_runs
+    - test_terminate_succeeds_when_no_process_holds_the_docker_gid
+    - test_terminate_waits_for_other_processes_before_killing
+    tests/unit/test_compose_template_server.py:
+    - test_labels_and_site_name_match_the_old_render_for_every_parsable_name
+    - test_server_render_runs_the_docs_server_as_a_fixed_unprivileged_id
+    - test_server_render_uses_absolute_long_bind_syntax_and_nothing_else
+    - test_unquotable_names_are_refused
+    tests/unit/test_metabase_jar_pin.py:
+    - test_admin_pin_update_changes_rendered_checksum
+    - test_checksum_template_drift_is_refused
+    - test_custom_metabase_version_uses_root_pin
+    - test_custom_version_without_matching_pin_preserves_build_files
+    - test_default_metabase_jar_uses_pinned_checksum
+    - test_default_version_ignores_a_custom_pin_file
+    - test_existing_custom_version_requires_admin_pin
+    - test_pin_custom_refuses_bad_input
+    - test_pin_custom_refuses_unsafe_directory_and_pin_path
+    - test_pin_custom_writes_one_private_record_without_leftovers
+    - test_pin_in_a_group_writable_directory_is_rejected
+    - test_pin_main_accepts_exactly_pin_custom
+    - test_pin_module_reads_nothing_from_the_project_or_environment
+    - test_pin_owned_by_another_user_is_rejected
+    - test_rendered_recipe_binds_every_remote_add_to_the_pinned_digest
+    - test_unsafe_metabase_pin_file_type_is_rejected
+    - test_unsafe_metabase_pin_is_rejected
+    - test_unsafe_metabase_pin_mode_is_rejected
+    - test_wrong_digest_in_the_run_check_alone_is_drift
+    tests/unit/test_metabase_pin_fallback.py:
+    - test_pin_error_survives_compose_exec
+    tests/unit/test_metabase_pin_round2.py:
+    - test_flag_is_created_0600_regardless_of_umask
+    - test_planted_symlink_is_not_followed_by_any_step
+    - test_ssh_calls_use_the_safe_scripts
+    - test_untrusted_directory_is_refused
+    tests/unit/test_root_compose_marker.py:
+    - test_trusted_marker_selects_the_helper
+  server backup and its schedule (POSIX modes, uid, fcntl, server shell):
+    tests/unit/test_backup_archive_modes.py:
+    - TestArchiveModes::test_archive_and_manifest_are_private
+    - TestArchiveModes::test_members_keep_source_modes_under_a_restrictive_umask
+    - TestArchiveModes::test_restore_to_a_fresh_server_leaves_the_warehouse_world_readable
+    - TestArchivePathNotFollowed::test_existing_file_at_archive_path_is_not_reused
+    - TestArchivePathNotFollowed::test_symlink_at_archive_path_fails_without_writing_through
+    - TestNoSpecialBits::test_archive_members_carry_no_special_bits
+    - TestNoSpecialBits::test_staged_copies_drop_setuid_setgid_and_sticky
+    - TestPrivateStaging::test_preplanted_predictable_staging_dir_is_never_used
+    - TestPrivateStaging::test_preplanted_predictable_staging_symlink_is_never_followed
+    - TestPrivateStaging::test_staging_is_fresh_and_private
+    - TestPrivateStaging::test_staging_root_is_mode_0700
+    - TestRestoreExtraction::test_restore_extracts_without_preserving_permissions
+    tests/unit/test_backup_copy_final_component.py:
+    - test_dir_backup_copies_dotfiles_and_empty_directories
+    - test_linked_data_dir_is_copied_by_name_without_leftovers
+    - test_scheduled_file_copy_keeps_content_and_mode
+    - test_scheduled_file_copy_refuses_a_link
+    - test_scheduled_tree_copy_refuses_a_linked_root
+    tests/unit/test_backup_destination.py:
+    - TestCloudYmlStaysLocal::test_archives_do_not_hold_cloud_yml
+    - TestDeployedServerUploads::test_a_server_deployed_with_backups_uploads_to_spaces
+    - TestDeployedServerUploads::test_without_a_destination_the_run_says_it_is_local_only
+    - TestDestinationFromServerEnv::test_an_env_symlink_is_not_followed
+    - TestDestinationFromServerEnv::test_bucket_and_region_come_from_the_server_env
+    - TestDestinationFromServerEnv::test_cloud_yml_is_still_the_fallback
+    - TestDestinationFromServerEnv::test_env_wins_over_cloud_yml
+    - TestDestinationFromServerEnv::test_invalid_bucket_in_cloud_yml_is_refused
+    - TestDestinationFromServerEnv::test_invalid_bucket_in_env_is_refused
+    - TestDestinationFromServerEnv::test_invalid_region_in_env_is_refused
+    - TestManifestListsNamesOnly::test_included_secrets_are_flagged
+    - TestManifestListsNamesOnly::test_manifest_lists_names
+    - TestManifestListsNamesOnly::test_no_value_lands_in_the_manifest
+    - TestOffsiteLine::test_a_local_only_run_prints_no
+    - TestOffsiteLine::test_the_module_entry_point_prints_the_line
+    tests/unit/test_backup_destination_review.py:
+    - TestCloudYmlReadAsData::test_a_cloud_yml_that_is_not_a_mapping_counts_as_empty
+    - TestCloudYmlReadAsData::test_a_fifo_does_not_block_root
+    - TestCloudYmlReadAsData::test_a_run_with_a_bad_cloud_yml_leaks_nothing_to_the_result_or_health_file
+    - TestCloudYmlReadAsData::test_a_symlinked_cloud_yml_is_not_read
+    - TestCloudYmlReadAsData::test_a_symlinked_dango_directory_is_not_followed
+    - TestCloudYmlReadAsData::test_a_yaml_error_carries_none_of_the_file
+    tests/unit/test_backup_server_staging.py:
+    - test_planted_symlink_at_staging_name_is_not_followed
+    - test_predictable_staging_dir_or_symlink_is_never_used
+    - test_server_archive_and_manifest_are_private_members_keep_modes
+    tests/unit/test_backup_unit_env.py:
+    - TestGeneratedTransferScripts::test_script_does_not_import_dango
+    - TestGeneratedTransferScripts::test_script_fails_clearly_without_keys
+    - TestGeneratedTransferScripts::test_script_reads_keys_from_env_file
+    - TestMigrateSpacesTransfer::test_env_is_never_sourced
+    - TestMigrateSpacesTransfer::test_script_lives_in_a_fresh_private_directory
+    - TestMigrateSpacesTransfer::test_script_runs_isolated
+    - TestScheduledBackupSpacesKeys::test_env_file_is_not_exported_to_the_root_process
+    - TestScheduledBackupSpacesKeys::test_fifo_env_file_is_refused_without_blocking
+    - TestScheduledBackupSpacesKeys::test_missing_env_file_gives_no_values
+    - TestScheduledBackupSpacesKeys::test_oversized_env_file_is_refused
+    - TestScheduledBackupSpacesKeys::test_read_env_values_returns_only_requested_names
+    - TestScheduledBackupSpacesKeys::test_spaces_client_reads_keys_from_env_file
+    - TestScheduledBackupSpacesKeys::test_symlinked_env_file_is_refused
+    tests/unit/test_g4f1_backup_pinned_copy.py:
+    - TestCopyKeepsContentAndModes::test_regular_tree_is_copied_with_modes_and_links_are_left_out
+    - TestDirectoryPinnedAfterTheCheck::test_nested_directory_swapped_after_it_is_listed
+    - TestDirectoryPinnedAfterTheCheck::test_parent_of_the_directory_is_a_link
+    - TestDirectoryPinnedAfterTheCheck::test_top_directory_swapped_after_it_is_opened
+    - TestFileParentsAreNotFollowed::test_file_under_a_swapped_parent_directory_is_refused
+    tests/unit/test_g4f1_backup_upload_unverified.py:
+    - TestUnverifiedUploadIsAFailure::test_keeps_local_archive_and_manifest
+    - TestUnverifiedUploadIsAFailure::test_records_unhealthy_status_and_error
+    - TestUnverifiedUploadIsAFailure::test_runs_no_retention
+    - TestVerifiedUploadCleansUpBothFiles::test_removes_archive_and_the_manifest_with_the_right_name
+    tests/unit/test_g4f1_r1_backup.py:
+    - TestDeepTreeFailsClearly::test_recursion_error_becomes_a_clear_failure
+    - TestLinkedDataDirIsOpenedOnce::test_a_linked_directory_owned_by_the_service_user_is_backed_up
+    - TestLinkedDataDirIsOpenedOnce::test_ownership_is_checked_on_the_opened_directory
+    - TestLinkedDataDirIsOpenedOnce::test_parent_of_the_target_swapped_after_the_check
+    tests/unit/test_restore_followups.py:
+    - test_scheduled_staging_refuses_untrusted_srv_root
+    tests/unit/test_restore_leftover_mounts.py:
+    - test_a_private_directory_that_failed_setup_is_not_removed_through_a_mount
+    - test_scheduled_backup_staging_with_a_mount_is_kept
+    - test_scheduled_restore_keeps_a_mounted_leftover_and_succeeds
+    - test_scheduled_restore_refused_early_keeps_a_mounted_staging
+    tests/unit/test_root_compose_scheduled.py:
+    - TestHelperArchive::test_busy_stop_never_restarts_anything
+    - TestHelperEnabledCheck::test_marker_check_failing_means_legacy
+    - TestHelperEnabledCheck::test_requires_root_owned_non_writable_parents
+    - TestHelperStopStart::test_busy_first_stop_aborts_with_nothing_stopped
+    - TestHelperStopStart::test_busy_second_stop_restarts_dango_web_first
+    - TestHelperStopStart::test_each_helper_call_is_bounded
+    - TestHelperStopStart::test_failed_stop_is_a_failure_and_restarts
+    - TestHelperStopStart::test_helper_is_called_directly_not_through_sudo
+    - TestHelperStopStart::test_hung_call_is_terminated_then_killed
+    - TestHelperStopStart::test_interrupted_second_stop_still_starts_dango_web
+    - TestHelperStopStart::test_start_runs_dango_web_before_the_helper
+    - TestHelperStopStart::test_stop_order_metabase_web_metabase
+    - TestHelperStopStart::test_timed_out_first_stop_runs_the_restart_path
+    - TestLegacyUnchanged::test_service_commands
+    - TestLegacyUnchanged::test_volume_lookup
+    - TestVolumePath::test_failed_lookup_is_none
+    - TestVolumePath::test_uses_the_helper_verb
+    tests/unit/test_scheduled_backup.py:
+    - TestArchiveCleanup::test_local_archive_deleted_after_spaces_upload
+    - TestBackupLock::test_acquire_lock_success
+    - TestBackupLock::test_concurrent_lock_raises
+    - TestEnableDisable::test_disable_returns_true_on_success
+    - TestEnableDisable::test_enable_returns_true_on_success
+    - TestEnableDisable::test_is_active_check
+    - TestHealthStatus::test_consecutive_failures_increment
+    - TestHealthStatus::test_success_resets_failures
+    - TestHealthStatus::test_write_failure
+    - TestHealthStatus::test_write_success
+    - TestListSpacesBackups::test_sorted_newest_first
+    - TestLoadSpacesConfig::test_missing_cloud_yml_raises
+    - TestLoadSpacesConfig::test_missing_spaces_config_raises
+    - TestLoadSpacesConfig::test_region_fallback_to_cloud_region
+    - TestLoadSpacesConfig::test_valid_config_loads
+    - TestMonthlyRetention::test_monthly_enabled_keeps_per_month
+    - TestMonthlyRetention::test_monthly_zero_skips_monthly_tier
+    - TestRetentionPolicy::test_empty_bucket_no_deletions
+    - TestRetentionPolicy::test_keeps_7_daily
+    - TestRetentionPolicy::test_never_delete_all_when_all_tiers_zero
+    - TestRetentionPolicy::test_weekly_retention_keeps_oldest_per_week
+    - TestRunLocal::test_failure_raises
+    - TestRunLocal::test_success_returns_stdout
+    - TestScheduledBackupComposeIdentity::test_stop_and_start_use_project_scoped_compose_name
+    - TestScheduledBackupComposeIdentity::test_volume_lookup_uses_project_scoped_volume_name
+    - TestScheduledBackupDataClasses::test_scheduled_backup_result_defaults
+    - TestScheduledBackupDataClasses::test_spaces_backup_info_frozen
+    - TestSecretsExclusion::test_no_secrets_in_archive_when_excluded
+    - TestSecretsExclusion::test_secrets_in_archive_when_included
+    - TestSpacesReuseMarker::test_marker_file_written_after_check_spaces_reuse
+    - TestVerifyUpload::test_size_match
+    - TestVerifyUpload::test_size_mismatch
+    tests/unit/test_scheduled_backup_quoting.py:
+    - TestScheduledBackupCommandsExecuted::test_hostile_name_arrives_as_one_value_and_runs_nothing
+    - TestScheduledBackupComposeQuoting::test_scheduled_backup_hostile_project_name_is_one_value
+    - TestScheduledBackupComposeQuoting::test_scheduled_backup_passes_compose_project_in_env
+    - TestScheduledBackupRestoreQuoting::test_restore_commands_survive_single_quote_in_key
+    - TestScheduledBackupVolumePathQuoting::test_backup_side_copy_survives_quote_in_volume_path
+    - TestScheduledBackupVolumePathQuoting::test_scheduled_backup_volume_path_quoting
+    - TestScheduledBackupVolumePathQuoting::test_spaces_restore_clears_metabase_lock_markers
+    tests/unit/test_scheduled_restore_auth_read.py:
+    - test_oversized_staged_auth_is_still_refused
+    - test_staged_auth_is_read_only_as_the_service_user
+    - test_staged_auth_that_turns_auth_off_is_still_refused
+  server backup script:
+    tests/unit/test_backup_nofollow.py:
+    - TestScheduledBackupNoFollow::test_scheduled_writer_is_the_nofollow_one
+    - TestScheduledBackupSigterm::test_sigterm_restarts_services
+  server backup script run as a subprocess:
+    tests/unit/test_backup_nofollow.py:
+    - TestRemoteSanitizerScriptNoFollow::test_regular_file_is_sanitized
+  server restricted-user isolation (uid, ACLs, root-owned layout, runtime package):
+    tests/unit/test_isolation_review_fixes.py:
+    - TestParentDirectories::test_group_writable_runner_directory_is_not_trusted
+    - TestParentDirectories::test_other_writable_srv_directory_is_not_trusted
+    - TestParentDirectories::test_symlinked_runner_directory_is_not_trusted
+    - TestScheduledRunLabel::test_disabled_state_marks_meta_and_history
+    - TestScheduledRunLabel::test_local_run_is_not_marked
+    - TestScheduledRunLabel::test_warehouse_write_in_state_on_is_marked
+    tests/unit/test_isolation_state.py:
+    - TestDisabled::test_build_launch_is_legacy
+    - TestDisabled::test_marimo_starts_legacy_with_one_warning
+    - TestDisabled::test_script_runs_legacy_and_is_marked_unisolated
+    - TestDisabled::test_snapshot_uses_legacy_directory
+    - TestDisabled::test_web_run_marks_meta_and_audit
+    - TestNotebookRoutes::test_lock_route_refuses_before_taking_the_lock
+    - TestNotebookRoutes::test_restart_route_only_stops_so_it_still_works
+    - TestRefusalWhenMissing::test_build_launch_refuses
+    - TestRefusalWhenMissing::test_require_ready_message_and_code
+    - TestRefusalWhenMissing::test_require_ready_returns_state
+    - TestRefusalWhenMissing::test_scheduled_run_fails_with_the_message
+    - TestRefusalWhenMissing::test_script_launch_refuses_and_starts_nothing
+    - TestRefusalWhenMissing::test_snapshot_refuses_and_copies_nothing
+    - TestRefusalWhenMissing::test_start_marimo_refuses_and_starts_nothing
+    - TestRefusalWhenMissing::test_warehouse_write_script_refuses_too
+    - TestRefusalWhenMissing::test_web_run_refuses_before_creating_a_run
+    - TestStateMatrix::test_both_markers_means_disabled
+    - TestStateMatrix::test_directory_marker_is_not_trusted
+    - TestStateMatrix::test_disabled_with_valid_disabled_marker
+    - TestStateMatrix::test_group_or_other_writable_marker_is_not_trusted
+    - TestStateMatrix::test_local_when_not_on_cloud_and_no_marker
+    - TestStateMatrix::test_missing_on_cloud_without_markers
+    - TestStateMatrix::test_on_with_valid_marker
+    - TestStateMatrix::test_symlink_disabled_marker_is_not_trusted
+    - TestStateMatrix::test_symlink_marker_is_not_trusted
+    - TestStateMatrix::test_untrusted_marker_without_the_cloud_env_var_is_local
+    - TestStateMatrix::test_valid_disabled_marker_means_disabled_without_the_cloud_env_var
+    - TestStateMatrix::test_valid_marker_means_on_even_without_the_cloud_env_var
+    - TestStateMatrix::test_wrong_owner_marker_is_not_trusted
+    tests/unit/test_marimo_run_as.py:
+    - test_eperm_on_runner_record_keeps_pid_file_and_token
+    - test_old_record_without_field_still_takes_legacy_path
+    - test_reused_pid_is_treated_as_gone_but_stop_all_still_runs
+    - test_reused_pid_still_keeps_files_when_runner_processes_remain
+    - test_runner_record_with_dead_sudo_still_requires_stop_all
+    - test_runner_stop_deletes_files_only_after_stop_all
+    - test_runner_stop_failure_to_run_sudo_keeps_files
+    - test_runner_stop_with_survivors_keeps_files_and_warns
+    - test_unready_stop_under_isolation_uses_stop_all
+    tests/unit/test_marimo_run_as_snapshot.py:
+    - test_isolated_snapshot_dir_and_mode
+    - test_non_isolated_snapshot_unchanged
+    - test_two_isolated_snapshots_in_the_same_second_both_succeed
+    tests/unit/test_p4c_lows.py:
+    - test_a_failure_before_start_is_not_labelled
+    - test_every_path_after_start_is_labelled_unisolated
+    tests/unit/test_run_as_command.py:
+    - TestBuildLaunch::test_cloud_argv_never_contains_a_declared_value
+    - TestBuildLaunch::test_cloud_env_is_empty_plus_declared_only
+    - TestBuildLaunch::test_missing_names_are_reported_not_set
+    - TestResolveDeclared::test_dotenv_symlink_is_not_followed
+    - TestRunnerUid::test_runner_uid_lookup
+    - TestStop::test_group_alive_probe
+    - TestUsesIsolation::test_root_owned_regular_file
+    - TestUsesIsolation::test_symlink_refused
+    - TestUsesIsolation::test_world_or_group_writable_refused
+    - TestUsesIsolation::test_wrong_owner_refused
+    tests/unit/test_runner_hardening.py:
+    - test_a_directory_swapped_after_listing_cannot_redirect_the_acl
+    - test_normalised_copy_removes_other_and_group_write_and_keeps_readability
+    - test_notebooks_acl_hands_setfacl_only_names_inside_its_own_directory
+    - test_precheck_refuses_a_group_or_other_writable_directory
+    - test_project_script_creates_missing_protected_paths_with_the_right_modes
+    - test_project_script_keeps_existing_content_and_a_data_symlink_target
+    - test_rsync_sends_the_normalised_copy_never_the_project_modes
+    - test_verify_flags_a_group_writable_venv_and_runner_writable_dirs
+    - test_verify_flags_other_writable_code
+    tests/unit/test_runner_isolation.py:
+    - test_read_record_trusts_only_a_clean_regular_file
+    - test_record_and_launcher_trust_the_same_files
+    tests/unit/test_runner_isolation_reapply.py:
+    - test_record_python_merges_or_drops_the_key
+    - test_spaces_restore_reapplies_permissions_while_services_are_stopped
+    tests/unit/test_runner_isolation_scripts.py:
+    - test_dirs_script_positive_control
+    - test_marker_script_writes_a_trusted_record
+    - test_project_script_puts_the_data_acl_on_a_symlink_target
+    - test_project_script_runs_against_a_temp_tree
+    tests/unit/test_runner_notebook_tolerance.py:
+    - test_hostile_tree_matrix_never_blocks_and_only_touches_real_python_files
+    - test_many_directories_cost_no_process_per_directory
+    - test_report_does_not_follow_links_or_change_anything
+    - test_report_is_bounded_for_many_unreadable_directories
+    - test_report_names_runner_made_unreadable_directories_on_one_clean_line
+    - test_restored_marimo_cache_directory_gets_the_notebook_acl
+    - test_restored_marimo_session_files_get_the_notebook_acl
+    - test_runner_owned_unreadable_directory_does_not_fail_the_acl_step
+    - test_unreadable_directory_the_service_user_owns_is_made_traversable_and_processed
+    tests/unit/test_runner_p5b_followups.py:
+    - test_installer_runs_and_renders_the_hosts_range
+    tests/unit/test_runner_review2.py:
+    - test_deny_lists_are_created_with_both_runners
+    - test_notebooks_acl_runs_with_a_relative_path_entry
+    - test_pushed_directories_leave_out_fifos_and_keep_regular_files_and_links
+    - test_quiesce_removes_a_planted_link_inside_config_without_touching_its_target
+    - test_quiesce_removes_user_units_and_autostart_without_following_links
+    - test_restore_from_spaces_tells_the_user_when_permissions_were_not_reapplied
+    - test_service_user_scripts_drop_relative_and_empty_path_entries
+    - test_verify_fails_on_a_crontab_file_linger_or_user_unit
+    - test_verify_fails_when_a_runner_is_missing_from_a_deny_list
+    tests/unit/test_runner_review3.py:
+    - test_a_dangling_config_link_is_removed_and_the_next_verify_passes
+    - test_a_planted_directory_link_is_removed_and_the_next_verify_passes
+    - test_quiesce_removes_the_ssh_directory_and_stops_the_user_manager
+    - test_ssh_drop_in_denies_only_the_two_runners_atomically
+    - test_verify_alone_does_not_follow_a_config_link
+    - test_verify_fails_on_a_runner_ssh_directory_or_link
+    tests/unit/test_runner_service_cwd.py:
+    - test_positive_control_the_unwrapped_command_stays_in_the_starting_directory
+    - test_rendered_command_runs_from_root_even_when_the_starting_directory_is_unreadable
+    tests/unit/test_script_launch_isolation.py:
+    - TestStopThroughRunner::test_cancel_uses_runner_stop_and_clears_handle
+    - TestStopThroughRunner::test_timeout_uses_runner_stop_without_blocking_loop
+    - TestStopThroughRunner::test_zombie_leader_does_not_make_stop_wait
+    - TestWebRunIsolated::test_preflight_failure_fails_closed
+  server scheduled backup:
+    tests/unit/test_metabase_archive_security.py:
+    - TestMetabaseArchiveSanitization::test_scheduled_archive_excludes_admin_password
+  uses fork:
+    tests/unit/test_sync_source_lock_starts.py:
+    - test_a_process_forked_during_a_sync_does_not_keep_the_source
+  'POSIX signals sent to a child process: on Windows terminate() is TerminateProcess, not a catchable signal':
+    tests/unit/test_scheduled_sync_child_stop.py:
+    - TestStoppedBeforeTheJobIsRecorded::test_a_sync_that_ignores_the_signal_is_killed_and_its_lock_is_free
+    - TestStoppedBeforeTheJobIsRecorded::test_poll_cap_stops_the_sync_with_one_stop_signal

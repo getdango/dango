@@ -107,7 +107,7 @@ class TestDltWriteThrough:
 
         config_path = tmp_path / ".dango" / "config.yml"
         assert config_path.exists()
-        content = config_path.read_text()
+        content = config_path.read_text(encoding="utf-8")
         assert "dlt_telemetry: false" in content
 
         # And the project-level legacy file must NOT be touched.
@@ -166,12 +166,12 @@ class TestDltWriteThrough:
         doc = tomlkit.document()
         doc.add("runtime", tomlkit.table())
         doc["runtime"]["dlthub_telemetry"] = False
-        config_path.write_text(tomlkit.dumps(doc))
+        config_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
 
         assert _get_dlt_telemetry_state(tmp_path) is False
 
         global_config = tmp_path / ".dango" / "config.yml"
-        assert "dlt_telemetry: false" in global_config.read_text()
+        assert "dlt_telemetry: false" in global_config.read_text(encoding="utf-8")
 
         # Second read must not need the legacy file at all.
         config_path.unlink()
@@ -189,7 +189,7 @@ class TestDltWriteThrough:
         doc = tomlkit.document()
         doc.add("runtime", tomlkit.table())
         doc["runtime"]["dlthub_telemetry"] = True
-        config_path.write_text(tomlkit.dumps(doc))
+        config_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
 
         assert _get_dlt_telemetry_state(tmp_path) is True
         assert not (tmp_path / ".dango" / "config.yml").exists()
@@ -214,7 +214,7 @@ class TestDbtTelemetryConfigWriteThrough:
 
         config_path = tmp_path / ".dango" / "config.yml"
         assert config_path.exists()
-        assert "dbt_telemetry: false" in config_path.read_text()
+        assert "dbt_telemetry: false" in config_path.read_text(encoding="utf-8")
         assert _get_dbt_telemetry_state() is False
 
     def test_get_dbt_telemetry_state_defaults_on(self, tmp_path: Path) -> None:
@@ -275,7 +275,7 @@ class TestDbtTelemetryConfigWriteThrough:
         _set_dbt_telemetry(True)
 
         config_path = tmp_path / ".dango" / "config.yml"
-        content = config_path.read_text()
+        content = config_path.read_text(encoding="utf-8")
         assert "telemetry: false" in content
         assert "dbt_telemetry: true" in content
 
@@ -365,7 +365,7 @@ class TestDbtTelemetryEnvWiredEverywhere:
     def test_every_known_dbt_subprocess_site_passes_env(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
         for rel_path, anchor in self._EXPECTED_SITES:
-            source = (repo_root / rel_path).read_text()
+            source = (repo_root / rel_path).read_text(encoding="utf-8")
             assert anchor in source, f"{rel_path}: expected anchor {anchor!r} not found"
             start = source.index(anchor)
             # The function body containing this anchor must reach a
@@ -473,14 +473,14 @@ class TestLevel0DbtDltTelemetryFunctions:
         doc = tomlkit.document()
         doc.add("runtime", tomlkit.table())
         doc["runtime"]["dlthub_telemetry"] = False
-        config_path.write_text(tomlkit.dumps(doc))
+        config_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
 
         result = get_dlt_telemetry_state(tmp_path)
 
         assert result is False
         global_config = tmp_path / ".dango" / "config.yml"
         assert global_config.exists()
-        assert "dlt_telemetry: false" in global_config.read_text()
+        assert "dlt_telemetry: false" in global_config.read_text(encoding="utf-8")
 
     def test_get_dlt_telemetry_state_no_migration_without_project_root(
         self, tmp_path: Path

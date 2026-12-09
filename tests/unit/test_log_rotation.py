@@ -29,7 +29,7 @@ def _write_jsonl(path: Path, num_bytes: int) -> str:
     line = json.dumps({"event": "test", "data": "x" * 80}) + "\n"
     count = max(1, num_bytes // len(line))
     content = line * count
-    path.write_text(content)
+    path.write_text(content, encoding="utf-8", newline="\n")  # the archive is a byte copy
     return content
 
 

@@ -232,8 +232,10 @@ class TestStoppedBeforeTheJobIsRecorded:
         job.inject = JobTimeoutError
         job.run("grandchild")
         assert job.records == [("record_timeout", False, False)]
-        # ended by the graceful signal, not by a forced kill
-        assert job.children[0].returncode == -signal.SIGTERM
+        # ended by the graceful signal, not by a forced kill (Windows has no catchable signal:
+        # terminate() ends the process at once with exit code 1)
+        expected = 1 if sys.platform == "win32" else -signal.SIGTERM
+        assert job.children[0].returncode == expected
 
     def test_a_grandchild_that_ignores_the_signal_is_killed(self, job: Job) -> None:
         job.inject = JobTimeoutError
