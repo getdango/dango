@@ -38,11 +38,15 @@ from dango.ingestion.csv_read_options import (
     shape_problem,
 )
 from dango.ingestion.csv_type_fit import (
+    FITS,
     TEXT,
+    Shape,
     changed_where,
+    lossless_type,
     mismatch_text,
     settled_type,
     unconvertible_where,
+    value_shapes,
 )
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
 from dango.ingestion.file_listing import list_source_files
@@ -143,6 +147,8 @@ class CSVLoader:
         self._quoted_reads: dict[str, tuple[str, str]] = {}  # CSV quote and escape seen late
         # CSV files with columns read as text, so that every value stays exactly as written
         self._text_columns: dict[str, set[str]] = {}
+        # CSV files with columns read as the DOUBLE / TIMESTAMP that holds every value unchanged
+        self._typed_reads: dict[str, dict[str, str]] = {}
         self._added_columns: set[str] = set()  # columns --allow-schema-changes added this run
         # text columns whose only odd values make the normal read fail (it names the line)
         self._fails_only: dict[str, set[str]] = {}
@@ -202,7 +208,8 @@ class CSVLoader:
         CSV files follow the declared date format and read their text columns as text; *types*
         sets the type of more CSV columns. A JSON file is read with its chosen columns, if any.
         """
-        wanted = dict.fromkeys(sorted(self._text_columns.get(filepath, ())), TEXT)
+        wanted = dict(self._typed_reads.get(filepath, {}))
+        wanted.update(dict.fromkeys(sorted(self._text_columns.get(filepath, ())), TEXT))
         wanted.update(types or {})
         if filepath in self._date_reads:
             if wanted and filepath in self._date_rereads:
@@ -272,6 +279,7 @@ class CSVLoader:
         self.dates_scanned = False
         self._wide_reads, self._padded_reads, self._quoted_reads = set(), set(), {}
         self._text_columns, self._json_columns, self._fails_only = {}, {}, {}
+        self._typed_reads = {}
         self._added_columns = set()
         self._unreadable = set()
         record = record_as or source_name
@@ -782,10 +790,14 @@ class CSVLoader:
         if types:
             self._json_columns[filepath] = {**types, **dict.fromkeys(text, TEXT)}
 
-    def _snapshot_reads(self) -> tuple[frozenset[str], tuple[tuple[str, frozenset[str]], ...]]:
-        """What decides how files are read (full JSON reads, text columns), to compare later."""
+    def _snapshot_reads(self) -> tuple[frozenset[str], tuple[tuple[str, frozenset[str]], ...], str]:
+        """What decides how files are read (full JSON reads, text and typed columns)."""
         text = tuple(sorted((f, frozenset(c)) for f, c in self._text_columns.items()))
-        return frozenset(self._wide_reads), text
+        return (
+            frozenset(self._wide_reads),
+            text,
+            repr(sorted((f, sorted(c.items())) for f, c in self._typed_reads.items())),
+        )
 
     def _is_csv(self, filepath: str) -> bool:
         return self._get_read_function(filepath) == "read_csv_auto"
@@ -797,14 +809,19 @@ class CSVLoader:
 
         *target_table* is None when this run makes the table: every column is chosen. Each file
         that holds a value in the column votes with the type it reads it as (``settled_type``):
-        when CSV files disagree, the column is text and every CSV file reads it as text. A column
-        the table already holds as text is read as text from every CSV file. A column the table
+        when CSV files disagree, the column is text and every CSV file reads it as text, unless
+        every value of every file fits a DOUBLE or TIMESTAMP unchanged (``lossless_type``, also
+        for a column Dango reads as text because of a value past DuckDB's sample). A column the
+        table already holds as text is read as text from every CSV file. A column the table
         holds with another type keeps the file's normal read when its only odd values are ones
-        that make that read fail by name. Nothing is loaded.
+        that make that read fail by name; a file's text column whose values all fit the table's
+        DOUBLE or TIMESTAMP unchanged is read as that type. Nothing is loaded.
         """
         table_types = self._get_table_column_types(conn, target_table) if target_table else {}
         types_of = {f: self._read_types(conn, f) for f in files}
         settled: dict[str, str] = {}
+        candidates: dict[str, list[str]] = {}  # columns that may take a type every value fits
+        later: dict[str, list[str]] = {}  # table columns some files read as text
         for column in dict.fromkeys(c for f in files for c in types_of[f]):
             holders = [f for f in files if column in types_of[f]]
             if column in table_types:
@@ -815,6 +832,8 @@ class CSVLoader:
                     if column in self._fails_only.get(filepath, ()):
                         # the normal read fails on that value and names its line, as before
                         self._text_columns[filepath].discard(column)
+                if table_types[column] in FITS:
+                    later[column] = [f for f in holders if self._is_text_read(f, column)]
                 continue
             votes = [(f, types_of[f][column]) for f in holders]
             if len({kind for _f, kind in votes}) > 1:
@@ -824,7 +843,56 @@ class CSVLoader:
                 self._read_as_text(column, holders, types_of)
             if kind is not None:
                 settled[column] = kind
+            if all(self._may_check(f) for f in holders) and (
+                text or any(self._is_text_read(f, column) for f in holders)
+            ):
+                candidates[column] = holders
+        shapes = self._value_shapes(conn, {**candidates, **later})
+        for column, holders in candidates.items():
+            kind = lossless_type([shapes.get((f, column)) for f in holders])
+            if kind is not None:
+                self._read_with_type(column, holders, kind)
+                settled[column] = kind
+        for column, holders in later.items():
+            for filepath in holders:
+                if lossless_type([shapes.get((filepath, column))]) in FITS[table_types[column]]:
+                    self._read_with_type(column, [filepath], table_types[column])
         return settled
+
+    def _may_check(self, filepath: str) -> bool:
+        """A CSV file read without a declared date format (its values can be checked as text)."""
+        return self._is_csv(filepath) and filepath not in self._date_reads
+
+    def _is_text_read(self, filepath: str, column: str) -> bool:
+        """True when Dango reads *column* of the file as text (DuckDB's own type would change)."""
+        return self._may_check(filepath) and column in self._text_columns.get(filepath, ())
+
+    def _value_shapes(
+        self, conn: duckdb.DuckDBPyConnection, wanted: dict[str, list[str]]
+    ) -> dict[tuple[str, str], Shape]:
+        """``value_shapes`` of each file's columns in *wanted* (one read per file); a file that
+        cannot be read is left out, so its columns keep the reads they have."""
+        by_file: dict[str, list[str]] = {}
+        for column, files in wanted.items():
+            for filepath in files:
+                by_file.setdefault(filepath, []).append(column)
+        shapes: dict[tuple[str, str], Shape] = {}
+        for filepath, columns in by_file.items():
+            source = self._read_source(filepath, dict.fromkeys(columns, TEXT))
+            try:
+                found = value_shapes(conn, source, columns)
+            except duckdb.Error as exc:
+                reraise_if_interrupt(exc)
+                continue
+            shapes.update(((filepath, column), shape) for column, shape in found.items())
+        return shapes
+
+    def _read_with_type(self, column: str, files: list[str], kind: str) -> None:
+        """Read *column* of each CSV file as *kind* (every value was checked to fit it)."""
+        for filepath in files:
+            self._text_columns.get(filepath, set()).discard(column)
+            self._fails_only.get(filepath, set()).discard(column)
+            self._typed_reads.setdefault(filepath, {})[column] = kind
 
     def _read_types(self, conn: duckdb.DuckDBPyConnection, filepath: str) -> dict[str, str]:
         """A file's column types, read without writing anything; {} if it cannot be read.

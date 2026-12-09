@@ -196,8 +196,8 @@ class TestNewTableTakesTheTypeEveryFileFits:
         env.put("a.csv", "amount\n10\n20\n")
         env.put("b.csv", "amount\n10.50\n0.99\n")
         assert env.sync(allow_schema_changes=flag)["status"] == "success"
-        assert env.type_of("amount") == "VARCHAR"
-        assert env.rows("amount") == ["0.99", "10", "10.50", "20"]
+        assert env.type_of("amount") == "DOUBLE"  # every value is exact in a DOUBLE
+        assert env.rows("amount") == [0.99, 10.0, 10.5, 20.0]
         assert env.files() == ["a.csv", "b.csv"]
 
     def test_leading_zeros_widen_to_text(self, env: Env) -> None:
@@ -207,12 +207,12 @@ class TestNewTableTakesTheTypeEveryFileFits:
         assert env.type_of("zip") == "VARCHAR"
         assert env.rows("zip") == ["00501", "01234", "12345"]
 
-    def test_date_and_timestamp_load_as_text(self, env: Env) -> None:
+    def test_date_and_timestamp_load_as_timestamp(self, env: Env) -> None:
         env.put("a.csv", "d\n2026-01-01\n")
         env.put("b.csv", "d\n2026-01-02 23:59:59\n")
         assert env.sync()["status"] == "success"
-        assert env.type_of("d") == "VARCHAR"
-        assert env.rows("d") == ["2026-01-01", "2026-01-02 23:59:59"]
+        assert env.type_of("d") == "TIMESTAMP"
+        assert [str(d) for d in env.rows("d")] == ["2026-01-01 00:00:00", "2026-01-02 23:59:59"]
 
     def test_struct_gets_the_fields_of_every_file(self, tmp_path: Path) -> None:
         env = Env(tmp_path, "*.json")
@@ -228,12 +228,12 @@ class TestNewTableTakesTheTypeEveryFileFits:
         assert env.sync()["status"] == "success"
         assert env.type_of("n") == "BIGINT"
 
-    def test_a_whole_number_written_as_a_decimal_is_kept_as_written(self, env: Env) -> None:
+    def test_a_whole_number_written_as_a_decimal_gives_double(self, env: Env) -> None:
         env.put("a.csv", "n\n1\n2\n")
         env.put("b.csv", "n\n10.0\n")
         assert env.sync()["status"] == "success"
-        assert env.type_of("n") == "VARCHAR"
-        assert env.rows("n") == ["1", "10.0", "2"]
+        assert env.type_of("n") == "DOUBLE"
+        assert env.rows("n") == [1.0, 2.0, 10.0]
 
     def test_a_table_that_holds_rows_is_never_widened(self, env: Env) -> None:
         env.put("a.csv", "amount\n10\n20\n")
@@ -254,7 +254,7 @@ class TestNewTableTakesTheTypeEveryFileFits:
         build = "x_build_1_pre_refresh_backup"
         result = env.loader.load("x", env.config, "raw_x", table_name=build, record_as=build)
         assert result["status"] == "success", result
-        assert env.type_of("amount", build) == "VARCHAR"
+        assert env.type_of("amount", build) == "DOUBLE"
         assert env.query_one(f"SELECT count(*) FROM raw_x.{build}") == 4
         assert env.rows("amount") == [10, 20]  # the live table is untouched
 

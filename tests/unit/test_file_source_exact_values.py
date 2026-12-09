@@ -119,40 +119,53 @@ class TestNumbersDoubleCannotHold:
 
 
 @pytest.mark.unit
-class TestMixedFilesLoadAsText:
-    """Files that disagree on a column's type load it as text, exactly as written."""
+class TestMixedFilesLoadExactly:
+    """Files that disagree on a column's type load a type that holds every value unchanged."""
 
     @pytest.mark.parametrize(
-        ("first", "second"),
+        ("first", "second", "kind", "loaded"),
         [
-            (["10", "20"], ["10.50", "1.25"]),
-            (["2026-01-01"], ["2026-01-02 10:30:00"]),
+            (["10", "20"], ["10.50", "1.25"], "DOUBLE", ["10.0", "20.0", "10.5", "1.25"]),
+            (
+                ["2026-01-01"],
+                ["2026-01-02 10:30:00"],
+                "TIMESTAMP",
+                ["2026-01-01 00:00:00", "2026-01-02 10:30:00"],
+            ),
         ],
     )
     @pytest.mark.parametrize("order", ["a.csv", "0.csv"])
-    def test_every_value_is_the_text_of_the_file(
-        self, tmp_path: Path, first: list[str], second: list[str], order: str
+    def test_every_value_is_the_value_of_the_file(
+        self,
+        tmp_path: Path,
+        first: list[str],
+        second: list[str],
+        kind: str,
+        loaded: list[str],
+        order: str,
     ) -> None:
         env = Env(tmp_path)
         env.put("b.csv", lines("v", first))
         env.put(order, lines("v", second))
         assert env.sync()["status"] == "success"
-        assert env.type_of("v") == "VARCHAR"
-        assert sorted(str(v) for v in env.values("v")) == sorted(first + second)
+        assert env.type_of("v") == kind
+        assert sorted(str(v) for v in env.values("v")) == sorted(loaded)
 
-    def test_a_late_fraction_makes_a_lone_file_text_not_rounded(self, tmp_path: Path) -> None:
+    def test_a_late_fraction_in_a_lone_file_is_not_rounded(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
         values = [*range(ROWS), "2.5"]
         env.put("a.csv", lines("v", values))
         assert env.sync()["status"] == "success"
-        assert env.values("v") == [str(v) for v in values]
+        assert env.type_of("v") == "DOUBLE"
+        assert env.values("v") == [str(float(v)) for v in values]
 
-    def test_a_late_time_makes_a_date_column_text(self, tmp_path: Path) -> None:
+    def test_a_late_time_in_a_date_column_is_kept(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
         values = ["2026-01-01"] * ROWS + ["2026-01-02 10:30:00"]
         env.put("a.csv", lines("d", values))
         assert env.sync()["status"] == "success"
-        assert env.values("d") == values
+        assert env.type_of("d") == "TIMESTAMP"
+        assert env.values("d") == ["2026-01-01 00:00:00"] * ROWS + ["2026-01-02 10:30:00"]
 
     def test_a_later_file_into_a_text_column_keeps_its_text(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
@@ -195,15 +208,15 @@ class TestNewColumnWithTheFlag:
     """--allow-schema-changes: a new column that two files type differently (review r3 M2)."""
 
     @pytest.mark.parametrize(
-        ("column", "first", "second"),
+        ("column", "first", "second", "loaded"),
         [
-            ("amount", "10.5", "7"),
-            ("zip", "01234", "12345"),
-            ("t", "2026-01-02 10:30:00", "2026-01-03"),
+            ("amount", "10.5", "7", "7.0"),  # DOUBLE: every value is exact in it
+            ("zip", "01234", "12345", "12345"),
+            ("t", "2026-01-02 10:30:00", "2026-01-03", "2026-01-03 00:00:00"),  # TIMESTAMP
         ],
     )
     def test_no_value_is_converted(
-        self, tmp_path: Path, column: str, first: str, second: str
+        self, tmp_path: Path, column: str, first: str, second: str, loaded: str
     ) -> None:
         env = Env(tmp_path)
         env.put("a.csv", "id\n1\n")
@@ -211,9 +224,9 @@ class TestNewColumnWithTheFlag:
         env.put("b.csv", f"id,{column}\n2,{first}\n")
         env.put("c.csv", f"id,{column}\n3,{second}\n")
         result = env.sync(allow_schema_changes=True)
-        loaded = dict(env.query(f"SELECT id, CAST({column} AS VARCHAR) FROM raw_x.x"))
+        got = dict(env.query(f"SELECT id, CAST({column} AS VARCHAR) FROM raw_x.x"))
         assert result["status"] == "success"
-        assert loaded == {1: None, 2: first, 3: second}
+        assert got == {1: None, 2: first, 3: loaded}
 
 
 @pytest.mark.unit

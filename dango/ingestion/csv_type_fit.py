@@ -10,9 +10,11 @@ the table's type and back gives the same value.
 A table made in this run takes one type per column, chosen before any file loads
 (``settled_type``): the type every file reads the column as; else, when CSV files disagree, text
 (each CSV file then reads the column as text, so every value is exactly as written); else, for
-JSON, a struct with the fields of every file (``struct_union``). Dango never picks another number
-or date type: a file that still does not fit is refused by name. Level 1 module; local code, runs
-on Windows, macOS and Linux.
+JSON, a struct with the fields of every file (``struct_union``). A CSV column whose values are all
+whole numbers and decimals, or ISO dates and date-and-times, that a DOUBLE or TIMESTAMP holds
+without any change is that type instead of text (``value_shapes`` reads every value of every
+file, ``lossless_type`` decides). Nothing else is widened: a file that does not fit is refused by
+name. Level 1 module; local code, runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -24,6 +26,18 @@ import duckdb
 from dango.ingestion.interrupts import reraise_if_interrupt
 
 TEXT = "VARCHAR"
+_ROW = "__dango_row"  # alias of a whole row: counting it reads every column (see csv_loader)
+_EXACT_IN_DOUBLE = 9007199254740992  # 2^53: every whole number up to it is exact in a DOUBLE
+_MOST_DIGITS = 15  # every decimal of up to 15 significant digits comes back from a DOUBLE
+# no plus sign, leading zero, exponent, separator or space: a value written another way is text
+_WHOLE_TEXT = "-?(0|[1-9][0-9]{0,15})"
+_DECIMAL_TEXT = "-?(0|[1-9][0-9]*)[.][0-9]+"
+_DATE_TEXT = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+_STAMP_TEXT = _DATE_TEXT + "[ T][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?"
+# the type a table column may have when a file's values are all of the shape of the key
+FITS = {"DOUBLE": ("BIGINT", "DOUBLE"), "TIMESTAMP": ("DATE", "TIMESTAMP")}
+# (values, all whole, all whole or decimal, all dates, all dates or date-and-times)
+Shape = tuple[int, bool, bool, bool, bool]
 
 
 def unconvertible_where(column: str, table_type: str) -> str:
@@ -112,4 +126,87 @@ def _with_fields_of(conn: duckdb.DuckDBPyConnection, first: Any, other: Any) -> 
     if first.id == "list" and other.id == "list":
         child = _with_fields_of(conn, first.children[0][1], other.children[0][1])
         return None if child is None else conn.list_type(child)
+    return None
+
+
+def _ident(name: str) -> str:
+    """*name* as a quoted SQL identifier."""
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _shape_checks(value: str) -> list[str]:
+    """The aggregates of one column (read as text) that ``Shape`` holds."""
+    whole = (
+        f"(regexp_full_match({value}, '{_WHOLE_TEXT}') "
+        f"AND abs(TRY_CAST({value} AS BIGINT)) <= {_EXACT_IN_DOUBLE})"
+    )
+    digits = f"trim(replace(replace({value}, '-', ''), '.', ''), '0')"
+    # the DOUBLE printed back is the value written, less trailing zeros (10.50 -> 10.5)
+    printed = f"regexp_replace(CAST(TRY_CAST({value} AS DOUBLE) AS VARCHAR), '[.]0$', '')"
+    decimal = (
+        f"(regexp_full_match({value}, '{_DECIMAL_TEXT}') AND length({digits}) <= {_MOST_DIGITS} "
+        f"AND {printed} = regexp_replace({value}, '[.]?0+$', ''))"
+    )
+    date = (
+        f"(regexp_full_match({value}, '{_DATE_TEXT}') "
+        f"AND CAST(TRY_CAST({value} AS DATE) AS VARCHAR) = {value})"
+    )
+    written = (
+        f"regexp_replace(regexp_replace(replace({value}, 'T', ' '), "
+        f"'([.][0-9]*[1-9])0+$', '\\1'), '[.]0+$', '')"
+    )
+    stamp = (
+        f"(regexp_full_match({value}, '{_STAMP_TEXT}') "
+        f"AND CAST(TRY_CAST({value} AS TIMESTAMP) AS VARCHAR) = {written})"
+    )
+
+    def every(condition: str) -> str:
+        """True when *condition* holds for every value of the column (no value counts as true)."""
+        return f"coalesce(bool_and({value} IS NULL OR {condition}), true)"
+
+    return [
+        f"count({value})",
+        every(whole),
+        every(f"{whole} OR {decimal}"),
+        every(date),
+        every(f"{date} OR {stamp}"),
+    ]
+
+
+def value_shapes(
+    conn: duckdb.DuckDBPyConnection, source: str, columns: list[str]
+) -> dict[str, Shape]:
+    """What every value of each of *columns* looks like, in one read of the whole file.
+
+    *source* is the ``FROM`` text of the file with *columns* read as text. Raises the read's
+    error (the caller then keeps the columns as they were).
+    """
+    checks = [check for column in columns for check in _shape_checks(_ident(column))]
+    row = conn.execute(
+        f"SELECT {', '.join(checks)}, count({_ROW}) FROM {source} AS {_ROW}"
+    ).fetchone()
+    values = list(row or ())
+    shapes: dict[str, Shape] = {}
+    for i, column in enumerate(columns):
+        count, whole, number, date, stamp = values[i * 5 : i * 5 + 5]
+        shapes[column] = (int(count or 0), bool(whole), bool(number), bool(date), bool(stamp))
+    return shapes
+
+
+def lossless_type(shapes: list[Shape | None]) -> str | None:
+    """The type that holds every value of a column in all its files unchanged, or None.
+
+    BIGINT for whole numbers, DOUBLE when there are decimals too (every whole number up to
+    2^53, every decimal of up to 15 significant digits whose DOUBLE prints back as written),
+    DATE for ISO dates, TIMESTAMP when there are date-and-times too (no offset). None when a
+    file could not be read, when no file has a value, or for any other value.
+    """
+    if not shapes or any(shape is None for shape in shapes):
+        return None
+    known = [shape for shape in shapes if shape is not None]
+    if not sum(shape[0] for shape in known):
+        return None
+    for i, kind in enumerate(("BIGINT", "DOUBLE", "DATE", "TIMESTAMP"), start=1):
+        if all(shape[i] for shape in known):
+            return kind
     return None

@@ -112,13 +112,13 @@ class TestUnionTypeFitsEarlierFiles:
         assert env.sync()["status"] == "success"
         assert env.query("SELECT count(*) FROM raw_x.x") == [(4,)]
 
-    def test_whole_numbers_and_a_decimal_load_as_text(self, tmp_path: Path) -> None:
+    def test_whole_numbers_and_a_decimal_load_as_double(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
         env.put("a.csv", "v\n1\n2\n")
         env.put("b.csv", "v\n1.5\n")
         assert env.sync()["status"] == "success"
-        assert env.type_of("v") == "VARCHAR"
-        assert sorted(r[0] for r in env.query("SELECT v FROM raw_x.x")) == ["1", "1.5", "2"]
+        assert env.type_of("v") == "DOUBLE"
+        assert sorted(r[0] for r in env.query("SELECT v FROM raw_x.x")) == [1.0, 1.5, 2.0]
 
     def test_a_json_list_after_a_json_number_is_refused_by_name(self, tmp_path: Path) -> None:
         env = Env(tmp_path)

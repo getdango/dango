@@ -263,3 +263,51 @@ class TestNewColumnWithTheFlag:
             (2, 10.5),
             (3, 7.0),
         ]
+
+
+@pytest.mark.unit
+class TestALaterFileIntoADoubleOrTimestampColumn:
+    """A plain sync never changes a type: a later file loads when every value fits it."""
+
+    def test_a_late_fraction_loads_into_a_double_column(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", [1])
+        env.put("b.csv", ["1.5"])
+        assert env.sync()["status"] == "success"
+        env.put("c.csv", [*range(ROWS), "2.5"])
+        assert env.sync()["status"] == "success"
+        assert env.type_of() == "DOUBLE"
+        assert env.values()[-2:] == [float(ROWS - 1), 2.5]
+
+    def test_a_late_time_loads_into_a_timestamp_column(self, tmp_path: Path) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", ["2026-01-01"])
+        env.put("b.csv", ["2026-01-02 10:30:00"])
+        assert env.sync()["status"] == "success"
+        env.put("c.csv", ["2026-01-03"] * ROWS + ["2026-01-04 08:00:00"])
+        assert env.sync()["status"] == "success"
+        assert env.type_of() == "TIMESTAMP"
+        assert [str(v) for v in env.values()[-2:]] == ["2026-01-03 00:00:00", "2026-01-04 08:00:00"]
+
+    @pytest.mark.parametrize("late", ["007", str(TWO_53 + 1)])
+    def test_a_late_value_a_double_would_change_is_refused(self, tmp_path: Path, late: str) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", [1])
+        env.put("b.csv", ["1.5"])
+        assert env.sync()["status"] == "success"
+        env.put("c.csv", [*range(1, ROWS), "2.5", late])
+        result = env.sync()
+        assert result["status"] == "error"
+        assert "type mismatch" in result["error"]
+        assert env.values() == [1.0, 1.5]
+
+    def test_a_late_fraction_into_a_whole_number_column_is_still_refused(
+        self, tmp_path: Path
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", [1, 2])
+        assert env.sync()["status"] == "success"
+        env.put("c.csv", [*range(ROWS), "2.5"])
+        assert env.sync()["status"] == "error"
+        assert env.type_of() == "BIGINT"
+        assert env.values() == [1, 2]
