@@ -367,6 +367,18 @@ class TestTheTypeEveryFileAgreesOn:
         assert env.type_of("v") == "BIGINT"
         assert env.values("v") == [None, None, "5"]
 
+    def test_a_file_that_is_not_text_has_no_vote(self, tmp_path: Path) -> None:
+        # b.csv is left out (a column name holds a control character): its 1.5 must not
+        # change the type the readable file gets
+        env = Env(tmp_path)
+        env.put("a.csv", "v\n1\n2\n")
+        env.put("b.csv", "v,\x01x\n1.5,1\n")
+        result = env.sync()
+        assert result["status"] == "partial"
+        assert [f["file"] for f in result["failed_files"]] == ["b.csv"]
+        assert env.type_of("v") == "BIGINT"
+        assert env.values("v") == ["1", "2"]
+
     def test_a_late_leading_zero_makes_the_column_text(self, tmp_path: Path) -> None:
         env = Env(tmp_path)
         values = [*range(1, ROWS), "007"]
