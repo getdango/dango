@@ -311,3 +311,123 @@ class TestALaterFileIntoADoubleOrTimestampColumn:
         assert env.sync()["status"] == "error"
         assert env.type_of() == "BIGINT"
         assert env.values() == [1, 2]
+
+
+@pytest.mark.unit
+class TestAFullRefreshKeepsLiveTypes:
+    """A full refresh keeps a live column's type when every new value fits it unchanged."""
+
+    def _refresh(self, env: Env, capsys: pytest.CaptureFixture[str]) -> tuple[dict[str, Any], str]:
+        capsys.readouterr()
+        result = env.build()
+        assert result["status"] == "success", result
+        return result, capsys.readouterr().out
+
+    def test_whole_numbers_keep_a_double_column(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", [1, 2])
+        env.put("b.csv", ["1.5"])
+        assert env.sync()["status"] == "success"
+        (env.dir / "b.csv").unlink()
+        result, shown = self._refresh(env, capsys)
+        assert env.type_of(table="x_build") == "DOUBLE"
+        assert env.values(table="x_build") == [1.0, 2.0]
+        assert "type_changes" not in result
+        assert "Column type changed" not in shown
+
+    def test_numbers_keep_a_text_column_as_written(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", [1, 2])
+        env.put("b.csv", ["007"])
+        assert env.sync()["status"] == "success"
+        assert env.type_of() == "VARCHAR"
+        (env.dir / "b.csv").unlink()
+        env.put("c.csv", ["10.50"])
+        result, shown = self._refresh(env, capsys)
+        assert env.type_of(table="x_build") == "VARCHAR"
+        assert env.values(table="x_build") == ["1", "2", "10.50"]
+        assert "type_changes" not in result
+        assert "Column type changed" not in shown
+
+    def test_dates_keep_a_timestamp_column(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", ["2026-01-01"])
+        env.put("b.csv", ["2026-01-02 10:30:00"])
+        assert env.sync()["status"] == "success"
+        (env.dir / "b.csv").unlink()
+        result, _shown = self._refresh(env, capsys)
+        assert env.type_of(table="x_build") == "TIMESTAMP"
+        assert [str(v) for v in env.values(table="x_build")] == ["2026-01-01 00:00:00"]
+        assert "type_changes" not in result
+
+    @pytest.mark.parametrize(
+        ("first", "added", "kind"),
+        [
+            pytest.param([1, 2], ["10.0"], "BIGINT", id="whole-decimal-into-bigint"),
+            pytest.param(["2026-01-01"], ["2026-01-02 00:00:00"], "DATE", id="midnight-into-date"),
+        ],
+    )
+    def test_a_value_that_fits_the_live_type_keeps_it(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        first: list[Any],
+        added: list[Any],
+        kind: str,
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", first)
+        assert env.sync()["status"] == "success"
+        env.put("b.csv", added)
+        result, _shown = self._refresh(env, capsys)
+        assert env.type_of(table="x_build") == kind
+        assert "type_changes" not in result
+
+    @pytest.mark.parametrize(
+        ("first", "now", "change"),
+        [
+            pytest.param([1, 2], ["10.5"], "v: BIGINT -> DOUBLE", id="decimal"),
+            pytest.param([1, 2], ["007"], "v: BIGINT -> VARCHAR", id="leading-zeros"),
+            pytest.param(
+                ["2026-01-01"],
+                ["2026-01-02 10:30:00"],
+                "v: DATE -> TIMESTAMP",
+                id="time",
+            ),
+        ],
+    )
+    def test_a_value_that_does_not_fit_changes_the_type_and_says_so(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        first: list[Any],
+        now: list[Any],
+        change: str,
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", first)
+        assert env.sync()["status"] == "success"
+        env.put("b.csv", now)
+        result, shown = self._refresh(env, capsys)
+        assert result["type_changes"] == [change]
+        assert shown.count("Column type changed") == 1
+
+    def test_a_whole_number_a_double_cannot_hold_changes_a_double_column(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        env = Env(tmp_path)
+        env.put("a.csv", [1])
+        env.put("b.csv", ["1.5"])
+        assert env.sync()["status"] == "success"
+        (env.dir / "a.csv").unlink()
+        (env.dir / "b.csv").unlink()
+        env.put("c.csv", [TWO_53 + 1, 1])
+        result, _shown = self._refresh(env, capsys)
+        assert result["type_changes"] == ["v: DOUBLE -> BIGINT"]
+        assert env.values(table="x_build") == [TWO_53 + 1, 1]
