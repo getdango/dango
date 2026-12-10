@@ -4934,26 +4934,6 @@
       "test_name": "hashlib"
     },
     {
-      "code": "1105         try:\n1106             resp = httpx.get(f\"{url}/api/health\", timeout=5, verify=False)\n1107             if resp.status_code == 200:\n",
-      "col_offset": 19,
-      "end_col_offset": 74,
-      "filename": "dango/cli/commands/deploy_provision.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 295,
-        "link": "https://cwe.mitre.org/data/definitions/295.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "Call to httpx with verify=False disabling SSL certificate checks, security issue.",
-      "line_number": 1106,
-      "line_range": [
-        1106
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b501_request_with_no_cert_validation.html",
-      "test_id": "B501",
-      "test_name": "request_with_no_cert_validation"
-    },
-    {
       "code": "243                         row = conn.execute(\n244                             f'SELECT COUNT(*) FROM \"{schema}\".\"{table_name}\"'\n245                         ).fetchone()\n",
       "col_offset": 28,
       "end_col_offset": 77,
@@ -4972,89 +4952,6 @@
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
-    },
-    {
-      "code": "606     cloud_cfg, ssh = _load_cloud_config_with_ssh_or_fail(ctx)\n607     remote_tmp = f\"/tmp/dango-restore-{uuid.uuid4().hex}.tar.gz\"\n608 \n",
-      "col_offset": 17,
-      "end_col_offset": 64,
-      "filename": "dango/cli/commands/remote_backup.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 377,
-        "link": "https://cwe.mitre.org/data/definitions/377.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Probable insecure usage of temp file/directory.",
-      "line_number": 607,
-      "line_range": [
-        607
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b108_hardcoded_tmp_directory.html",
-      "test_id": "B108",
-      "test_name": "hardcoded_tmp_directory"
-    },
-    {
-      "code": "23 @click.command()\n24 @click.option(\"--host\", default=\"0.0.0.0\", help=\"Bind address (default: 0.0.0.0)\")\n25 @click.option(\"--port\", default=None, type=int, help=\"Port (default: config value or 8800)\")\n",
-      "col_offset": 32,
-      "end_col_offset": 41,
-      "filename": "dango/cli/commands/serve.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 605,
-        "link": "https://cwe.mitre.org/data/definitions/605.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Possible binding to all interfaces.",
-      "line_number": 24,
-      "line_range": [
-        24
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b104_hardcoded_bind_all_interfaces.html",
-      "test_id": "B104",
-      "test_name": "hardcoded_bind_all_interfaces"
-    },
-    {
-      "code": "291         try:\n292             s.bind((\"0.0.0.0\", port))\n293         except OSError:\n",
-      "col_offset": 20,
-      "end_col_offset": 29,
-      "filename": "dango/cli/commands/serve.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 605,
-        "link": "https://cwe.mitre.org/data/definitions/605.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Possible binding to all interfaces.",
-      "line_number": 292,
-      "line_range": [
-        292
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b104_hardcoded_bind_all_interfaces.html",
-      "test_id": "B104",
-      "test_name": "hardcoded_bind_all_interfaces"
-    },
-    {
-      "code": "226     templates_dir = Path(__file__).parent.parent.parent / \"templates\" / \"dbt\"\n227     env = jinja2.Environment(\n228         loader=jinja2.FileSystemLoader(str(templates_dir)),\n229         keep_trailing_newline=True,\n230     )\n231     template = env.get_template(\"snapshot.sql.j2\")\n",
-      "col_offset": 10,
-      "end_col_offset": 5,
-      "filename": "dango/cli/commands/snapshot.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 94,
-        "link": "https://cwe.mitre.org/data/definitions/94.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "By default, jinja2 sets autoescape to False. Consider using autoescape=True or use the select_autoescape function to mitigate XSS vulnerabilities.",
-      "line_number": 227,
-      "line_range": [
-        227,
-        228,
-        229,
-        230
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b701_jinja2_autoescape_false.html",
-      "test_id": "B701",
-      "test_name": "jinja2_autoescape_false"
     },
     {
       "code": "274                             # Check if _dlt_loads table exists for this source\n275                             result = conn.execute(f\"\"\"\n276                                 SELECT MAX(inserted_at) as last_sync\n277                                 FROM \"{raw_schema}\"._dlt_loads\n278                                 WHERE status = 0\n279                             \"\"\").fetchone()\n280                             if result and result[0]:\n",
@@ -5200,46 +5097,6 @@
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b104_hardcoded_bind_all_interfaces.html",
       "test_id": "B104",
       "test_name": "hardcoded_bind_all_interfaces"
-    },
-    {
-      "code": "997         # Copy Dockerfile.metabase from templates\n998         env = Environment(loader=PackageLoader(\"dango\", \"templates\"))\n999         dockerfile_template = env.get_template(\"Dockerfile.metabase\")\n",
-      "col_offset": 14,
-      "end_col_offset": 69,
-      "filename": "dango/cli/init.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 94,
-        "link": "https://cwe.mitre.org/data/definitions/94.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "By default, jinja2 sets autoescape to False. Consider using autoescape=True or use the select_autoescape function to mitigate XSS vulnerabilities.",
-      "line_number": 998,
-      "line_range": [
-        998
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b701_jinja2_autoescape_false.html",
-      "test_id": "B701",
-      "test_name": "jinja2_autoescape_false"
-    },
-    {
-      "code": "1057                         time.sleep(2)  # Wait before retry\n1058                     with urllib.request.urlopen(driver_url, timeout=120) as response:\n1059                         total = int(response.headers.get(\"Content-Length\", 0))\n",
-      "col_offset": 25,
-      "end_col_offset": 72,
-      "filename": "dango/cli/init.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 22,
-        "link": "https://cwe.mitre.org/data/definitions/22.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Audit url open for permitted schemes. Allowing use of file:/ or custom schemes is often unexpected.",
-      "line_number": 1058,
-      "line_range": [
-        1058
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b310-urllib-urlopen",
-      "test_id": "B310",
-      "test_name": "blacklist"
     },
     {
       "code": "121                 whl_path = os.path.join(private_dir, whl_name)\n122                 urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)\n123                 subprocess.check_call(\n",
@@ -5670,26 +5527,6 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "60         req = urllib.request.Request(f\"http://127.0.0.1:{port}/\", method=\"GET\")\n61         with urllib.request.urlopen(req, timeout=timeout) as resp:\n62             # Marimo returns HTML with \"marimo\" in the response\n",
-      "col_offset": 13,
-      "end_col_offset": 57,
-      "filename": "dango/notebooks/manager.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 22,
-        "link": "https://cwe.mitre.org/data/definitions/22.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Audit url open for permitted schemes. Allowing use of file:/ or custom schemes is often unexpected.",
-      "line_number": 61,
-      "line_range": [
-        61
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b310-urllib-urlopen",
-      "test_id": "B310",
-      "test_name": "blacklist"
-    },
-    {
       "code": "56     for schema, table in tables:\n57         n = conn.execute(f'SELECT COUNT(*) FROM \"{schema}\".\"{table}\"').fetchone()[0]\n58         counts.append({\"schema\": schema, \"table\": table, \"row_count\": n})\n",
       "col_offset": 25,
       "end_col_offset": 69,
@@ -5708,66 +5545,6 @@
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
-    },
-    {
-      "code": "37 #: Parent of the generated per-restore staging directories.\n38 RESTORE_STAGING_ROOT = \"/tmp\"\n39 # A project id is uuid4().hex; only the first 8 characters become the compose project name,\n",
-      "col_offset": 23,
-      "end_col_offset": 29,
-      "filename": "dango/platform/cloud/backup.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 377,
-        "link": "https://cwe.mitre.org/data/definitions/377.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Probable insecure usage of temp file/directory.",
-      "line_number": 38,
-      "line_range": [
-        38
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b108_hardcoded_tmp_directory.html",
-      "test_id": "B108",
-      "test_name": "hardcoded_tmp_directory"
-    },
-    {
-      "code": "361     archive_name = f\"backup-{timestamp}\"\n362     staging = f\"/tmp/{archive_name}\"\n363     archive_path = f\"{BACKUP_DIR}/{archive_name}.tar.gz\"\n",
-      "col_offset": 14,
-      "end_col_offset": 36,
-      "filename": "dango/platform/cloud/backup.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 377,
-        "link": "https://cwe.mitre.org/data/definitions/377.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Probable insecure usage of temp file/directory.",
-      "line_number": 362,
-      "line_range": [
-        362
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b108_hardcoded_tmp_directory.html",
-      "test_id": "B108",
-      "test_name": "hardcoded_tmp_directory"
-    },
-    {
-      "code": "162         if fpath.is_file():\n163             md5_hash = hashlib.md5(fpath.read_bytes()).hexdigest()  # noqa: S324\n164             rel_path = str(fpath.relative_to(local_dir))\n",
-      "col_offset": 23,
-      "end_col_offset": 54,
-      "filename": "dango/platform/cloud/file_sync.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 327,
-        "link": "https://cwe.mitre.org/data/definitions/327.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "Use of weak MD5 hash for security. Consider usedforsecurity=False",
-      "line_number": 163,
-      "line_range": [
-        163
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b324_hashlib.html",
-      "test_id": "B324",
-      "test_name": "hashlib"
     },
     {
       "code": "313 \n314     local_hash = hashlib.md5(local_pkg.read_bytes()).hexdigest()  # noqa: S324\n315     remote_path = f\"{REMOTE_PROJECT_DIR}/dbt/packages.yml\"\n",
@@ -5790,225 +5567,6 @@
       "test_name": "hashlib"
     },
     {
-      "code": "135 \n136     script_path = \"/tmp/_dango_upload.py\"\n137     ssh.write_remote_file(script_path, script, mode=0o600)\n",
-      "col_offset": 18,
-      "end_col_offset": 41,
-      "filename": "dango/platform/cloud/migrate.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 377,
-        "link": "https://cwe.mitre.org/data/definitions/377.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Probable insecure usage of temp file/directory.",
-      "line_number": 136,
-      "line_range": [
-        136
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b108_hardcoded_tmp_directory.html",
-      "test_id": "B108",
-      "test_name": "hardcoded_tmp_directory"
-    },
-    {
-      "code": "182 \n183     script_path = \"/tmp/_dango_download.py\"\n184     ssh.write_remote_file(script_path, script, mode=0o600)\n",
-      "col_offset": 18,
-      "end_col_offset": 43,
-      "filename": "dango/platform/cloud/migrate.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 377,
-        "link": "https://cwe.mitre.org/data/definitions/377.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Probable insecure usage of temp file/directory.",
-      "line_number": 183,
-      "line_range": [
-        183
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b108_hardcoded_tmp_directory.html",
-      "test_id": "B108",
-      "test_name": "hardcoded_tmp_directory"
-    },
-    {
-      "code": "77         result = subprocess.run(\n78             command, shell=True, capture_output=True, text=True, timeout=timeout\n79         )\n80     except subprocess.TimeoutExpired as exc:\n81         raise CloudProvisioningError(f\"Step '{step}' timed out after {timeout}s\") from exc\n",
-      "col_offset": 17,
-      "end_col_offset": 9,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 78,
-        "link": "https://cwe.mitre.org/data/definitions/78.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "subprocess call with shell=True identified, security issue.",
-      "line_number": 78,
-      "line_range": [
-        77,
-        78,
-        79
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
-      "test_id": "B602",
-      "test_name": "subprocess_popen_with_shell_equals_true"
-    },
-    {
-      "code": "103         f\"{PROJECT_DIR}/docker-compose.yml stop metabase 2>/dev/null || true\",\n104         shell=True,\n105         timeout=120,\n106     )\n107 \n108 \n109 def _start_services() -> None:\n110     \"\"\"Start Metabase then dango-web.\"\"\"\n",
-      "col_offset": 4,
-      "end_col_offset": 5,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 78,
-        "link": "https://cwe.mitre.org/data/definitions/78.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "subprocess call with shell=True identified, security issue.",
-      "line_number": 104,
-      "line_range": [
-        101,
-        102,
-        103,
-        104,
-        105,
-        106
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
-      "test_id": "B602",
-      "test_name": "subprocess_popen_with_shell_equals_true"
-    },
-    {
-      "code": "114         f\"{PROJECT_DIR}/docker-compose.yml start metabase 2>/dev/null || true\",\n115         shell=True,\n116         timeout=120,\n117     )\n118     subprocess.run(\"systemctl start dango-web || true\", shell=True, timeout=60)\n119 \n120 \n121 def _checkpoint_databases() -> list[str]:\n",
-      "col_offset": 4,
-      "end_col_offset": 5,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 78,
-        "link": "https://cwe.mitre.org/data/definitions/78.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "subprocess call with shell=True identified, security issue.",
-      "line_number": 115,
-      "line_range": [
-        112,
-        113,
-        114,
-        115,
-        116,
-        117
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
-      "test_id": "B602",
-      "test_name": "subprocess_popen_with_shell_equals_true"
-    },
-    {
-      "code": "157             \"--format '{{.Mountpoint}}' 2>/dev/null\",\n158             shell=True,\n159             capture_output=True,\n160             text=True,\n161             timeout=30,\n162         )\n163         if result.returncode == 0 and result.stdout.strip():\n164             return result.stdout.strip()\n165     except subprocess.TimeoutExpired:  # noqa: BLE001\n166         pass\n",
-      "col_offset": 17,
-      "end_col_offset": 9,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 78,
-        "link": "https://cwe.mitre.org/data/definitions/78.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "subprocess call with shell=True identified, security issue.",
-      "line_number": 158,
-      "line_range": [
-        155,
-        156,
-        157,
-        158,
-        159,
-        160,
-        161,
-        162
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
-      "test_id": "B602",
-      "test_name": "subprocess_popen_with_shell_equals_true"
-    },
-    {
-      "code": "182     archive_name = f\"backup-{timestamp}\"\n183     staging = Path(f\"/tmp/{archive_name}\")\n184     archive_path = BACKUP_DIR / f\"{archive_name}.tar.gz\"\n",
-      "col_offset": 19,
-      "end_col_offset": 41,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 377,
-        "link": "https://cwe.mitre.org/data/definitions/377.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Probable insecure usage of temp file/directory.",
-      "line_number": 183,
-      "line_range": [
-        183
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b108_hardcoded_tmp_directory.html",
-      "test_id": "B108",
-      "test_name": "hardcoded_tmp_directory"
-    },
-    {
-      "code": "273     finally:\n274         subprocess.run(f\"rm -rf '{staging}'\", shell=True, timeout=30)\n275         _start_services()\n",
-      "col_offset": 8,
-      "end_col_offset": 69,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 78,
-        "link": "https://cwe.mitre.org/data/definitions/78.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "subprocess call with shell=True identified, security issue.",
-      "line_number": 274,
-      "line_range": [
-        274
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
-      "test_id": "B602",
-      "test_name": "subprocess_popen_with_shell_equals_true"
-    },
-    {
-      "code": "596     archive_name = name.replace(\".tar.gz\", \"\")\n597     staging = Path(f\"/tmp/{archive_name}\")\n598     _stop_services()\n",
-      "col_offset": 19,
-      "end_col_offset": 41,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 377,
-        "link": "https://cwe.mitre.org/data/definitions/377.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Probable insecure usage of temp file/directory.",
-      "line_number": 597,
-      "line_range": [
-        597
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b108_hardcoded_tmp_directory.html",
-      "test_id": "B108",
-      "test_name": "hardcoded_tmp_directory"
-    },
-    {
-      "code": "644         _run_local(\"chown -R dango:dango /srv/dango/project\", step=\"fix_ownership\")\n645         subprocess.run(f\"rm -rf {shlex.quote(str(staging))}\", shell=True, timeout=30)\n646     finally:\n",
-      "col_offset": 8,
-      "end_col_offset": 85,
-      "filename": "dango/platform/cloud/scheduled_backup.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 78,
-        "link": "https://cwe.mitre.org/data/definitions/78.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "subprocess call with shell=True identified, security issue.",
-      "line_number": 645,
-      "line_range": [
-        645
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b602_subprocess_popen_with_shell_equals_true.html",
-      "test_id": "B602",
-      "test_name": "subprocess_popen_with_shell_equals_true"
-    },
-    {
       "code": "788         \"\"\"(stdin, stdout, stderr) of *command*, started on the connected host.\"\"\"\n789         streams: tuple[Any, Any, Any] = self._client.exec_command(command, timeout=timeout)\n790         return streams\n",
       "col_offset": 40,
       "end_col_offset": 91,
@@ -6027,26 +5585,6 @@
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b601_paramiko_calls.html",
       "test_id": "B601",
       "test_name": "paramiko_calls"
-    },
-    {
-      "code": "124                 time.sleep(2)\n125             urllib.request.urlretrieve(driver_url, driver_path)\n126             write_driver_version(plugins_dir, METABASE_DUCKDB_DRIVER_VERSION)\n",
-      "col_offset": 12,
-      "end_col_offset": 63,
-      "filename": "dango/platform/common/startup.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 22,
-        "link": "https://cwe.mitre.org/data/definitions/22.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Audit url open for permitted schemes. Allowing use of file:/ or custom schemes is often unexpected.",
-      "line_number": 125,
-      "line_range": [
-        125
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b310-urllib-urlopen",
-      "test_id": "B310",
-      "test_name": "blacklist"
     },
     {
       "code": "41 \n42     env = Environment(loader=PackageLoader(\"dango\", \"templates\"))\n43     template = env.get_template(\"docker-compose.yml.j2\")\n",
@@ -6128,30 +5666,6 @@
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/blacklists/blacklist_calls.html#b310-urllib-urlopen",
       "test_id": "B310",
       "test_name": "blacklist"
-    },
-    {
-      "code": "79         # Initialize Jinja2 environment\n80         self.jinja_env = jinja2.Environment(\n81             loader=jinja2.FileSystemLoader(str(self.templates_dir)),\n82             trim_blocks=True,\n83             lstrip_blocks=True,\n84         )\n85 \n",
-      "col_offset": 25,
-      "end_col_offset": 9,
-      "filename": "dango/transformation/generator.py",
-      "issue_confidence": "HIGH",
-      "issue_cwe": {
-        "id": 94,
-        "link": "https://cwe.mitre.org/data/definitions/94.html"
-      },
-      "issue_severity": "HIGH",
-      "issue_text": "By default, jinja2 sets autoescape to False. Consider using autoescape=True or use the select_autoescape function to mitigate XSS vulnerabilities.",
-      "line_number": 80,
-      "line_range": [
-        80,
-        81,
-        82,
-        83,
-        84
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b701_jinja2_autoescape_false.html",
-      "test_id": "B701",
-      "test_name": "jinja2_autoescape_false"
     },
     {
       "code": "124                 # Query table schema\n125                 result = conn.execute(f\"\"\"\n126                     SELECT\n127                         column_name,\n128                         data_type,\n129                         is_nullable\n130                     FROM information_schema.columns\n131                     WHERE table_schema = '{schema}'\n132                       AND table_name = '{table_name}'\n133                     ORDER BY ordinal_position\n134                 \"\"\").fetchall()\n135 \n",
@@ -6322,26 +5836,6 @@
         242,
         243,
         244
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
-      "test_id": "B608",
-      "test_name": "hardcoded_sql_expressions"
-    },
-    {
-      "code": "632             try:\n633                 row = conn.execute(f'SELECT COUNT(*) FROM \"{schema}\".\"{table}\"').fetchone()\n634                 count = row[0] if row else 0\n",
-      "col_offset": 35,
-      "end_col_offset": 79,
-      "filename": "dango/utils/db_health.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 89,
-        "link": "https://cwe.mitre.org/data/definitions/89.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 633,
-      "line_range": [
-        633
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
