@@ -1,0 +1,61 @@
+# WP-165 PROBE (temporary, not for merge): run the hard-kill test files again and again on Windows
+# and count children that end with 0xC0000005 (3221225477).
+name: WP-165 repeat
+
+on:
+  push:
+    branches: [diag/1015-wp165-windows-crash]
+
+jobs:
+  repeat:
+    name: repeat (${{ matrix.shard }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [a, b, c]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -c constraints.txt -e ".[dev]"
+      - name: repeat the kill tests
+        shell: pwsh
+        env:
+          DANGO_LOG_LEVEL: ERROR
+          PYTHONUTF8: "1"
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $files = @(
+            'tests/unit/test_failure_injection_dlt_sync_kills.py',
+            'tests/unit/test_failure_injection_dlt_refresh_kills.py',
+            'tests/unit/test_failure_injection_file_kills.py',
+            'tests/unit/test_failure_injection_state_writes.py',
+            'tests/unit/test_failure_injection_harness.py',
+            'tests/unit/test_possible_duplicates_kill.py',
+            'tests/unit/test_possible_duplicates_refresh.py',
+            'tests/unit/test_possible_duplicates_upsert.py',
+            'tests/unit/test_file_load_temp_leftovers.py',
+            'tests/unit/test_local_restore_stopped_anywhere.py'
+          )
+          $deadline = (Get-Date).AddMinutes(42)
+          $i = 0; $failed = 0
+          while ((Get-Date) -lt $deadline) {
+            $i++
+            pytest @files -q -m "not egress" -n 4 --dist loadfile -p no:cacheprovider --tb=line *> "out\iter$i.txt"
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { $failed++ }
+            $crash = (Select-String -Path "out\iter$i.txt" -Pattern '3221225477|0xc0000005' -SimpleMatch:$false).Count
+            "iteration $i exit $code crash-lines $crash :: " + ((Get-Content "out\iter$i.txt" -Tail 1) -join ' ')
+          }
+          "ITERATIONS $i FAILED $failed"
+          Select-String -Path out\*.txt -Pattern '3221225477|0xc0000005|FAILED' | Select-Object -First 60 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(400, $_.Line.Length)) }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repeat-${{ matrix.shard }}
+          path: out
