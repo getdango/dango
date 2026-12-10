@@ -92,7 +92,9 @@ def test_an_updated_file_in_the_named_table_is_recorded_under_the_given_name(pro
 
 def test_messages_name_the_source_not_the_build_table(project, capsys):
     write_good(project / "uploads" / "a.csv", ["1,a"])
-    write_good(project / "uploads" / "b.csv", ["zz,x"])  # id no longer reads as a number
+    assert _load(project, table_name=BUILD, record_as=BUILD)["status"] == "success"
+    # a file with other columns, loaded into the table that now exists
+    (project / "uploads" / "b.csv").write_text("id,other\n3,x\n", encoding="utf-8")
 
     result = _load(project, table_name=BUILD, record_as=BUILD)
 

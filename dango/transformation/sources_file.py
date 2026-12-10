@@ -34,7 +34,10 @@ _RESOURCE_PATHS = {
 }
 
 _WHY = {
-    "edited": "Dango did not change it: it was edited, or an earlier Dango version wrote it.",
+    "edited": (
+        "Dango did not change it: it was edited, or it holds a version Dango has no record of "
+        "(written by an earlier Dango version, or restored from an older backup)."
+    ),
     "write_failed": "Dango could not update it (is it read-only or open in another program?).",
 }
 

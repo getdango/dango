@@ -106,6 +106,10 @@ def db_status(ctx: click.Context) -> None:
 
         configured_tables = []
         orphaned_tables = []
+        leftover_notes: list[str] = []  # tables a stopped or earlier full refresh left
+        from dango.ingestion.refresh_leftovers import leftover_note
+
+        present = {(s.casefold(), t.casefold()) for s, t, _size in result}
 
         for schema, table, size in result:
             if schema == "raw" or (schema.startswith("raw") and len(schema) > 3):
@@ -124,7 +128,12 @@ def db_status(ctx: click.Context) -> None:
                     schema, table, schema_to_tables, source_to_schema, actual_raw_tables
                 )
             if is_configured:
-                if not table.startswith("_dlt_"):
+                live = (schema.casefold(), schema[4:].casefold()) in present
+                note = leftover_note(project_root, schema, table, live)
+                if note:
+                    leftover_notes.append(note)
+                    configured_tables.append((schema, table, size, "⚠️"))
+                elif not table.startswith("_dlt_"):
                     configured_tables.append((schema, table, size, "✅"))
             else:
                 orphaned_tables.append((schema, table, size))
@@ -150,6 +159,10 @@ def db_status(ctx: click.Context) -> None:
                 table.add_row(schema, name, size, status)
 
             console.print(table)
+            console.print()
+        for note in leftover_notes:
+            console.print(f"[yellow]⚠️  {escape(note)}[/yellow]", highlight=False)
+        if leftover_notes:
             console.print()
 
         # Display orphaned tables

@@ -119,7 +119,7 @@ FastAPI web server providing REST API and WebSocket for managing Dango data pipe
 - **Sync history badges go through `syncStatusBadge()`** in app.js (popup and source detail table): `success`, `partial` and `interrupted` have their own labels; anything else is a failure. Add a new status there.
 - **A full refresh started from the web asks first.** `triggerFullRefresh()` in app.js shows a `confirm()` saying that rows the source can no longer return are lost; any new control that starts a full refresh goes through it.
 - **Possible-duplicates warning:** `SourceStatus.possible_duplicates` / `possible_duplicates_message`, and the same keys in `/api/sources/{name}/details`, come from `helpers.possible_duplicates_of()` (the saved warning in `utils/possible_duplicates.py`); a source with one also gets `needs_attention`. The source detail modal shows the message in `#detail-duplicates-alert` using `textContent` only.
-- **Sync history error text is stored under `error_message`** (not `error`); `load_sync_history()` returns it already redacted.
+- **Sync history error text is stored under `error_message`** (not `error`); `load_sync_history()` returns it already redacted. A `staging_error` (data loaded, staging models not generated) is shown in a yellow row of the source detail history (`renderSourceHistory()`), escaped with `escapeHtml()`.
 
 ## Sort/Filter Patterns
 

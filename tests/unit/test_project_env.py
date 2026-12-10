@@ -284,6 +284,15 @@ TEXT_BATTERY: dict[str, bytes | None] = {
 VALUES = ["plain", "with space", "it's", 'say "hi"', "back\\slash", "café —", "a#b", ""]
 
 
+def _lf(written: bytes) -> bytes:
+    """python-dotenv's output with LF line endings (it writes CRLF on Windows; Dango writes LF).
+
+    python-dotenv reads with universal newlines, so its output holds no other carriage return:
+    on macOS and Linux this changes nothing.
+    """
+    return written.replace(b"\r\n", b"\n")
+
+
 def _file(tmp_path: Path, tag: str, data: bytes | None) -> Path:
     path = tmp_path / tag / ".env"
     path.parent.mkdir(parents=True)
@@ -339,7 +348,7 @@ def test_set_env_value_matches_dotenv_set_key(
     theirs = _file(tmp_path, "theirs", TEXT_BATTERY[name])
     set_env_value(mine, key, value)
     set_key(str(theirs), key, value)
-    assert mine.read_bytes() == theirs.read_bytes()
+    assert mine.read_bytes() == _lf(theirs.read_bytes())
 
 
 @pytest.mark.parametrize("key", ["WP37_A", "WP37_MISSING"])
@@ -354,7 +363,7 @@ def test_unset_env_value_matches_dotenv_unset_key(name: str, key: str, tmp_path:
     assert removed is bool(expected_removed)
     assert mine.exists() == theirs.exists()
     if mine.exists():
-        assert mine.read_bytes() == theirs.read_bytes()
+        assert mine.read_bytes() == _lf(theirs.read_bytes())
 
 
 def _no_leftovers(path: Path) -> None:
