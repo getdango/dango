@@ -7,6 +7,7 @@ included), and a pattern with no folder part matches the file name at any depth.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -90,3 +91,51 @@ def test_the_watcher_and_the_loader_agree(
         for p in list_source_files(tree, pattern, {".csv", ".txt"}).files
     }
     assert _decide(handler, tree, pattern) == loaded
+
+
+def _decide_in_source_folder(
+    handler: DebouncedFileHandler, uploads: Path, pattern: str, rels: list[str]
+) -> set[str]:
+    """Decide files under ``uploads/<source>`` with the watched folder being ``uploads``."""
+    for rel in rels:
+        target = uploads / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x\n1\n", encoding="utf-8")
+    handler.watch_patterns = {pattern}
+    handler.add_root(uploads)
+    return {rel for rel in rels if handler._should_process_file(str(uploads / rel))}
+
+
+_IN_SOURCE = ["sales/sub/x.csv", "sales/x.csv", "sales/sub/deep/x.csv", "sales/sub/x.txt"]
+
+
+def test_a_folder_pattern_fires_inside_a_sources_folder(
+    handler: DebouncedFileHandler, tmp_path: Path
+) -> None:
+    """The watched folder is data/uploads, the source's folder is below it."""
+    found = _decide_in_source_folder(handler, tmp_path / "uploads", "sub/*.csv", _IN_SOURCE)
+    assert found == {"sales/sub/x.csv"}
+
+
+def test_a_double_star_name_pattern_fires_inside_a_sources_folder(
+    handler: DebouncedFileHandler, tmp_path: Path
+) -> None:
+    found = _decide_in_source_folder(handler, tmp_path / "uploads", "**/x.csv", _IN_SOURCE)
+    assert found == {"sales/sub/x.csv", "sales/x.csv", "sales/sub/deep/x.csv"}
+
+
+def test_a_name_pattern_still_fires_at_depth_and_ignores_other_formats(
+    handler: DebouncedFileHandler, tmp_path: Path
+) -> None:
+    found = _decide_in_source_folder(handler, tmp_path / "uploads", "*.csv", _IN_SOURCE)
+    assert found == {"sales/sub/x.csv", "sales/x.csv", "sales/sub/deep/x.csv"}
+
+
+def test_a_folder_name_is_compared_the_way_the_file_system_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dango.ingestion.file_listing import matches_pattern
+
+    assert not matches_pattern(("sub", "c.csv"), "Sub/*.csv")  # case-sensitive file systems
+    monkeypatch.setattr(os.path, "normcase", str.lower)  # what Windows does
+    assert matches_pattern(("sub", "c.csv"), "Sub/*.csv")
