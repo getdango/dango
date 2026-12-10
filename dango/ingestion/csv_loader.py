@@ -584,11 +584,15 @@ class CSVLoader:
                     return blocked
 
             # Delete removed files (one transaction each); a failed one is named, the load is
-            # partial and the next sync tries again. With no table there is no row to remove.
+            # partial and the next sync tries again. With no table there is no row to remove:
+            # only the record is marked, not counted, so the missing table is still reported.
             has_table = self._check_table_exists(conn, target_schema, table_name)
             for filepath in classified["deleted"]:
-                if self._remove_gone_file(
-                    conn, filepath, target_table if has_table else None, record
+                if (
+                    self._remove_gone_file(
+                        conn, filepath, target_table if has_table else None, record
+                    )
+                    and has_table
                 ):
                     stats["deleted"] += 1
 
@@ -2169,8 +2173,8 @@ class CSVLoader:
 
         One transaction: a failure (or interrupt) keeps both as they were, so the file stays
         recorded and the next sync tries again. A failure is named in ``failed_files`` (the
-        load is then ``partial``) and False is returned. *target_table* None: the table was
-        dropped by hand, there is no row to remove, only the record is marked.
+        load is then ``partial``) and False is returned. *target_table* None: the table is gone,
+        there is no row to remove, only the record is marked.
         """
         filename = os.path.basename(filepath)
         self._delete_problem = "the warehouse refused the change"
