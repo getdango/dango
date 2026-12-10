@@ -109,7 +109,7 @@ class Injector:
                 return
         if self.mode == KILL:
             sys.stdout.flush()
-            os._exit(KILL_EXIT_CODE)
+            _wp165_exit(KILL_EXIT_CODE)
         if self.mode == INTERRUPT:
             if threading.current_thread() is threading.main_thread():
                 raise KeyboardInterrupt(f"injected interrupt at {point.label()}")
@@ -117,6 +117,18 @@ class Injector:
             _thread.interrupt_main()
             return
         raise error(point.label())
+
+
+def _wp165_exit(code: int) -> None:
+    """WP-165 PROBE (temporary): pick the hard-exit call with WP165_EXIT (os_exit | terminate)."""
+    if sys.platform == "win32" and os.environ.get("WP165_EXIT") == "terminate":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.TerminateProcess(kernel32.GetCurrentProcess(), code)
+    os._exit(code)
 
 
 _ACTIVE: list[Injector] = []
