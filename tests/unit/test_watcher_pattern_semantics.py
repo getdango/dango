@@ -67,8 +67,13 @@ def test_double_star_reaches_the_root_and_nested_folders(
 def test_a_folder_part_is_read_from_the_watched_folder(
     handler: DebouncedFileHandler, tree: Path
 ) -> None:
-    assert _decide(handler, tree, "sub/*.csv") == {"sub/c.csv"}
-    assert _decide(handler, tree, "sub/**/*.csv") == {"sub/c.csv", "sub/deep/d.csv"}
+    # from the watched folder, or from any folder below it (a source's folder is below it)
+    assert _decide(handler, tree, "sub/*.csv") == {"sub/c.csv", "other/sub/e.csv"}
+    assert _decide(handler, tree, "sub/**/*.csv") == {
+        "sub/c.csv",
+        "sub/deep/d.csv",
+        "other/sub/e.csv",
+    }
 
 
 def test_a_name_pattern_still_matches_at_any_depth(
@@ -83,14 +88,14 @@ def test_a_name_pattern_still_matches_at_any_depth(
 
 
 @pytest.mark.parametrize("pattern", ["**/*.csv", "sub/*.csv", "sub/**/*.csv", "**", "**/*"])
-def test_the_watcher_and_the_loader_agree(
+def test_the_watcher_accepts_every_file_the_loader_lists(
     handler: DebouncedFileHandler, tree: Path, pattern: str
 ) -> None:
     loaded = {
         str(Path(p).relative_to(tree)).replace("\\", "/")
         for p in list_source_files(tree, pattern, {".csv", ".txt"}).files
     }
-    assert _decide(handler, tree, pattern) == loaded
+    assert loaded <= _decide(handler, tree, pattern)  # the watcher may accept more, never less
 
 
 def _decide_in_source_folder(
@@ -139,3 +144,24 @@ def test_a_folder_name_is_compared_the_way_the_file_system_does(
     assert not matches_pattern(("sub", "c.csv"), "Sub/*.csv")  # case-sensitive file systems
     monkeypatch.setattr(os.path, "normcase", str.lower)  # what Windows does
     assert matches_pattern(("sub", "c.csv"), "Sub/*.csv")
+
+
+@pytest.mark.parametrize(
+    ("parts", "pattern", "expected"),
+    [
+        ((".hidden", "a.csv"), "**/*.csv", False),
+        (("sub", ".cache", "g.csv"), "**/*.csv", False),
+        (("sub", ".cache", "g.csv"), "sub/**/*.csv", False),
+        ((".a.csv",), "*.csv", False),
+        ((".a.csv",), ".*.csv", True),
+        ((".hidden", "a.csv"), ".hidden/*.csv", True),
+        (("a.csv",), "**/*.csv", True),
+        (("x", "y", "a.csv"), "**/*.csv", True),
+    ],
+)
+def test_matches_pattern_never_walks_a_hidden_folder_or_name(
+    parts: tuple[str, ...], pattern: str, expected: bool
+) -> None:
+    from dango.ingestion.file_listing import matches_pattern
+
+    assert matches_pattern(parts, pattern) is expected

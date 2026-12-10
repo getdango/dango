@@ -91,13 +91,15 @@ class DebouncedFileHandler(FileSystemEventHandler):
 
         # Check if file matches any pattern
         # (a pattern with no folder part is a file name, matched at any depth; one with a folder part
-        # or ``**`` is read from the watched folder, as the loader reads a source's file_pattern)
+        # or ``**`` is read as the loader reads a file_pattern, from the watched folder or any folder below)
         parts = self._parts_below_root(file_path)
         for pattern in self.watch_patterns:
             if is_name_pattern(pattern):
                 if matches_pattern((path.name,), pattern):
                     return True
-            elif matches_pattern(parts, pattern):
+            elif any(matches_pattern(parts[i:], pattern) for i in range(len(parts))):
+                # read from the watched folder, or from any folder below it (a source's own
+                # folder is usually one level down, e.g. data/uploads/<source>)
                 return True
 
         return False

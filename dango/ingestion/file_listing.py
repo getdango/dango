@@ -65,7 +65,7 @@ def _names_matching(folder: str, comp: str) -> list[str]:
 def _name_fits(name: str, comp: str) -> bool:
     """True if one path part is matched by a one-level pattern (what ``_names_matching`` picks)."""
     if not glob.has_magic(comp):
-        return name == comp
+        return os.path.normcase(name) == os.path.normcase(comp)
     if name.startswith(".") and not comp.startswith("."):
         return False
     return fnmatch.fnmatch(name, comp)
