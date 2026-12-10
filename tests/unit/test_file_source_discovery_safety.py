@@ -265,7 +265,8 @@ class TestDeleteGuard:
         _csv(data_dir / "~$real.csv", ["1,x"])
         (data_dir / "link.csv").symlink_to(data_dir / "real.csv")
         for name in ("real.csv", "~$real.csv", "link.csv"):
-            assert self._check(tmp_path, data_dir, name, "*.csv").name in (name, "real.csv")
+            # WP-166: the link itself is what is removed, never the file it points to
+            assert self._check(tmp_path, data_dir, name, "*.csv").name == name
 
     def test_a_deeper_file_is_deletable_only_when_the_pattern_reaches_it(
         self, tmp_path: Path, data_dir: Path
