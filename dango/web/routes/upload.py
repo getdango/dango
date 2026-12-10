@@ -555,9 +555,10 @@ async def delete_csv_file(
                 # file's, so they stay
                 logger.info(f"Keeping rows named {filename}: another source file has that name")
             elif table_exists:
+                # here deletable.row_name is the entry's own name (filename)
                 # DuckDB reports the affected row count as the DELETE's own result row
                 deleted = conn.execute(
-                    f"DELETE FROM {target_table} WHERE _dango_filename = ?", [deletable.row_name]
+                    f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename]
                 ).fetchone()
                 rows_deleted = deleted[0] if deleted else 0
                 logger.info(f"Deleted {rows_deleted} rows from {target_table}")
