@@ -10,7 +10,6 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import duckdb
@@ -158,23 +157,7 @@ def test_windows_takes_the_legacy_path_without_group_or_pwd_calls(
     assert launch.argv == ["python", "a.py"]
 
 
-# dlt_runner and web helpers ---------------------------------------------------------------------
-
-
-def _runner_timeout(func: Any, minutes: int) -> Any:
-    from dango.ingestion.dlt_runner import DltPipelineRunner
-
-    return DltPipelineRunner._run_with_timeout(MagicMock(), func, minutes)
-
-
-def test_sync_timeout_without_alarm_runs_the_function_unbounded(no_unix: None) -> None:
-    assert _runner_timeout(lambda: "ok", 1) == "ok"
-
-
-def test_sync_timeout_posix_arms_and_cancels_the_alarm() -> None:
-    with patch("signal.alarm") as alarm:
-        assert _runner_timeout(lambda: "ok", 2) == "ok"
-    assert [c.args for c in alarm.call_args_list] == [(120,), (0,), (0,)]
+# web helpers ---------------------------------------------------------------------
 
 
 def _make_db(tmp_path: Path) -> Path:

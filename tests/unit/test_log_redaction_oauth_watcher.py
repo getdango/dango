@@ -223,6 +223,11 @@ class TestWatcherOutput:
             "run",
             lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, "", stderr),
         )
+        monkeypatch.setattr(  # the sync command runs under the watcher's time limit
+            watcher_runner,
+            "_run_with_limit",
+            lambda root, cmd, env: subprocess.CompletedProcess(cmd, 1, "", stderr),
+        )
         (project / "dbt").mkdir()
         run = {
             "sync": watcher_runner.run_sync_command,

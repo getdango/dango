@@ -177,7 +177,8 @@ class TestRemoteSync:
         self, tmp_path: Path, flags: list[str]
     ) -> None:
         cmd = self._cmds(tmp_path, *flags)[0]
-        assert "runuser -u dango -- env DANGO_CLOUD_MODE=true " in cmd
+        # the server limit (coreutils timeout) runs as the service user, right before the sync
+        assert "runuser -u dango -- timeout --kill-after=60 3600 env DANGO_CLOUD_MODE=true " in cmd
         assert f" {_ISOLATED_PY} -m dango.platform.scheduling.sync_trigger " in cmd
         assert "sudo" not in cmd
         assert f"cd {_PROJECT}" not in cmd

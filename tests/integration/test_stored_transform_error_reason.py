@@ -12,7 +12,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -81,9 +81,22 @@ def test_stored_error_leads_with_the_reason(failed_sync: tuple[Path, dict[str, A
 
 
 def test_initial_sync_raises_with_the_reason(failed_sync: tuple[Path, dict[str, Any]]) -> None:
+    """The initial sync runs a sync process; it reports a failed dbt transform with dbt_error, and
+    the reason comes from the history entry that sync stored (the real one, from the fixture)."""
     root, summary = failed_sync
+    failed = {"phase": "failed", "error": "dbt models failed", "dbt_error": True}
     with (
-        patch("dango.ingestion.run_sync", return_value=summary),
+        patch("dango.platform.scheduling.history.record_start", return_value=1),
+        patch("dango.platform.scheduling.history_close.record_failure_if_running"),
+        patch(
+            "dango.platform.sync_process.launch_sync_subprocess",
+            return_value=(MagicMock(), "s1", None),
+        ),
+        patch(
+            "dango.platform.sync_process.poll_sync_status",
+            new_callable=AsyncMock,
+            return_value=(False, failed),
+        ),
         pytest.raises(RuntimeError) as raised,
     ):
         asyncio.run(_sync_single_source(root, "shop"))

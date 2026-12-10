@@ -61,7 +61,8 @@ def run_source(
     sync = {"side_effect": raising} if raising is not None else {"return_value": outcome}
     with (
         patch.object(runner, "_check_dependencies", return_value=(True, [])),
-        patch.object(runner, "_run_with_timeout", **sync),
+        patch.object(runner, "_run_dlt_native_source", **sync),
+        patch.object(runner, "_run_dlt_source", **sync),
         patch("dango.ingestion.dlt_runner.console") as printed,
     ):
         result = runner.run_source(config or native_config(), full_refresh=full_refresh)
@@ -111,12 +112,12 @@ class TestSyncOutputAndHistory:
         assert result["possible_duplicates"] == ["raw_ev.log"]
 
     @pytest.mark.parametrize("config", [native_config, registry_config])
-    def test_timed_out_sync_shows_and_records_it(self, tmp_path: Path, config: Any) -> None:
-        from dango.exceptions import SyncTimeoutError
-
+    def test_plain_sync_that_raised_shows_and_records_it_for_each_source_kind(
+        self, tmp_path: Path, config: Any
+    ) -> None:
         save_record(tmp_path)
         result, output = run_source(
-            tmp_path, None, False, raising=SyncTimeoutError("took too long"), config=config()
+            tmp_path, None, False, raising=RuntimeError("took too long"), config=config()
         )
 
         assert result["status"] == "failed"

@@ -28,6 +28,11 @@ from dango.platform.scheduling.history import (
     record_start,
 )
 from dango.platform.scheduling.history_close import record_failure_if_running
+from dango.platform.sync_deadline import (
+    WEB_SYNC_LIMIT_MINUTES,
+    finish_if_timed_out,
+    web_limit_message,
+)
 from dango.utils.redact import redact_project_text
 from dango.validation import (
     parse_backfill_duration,
@@ -213,6 +218,7 @@ async def run_sync_task(
     sync_id: str | None = None
     try:
         # Launch subprocess (DbtLock acquired inside subprocess)
+        launched_at = datetime.now(tz=timezone.utc)
         process, sync_id, log_path = launch_sync_subprocess(
             project_root=project_root,
             sources=[source_name],
@@ -233,6 +239,11 @@ async def run_sync_task(
             sync_id=sync_id,
             log_path=log_path,
             sources=[source_name],
+            max_poll_time=WEB_SYNC_LIMIT_MINUTES * 60,
+            timeout_message=web_limit_message(),
+        )
+        await finish_if_timed_out(
+            project_root, process, sync_id, [source_name], result, launched_at, record_id
         )
 
         # Calculate duration
@@ -414,6 +425,7 @@ async def _run_manual_sync(
     sync_id: str | None = None
     try:
         # Pass record_id so subprocess reuses it (avoids double history records)
+        launched_at = datetime.now(tz=timezone.utc)
         process, sync_id, log_path = launch_sync_subprocess(
             project_root=project_root,
             sources=source_names,
@@ -434,6 +446,11 @@ async def _run_manual_sync(
             sync_id=sync_id,
             log_path=log_path,
             sources=source_names,
+            max_poll_time=WEB_SYNC_LIMIT_MINUTES * 60,
+            timeout_message=web_limit_message(),
+        )
+        await finish_if_timed_out(
+            project_root, process, sync_id, source_names, _result, launched_at, record_id
         )
 
         # Subprocess records its own completion/failure via record_id for normal
