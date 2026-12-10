@@ -157,6 +157,26 @@ def test_a_moved_file_does_not_rebuild_the_table_without_the_recorded_files(
     assert _rows(runner) == [(1, "a", "a.csv"), (2, "b", "b.csv")]
 
 
+def test_a_recorded_file_behind_a_broken_link_also_counts_as_missing(
+    kind, uploads, tmp_path, runner
+) -> None:
+    """A link that cannot be followed keeps its earlier rows: with the table gone there are none."""
+    src = _source(kind, uploads)
+    target = tmp_path / "elsewhere.csv"
+    write_good(target, ["1,a"])
+    (uploads / "one").mkdir()
+    (uploads / "one" / "a.csv").symlink_to(target)
+    assert _sync(runner, src)["status"] == "success"
+    _drop_table(runner)
+    target.unlink()
+    _put(uploads, "one/c.csv", ["4,d"])
+
+    result = _sync(runner, src)
+
+    _assert_names_the_missing_table(result, recorded=1)
+    assert not _has_table(runner)
+
+
 # ---- the table is gone and no recorded file is unchanged: the run's table is complete ----
 
 

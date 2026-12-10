@@ -271,7 +271,8 @@ def test_a_declared_date_format_is_handled_as_before(tmp_path: Path) -> None:
 def test_a_declared_timestamp_format_keeps_its_type_and_its_one_read(
     tmp_path: Path, declared: bool
 ) -> None:
-    """A declared format reads the values itself (``PM`` included); no extra check reads the file."""
+    """A declared format reads the values itself (``PM`` included); no extra check reads a file
+    with no other date or time column."""
     env = Env(tmp_path, **({"timestamp_format": "%Y-%m-%d %I:%M:%S %p"} if declared else {}))
     text, _written = _file(lambda i: f"{_date(i)} 01:{i % 60:02d}:00 PM", {})
     env.put("a.csv", text)
@@ -283,8 +284,8 @@ def test_a_declared_timestamp_format_keeps_its_type_and_its_one_read(
         check.assert_not_called()
         assert env.type_of("v") == "TIMESTAMP"
         assert env.value(5) == dt.datetime.fromisoformat(f"{_date(5)} 13:05:00")
-    else:  # DuckDB does not read this as a TIMESTAMP itself: text, checked once
-        assert check.call_count == 1
+    else:  # DuckDB does not read this as a TIMESTAMP itself: text, no date column to check
+        check.assert_not_called()
         assert env.type_of("v") == "VARCHAR"
 
 
