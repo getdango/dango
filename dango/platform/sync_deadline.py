@@ -106,7 +106,8 @@ async def run_web_sync(project_root: Path, source_name: str, label: str) -> str 
 
     Opens an execution row labelled *label* and polls the sync; past the limit it is stopped with
     everything it started and recorded (``finish_if_timed_out``). Returns None when the sync
-    succeeded, else why it did not.
+    succeeded, else why it did not: for a failed dbt transform, the reason the sync stored in the
+    source's history (``transform_error``), not only "dbt models failed".
     """
     from dango.platform.scheduling.history import get_scheduler_db_path, record_start
     from dango.platform.scheduling.history_close import record_failure_if_running
@@ -145,6 +146,8 @@ async def run_web_sync(project_root: Path, source_name: str, label: str) -> str 
     if success:
         return None
     error = str((result or {}).get("error") or "Sync failed")
+    if (result or {}).get("dbt_error"):
+        error = _stored_transform_error(project_root, source_name) or error
     try:  # the process may have died before it closed its own row
         record_failure_if_running(db_path, record_id, error)
     except Exception:
@@ -196,6 +199,18 @@ def record_stopped_sync(
         log_activity(project_root, "error", ", ".join(sources) or "sync", message)
     except Exception:
         logger.warning("stopped_sync_activity_not_written", exc_info=True)
+
+
+def _stored_transform_error(project_root: Path, source: str) -> str | None:
+    """The dbt failure reason in the newest history entry of *source* (redacted and cut there)."""
+    from dango.utils.sync_history import load_sync_history
+
+    try:
+        recent = load_sync_history(project_root, source, limit=1)
+    except Exception:
+        return None
+    reason = recent[0].get("transform_error") if recent else None
+    return str(reason) if reason else None
 
 
 def _recorded_since(project_root: Path, source: str, started_at: datetime) -> bool:

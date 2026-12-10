@@ -39,6 +39,18 @@ def _run(tmp_path: Path, success: bool, result: dict[str, Any]) -> None:
 
 
 def test_failed_transform_marks_the_source_failed(tmp_path: Path) -> None:
+    from dango.utils.sync_history import save_sync_history_entry
+
+    # the sync process stored the reason in the source's history; its status says only dbt failed
+    save_sync_history_entry(
+        tmp_path, "src1", {"timestamp": "now", "status": "failed", "transform_error": "dbt skipped"}
+    )
+    result = {"phase": "failed", "error": "dbt models failed", "dbt_error": True}
+    with pytest.raises(RuntimeError, match="dbt skipped"):
+        _run(tmp_path, False, result)
+
+
+def test_failed_transform_without_a_stored_reason_says_dbt_failed(tmp_path: Path) -> None:
     result = {"phase": "failed", "error": "dbt models failed", "dbt_error": True}
     with pytest.raises(RuntimeError, match="dbt models failed"):
         _run(tmp_path, False, result)
