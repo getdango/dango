@@ -106,14 +106,30 @@ class TestRecordStoppedSync:
 
         assert [e["status"] for e in load_sync_history(tmp_path, "a")] == ["interrupted"]
 
-    def test_the_execution_row_is_closed_with_the_reason(self, tmp_path: Path) -> None:
-        from dango.platform.scheduling.history import get_scheduler_db_path
+    @pytest.mark.parametrize("closed_by_the_sync", [False, True])
+    def test_the_execution_row_is_closed_with_the_reason(
+        self, tmp_path: Path, closed_by_the_sync: bool
+    ) -> None:
+        # a running row, or one the sync closed itself as "stopped by a signal", gets the limit
+        import sqlite3
 
-        with patch("dango.platform.scheduling.history.record_failure") as closed:
-            sync_deadline.record_stopped_sync(
-                tmp_path, ["a"], "stopped at the limit", datetime.now(tz=timezone.utc), 7
-            )
-        closed.assert_called_once_with(get_scheduler_db_path(tmp_path), 7, "stopped at the limit")
+        from dango.platform.scheduling.history import record_failure, record_start
+        from tests.unit.test_schedule_history_api import _create_db
+
+        (tmp_path / ".dango").mkdir()
+        db_path = _create_db(tmp_path / ".dango")
+        record_id = record_start(db_path, "ui", sources=["a"])
+        if closed_by_the_sync:
+            record_failure(db_path, record_id, "Sync stopped by a signal")
+        sync_deadline.record_stopped_sync(
+            tmp_path, ["a"], "stopped at the limit", datetime.now(tz=timezone.utc), record_id
+        )
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute("select status, error from execution_history").fetchone()
+        finally:
+            conn.close()
+        assert row == ("failed", "stopped at the limit")
 
     def test_a_failing_step_does_not_stop_the_others(self, tmp_path: Path) -> None:
         with (
