@@ -224,6 +224,25 @@ def test_full_refreshes_and_a_kept_older_backup_copy(kind, src_dir, runner) -> N
     _sync_ok(runner, src, src_dir, ["c.csv"])
 
 
+def test_no_file_left_and_no_table_retires_the_records(kind, src_dir, runner) -> None:
+    """Every file removed and the table dropped: there is no row anywhere and nothing to load, so
+    the records are retired (not a missing-table refusal) and a new file loads by itself."""
+    src = _source(kind, src_dir)
+    _put(src_dir, "a.csv", ["1,a"])
+    _sync_ok(runner, src, src_dir, ["a.csv"])
+    _write_db(runner, f"DROP TABLE {TABLE}")
+    (src_dir / "a.csv").unlink()
+
+    result = run_method(runner, src)
+
+    _not_refused(result)
+    assert "does not exist" not in (result.get("error") or "")
+    statuses = {s for (s,) in _query(runner, "SELECT status FROM _dango_file_metadata")}
+    assert statuses == {"deleted"}
+    _put(src_dir, "b.csv", ["2,b"])
+    _sync_ok(runner, src, src_dir, ["b.csv"])
+
+
 def test_db_clean_restore_and_a_moved_project(kind, tmp_path, runner) -> None:
     src_dir = tmp_path / "src"
     src_dir.mkdir()

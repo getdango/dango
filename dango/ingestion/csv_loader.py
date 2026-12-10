@@ -52,6 +52,12 @@ from dango.ingestion.csv_type_fit import (
 )
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
 from dango.ingestion.file_listing import list_source_files
+from dango.ingestion.file_records import (
+    RowsNotOwned,
+    may_delete_rows,
+    refusal_before_sync,
+    source_records,
+)
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -403,30 +409,29 @@ class CSVLoader:
         # Result: raw_test_csv_1.test_csv_1 (redundant but clear when schema not shown)
         table_name = table_name or source_name
         target_table = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
+        table_exists = self._check_table_exists(conn, target_schema, table_name)
+
+        # A plain sync trusts the records (an unchanged file is skipped): refused before any write
+        # when the live table's rows do not match them (a full refresh builds a new table)
+        if record == source_name and table_name == source_name:
+            refused = refusal_before_sync(
+                conn,
+                self.project_root,
+                source_name=source_name,
+                target_schema=target_schema,
+                table_name=table_name,
+                table_exists=table_exists,
+                files_left=bool(current_files or listing.kept),
+                allow_empty_replace=allow_empty_replace,
+            )
+            if refused is not None:
+                return refused
 
         # Empty-replace protection, before any write: every source file is gone.
-        if (
-            not allow_empty_replace
-            and not current_files
-            and self._check_table_exists(conn, target_schema, table_name)
-        ):
+        if not allow_empty_replace and not current_files and table_exists:
             blocked = self._empty_replace_block(conn, source_name, target_table, classified)
             if blocked:
                 return blocked
-
-        # Create table on first run
-        table_exists = self._check_table_exists(conn, target_schema, table_name)
-        unchanged = {f for f, _m in classified["unchanged"]}
-        missing = sorted((unchanged | set(listing.kept)) & loaded_paths)
-        if not table_exists and missing:
-            # Files recorded as loaded keep no row once the table is gone: a table made from this
-            # run's files alone would lack theirs. Refused before any write.
-            try:
-                return self._missing_table_result(
-                    conn, source_name, target_schema, table_name, missing
-                )
-            finally:
-                conn.close()
 
         if table_exists:
             self._reload_shared_names(classified, by_name, loaded_paths)
@@ -520,8 +525,7 @@ class CSVLoader:
         try:
             # A moved file (old path gone, same name): its old rows are removed in the same
             # transaction that loads the new copy (`replaces`), so a copy that fails to load
-            # leaves them in place. Already-deleted paths linger in "deleted" and must never
-            # delete by name again.
+            # leaves them in place. Records already marked deleted are not in "deleted".
             replaces: dict[str, list[str]] = {}
             if table_exists:
                 loading = {
@@ -559,9 +563,7 @@ class CSVLoader:
                     stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
 
-            # Reload updated files. With no table at the start of the run (every recorded file
-            # changed), a file that fails has no rows anywhere: its record is marked deleted so it
-            # loads again even once restored with its old size and time (cp -p, rsync -a, unzip).
+            # Reload updated files (a plain sync with live records never gets here without a table)
             for filepath, _metadata in classified["updated"]:
                 if filepath not in self._unreadable and self._reload_updated_file(
                     conn,
@@ -575,8 +577,6 @@ class CSVLoader:
                     stats["updated"] += 1
                     stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
-                elif not table_exists:  # still the value at the start of the run
-                    self._mark_deleted(conn, filepath, record)
 
             # A path that is the same real file as another match is dropped from the table only
             # once the file kept in its place is there (loaded now or already unchanged)
@@ -627,10 +627,17 @@ class CSVLoader:
 
             conn.close()
 
-            # BUG-169: If files were classified for loading but none loaded, report error
+            # BUG-169: If files were classified for loading but none loaded, report error (not for
+            # new files read with no rows beside recorded files: nothing failed, the rows are right)
             files_attempted = len(classified["new"]) + len(classified["updated"])
             files_loaded = stats["new"] + stats["updated"]
-            if files_attempted > 0 and files_loaded == 0 and stats["deleted"] == 0:
+            only_empty = not self.failed_files and stats["skipped"] > 0
+            if (
+                files_attempted > 0
+                and files_loaded == 0
+                and stats["deleted"] == 0
+                and not only_empty
+            ):
                 error_msg = (
                     f"No data loaded from {files_attempted} file(s)"
                     " — all files failed or had 0 rows"
@@ -709,37 +716,6 @@ class CSVLoader:
         if again:
             classified["unchanged"] = [e for e in classified["unchanged"] if e not in again]
             classified["updated"] = classified["updated"] + again
-
-    def _missing_table_result(
-        self,
-        conn: duckdb.DuckDBPyConnection,
-        source_name: str,
-        target_schema: str,
-        table_name: str,
-        missing: list[str],
-    ) -> dict[str, Any]:
-        """The result of a sync refused because the table is gone while *missing* (files still
-        recorded as loaded) have no rows anywhere in it; a full refresh loads every file again."""
-        from dango.ingestion.refresh_leftovers import missing_table_error
-
-        message = None
-        if target_schema == f"raw_{source_name}" and table_name == source_name:
-            message = missing_table_error(conn, self.project_root, source_name, len(missing))
-        message = message or (
-            f"{len(missing)} file(s) are recorded as loaded, but the table "
-            f"{target_schema}.{table_name} does not exist. Run 'dango sync {source_name} "
-            "--full-refresh' to load the files again."
-        )
-        console.print(f"  [red]✗ {escape(message)}[/red]")
-        return {
-            "status": "error",
-            "error": message,
-            "new": 0,
-            "updated": 0,
-            "deleted": 0,
-            "skipped": len(missing),
-            "total_rows": 0,
-        }
 
     def _prepare_dates(
         self,
@@ -1287,9 +1263,9 @@ class CSVLoader:
             else:
                 unchanged_files.append((filepath, metadata))
 
-        # Find deleted files
+        # Find deleted files: a record already marked deleted owns no rows and deletes none again
         current_file_set = set(current_files)
-        deleted_files = [f for f in prev_files.keys() if f not in current_file_set]
+        deleted_files = [f for f in prev_files if f not in current_file_set and f not in reloadable]
 
         # Debug logging
         console.print("[dim]  📊 File classification:[/dim]")
@@ -2062,7 +2038,9 @@ class CSVLoader:
             # between them keeps neither, so the next sync loads the file exactly once.
             conn.execute("BEGIN TRANSACTION")
             try:
-                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
+                self._drop_replaced(
+                    conn, replaces, target_table, record_as or source_name, filepath
+                )
                 conn.execute(insert_sql)
                 conn.execute(
                     """
@@ -2175,9 +2153,13 @@ class CSVLoader:
 
             try:
                 # A moved file's old paths go first: the delete below is by name
-                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
+                record = record_as or source_name
+                self._drop_replaced(conn, replaces, target_table, record, filepath)
 
-                # Delete old data
+                # Delete old data: by name, only when no other live record owns the name
+                own = {filepath}.__contains__
+                if not may_delete_rows(source_records(conn, record), filename, own):
+                    raise RowsNotOwned()
                 conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
 
                 # Insert new data (with NULL padding for missing columns)
@@ -2232,10 +2214,13 @@ class CSVLoader:
         replaces: list[str] | None,
         target_table: str,
         record: str,
+        loading: str,
     ) -> None:
-        """Inside the load transaction: remove the rows and records of a moved file's old paths."""
+        """Inside the load transaction of *loading*: remove the rows and records of a moved file's
+        old paths (the name's rows may go when every live record of it is one of these paths)."""
+        owners = [*(replaces or []), loading]
         for old_path in replaces or []:
-            if not self._delete_file_data(conn, old_path, target_table, record):
+            if not self._delete_file_data(conn, old_path, target_table, record, owners):
                 raise RuntimeError("could not remove the rows of the file's earlier location")
 
     def _remove_gone_file(
@@ -2307,15 +2292,23 @@ class CSVLoader:
         filepath: str,
         target_table: str,
         source_name: str,
+        owners: Collection[str] = (),
     ) -> bool:
         """Remove a file's rows (by file name) and mark its record deleted.
 
         Runs inside the caller's transaction (``_remove_gone_file``, ``_drop_replaced``): on a
-        failure it prints the reason and returns False, and the caller rolls back.
+        failure it prints the reason and returns False, and the caller rolls back. The rows go only
+        when every live record of the name is *filepath* or one of *owners* (``may_delete_rows``):
+        a record already marked deleted, or a name another live record has, keeps them.
         """
         filename = os.path.basename(filepath)
 
         try:
+            own = {filepath, *owners}
+            if not may_delete_rows(source_records(conn, source_name), filename, own.__contains__):
+                console.print(f"    ❌ Not deleting {escape(filename)}: another file owns its rows")
+                self._delete_problem = "another file recorded as loaded has the same name"
+                return False
             conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
 
             self._mark_deleted(conn, filepath, source_name)

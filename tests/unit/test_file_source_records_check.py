@@ -313,6 +313,49 @@ def test_rows_are_deleted_by_name_only_for_the_live_record_that_owns_them(
         conn.close()
 
 
+def test_a_reload_never_deletes_the_rows_of_another_live_record_of_its_name(
+    src_dir, runner
+) -> None:
+    """The reload's delete by name goes through the same rule: another live record of the name
+    (one the reload does not replace) keeps the reload from deleting, and the file fails by name."""
+    a = _put(src_dir, "a/x.csv", ["10,x", "11,x"])
+    src = _source("csv", src_dir)
+    assert run_method(runner, src)["status"] == "success"
+    _write_db(
+        runner,
+        "INSERT INTO _dango_file_metadata (source_name, file_path, rows_loaded, status) "
+        f"VALUES ('{NAME}', '{src_dir / 'b' / 'x.csv'}', 0, 'loaded')",
+    )
+    _put(src_dir, "a/x.csv", ["20,x"])
+    bump_mtime(a)
+    loader = CSVLoader(runner.project_root, runner.duckdb_path)
+    conn = duckdb.connect(str(runner.duckdb_path))
+    try:
+        assert (
+            loader._reload_updated_file(conn, str(a), TABLE, NAME, skip_schema_check=True) is False
+        )
+    finally:
+        conn.close()
+
+    assert [f["file"] for f in loader.failed_files] == ["x.csv"]
+    assert "same name" in loader.failed_files[0]["reason"]
+    assert _rows(runner) == [(10, "x.csv"), (11, "x.csv")]
+    # once the other path is one it replaces, the same reload goes through
+    conn = duckdb.connect(str(runner.duckdb_path))
+    try:
+        assert loader._reload_updated_file(
+            conn,
+            str(a),
+            TABLE,
+            NAME,
+            skip_schema_check=True,
+            replaces=[str(src_dir / "b" / "x.csv")],
+        )
+    finally:
+        conn.close()
+    assert _rows(runner) == [(20, "x.csv")]
+
+
 def test_a_new_copy_that_cannot_replace_the_old_record_keeps_both_files_rows(
     kind, src_dir, runner
 ) -> None:
