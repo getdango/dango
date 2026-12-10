@@ -188,10 +188,12 @@ def run_with_limit(
     a command that keeps writing while it unwinds is not blocked on a full pipe. A command that has exited is judged
     by its exit status, even when a process it left behind still holds its output open.
     """
+    from dango.utils.stdio import utf8_stdio_env
+
     process = subprocess.Popen(
         argv,
         cwd=project_root,
-        env=env,
+        env=utf8_stdio_env(env),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
