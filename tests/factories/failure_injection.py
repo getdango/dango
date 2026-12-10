@@ -7,7 +7,7 @@ any DuckDB connection, Dango's own or dlt's), every file operation Dango code ma
 restore, renames, deletes) and every dlt pipeline step Dango calls becomes a ``Point`` with a stable
 key (the Dango function it came from, plus what it does). Then the run is repeated on a fresh copy for
 each point and each failure: an exception, an interrupt (Ctrl+C arrives on the main thread) or a hard
-kill (``os._exit``: no ``finally``, no ``except``, as with SIGKILL). The failure happens just before
+kill (``hard_kill``: no ``finally``, no ``except``, as with SIGKILL). The failure happens just before
 the point runs. In "persistent" mode the exception comes back at every later occurrence of that key,
 so a retry cannot get past it.
 """
@@ -29,7 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import patch
 
 import duckdb
@@ -108,8 +108,7 @@ class Injector:
             elif not (self.mode == PERSISTENT and self.fired and self.fired.key == key):
                 return
         if self.mode == KILL:
-            sys.stdout.flush()
-            os._exit(KILL_EXIT_CODE)
+            hard_kill()
         if self.mode == INTERRUPT:
             if threading.current_thread() is threading.main_thread():
                 raise KeyboardInterrupt(f"injected interrupt at {point.label()}")
@@ -117,6 +116,28 @@ class Injector:
             _thread.interrupt_main()
             return
         raise error(point.label())
+
+
+def hard_kill(code: int = KILL_EXIT_CODE) -> NoReturn:
+    """End this process at once, as SIGKILL (or Task Manager's End task) would.
+
+    No ``finally``, ``except`` or atexit handler runs, and no library's own shutdown code either.
+    On POSIX ``os._exit`` is such a kill. On Windows it is not: it calls ExitProcess, which stops
+    the other threads (a dlt load worker, a DuckDB thread) wherever they are and then runs the
+    shutdown code of every loaded library against that half-stopped state. Now and then DuckDB's
+    shutdown code frees an object that a stopped thread left half-built, fails with an access
+    violation, and the process ends with 0xC0000005 instead of *code*, after the point was reached.
+    TerminateProcess, what a real kill on Windows does, runs none of that code.
+    """
+    sys.stdout.flush()
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.TerminateProcess(kernel32.GetCurrentProcess(), code)
+    os._exit(code)  # POSIX; on Windows only if TerminateProcess failed
 
 
 _ACTIVE: list[Injector] = []

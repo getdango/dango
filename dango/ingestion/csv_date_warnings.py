@@ -191,6 +191,7 @@ class DatePlan:
     # file -> the same read with other column types set (``read_declared``'s *types*)
     rereads: dict[str, Callable[[dict[str, str]], DateReading]] = field(default_factory=dict)
     failures: dict[str, Exception] = field(default_factory=dict)  # file -> why its dates fail
+    converted: dict[str, set[str]] = field(default_factory=dict)  # file -> declared columns
     warnings: list[str] = field(default_factory=list)
     scanned: bool = False  # some CSV file's dates were looked at
 
@@ -230,6 +231,7 @@ def plan_dates(
         if reading is not None and reading.source:
             plan.reads[path] = reading.source
             plan.rereads[path] = partial(read_declared, path, scans, settings)
+            plan.converted[path] = reading.converted
     plan.scanned = bool(scanned)
     warnings = ambiguity_warnings(source_name, scanned, settings)
     dated = [

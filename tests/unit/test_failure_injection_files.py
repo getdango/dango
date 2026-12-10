@@ -20,6 +20,7 @@ CASES = [
     (f"{kind}-{name}", mode)
     for kind in ("csv", "local_files")
     for name, mode in (
+        ("plain-sync", EXCEPTION),
         ("plain-sync", INTERRUPT),
         ("plain-sync-no-removal", EXCEPTION),
         ("plain-sync-no-removal", INTERRUPT),
@@ -31,7 +32,7 @@ CASES = [
 ] + [
     (f"{kind}-{name}", PERSISTENT)
     for kind in ("csv", "local_files")
-    for name in ("plain-sync-no-removal", "full-refresh", "full-refresh-allow-empty")
+    for name in ("plain-sync", "plain-sync-no-removal", "full-refresh", "full-refresh-allow-empty")
 ]
 
 
