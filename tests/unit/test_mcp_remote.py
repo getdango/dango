@@ -435,3 +435,27 @@ def test_failed_operation_still_disconnects(deployed: Any) -> None:
     ):
         assert "error" in mcp_remote.remote_history()
     assert deployed.ssh.disconnected
+
+
+_LIMITED = "runuser -u dango -- timeout --kill-after=60 3600 env DANGO_CLOUD_MODE=true"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("wait", [True, False])
+def test_remote_sync_runs_under_the_server_limit(
+    deployed: Any, known_source: str, wait: bool
+) -> None:
+    deployed.ssh = FakeSSH(lambda c: _res(stdout='{"status": "success", "duration_seconds": 3}'))
+    mcp_remote.remote_sync(known_source, wait=wait)
+    assert _LIMITED in deployed.ssh.commands[0][0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("code", [124, 137])
+def test_remote_sync_stopped_at_the_limit_says_so(
+    deployed: Any, known_source: str, code: int
+) -> None:
+    deployed.ssh = FakeSSH(lambda c: _res(code=code))
+    out = mcp_remote.remote_sync(known_source)
+    assert out["status"] == "failed"
+    assert "stopped at the 60-minute limit" in out["error"]
