@@ -307,17 +307,22 @@ def test_a_check_that_cannot_read_the_file_keeps_the_columns_already_found(
     tmp_path: Path,
 ) -> None:
     """The extra read failing (a file changed or locked in between) loses nothing found before:
-    a late valid time in a date column is still kept (read as a TIMESTAMP, as before)."""
+    a late valid time in a date column is still kept (read as a TIMESTAMP, as before). A second,
+    plain date column is what the check reads."""
     env = Env(tmp_path)
     text, _written = _file(_date, {LATE: "2024-01-07 10:30:00"})
-    env.put("a.csv", text)
+    lines = text.splitlines()
+    plain = [lines[0] + ",w"] + [f"{line},{_date(i)}" for i, line in enumerate(lines[1:])]
+    env.put("a.csv", "\n".join(plain) + "\n")
 
     failing = patch.object(
         csv_loader, "changed_dates_and_times", side_effect=duckdb.IOException("gone")
     )
-    with failing:
+    with failing as check:
         assert env.sync()["status"] == "success"
+    assert check.call_count == 1
     assert env.value(LATE) == dt.datetime(2024, 1, 7, 10, 30)
+    assert env.type_of("w") == "DATE"
 
 
 # ---- a declared format covers its own columns only: the other date/time columns are checked ----
