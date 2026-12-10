@@ -256,18 +256,26 @@ def test_run_sync_lists_the_source_as_failed_with_the_file(kind, tmp_path, uploa
     assert summary["partial_sources"] == [NAME]
 
 
-def test_a_file_whose_table_was_dropped_by_hand_is_marked_deleted(kind, uploads, runner) -> None:
-    """No table: no row to delete. The record is marked deleted, so no sync is partial for it."""
+def test_a_file_whose_table_is_gone_is_marked_deleted_and_the_table_still_reported(
+    kind, uploads, runner
+) -> None:
+    """No table: no row to delete. The record is marked deleted (no sync is partial for it), and
+    the sync still reports the missing table (a.csv is recorded) rather than a success."""
     src = _seed(kind, uploads, runner)
     _write_db(runner, f"DROP TABLE {TABLE}")
     (uploads / "d.csv").unlink()
 
     result = run_method(runner, src)
 
-    assert result["status"] == "success", result.get("error")
+    assert result["status"] == "error"
+    assert (
+        f"1 file(s) are recorded as loaded, but the table {TABLE} does not exist"
+        in (result["error"])
+    )
     assert "failed_files" not in result
-    assert _records(runner)["d.csv"] == "deleted"
-    assert run_method(runner, src)["status"] == "success"
+    assert _records(runner) == {"a.csv": "loaded", "d.csv": "deleted"}
+    again = run_method(runner, src)
+    assert again["status"] == "error" and "does not exist" in again["error"]
 
 
 def test_a_failed_load_and_a_failed_delete_are_both_named(kind, uploads, runner) -> None:
