@@ -142,3 +142,64 @@ def test_a_symlink_is_replaced_and_its_target_left_alone(tmp_path: Path) -> None
     assert real.read_bytes() == b"A=1\n"
     if POSIX:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_lf_even_where_text_mode_would_write_crlf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Emulates Windows text mode: a text file opened without newline= writes CRLF."""
+    real = os.fdopen
+
+    def windows_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "b" not in mode and kwargs.get("newline") is None:
+            kwargs["newline"] = "\r\n"
+        return real(fd, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", windows_fdopen)
+    path = _env(tmp_path, b"A=1\nB=2\n")
+    set_env_value(path, "C", "3")
+    assert path.read_bytes() == b"A=1\nB=2\nC='3'\n"
+    unset_env_value(path, "A")
+    assert path.read_bytes() == b"B=2\nC='3'\n"
+
+
+def _windows_file_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Emulate Windows: a read-only file can be neither replaced nor deleted (WinError 5)."""
+    real_replace, real_unlink = os.replace, os.unlink
+
+    def read_only(path: Any) -> bool:
+        return os.path.exists(path) and not os.stat(path).st_mode & stat.S_IWRITE
+
+    def replace(src: Any, dst: Any) -> None:
+        if read_only(dst):
+            raise PermissionError(errno.EACCES, "Access is denied", str(dst))
+        real_replace(src, dst)
+
+    def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if read_only(path):
+            raise PermissionError(errno.EACCES, "Access is denied", str(path))
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "unlink", unlink)
+
+
+@pytest.mark.parametrize("action", ["set", "unset"])
+def test_a_read_only_env_on_windows_leaves_no_copy_of_the_new_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    path = _env(tmp_path, b"A=1\nTOKEN=old\n")
+    before = path.read_bytes()
+    path.chmod(stat.S_IREAD)
+    _windows_file_rules(monkeypatch)
+    try:
+        with pytest.raises(EnvFileError, match="Access is denied") as info:
+            if action == "set":
+                set_env_value(path, "TOKEN", "new-secret-value")
+            else:
+                unset_env_value(path, "TOKEN")
+        assert "Cannot write" in str(info.value)
+        assert _others(path) == []  # the temporary copy holding the new text is gone
+        assert path.read_bytes() == before
+    finally:
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)

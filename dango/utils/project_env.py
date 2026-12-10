@@ -21,6 +21,7 @@ Level 0 (standard library and ``python-dotenv`` only). Runs on Windows, macOS an
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import re
@@ -284,6 +285,10 @@ def _write_env_file(env_file: Path, text: str) -> None:
     except BaseException:
         if not opened:
             os.close(fd)
+        # It may carry a read-only .env's mode, and Windows refuses to delete a read-only file:
+        # make it writable first, so the copy (which holds the new secrets) never stays behind
+        with contextlib.suppress(OSError):
+            os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
         temporary.unlink(missing_ok=True)
         raise
 

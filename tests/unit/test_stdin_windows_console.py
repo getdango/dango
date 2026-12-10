@@ -84,3 +84,17 @@ def test_other_platforms_do_not_ask(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setitem(sys.modules, "msvcrt", None)  # importing it would fail
     assert cli_utils.stdin_is_interactive() is True
+
+
+def test_windows_a_descriptor_without_a_handle_is_not_a_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", _Tty())
+    asked = _windows(monkeypatch, console=True)
+
+    def no_handle(_fd: int) -> int:
+        raise OSError(9, "Bad file descriptor")
+
+    monkeypatch.setitem(sys.modules, "msvcrt", types.SimpleNamespace(get_osfhandle=no_handle))
+    assert cli_utils.stdin_is_interactive() is False
+    assert asked == []
