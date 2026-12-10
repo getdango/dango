@@ -353,6 +353,7 @@ class TestAFullRefreshKeepsLiveTypes:
         assert env.values(table="x_build") == ["1", "2", "10.50"]
         assert "type_changes" not in result
         assert "Column type changed" not in shown
+        assert "is text" not in shown  # it keeps the live type, not text for a mix of values
 
     def test_dates_keep_a_timestamp_column(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
