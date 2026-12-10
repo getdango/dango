@@ -263,8 +263,16 @@ def _run_in_child(scenario_ref: str, project: Path, point: Point) -> tuple[bool,
     )
     if done.returncode == KILL_EXIT_CODE:
         return True, "killed"
-    tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
-    return False, f"child exited {done.returncode} without reaching the point: {tail}"
+    return False, child_end(done.returncode, done.stdout + done.stderr)
+
+
+def child_end(code: int, output: str) -> str:
+    """How a kill child ended that did not end at its point (exit code 0: it never reached it)."""
+    tail = output.strip().splitlines()[-3:]
+    if code == 0:
+        return f"child ended without reaching the point: {tail}"
+    # Any other code: the child failed, before the point or in the kill itself (0xC0000005 is a crash)
+    return f"child exited {code} ({code & 0xFFFFFFFF:#010x}), not {KILL_EXIT_CODE}: {tail}"
 
 
 def run_case(

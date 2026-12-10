@@ -23,7 +23,7 @@ from dlt.common.storages.load_package import PackageStorage
 
 from tests.factories import failure_dlt_scenarios as scenarios
 from tests.factories import nested_log_scenarios as nested
-from tests.factories.failure_injection import KILL_EXIT_CODE
+from tests.factories.failure_injection import hard_kill
 
 
 def main(argv: list[str]) -> int:
@@ -39,13 +39,13 @@ def main(argv: list[str]) -> int:
 
     def before_marker(self: Any, load_id: str, file_name: str, *args: Any, **kwargs: Any) -> Any:
         if not started and is_target(file_name):
-            os._exit(KILL_EXIT_CODE)
+            hard_kill()
         return real_marker(self, load_id, file_name, *args, **kwargs)
 
     def after_start(self: Any, load_id: str, file_name: str) -> str:
         moved = real_start(self, load_id, file_name)
         if started and is_target(file_name):
-            os._exit(KILL_EXIT_CODE)
+            hard_kill()
         return moved
 
     scenario = {**scenarios.SCENARIOS, **nested.SCENARIOS}[name]
