@@ -5527,27 +5527,6 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "3221                             db.execute(\n3222                                 f'CREATE TABLE \"{dataset_name}\".\"{table_name}\" AS '\n3223                                 f'SELECT * FROM \"{staging_dataset_name}\".\"{table_name}\"'\n3224                             )\n",
-      "col_offset": 32,
-      "end_col_offset": 88,
-      "filename": "dango/ingestion/dlt_runner.py",
-      "issue_confidence": "MEDIUM",
-      "issue_cwe": {
-        "id": 89,
-        "link": "https://cwe.mitre.org/data/definitions/89.html"
-      },
-      "issue_severity": "MEDIUM",
-      "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 3222,
-      "line_range": [
-        3222,
-        3223
-      ],
-      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
-      "test_id": "B608",
-      "test_name": "hardcoded_sql_expressions"
-    },
-    {
       "code": "3561                             # fail on a missing one.\n3562                             db.execute(f'DELETE FROM \"{dataset_name}\".\"{table_name}\"')\n3563                     db.execute(\"COMMIT\")\n",
       "col_offset": 39,
       "end_col_offset": 85,
@@ -5562,6 +5541,129 @@
       "line_number": 3562,
       "line_range": [
         3562
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "56     if not indexes:\n57         db.execute(f\"CREATE TABLE {target} AS SELECT * FROM {source}\")\n58         return\n",
+      "col_offset": 19,
+      "end_col_offset": 69,
+      "filename": "dango/ingestion/table_indexes.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 57,
+      "line_range": [
+        57
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "58         return\n59     db.execute(f\"CREATE TABLE {target} AS SELECT * FROM {source} LIMIT 0\")\n60     for name, sql in indexes:\n",
+      "col_offset": 15,
+      "end_col_offset": 73,
+      "filename": "dango/ingestion/table_indexes.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 59,
+      "line_range": [
+        59
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "68     try:\n69         db.execute(f\"INSERT INTO {target} SELECT * FROM {source}\")\n70     except duckdb.ConstraintException as exc:\n",
+      "col_offset": 19,
+      "end_col_offset": 65,
+      "filename": "dango/ingestion/table_indexes.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 69,
+      "line_range": [
+        69
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "80     rows = conn.execute(\n81         f\"SELECT DISTINCT _dango_filename FROM main.{quote_identifier(table)}\"\n82     ).fetchall()\n",
+      "col_offset": 8,
+      "end_col_offset": 78,
+      "filename": "dango/ingestion/temp_leftovers.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 81,
+      "line_range": [
+        81
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "90         row = conn.execute(\n91             \"SELECT count(DISTINCT _dango_filename), count(DISTINCT _dango_loaded_at), \"\n92             \"count(*) - count(_dango_loaded_at), min(epoch(_dango_loaded_at)) \"\n93             f\"FROM main.{quote_identifier(table)}\"\n94         ).fetchone()\n",
+      "col_offset": 12,
+      "end_col_offset": 50,
+      "filename": "dango/ingestion/temp_leftovers.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 91,
+      "line_range": [
+        91,
+        92,
+        93
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "137         row = conn.execute(\n138             f\"SELECT count(*) FROM (SELECT {cols} FROM main.{quote_identifier(table)} EXCEPT ALL \"\n139             f\"SELECT {cols} FROM {quote_identifier(schema)}.{quote_identifier(source_name)})\"\n140         ).fetchone()\n",
+      "col_offset": 12,
+      "end_col_offset": 93,
+      "filename": "dango/ingestion/temp_leftovers.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 138,
+      "line_range": [
+        138,
+        139
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

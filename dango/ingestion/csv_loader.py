@@ -1804,7 +1804,7 @@ class CSVLoader:
         (which says which value did not fit). A read that still fails raises its own error.
         """
         create = f"""
-            CREATE TABLE {temp_table} AS
+            CREATE TEMP TABLE {temp_table} AS
             SELECT
                 *,
                 '{filename_escaped}' AS _dango_filename,
@@ -1812,8 +1812,8 @@ class CSVLoader:
                 CURRENT_TIMESTAMP AS _dango_loaded_at,
                 false AS _dango_deleted
             FROM """
-        # a temp table of the same name is left by a run that was killed in the same second
-        conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+        # only this connection's temp copy: a same-named warehouse table is temp_leftovers' to judge
+        conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
         first: duckdb.Error | None = None
         while True:
             try:
@@ -1824,7 +1824,7 @@ class CSVLoader:
                 first = first or exc
                 if not self._read_differently(filepath, exc):
                     raise
-            conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+            conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
             if target_table is not None:
                 try:
                     self._validate_schema_match(conn, filepath, target_table, source_name)
@@ -1855,11 +1855,11 @@ class CSVLoader:
                 SELECT * FROM {temp_table} WHERE 1=0
             """)
 
-            conn.execute(f"DROP TABLE {temp_table}")
+            conn.execute(f"DROP TABLE temp.main.{temp_table}")
         except BaseException as e:
             # A failed or interrupted read must not leave the temp copy of the file behind
             try:
-                conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+                conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
             except Exception as cleanup_error:
                 console.print(
                     f"    ⚠️  Failed to cleanup temp table {temp_table}: "
@@ -1917,7 +1917,7 @@ class CSVLoader:
             if row_count == 0:
                 console.print(f"    ⚠️  Skipping {filename} (0 rows)")
                 self.empty_files.append(filename)
-                conn.execute(f"DROP TABLE {temp_table}")
+                conn.execute(f"DROP TABLE temp.main.{temp_table}")
                 return False
 
             # Insert into target (with NULL padding for missing columns)
@@ -1953,7 +1953,7 @@ class CSVLoader:
                     conn.execute("ROLLBACK")
                 raise
 
-            conn.execute(f"DROP TABLE {temp_table}")
+            conn.execute(f"DROP TABLE temp.main.{temp_table}")
 
             console.print(f"    ✓ {filename}: {row_count:,} rows")
             return True
@@ -1969,7 +1969,7 @@ class CSVLoader:
                 self._record_failed_file(filepath, e)
             # Attempt cleanup of temp table
             try:
-                conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+                conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
             except Exception as cleanup_error:
                 # Log cleanup failure (don't hide it)
                 console.print(
@@ -2030,7 +2030,7 @@ class CSVLoader:
 
             if row_count == 0:
                 console.print(f"    ⚠️  Skipping {filename} (0 rows, keeping old version)")
-                conn.execute(f"DROP TABLE {temp_table}")
+                conn.execute(f"DROP TABLE temp.main.{temp_table}")
                 self._record_failed_file(
                     filepath,
                     None,
@@ -2084,7 +2084,7 @@ class CSVLoader:
                 raise
 
             finally:
-                conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+                conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
 
         except CSVSchemaMismatchError:
             # Schema mismatch - re-raise to fail-fast (don't suppress)

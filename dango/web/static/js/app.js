@@ -2522,6 +2522,18 @@ function renderSourceHistory(history) {
             `;
         }
 
+        // The data loaded, but its staging models could not be generated
+        if (entry.staging_error) {
+            rowContent += `
+                <tr class="bg-yellow-50">
+                    <td colspan="4" class="px-4 py-2 text-sm text-yellow-800">
+                        <strong>Data loaded, but staging models were not generated:</strong>
+                        <pre class="log-message mt-1">${escapeHtml(entry.staging_error)}</pre>
+                    </td>
+                </tr>
+            `;
+        }
+
         return rowContent;
     }).join('');
 }

@@ -56,6 +56,7 @@ from dango.ingestion.file_refresh import (
 from dango.ingestion.interrupts import (
     find_sync_timeout,
     interrupts_stay_interrupts,
+    reraise_if_interrupt,
     sigterm_as_interrupt,
 )
 from dango.ingestion.pending_refresh import (
@@ -86,6 +87,7 @@ from dango.ingestion.staging_cleanup import (
     staging_collision_refusals,
 )
 from dango.ingestion.status_codes import has_status_code
+from dango.ingestion.table_indexes import replace_table
 from dango.utils.dlt_data_error_text import error_text
 from dango.utils.dlt_error_text import rewrite_dlt_advice
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_skipped
@@ -1318,6 +1320,7 @@ class DltPipelineRunner:
                 "uses_replace_mode": True,
             }
         if replacement is not None:
+            self._sweep_temp_leftovers(name, replacement)
             return replacement
 
         # No files found, no data loaded, no deletions → error
@@ -1328,9 +1331,48 @@ class DltPipelineRunner:
             and merged.get("deleted", 0) == 0
         ):
             merged["status"] = "error"
-            merged["error"] = "No files found to load"
+            merged["error"] = self._nothing_to_load_error(name, merged.get("skipped", 0))
 
+        self._sweep_temp_leftovers(name, merged)
         return merged
+
+    def _sweep_temp_leftovers(self, name: str, result: dict[str, Any]) -> None:
+        """After a successful file sync, drop the copies an older version's killed load left."""
+        if result.get("status") != "success":
+            return
+        from dango.ingestion.temp_leftovers import sweep_temp_leftovers
+
+        try:
+            conn = _connect_with_lock_retry(self.duckdb_path, name, "file-temp-leftovers")
+            try:
+                notes = sweep_temp_leftovers(conn, name)
+            finally:
+                conn.close()
+        except Exception as exc:  # tidying only: the sync's result stands
+            reraise_if_interrupt(exc)
+            _logging.getLogger(__name__).warning(
+                "Could not check %s for leftover file-load copies (%s)", name, type(exc).__name__
+            )
+            return
+        for note in notes:
+            console.print(f"  [yellow]⚠️  {escape(note)}[/yellow]", highlight=False)
+
+    def _nothing_to_load_error(self, name: str, recorded_files: int) -> str:
+        """Why a file sync loaded nothing: no files, or files recorded for a table that is gone."""
+        if not recorded_files:
+            return "No files found to load"
+        from dango.ingestion.refresh_leftovers import missing_table_error
+
+        try:
+            conn = _connect_with_lock_retry(self.duckdb_path, name, "file-missing-table-check")
+            try:
+                missing = missing_table_error(conn, self.project_root, name, recorded_files)
+            finally:
+                conn.close()
+        except Exception as exc:  # the message only: keep the old one
+            reraise_if_interrupt(exc)
+            missing = None
+        return missing or "No files found to load"
 
     def _run_local_files_source(
         self,
@@ -3954,11 +3996,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     db.execute(f'CREATE SCHEMA IF NOT EXISTS "{dataset_name}"')
                     for table_name in replaced if refused is None else ():
                         if table_name in staged_counts:
-                            db.execute(f'DROP TABLE IF EXISTS "{dataset_name}"."{table_name}"')
-                            db.execute(
-                                f'CREATE TABLE "{dataset_name}"."{table_name}" AS '
-                                f'SELECT * FROM "{staging_dataset_name}"."{table_name}"'
-                            )
+                            # Keeps the user's indexes, or raises and the swap is rolled back
+                            replace_table(db, dataset_name, table_name, staging_dataset_name)
                         else:
                             # No rows this run: empty it, keep it. dlt's schema for the real
                             # pipeline still lists the table, and the next plain sync would
@@ -4348,6 +4387,27 @@ def _failure_text_of(project_root: Path, result: dict[str, Any]) -> str:
     return "Unknown error"
 
 
+def _record_staging_errors(
+    project_root: Path, errors: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    """Note in each source's newest history entry why its staging models were not generated.
+
+    The source's data did load, so the entry keeps its status; ``staging_error`` says what did
+    not happen (redacted first, then cut to the length of the stored transform reason).
+    """
+    from dango.transformation.failure_report import STORED_REASON_CHARS
+    from dango.utils.sync_history import update_last_sync_entry
+
+    recorded = []
+    for item in errors:
+        source = str(item.get("source", ""))
+        reason = redacted_error_text(project_root, str(item.get("error", "")), source)
+        reason = reason[:STORED_REASON_CHARS]
+        update_last_sync_entry(project_root, source, {"staging_error": reason})
+        recorded.append({"source": source, "error": reason})
+    return recorded
+
+
 def _interrupted_summary(
     results: list[dict[str, Any]],
     success_sources: list[str],
@@ -4536,6 +4596,7 @@ def run_sync(
     # Initialize transform tracking (used in summary dict below)
     transform_status = "skipped"
     transform_error_msg: str | None = None
+    staging_errors: list[dict[str, str]] = []  # loaded sources whose staging models failed
 
     # Auto-generate staging models for successful sources
     if success_sources:
@@ -4583,6 +4644,8 @@ def run_sync(
         from dango.transformation.sources_file import report_source_notices
 
         report_source_notices(console, project_root, gen_summary.get("source_notices", []))
+        # The data loaded, but these sources got no staging models: their history says so
+        staging_errors = _record_staging_errors(project_root, gen_summary.get("errors", []))
 
         console.print()
 
@@ -4784,6 +4847,7 @@ def run_sync(
         "oauth_warnings": oauth_warnings,  # For display at very end of sync
         "transform_status": transform_status,
         "transform_error": transform_error_msg,
+        "staging_errors": staging_errors,
         "hooks_status": "success",
         "hooks_failed": [],
     }
