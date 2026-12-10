@@ -300,3 +300,20 @@ def test_a_value_duckdb_cannot_read_at_all_is_left_to_the_existing_checks(kind: 
     changed = "10:00:00+05" if kind == "TIME" else "2024-01-07 10:00:00+05"  # the zone is dropped
     con.execute("INSERT INTO t VALUES (?)", [changed])
     assert changed_dates_and_times(con, "t", {"v": kind}) == {"v"}
+
+
+def test_a_check_that_cannot_read_the_file_keeps_the_columns_already_found(
+    tmp_path: Path,
+) -> None:
+    """The extra read failing (a file changed or locked in between) loses nothing found before:
+    a late valid time in a date column is still kept (read as a TIMESTAMP, as before)."""
+    env = Env(tmp_path)
+    text, _written = _file(_date, {LATE: "2024-01-07 10:30:00"})
+    env.put("a.csv", text)
+
+    failing = patch.object(
+        csv_loader, "changed_dates_and_times", side_effect=duckdb.IOException("gone")
+    )
+    with failing:
+        assert env.sync()["status"] == "success"
+    assert env.value(LATE) == dt.datetime(2024, 1, 7, 10, 30)
