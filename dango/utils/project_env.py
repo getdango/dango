@@ -9,8 +9,10 @@ secrets API (:func:`read_env_text`). The file is read as UTF-8, and a file that 
 (cp1252 text saved by Notepad, UTF-16, a NUL byte, a permission error) raises one
 :class:`EnvFileError` whose text names the file and says to save it as plain UTF-8. Writes
 (:func:`set_env_value`, :func:`unset_env_value`) check the file first, so a file that cannot be
-read is never rewritten, and python-dotenv replaces the file only after a complete temporary copy
-exists (a failed write leaves it byte-identical). Callers decide how to show the error: commands
+read is never rewritten, and the file is replaced only after a complete temporary copy exists (a
+failed write leaves it byte-identical). The new text is the text python-dotenv's ``set_key`` /
+``unset_key`` write, always with ``\\n`` line endings (python-dotenv writes the platform's, CRLF on
+Windows). Callers decide how to show the error: commands
 print it and abort, MCP tools return it as the failed status, library code turns it into a failed
 result, the web API returns a 422.
 
@@ -19,10 +21,18 @@ Level 0 (standard library and ``python-dotenv`` only). Runs on Windows, macOS an
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import re
+import stat
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from dotenv.parser import Binding
 
 # Values python-dotenv reads back unchanged without quotes (no space, quote, backslash, ``$``, ``#``).
 _BARE_VALUE = re.compile(r"[A-Za-z0-9_./:@+,-]+")
@@ -187,33 +197,27 @@ def read_env_text(env_file: Path) -> str:
 
 
 def set_env_value(env_file: Path, key: str, value: str, *, quote_mode: str = "always") -> None:
-    """Add or replace ``key`` in an ``.env`` file, exactly as ``dotenv.set_key`` does.
+    """Add or replace ``key`` in an ``.env`` file: the text ``dotenv.set_key`` writes, with ``\\n``.
 
     ``quote_mode``: ``"always"`` (default) single-quotes every value; ``"auto"`` leaves a value of
     letters, digits and ``_ . / : @ + , -`` bare and single-quotes anything else. Every other line, comment and blank line is kept as it was.
 
     The file is created when it does not exist. An existing file is read first, so one that
-    cannot be read is reported and never rewritten. python-dotenv then writes a temporary copy
-    in the same folder and replaces the file only when that copy is complete: a failure leaves
-    the existing file byte-identical.
+    cannot be read is reported and never rewritten; see :func:`_write_env_file` for the write
+    (a failure leaves the existing file byte-identical).
 
     Raises:
         EnvFileError: The file cannot be read, or the replacement cannot be written.
     """
-    from dotenv import set_key
-
     from dango.config.transaction import config_transaction
 
+    if quote_mode not in ("always", "auto", "never"):
+        raise ValueError(f"Unknown quote_mode: {quote_mode}")
     with config_transaction(env_file.parent):  # one writer at a time: others' keys are kept
-        read_env_text(env_file)
+        text = read_env_text(env_file)
         try:
-            set_key(
-                str(env_file),
-                key,
-                value,
-                quote_mode=_resolve_quote_mode(value, quote_mode),
-                encoding="utf-8",
-            )
+            new_text = _set_text(_bindings(text, warn=True), key, value, quote_mode)
+            _write_env_file(env_file, new_text)
         except (UnicodeDecodeError, ValueError) as exc:
             raise EnvFileError(env_file, exc) from exc
         except OSError as exc:
@@ -221,7 +225,9 @@ def set_env_value(env_file: Path, key: str, value: str, *, quote_mode: str = "al
 
 
 def unset_env_value(env_file: Path, key: str) -> bool:
-    """Remove ``key`` from an ``.env`` file, exactly as ``dotenv.unset_key`` does.
+    """Remove ``key`` from an ``.env`` file: the text ``dotenv.unset_key`` writes, with ``\\n``.
+
+    Like ``dotenv.unset_key``, an existing file is rewritten even when the key is not in it.
 
     Returns:
         True when the key was removed; False when the file or the key does not exist.
@@ -229,21 +235,62 @@ def unset_env_value(env_file: Path, key: str) -> bool:
     Raises:
         EnvFileError: The file cannot be read, or the replacement cannot be written.
     """
-    from dotenv import unset_key
-
     from dango.config.transaction import config_transaction
 
     with config_transaction(env_file.parent):
         if not env_file.exists():
             return False
-        read_env_text(env_file)
+        text = read_env_text(env_file)
         try:
-            removed, _key = unset_key(str(env_file), key, encoding="utf-8")
+            new_text, removed = _unset_text(_bindings(text, warn=True), key)
+            _write_env_file(env_file, new_text)
         except (UnicodeDecodeError, ValueError) as exc:
             raise EnvFileError(env_file, exc) from exc
         except OSError as exc:
             raise EnvFileError(env_file, exc, action="write") from exc
-        return bool(removed)
+        return removed
+
+
+def _write_env_file(env_file: Path, text: str) -> None:
+    """Replace ``env_file`` with ``text``: UTF-8, ``\\n`` line endings on every platform.
+
+    The replacement python-dotenv's ``set_key`` / ``unset_key`` make (its ``rewrite()``), except
+    for the line endings: the text goes to a new file in the same folder, created owner-only
+    (``0o600`` where modes apply, as python-dotenv's temporary file is), flushed and fsynced,
+    given the mode of an existing regular file, and then moved over ``env_file`` (on Windows
+    tried again while another program holds the file open). A failure at any step leaves
+    ``env_file`` as it was and removes the temporary file. As with python-dotenv, a symlink named
+    ``env_file`` is replaced by a regular file, not followed. The temporary name
+    ``.env.<random>.tmp`` matches the ``.env*.tmp`` pattern ``dango init`` puts in ``.gitignore``.
+    """
+    from dango.utils.atomic_files import move_into_place
+
+    try:
+        info = os.lstat(env_file)
+        mode: int | None = stat.S_IMODE(info.st_mode) if stat.S_ISREG(info.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    temporary = env_file.parent / f"{env_file.name}.{uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    opened = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            opened = True
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(temporary, mode)
+        move_into_place(temporary, env_file)
+    except BaseException:
+        if not opened:
+            os.close(fd)
+        # It may carry a read-only .env's mode, and Windows refuses to delete a read-only file:
+        # make it writable first, so the copy (which holds the new secrets) never stays behind
+        with contextlib.suppress(OSError):
+            os.chmod(temporary, stat.S_IREAD | stat.S_IWRITE)
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _quoted(value: str, quote_mode: str) -> str:
@@ -261,15 +308,35 @@ def set_env_text(text: str, key: str, value: str, *, quote_mode: str = "always")
     with the quoting ``dotenv.set_key`` uses, every other line, comment and blank line is returned
     byte-for-byte, and nothing touches the disk.
     """
-    from dotenv.parser import parse_stream
-
     if quote_mode not in ("always", "auto", "never"):
         raise ValueError(f"Unknown quote_mode: {quote_mode}")
+    return _set_text(_bindings(text, warn=False), key, value, quote_mode)
+
+
+def unset_env_text(text: str, key: str) -> str:
+    """``text`` without ``key`` (every other line byte-for-byte); unchanged when it is absent."""
+    return _unset_text(_bindings(text, warn=False), key)[0]
+
+
+def _bindings(text: str, *, warn: bool) -> Iterator[Binding]:
+    """The parsed lines of ``text``; ``warn`` logs invalid lines as ``set_key``/``unset_key`` do."""
+    from dotenv.parser import parse_stream
+
+    bindings = parse_stream(io.StringIO(text))
+    if not warn:
+        return bindings
+    import dotenv.main
+
+    return dotenv.main.with_warn_for_invalid_lines(bindings)
+
+
+def _set_text(bindings: Iterable[Binding], key: str, value: str, quote_mode: str) -> str:
+    """The text ``dotenv.set_key`` writes for these lines: ``key`` replaced or appended."""
     line = f"{key}={_quoted(value, quote_mode)}\n"
     out: list[str] = []
     replaced = False
     missing_newline = False
-    for binding in parse_stream(io.StringIO(text)):
+    for binding in bindings:
         if binding.key == key:
             out.append(line)
             replaced = True
@@ -283,10 +350,13 @@ def set_env_text(text: str, key: str, value: str, *, quote_mode: str = "always")
     return "".join(out)
 
 
-def unset_env_text(text: str, key: str) -> str:
-    """``text`` without ``key`` (every other line byte-for-byte); unchanged when it is absent."""
-    from dotenv.parser import parse_stream
-
-    return "".join(
-        binding.original.string for binding in parse_stream(io.StringIO(text)) if binding.key != key
-    )
+def _unset_text(bindings: Iterable[Binding], key: str) -> tuple[str, bool]:
+    """The text ``dotenv.unset_key`` writes for these lines, and whether ``key`` was in them."""
+    out: list[str] = []
+    removed = False
+    for binding in bindings:
+        if binding.key == key:
+            removed = True
+        else:
+            out.append(binding.original.string)
+    return "".join(out), removed

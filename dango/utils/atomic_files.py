@@ -5,6 +5,7 @@ Replace a file in one step: a kill, a crash or a full disk leaves the old file o
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import stat
@@ -48,7 +49,8 @@ def write_bytes_atomic(path: Path | str, data: bytes, *, allow_read_only: bool =
     would give it. A file that is read-only for this user is not replaced: ``PermissionError``,
     as writing to it in place would raise (``os.replace`` alone would get round the flag).
     ``allow_read_only=True`` replaces it anyway and leaves it writable by its owner, for a caller
-    that always did so (``config/loader.py``).
+    that always did so (``config/loader.py``); on Windows, where ``os.replace`` cannot replace a
+    read-only file, the flag is cleared just before the swap and put back if the swap fails.
 
     Raises:
         DiskFullError: The disk or quota is full (an ``OSError``, with a plain message).
@@ -84,7 +86,10 @@ def _replace(path: Path | str, content: str | bytes, allow_read_only: bool) -> N
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        move_into_place(temporary, target)
+        if _IS_WINDOWS and allow_read_only and mode is not None and not mode & stat.S_IWRITE:
+            _replace_read_only_on_windows(temporary, target, mode)
+        else:
+            move_into_place(temporary, target)
     except BaseException as exc:
         temporary.unlink(missing_ok=True)
         if isinstance(exc, OSError) and exc.errno in _DISK_FULL:
@@ -94,6 +99,22 @@ def _replace(path: Path | str, content: str | bytes, allow_read_only: bool) -> N
                 "of the file is unchanged. Free some space and try again.",
                 str(target),
             ) from exc
+        raise
+
+
+def _replace_read_only_on_windows(temporary: Path, target: Path, mode: int) -> None:
+    """``allow_read_only`` on Windows: ``os.replace`` cannot replace a file marked read-only.
+
+    The read-only flag of *target* is cleared just before the swap (the new file is already
+    complete and writable by its owner, as documented). If the swap fails, the flag is put back,
+    so the old file stays exactly as it was; the caller removes the temporary file.
+    """
+    os.chmod(target, mode | stat.S_IWRITE)
+    try:
+        move_into_place(temporary, target)
+    except BaseException:
+        with contextlib.suppress(OSError):  # the swap's own error is the one to report
+            os.chmod(target, mode)
         raise
 
 
