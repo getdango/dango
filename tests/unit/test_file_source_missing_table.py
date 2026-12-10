@@ -242,3 +242,15 @@ def test_every_recorded_file_changed_rebuilds_a_complete_table(kind, uploads, ru
         (5, "e", "a.csv"),
         (6, "f", "b.csv"),
     ]
+
+
+def test_a_first_sync_beside_an_excel_lock_file_loads(kind, uploads, runner) -> None:
+    """Control: a lock file left out of the listing was never loaded, so it has no rows to miss."""
+    src = _source(kind, uploads)
+    _put(uploads, "one/a.csv", ["1,a"])
+    (uploads / "one" / "~$a.csv").write_text("lock", encoding="utf-8")
+
+    result = _sync(runner, src)
+
+    assert result["status"] == "success", result.get("error")
+    assert _rows(runner) == [(1, "a", "a.csv")]
