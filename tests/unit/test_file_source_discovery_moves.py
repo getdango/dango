@@ -307,4 +307,4 @@ class TestLinkGraphEdgeCases:
             warehouse_path=(tmp_path / "data" / "warehouse.duckdb").resolve(),
         )
 
-        assert allowed.name == "a.csv"
+        assert allowed.path.name == "a.csv"

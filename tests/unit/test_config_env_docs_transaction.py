@@ -93,20 +93,20 @@ class TestEnvValueHelpersHoldTheLock:
     def test_set_env_value_keeps_the_other_writer_waiting_until_it_is_done(
         self, project: Path
     ) -> None:
-        import dotenv
+        from dango.utils import project_env
 
         env = project / ".env"
         env.write_text("A=1\n", encoding="utf-8")
         second = SecondWriter(action=lambda: set_env_value(env, "OTHER", "2"))
-        real = dotenv.set_key
+        real = project_env._write_env_file
         finished_inside: list[bool] = []
 
-        def set_key_after_the_other_writer_tried(*args: Any, **kwargs: Any) -> Any:
+        def write_after_the_other_writer_tried(*args: Any, **kwargs: Any) -> Any:
             if not finished_inside:  # the other writer's own call comes later
                 finished_inside.append(second.start_and_wait_a_moment())
             return real(*args, **kwargs)
 
-        with patch.object(dotenv, "set_key", set_key_after_the_other_writer_tried):
+        with patch.object(project_env, "_write_env_file", write_after_the_other_writer_tried):
             set_env_value(env, "MINE", "1")
         second.finish()
 
@@ -116,20 +116,20 @@ class TestEnvValueHelpersHoldTheLock:
     def test_unset_env_value_keeps_the_other_writer_waiting_until_it_is_done(
         self, project: Path
     ) -> None:
-        import dotenv
+        from dango.utils import project_env
 
         env = project / ".env"
         env.write_text("A=1\nGONE=2\n", encoding="utf-8")
         second = SecondWriter(action=lambda: set_env_value(env, "OTHER", "2"))
-        real = dotenv.unset_key
+        real = project_env._write_env_file
         finished_inside: list[bool] = []
 
-        def unset_key_after_the_other_writer_tried(*args: Any, **kwargs: Any) -> Any:
+        def write_after_the_other_writer_tried(*args: Any, **kwargs: Any) -> Any:
             if not finished_inside:  # the other writer's own call comes later
                 finished_inside.append(second.start_and_wait_a_moment())
             return real(*args, **kwargs)
 
-        with patch.object(dotenv, "unset_key", unset_key_after_the_other_writer_tried):
+        with patch.object(project_env, "_write_env_file", write_after_the_other_writer_tried):
             assert unset_env_value(env, "GONE") is True
         second.finish()
 
