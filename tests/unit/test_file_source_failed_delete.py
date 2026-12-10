@@ -150,7 +150,8 @@ def _assert_names_the_failed_delete(result: dict) -> None:
     assert "could not be removed" in reason
     assert str(KEY) not in reason  # DuckDB's message quotes the key: never passed on
     assert "d.csv" in result["error"]
-    assert "could not be removed" in result["error"]
+    assert "The rows of 1 file(s) no longer picked up could not be removed" in result["error"]
+    assert "failed to load" not in result["error"]  # it loaded once: not named as a load failure
     assert str(KEY) not in result["error"]
     assert result["deleted"] == 0
 
@@ -225,6 +226,22 @@ def test_a_record_update_that_fails_after_the_row_delete_keeps_the_rows(
     assert _records(runner)["d.csv"] == "deleted"
 
 
+def test_an_error_between_the_row_delete_and_the_record_update_keeps_the_rows(
+    kind, uploads, runner
+) -> None:
+    """Not only a failed statement: any error after the row delete rolls it back."""
+    src = _seed(kind, uploads, runner)
+    (uploads / "d.csv").unlink()
+
+    with patch.object(CSVLoader, "_mark_deleted", side_effect=RuntimeError("boom")):
+        result = run_method(runner, src)
+
+    assert result["status"] == "partial"
+    assert [f["file"] for f in result["failed_files"]] == ["d.csv"]
+    assert _rows(runner) == [(1, "a.csv"), (KEY, "d.csv")]
+    assert _records(runner)["d.csv"] == "loaded"
+
+
 def test_run_sync_lists_the_source_as_failed_with_the_file(kind, tmp_path, uploads, runner) -> None:
     src = _seed(kind, uploads, runner)
     _hold_key(runner)
@@ -264,7 +281,8 @@ def test_a_failed_load_and_a_failed_delete_are_both_named(kind, uploads, runner)
 
     assert result["status"] == "partial"
     assert sorted(f["file"] for f in result["failed_files"]) == ["c.csv", "d.csv"]
-    assert "c.csv" in result["error"] and "d.csv" in result["error"]
+    assert "1 file(s) failed to load and were left out: c.csv" in result["error"]
+    assert "no longer picked up could not be removed and were kept: d.csv" in result["error"]
     assert _rows(runner) == [(1, "a.csv"), (2, "b.csv"), (KEY, "d.csv")]
 
 

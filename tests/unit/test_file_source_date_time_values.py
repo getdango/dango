@@ -13,11 +13,14 @@ from __future__ import annotations
 import datetime as dt
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import duckdb
 import pytest
 
 from dango.config.models import CSVSourceConfig
+from dango.ingestion import csv_loader
+from dango.ingestion.csv_late_values import changed_dates_and_times
 from dango.ingestion.csv_loader import CSVLoader
 
 pytestmark = pytest.mark.unit
@@ -145,6 +148,8 @@ def test_a_later_file_with_an_invalid_time_is_refused_by_name(tmp_path: Path) ->
         "2024-01-07 10:00:00+05",
         "2024-01-07 10:00:00+05:30",
         "2024-01-07 10:00:00Z",
+        "2024-01-07 10:00:7Z",  # a one-digit second
+        "2024-01-07 1:2:3+05",
     ],
 )
 @pytest.mark.parametrize("rows", [12, ROWS], ids=["in-sample", "late"])
@@ -160,10 +165,20 @@ def test_a_timestamp_column_with_a_value_duckdb_changes_is_text(
         _assert_exact_text(env, written)
 
 
-# ---- TIME: a zone and trailing text are dropped ----
+# ---- TIME: a zone, extra digits and trailing text are dropped ----
 
 
-@pytest.mark.parametrize("odd", ["10:00:00 x", "10:00:00+05", "10:00:00.1234567"])
+@pytest.mark.parametrize(
+    "odd",
+    [
+        "10:00:00 x",
+        "10:00:00+05",
+        "10:00:00.1234567",
+        "1:2:3+05",  # one-digit fields
+        "10:00:009",  # a third digit DuckDB drops
+        "10:00:00:30",  # a fourth field DuckDB drops
+    ],
+)
 def test_a_time_column_with_a_late_value_duckdb_changes_is_text(tmp_path: Path, odd: str) -> None:
     env = Env(tmp_path)
     text, written = _file(_time, {LATE: odd})
@@ -250,3 +265,38 @@ def test_a_declared_date_format_is_handled_as_before(tmp_path: Path) -> None:
 
     assert env.sync()["status"] == "success"
     _assert_exact_text(env, written)
+
+
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_declared_timestamp_format_keeps_its_type_and_its_one_read(
+    tmp_path: Path, declared: bool
+) -> None:
+    """A declared format reads the values itself (``PM`` included); no extra check reads the file."""
+    env = Env(tmp_path, **({"timestamp_format": "%Y-%m-%d %I:%M:%S %p"} if declared else {}))
+    text, _written = _file(lambda i: f"{_date(i)} 01:{i % 60:02d}:00 PM", {})
+    env.put("a.csv", text)
+    real = csv_loader.changed_dates_and_times
+    with patch.object(csv_loader, "changed_dates_and_times", wraps=real) as check:
+        assert env.sync()["status"] == "success"
+
+    if declared:
+        check.assert_not_called()
+        assert env.type_of("v") == "TIMESTAMP"
+        assert env.value(5) == dt.datetime.fromisoformat(f"{_date(5)} 13:05:00")
+    else:  # DuckDB does not read this as a TIMESTAMP itself: text, checked once
+        assert check.call_count == 1
+        assert env.type_of("v") == "VARCHAR"
+
+
+@pytest.mark.parametrize("kind", ["DATE", "TIMESTAMP", "TIME"])
+def test_a_value_duckdb_cannot_read_at_all_is_left_to_the_existing_checks(kind: str) -> None:
+    """Only a value DuckDB's own read stores (changed) is reported here; one it cannot read
+    makes that read fail, which ``csv_text_columns`` already handles."""
+    con = duckdb.connect()
+    con.execute("CREATE TABLE t (v VARCHAR)")
+    con.execute("INSERT INTO t VALUES ('n/a'), ('2024-02-30 x'), ('25:61:00 x')")
+
+    assert changed_dates_and_times(con, "t", {"v": kind}) == set()
+    changed = "10:00:00+05" if kind == "TIME" else "2024-01-07 10:00:00+05"  # the zone is dropped
+    con.execute("INSERT INTO t VALUES (?)", [changed])
+    assert changed_dates_and_times(con, "t", {"v": kind}) == {"v"}
