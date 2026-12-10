@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import pty
 import select
 import shutil
 import signal
@@ -183,6 +182,8 @@ def _run_on_terminal(
     argv: list[str], cwd: Path, env: dict[str, str], typed: str, timeout: float
 ) -> subprocess.CompletedProcess[str]:
     """Run `argv` with a real controlling terminal; `typed` is what the person types."""
+    import pty  # POSIX only; imported here so the files that use the fakes still load
+
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(cwd)

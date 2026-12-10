@@ -47,7 +47,7 @@ def test_stream_without_reconfigure_is_left_alone(monkeypatch: pytest.MonkeyPatc
 
 def test_utf8_stream_keeps_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
     raw = io.BytesIO()
-    out = io.TextIOWrapper(raw, encoding="utf-8", write_through=True)
+    out = io.TextIOWrapper(raw, encoding="utf-8", newline="\n", write_through=True)
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(sys, "stderr", out)
 

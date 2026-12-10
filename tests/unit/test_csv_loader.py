@@ -391,13 +391,13 @@ class TestValidateSchemaMatchTypeChecking:
         """
         loader, db_path, data_dir, config = csv_env
 
-        # First file forces the table's 'code' column to lock in as VARCHAR.
-        _make_csv(data_dir, "file1.csv", "id,code", ["1,ABC123"])
+        # First file forces the table's 'code' column to lock in as DOUBLE.
+        _make_csv(data_dir, "file1.csv", "id,code", ["1,1.5"])
         result = loader.load("test_src", config, "raw_test_src")
         assert result["status"] == "success"
 
         # Second file: 'code' is purely numeric for ~25,000 rows (its own inferred
-        # type is BIGINT, differing from the table's VARCHAR -> TRY_CAST branch
+        # type is BIGINT, differing from the table's DOUBLE -> TRY_CAST branch
         # runs), but one value beyond the ~20,480-row sample window doesn't fit
         # that inferred type -> the scan itself throws during validation.
         rows = [f"{i},{i}" for i in range(2, 25002)]

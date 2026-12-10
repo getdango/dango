@@ -221,17 +221,15 @@ class TestTimestampWording:
 
 
 class TestNoSettingMeansNoNewFailures:
-    def test_an_unreadable_file_still_fails_the_whole_load_as_before(
-        self, source: DateSource
-    ) -> None:
+    def test_an_unreadable_file_leaves_only_itself_out(self, source: DateSource) -> None:
         source.write("a.csv", "1,03/04/2026")
         (source.data / "b.csv").write_bytes(b"id,d\n2,caf\xe9\n")
         source.write("c.csv", "3,05/06/2026")
         result = source.load()
 
-        assert result["status"] == "error"
-        assert result["new"] == 0
-        assert "failed_files" not in result or not result["failed_files"]
+        assert result["status"] == "partial"
+        assert result["new"] == 2
+        assert [f["file"] for f in result["failed_files"]] == ["b.csv"]
 
 
 class TestDisagreementNeedsALoadingFile:

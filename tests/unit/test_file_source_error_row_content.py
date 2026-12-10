@@ -188,10 +188,11 @@ def test_a_markup_like_column_name_prints_literally(tmp_path, data, out) -> None
 
 
 def test_table_creation_keeps_the_error_type_and_drops_the_text(tmp_path, data) -> None:
-    _write(data / "b.csv", "a,b\n" + GOOD_ROWS, f"30001,{CELL}\n".encode(), "\n")
+    # a value past the sample that does not fit is read in full now; bytes that are not text still fail
+    _write(data / "b.csv", "a,b\n" + GOOD_ROWS, CSV_SHAPES["bad_encoding"][0], "\n")
     conn = duckdb.connect()
 
-    with pytest.raises(duckdb.ConversionException) as caught:
+    with pytest.raises(duckdb.InvalidInputException) as caught:
         _loader(tmp_path)._create_table_from_file(conn, str(data / "b.csv"), "t", "src")
 
     _assert_clean(caught.value)
@@ -212,7 +213,7 @@ def test_a_file_whose_columns_cannot_be_read_is_not_quoted(eol, tmp_path, data, 
 
     result = _loader(tmp_path).load("src", _csv(data), "raw_src")
 
-    assert result["status"] == "error", result
+    assert result["status"] == "partial", result
     _assert_clean(result["error"], out.getvalue())
     assert "b.csv" in result["error"] and "longer than" in result["error"]
 
@@ -223,14 +224,15 @@ def test_a_file_whose_columns_cannot_be_read_is_not_quoted(eol, tmp_path, data, 
 )
 def test_a_first_sync_failure_is_stored_without_rows(bad, eol, tmp_path, data, capsys) -> None:
     if bad == "conversion":
-        _write(data / "b.csv", "a,b\n" + GOOD_ROWS, f"30001,{CELL}\n".encode(), EOLS[eol])
+        _write(data / "b.csv", "a,b\n" + GOOD_ROWS, CSV_SHAPES["bad_encoding"][0], EOLS[eol])
     else:
         _unreadable_head(data / "b.csv", EOLS[eol])
     runner = DltPipelineRunner(tmp_path)
 
     result = runner.run_source(make_source("csv", data))
 
-    assert result["status"] == "failed", result
+    # a file whose columns cannot be read is named as a failed file; a failing table creation raises
+    assert result["status"] == ("failed" if bad == "conversion" else "error"), result
     history = load_sync_history(tmp_path, NAME, limit=1)[0]
     activity = (tmp_path / ".dango" / "logs" / "activity.jsonl").read_text(encoding="utf-8")
     printed = capsys.readouterr()

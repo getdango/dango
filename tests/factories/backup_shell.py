@@ -15,6 +15,7 @@ with a leftover write-ahead log from a hard-killed writer.
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +24,12 @@ from pathlib import Path
 import duckdb
 
 from dango.platform.cloud.ssh import CommandResult
+from tests.factories.server_sync_locks import (
+    FLOCK_SHIM,
+    REPO_ROOT,
+    ShellProcess,
+    local_command,
+)
 
 #: Command prefixes that need a real server; they are recorded and reported as successful.
 _STUBBED_PREFIXES = (
@@ -89,12 +96,14 @@ def shim_env(
     ``root`` unless run through ``runuser``); read it with :func:`cp_log`.
     """
     shim_dir.mkdir(parents=True, exist_ok=True)
+    flock = () if shutil.which("flock") else (("flock", FLOCK_SHIM),)
     shims = (
         ("cp", _CP_SHIM),
         ("runuser", _RUNUSER_SHIM),
         ("chown", _CHOWN_SHIM),
         ("find", _FIND_SHIM),
         ("stat", STAT_SHIM),
+        *flock,
     )
     for name, body in shims:
         shim = shim_dir / name
@@ -126,12 +135,22 @@ def cp_log(shim_dir: Path) -> list[tuple[str, str]]:
 class ShellSSH:
     """Minimal ``SSHManager`` replacement that executes commands in a local shell."""
 
+    #: Where the "server" imports Dango from.
+    server_pythonpath = REPO_ROOT
+
     def __init__(
         self, shim_dir: Path, *, fail_cp_match: str | None = None, fail_find: bool = False
     ) -> None:
         self.shim_dir = shim_dir
         self._env = shim_env(shim_dir, fail_cp_match=fail_cp_match, fail_find=fail_find)
         self.commands: list[str] = []
+        self.processes: list[ShellProcess] = []
+
+    def start_command(self, command: str, timeout: int | None = None) -> ShellProcess:
+        self.commands.append(command)
+        local = local_command(command, self.server_pythonpath)
+        self.processes.append(ShellProcess(local, self._env))
+        return self.processes[-1]
 
     def exec_command(self, command: str, timeout: int = 60, **_kwargs: object) -> CommandResult:
         self.commands.append(command)
@@ -256,6 +275,7 @@ def run_spaces_restore(
     events: list[str] | None = None,
     stop_error: Exception | None = None,
     returned: list[list[str]] | None = None,
+    holder_pythonpath: Path | None = None,
 ) -> tuple[Path, list[str]]:
     """Run ``restore_from_spaces`` for an archive built from ``tmp_path/top``.
 
@@ -264,7 +284,8 @@ def run_spaces_restore(
     real under :func:`shim_env` (only the final project ``chown`` is skipped).
     Returns the shim dir (for :func:`cp_log`) and the event list: ``stop``/``start``
     for the services, ``run: <cmd>`` for ``_run_local`` and ``sh: <cmd>`` for
-    ``subprocess.run``.  Pass *events* to keep them when the restore raises; *returned* collects the warnings it returns.
+    ``subprocess.run``.  Pass *events* to keep them when the restore raises; *returned* collects the warnings it returns;
+    *holder_pythonpath* is what the lock holder can import (default: this checkout).
     """
     import tarfile
     from unittest.mock import patch
@@ -322,11 +343,23 @@ def run_spaces_restore(
             return_value=str(metabase_vol) if metabase_vol else None,
         ),
         patch(f"{sb}.subprocess.run", side_effect=shell),
+        # `runuser` needs root: the same holder script runs as this user, on this interpreter.
+        patch(
+            f"{sb}._sync_lock_holder_argv",
+            side_effect=lambda: _holder_argv(project, holder_pythonpath or REPO_ROOT),
+        ),
     ):
         outcome = scheduled_backup.restore_from_spaces({}, f"backups/{top}.tar.gz")
         if returned is not None:
             returned.append(outcome)
     return shim_dir, events
+
+
+def _holder_argv(project: Path, pythonpath: Path) -> list[str]:
+    from dango.platform.cloud.restore_source_locks import HOLDER_SCRIPT
+
+    python = ["env", f"PYTHONPATH={pythonpath}", sys.executable]
+    return [*python, "-c", HOLDER_SCRIPT, str(project)]
 
 
 def _stop(events: list[str], error: Exception | None) -> None:

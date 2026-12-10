@@ -282,7 +282,7 @@ def test_a_refresh_that_fails_keeps_the_old_rows_when_the_schema_has_other_lette
     _sql(runner, 'CREATE SCHEMA "Raw_Sales"')
     src = _seed(kind, uploads, runner)
     before = _metadata(runner)
-    write_good(uploads / "b.csv", ["zz,x"])  # the id column no longer reads as a number
+    (uploads / "b.csv").write_text("id,other\n3,x\n", encoding="utf-8")  # other columns
     bump_mtime(uploads / "b.csv")
 
     result = _full(runner, src, allow=allow)

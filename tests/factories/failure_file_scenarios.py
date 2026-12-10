@@ -117,6 +117,13 @@ def _updated_and_new(project: Path) -> None:
     write(project, "c.csv", [(5, "e")])  # new
 
 
+def _updated_new_and_typed(project: Path) -> None:
+    _updated_and_new(project)
+    # sorts first with no id, so DuckDB types its id as text: the rebuilt table is made with that
+    # type, then changed to the other files' number type, so a failure there is injected too
+    (project / FILES / "0.csv").write_text("id,item\n,z\n", encoding="utf-8")
+
+
 def file_scenario(
     name: str,
     kind: str,
@@ -146,12 +153,14 @@ for _kind in ("csv", "local_files"):
     for _scn in (
         file_scenario(f"{_kind}-plain-sync", _kind, _plain, _plain_changes),
         file_scenario(f"{_kind}-plain-sync-no-removal", _kind, _plain, _updated_and_new),
-        file_scenario(f"{_kind}-full-refresh", _kind, _plain, _updated_and_new, full_refresh=True),
+        file_scenario(
+            f"{_kind}-full-refresh", _kind, _plain, _updated_new_and_typed, full_refresh=True
+        ),
         file_scenario(
             f"{_kind}-full-refresh-allow-empty",
             _kind,
             _plain,
-            _updated_and_new,
+            _updated_new_and_typed,
             full_refresh=True,
             allow_empty_replace=True,
         ),

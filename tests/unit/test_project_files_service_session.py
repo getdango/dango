@@ -182,7 +182,7 @@ class ShellSSH:
         self.disconnected = False
 
     def _map(self, text: str) -> str:
-        return re.sub(r"(?<![\w./-])/root/", f"{self.root_dir}/", text)
+        return re.sub(r"(?<![\w./-])/root/", lambda _: f"{self.root_dir}/", text)
 
     def exec_command(self, command: str, timeout: int | None = None, check: bool = False) -> Any:
         self.issued.append(command)

@@ -15,7 +15,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dango.platform.cloud import scheduled_backup as sb
 from tests.factories.backup_shell import run_spaces_restore
 
 _MODULE = "dango.platform.cloud.scheduled_backup"
@@ -29,6 +28,8 @@ _HOSTILE = [
 
 
 def _compose_calls(name: str) -> list[Any]:
+    from dango.platform.cloud import scheduled_backup as sb
+
     with (
         patch(f"{_MODULE}.get_compose_project_name", return_value=name),
         patch("subprocess.run") as mock_run,
@@ -43,6 +44,8 @@ class TestScheduledBackupComposeQuoting:
     """The compose project name (from the server's project.yml) is one environment value."""
 
     def test_scheduled_backup_passes_compose_project_in_env(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         calls = _compose_calls("dango-ab12cd34")
         assert len(calls) == 2
         for call in calls:
@@ -69,6 +72,8 @@ class TestScheduledBackupComposeQuoting:
 
     @pytest.mark.parametrize("name", _HOSTILE)
     def test_scheduled_backup_hostile_project_name_is_one_value(self, name: str) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         for call in _compose_calls(name):
             assert call.kwargs["env"]["COMPOSE_PROJECT_NAME"] == name
             # Nothing from the hostile value became another argument.
@@ -132,6 +137,8 @@ class TestScheduledBackupVolumePathQuoting:
         assert (state / "other_marker").read_text() == "keep\n"
 
     def test_backup_side_copy_survives_quote_in_volume_path(self, tmp_path: Path) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         vol = tmp_path / "it's a vol"
         vol.mkdir()
         (vol / "metabase.db.mv.db").write_text("h2")
@@ -193,6 +200,8 @@ class TestScheduledBackupCommandsExecuted:
         import json
         import os
         import subprocess as real_subprocess
+
+        from dango.platform.cloud import scheduled_backup as sb
 
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()

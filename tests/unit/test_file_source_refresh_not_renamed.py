@@ -93,8 +93,8 @@ def _header_only(uploads: Path) -> None:
     write_good(uploads / "b.csv", [])
 
 
-def _types_differ(uploads: Path) -> None:
-    write_good(uploads / "b.csv", ["zz,x"])
+def _columns_differ(uploads: Path) -> None:
+    (uploads / "b.csv").write_text("id,other\n3,x\n", encoding="utf-8")
 
 
 def _change_b(uploads: Path) -> None:
@@ -128,7 +128,7 @@ def _assert_not_replaced(result: dict[str, Any], runner: DltPipelineRunner, befo
 
 
 @pytest.mark.parametrize("allow", [False, True])
-@pytest.mark.parametrize("change", [_header_only, _types_differ, _no_files])
+@pytest.mark.parametrize("change", [_header_only, _columns_differ, _no_files])
 def test_an_index_does_not_change_what_the_refresh_does(kind, uploads, runner, change, allow):
     src = _seed(kind, uploads, runner)
     _sql(runner, f"CREATE INDEX by_id ON {LIVE}(id)")

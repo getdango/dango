@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
+import sysconfig
 from pathlib import Path
 
 import duckdb
@@ -104,7 +104,7 @@ class TestGeneratorProvisionsTheModelOnlyWithTheTable:
 
 def _dbt(dbt_dir: Path, home: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ, HOME=str(home), DBT_SEND_ANONYMOUS_USAGE_STATS="False")
-    dbt = Path(sys.executable).parent / "dbt"
+    dbt = Path(sysconfig.get_path("scripts")) / "dbt"
     return subprocess.run(
         [str(dbt), *args, "--project-dir", str(dbt_dir), "--profiles-dir", str(dbt_dir)],
         capture_output=True,

@@ -6,10 +6,11 @@ Supports CSV, JSON, JSONL, and Parquet formats via DuckDB's native readers.
 """
 
 import contextlib
-import glob
 import os
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +20,36 @@ from rich.markup import escape
 
 from dango.config.models import CSVSourceConfig
 from dango.exceptions import CSVSchemaMismatchError
+from dango.ingestion.csv_date_types import DateReading
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
+from dango.ingestion.csv_late_values import (
+    converting_column,
+    csv_text_columns,
+    is_big_enough,
+    json_has_late_value,
+    json_text_columns,
+    late_quote,
+)
+from dango.ingestion.csv_read_options import (
+    can_read_wider,
+    is_blank_file,
+    read_expression,
+    shape_problem,
+)
+from dango.ingestion.csv_type_fit import (
+    FITS,
+    TEXT,
+    Shape,
+    changed_where,
+    lossless_type,
+    mismatch_text,
+    settled_type,
+    unconvertible_where,
+    value_shapes,
+)
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
+from dango.ingestion.file_listing import list_source_files
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -31,6 +59,10 @@ from dango.utils.error_text import redacted_error_text, rich_error_text
 from dango.validation import quote_identifier
 
 console = Console()
+# alias of a whole row of a file: a query that counts it reads every column, which DuckDB 1.5 needs
+# to report bytes that are not UTF-8 past its sample (reading only some columns fails with an
+# internal error that closes the database)
+_ROW = "__dango_row"
 
 DUPLICATE_FILENAME_ERROR_TYPE = "duplicate_filenames"
 
@@ -72,6 +104,15 @@ def _file_changed(
     return not timezone_shift
 
 
+# What a file whose column names hold control characters (UTF-16 without a mark, a binary file) says
+_NOT_TEXT_REASON = "the file is not text (its column names hold control characters)"
+
+
+def _has_control_character(name: str) -> bool:
+    """True if *name* has a control character other than tab, line feed or carriage return."""
+    return any((ord(ch) < 32 and ch not in "\t\n\r") or ord(ch) == 127 for ch in name)
+
+
 class CSVLoader:
     """
     Incremental CSV loader with metadata tracking
@@ -97,14 +138,41 @@ class CSVLoader:
         self.failed_files: list[dict[str, str]] = []
         self.empty_files: list[str] = []  # new files read with no rows
         self._date_reads: dict[str, str] = {}  # CSV files read with their declared date format
-        self._date_failures: dict[str, Exception] = {}  # files whose dates do not match it
+        # files that cannot load as they are: dates that do not match the declared format, a
+        # reserved column name, a row with more fields than the header
+        self._date_failures: dict[str, Exception] = {}
+        self._blank_files: set[str] = set()  # CSV files of blank lines only (read as 0 rows)
+        self._wide_reads: set[str] = set()  # JSON files read in full to work out column types
+        self._padded_reads: set[str] = set()  # CSV files with short rows, read with NULL padding
+        self._quoted_reads: dict[str, tuple[str, str]] = {}  # CSV quote and escape seen late
+        # CSV files with columns read as text, so that every value stays exactly as written
+        self._text_columns: dict[str, set[str]] = {}
+        # CSV files with columns read as the DOUBLE / TIMESTAMP that holds every value unchanged
+        self._typed_reads: dict[str, dict[str, str]] = {}
+        self._kept_types: set[str] = set()  # build columns that keep the live table's type
+        self._added_columns: set[str] = set()  # columns --allow-schema-changes added this run
+        # text columns whose only odd values make the normal read fail (it names the line)
+        self._fails_only: dict[str, set[str]] = {}
+        # JSON files read with these columns (every key), some of them as text
+        self._json_columns: dict[str, dict[str, str]] = {}
+        # declared-date files: the same read with other column types set
+        self._date_rereads: dict[str, Callable[[dict[str, str]], DateReading]] = {}
         self.date_warnings: list[str] = []  # ambiguous dates found by the current load()
+        self.type_changes: list[str] = []  # live columns whose type the current load() changes
         self.dates_scanned = False  # the current load() looked at a CSV file's dates
+        self._unreadable: set[str] = set()  # files pre-validation could not read (left out)
 
-    def _record_failed_file(self, filepath: str, error: BaseException) -> None:
-        """Remember that *filepath* failed to load, with a short reason holding none of its rows."""
+    def _record_failed_file(
+        self, filepath: str, error: BaseException | None, reason: str | None = None
+    ) -> None:
+        """Remember that *filepath* failed to load, with a short reason holding none of its rows.
+
+        *reason* (fixed Dango wording) is used as given; otherwise it is described from *error*.
+        """
         name = os.path.basename(filepath)
-        reason = redacted_error_text(self.project_root, describe_file_error(error))
+        if reason is None:
+            reason = describe_file_error(error) if error is not None else "the file failed"
+        reason = redacted_error_text(self.project_root, reason)
         reason = " ".join(reason.split())
         if len(reason) > _MAX_REASON_CHARS:
             reason = f"{reason[:_MAX_REASON_CHARS]}..."
@@ -135,12 +203,30 @@ class CSVLoader:
             raise ValueError(f"Unsupported file format '{ext}'. Supported extensions: {supported}")
         return SUPPORTED_READ_FUNCTIONS[ext]
 
-    def _read_source(self, filepath: str) -> str:
-        """The ``FROM`` text that reads a data file (CSV files follow the declared date format)."""
+    def _read_source(self, filepath: str, types: dict[str, str] | None = None) -> str:
+        """The ``FROM`` text that reads a data file.
+
+        CSV files follow the declared date format and read their text columns as text; *types*
+        sets the type of more CSV columns. A JSON file is read with its chosen columns, if any.
+        """
+        wanted = dict(self._typed_reads.get(filepath, {}))
+        wanted.update(dict.fromkeys(sorted(self._text_columns.get(filepath, ())), TEXT))
+        wanted.update(types or {})
         if filepath in self._date_reads:
+            if wanted and filepath in self._date_rereads:
+                return self._date_rereads[filepath](wanted).source or self._date_reads[filepath]
             return self._date_reads[filepath]
         read_fn = self._get_read_function(filepath)
-        return f"{read_fn}('{self._sql_quote(filepath)}')"
+        if read_fn == "read_json_auto":
+            wanted = self._json_columns.get(filepath, {})
+        return read_expression(
+            read_fn,
+            self._sql_quote(filepath),
+            padded=filepath in self._padded_reads,
+            wide=filepath in self._wide_reads,
+            types=wanted or None,
+            quote=self._quoted_reads.get(filepath),
+        )
 
     def _raise_date_failure(self, filepath: str) -> None:
         """Fail a file whose dates do not match the declared format (see ``_prepare_dates``)."""
@@ -190,7 +276,13 @@ class CSVLoader:
         """
         console.print(f"📄 Loading file source: {source_name}")
         self.failed_files, self.empty_files, self.date_warnings = [], [], []
+        self.type_changes = []
         self.dates_scanned = False
+        self._wide_reads, self._padded_reads, self._quoted_reads = set(), set(), {}
+        self._text_columns, self._json_columns, self._fails_only = {}, {}, {}
+        self._typed_reads = {}
+        self._added_columns = set()
+        self._unreadable = set()
         record = record_as or source_name
 
         # Resolve directory path (relative to project root if not absolute)
@@ -203,17 +295,10 @@ class CSVLoader:
 
         # Get current files matching pattern
         pattern = str(directory / config.file_pattern)
-        all_matched_files = sorted(glob.glob(pattern))
-
-        # Filter to supported formats only
-        current_files = []
-        for f in all_matched_files:
-            ext = Path(f).suffix.lower()
-            if ext in SUPPORTED_READ_FUNCTIONS:
-                current_files.append(f)
-            elif ext:  # Skip directories (no extension)
-                console.print(f"  ⚠️  Skipping unsupported format: {Path(f).name}")
-
+        listing = list_source_files(directory, config.file_pattern, SUPPORTED_READ_FUNCTIONS)
+        current_files = listing.files
+        for note in listing.notes:
+            console.print(f"  ⚠️  {escape(note)}")
         # Rows are tracked by file name, so same-named files would overwrite each other
         by_name = self._group_by_name(current_files)
         dupes = {n: paths for n, paths in by_name.items() if len(paths) > 1}
@@ -238,11 +323,19 @@ class CSVLoader:
         # A previously loaded file that still exists (but no longer matches) and shares
         # a name with a current file is the same ambiguity; a gone file is a normal delete.
         prev_loaded = conn.execute(
-            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status = 'loaded'",
+            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
         ).fetchall()
         current_set = set(current_files)
         loaded_paths = {r[0] for r in prev_loaded}
+        # A link that cannot be followed is named in the result (a full refresh must not swap
+        # it away); a lock file is only noted
+        loaded_names = {os.path.basename(p) for p in loaded_paths}
+        for left_out, why in listing.failed.items():
+            kept_rows = (
+                "; its earlier rows were kept" if os.path.basename(left_out) in loaded_names else ""
+            )
+            self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
         for (old_path,) in prev_loaded:
             if old_path not in current_set and os.path.exists(old_path):
                 clash = by_name.get(os.path.basename(old_path))
@@ -260,6 +353,15 @@ class CSVLoader:
 
         # Classify files
         classified = self._classify_files(conn, record, current_files)
+        # A file left out of the listing keeps the rows it already has (it is not a deleted file)
+        left_out_names = {os.path.basename(p) for p in listing.kept}
+        # (by path; by name only for a name no loading file has, since rows are keyed by name)
+        classified["deleted"] = [
+            f
+            for f in classified["deleted"]
+            if f not in listing.kept
+            and (os.path.basename(f) not in left_out_names or os.path.basename(f) in by_name)
+        ]
 
         console.print(
             f"  New: {len(classified['new'])} | "
@@ -291,11 +393,22 @@ class CSVLoader:
         # PRE-VALIDATE: Check ALL file schemas match before loading ANY data
         # This prevents partial data loading when schema mismatches exist
         self._prepare_dates(conn, source_name, config, classified)
+        self._prepare_shapes(conn, classified)
+        self._prepare_exact_reads(conn, classified, new_table=not table_exists)
         files_to_validate = [
             entry
             for entry in classified["new"] + classified["updated"]
-            if entry[0] not in self._date_failures
+            if entry[0] not in self._date_failures and entry[0] not in self._blank_files
         ]
+        # one type per column, chosen before any file loads (a column not in the table yet); a
+        # full refresh keeps each live column's type that every new value fits
+        live = self._live_types(conn, target_schema, source_name, table_name)
+        settled = self._settle_types(
+            conn,
+            [f for f, _m in files_to_validate],
+            target_table if table_exists else None,
+            keep=live,
+        )
         evolution_columns: dict[str, str] = {}  # new columns to add if evolving
         if files_to_validate:
             try:
@@ -324,8 +437,10 @@ class CSVLoader:
                 }
 
         # Apply schema evolution if needed (add new columns before loading)
+        evolution_columns = {c: settled.get(c, t) for c, t in evolution_columns.items()}
         if evolution_columns and table_exists:
             self._evolve_table_schema(conn, target_table, evolution_columns)
+            self._added_columns = set(evolution_columns)
             console.print(
                 f"  [green]Schema evolved: added {len(evolution_columns)} column(s): "
                 f"{', '.join(evolution_columns.keys())}[/green]"
@@ -338,8 +453,19 @@ class CSVLoader:
         if not table_exists and (classified["new"] or classified["updated"]):
             readable = [f for f, _m in classified["new"] + classified["updated"]]
             readable = [f for f in readable if f not in self._date_failures]
+            readable = [f for f in readable if f not in self._blank_files]
+            readable = [f for f in readable if f not in self._unreadable]
             if readable:
+                before = self._snapshot_reads()
                 self._create_table_from_file(conn, readable[0], target_table, source_name)
+                if before != self._snapshot_reads():
+                    # a value past the sample changed how the first file is read: choose again
+                    settled = self._settle_types(conn, readable, None, keep=live)
+                # still empty: each column takes the type chosen for every file
+                self._set_column_types(conn, target_table, settled)
+                self.type_changes = self._report_type_changes(
+                    conn, target_schema, source_name, table_name, readable
+                )
 
         # Process files
         stats = {
@@ -351,14 +477,16 @@ class CSVLoader:
         }
 
         try:
-            # A moved file (old path gone, same name) must have its old rows removed before
-            # the new copy loads; the later name-keyed delete would otherwise hit the new rows.
-            # Already-deleted paths linger in "deleted" and must never delete by name again.
+            # A moved file (old path gone, same name): its old rows are removed in the same
+            # transaction that loads the new copy (`replaces`), so a copy that fails to load
+            # leaves them in place. Already-deleted paths linger in "deleted" and must never
+            # delete by name again.
+            replaces: dict[str, list[str]] = {}
             if table_exists:
                 loading = {
                     os.path.basename(f) for f, _m in classified["new"] + classified["updated"]
                 }
-                replaced, kept = [], []
+                kept = []
                 for f in classified["deleted"]:
                     name = os.path.basename(f)
                     if name not in by_name:
@@ -366,37 +494,62 @@ class CSVLoader:
                     elif f in loaded_paths and name in loading:
                         # 0-row/unreadable copy: normal delete (empty-replace block applies)
                         if self._has_rows(conn, by_name[name][0]):
-                            replaced.append(f)
+                            replaces.setdefault(name, []).append(f)
                         else:
                             kept.append(f)
-                for filepath in replaced:
-                    if self._delete_file_data(conn, filepath, target_table, record):
-                        stats["deleted"] += 1
                 classified["deleted"] = kept
+
+            ok_paths = {f for f, _m in classified["unchanged"]}
 
             # Load new files
             for filepath, _metadata in classified["new"]:
+                if filepath in self._unreadable:
+                    continue
                 if self._load_new_file(
                     conn,
                     filepath,
                     target_table,
                     source_name,
-                    skip_schema_check=allow_schema_changes,
+                    skip_schema_check=allow_schema_changes and table_exists,
                     record_as=record,
+                    replaces=replaces.get(os.path.basename(filepath)),
                 ):
                     stats["new"] += 1
+                    stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
+                    ok_paths.add(filepath)
 
             # Reload updated files
             for filepath, _metadata in classified["updated"]:
+                if filepath in self._unreadable:
+                    continue
                 if self._reload_updated_file(
                     conn,
                     filepath,
                     target_table,
                     source_name,
-                    skip_schema_check=allow_schema_changes,
+                    skip_schema_check=allow_schema_changes and table_exists,
                     record_as=record,
+                    replaces=replaces.get(os.path.basename(filepath)),
                 ):
                     stats["updated"] += 1
+                    stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
+                    ok_paths.add(filepath)
+
+            # A path that is the same real file as another match is dropped from the table only
+            # once the file kept in its place is there (loaded now or already unchanged)
+            classified["deleted"] = [
+                f
+                for f in classified["deleted"]
+                if f not in listing.duplicates or listing.duplicates[f] in ok_paths
+            ]
+
+            # Rows are deleted by file name: an older record sharing the name of a file that was
+            # left out, could not be read or failed this run must not delete that file's rows
+            protected = {os.path.basename(p) for p in listing.kept | self._unreadable}
+            protected |= {entry["file"] for entry in self.failed_files}
+            classified["deleted"] = [
+                f for f in classified["deleted"] if os.path.basename(f) not in protected
+            ]
 
             # Empty-replace protection: loads are done, deletions are the last write.
             if not allow_empty_replace and table_exists and classified["deleted"]:
@@ -458,6 +611,8 @@ class CSVLoader:
                 result["date_warnings"] = list(self.date_warnings)
             if self.empty_files:
                 result["empty_files"] = list(self.empty_files)
+            if self.type_changes:
+                result["type_changes"] = list(self.type_changes)
             if self.failed_files:
                 # Some files loaded and stay recorded; the failed ones are tried again next sync
                 failed = list(self.failed_files)
@@ -507,12 +662,350 @@ class CSVLoader:
             classified["unchanged"],
         )
         self._date_reads, self._date_failures = plan.reads, plan.failures
+        self._date_rereads = plan.rereads
         self.date_warnings, self.dates_scanned = plan.warnings, plan.scanned
         for message in self.date_warnings:
             console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
 
+    def _prepare_shapes(self, conn: duckdb.DuckDBPyConnection, classified: dict[str, list]) -> None:
+        """Decide how each CSV file is laid out, and set aside the files that cannot load.
+
+        A CSV file of blank lines only is read as 0 rows (no table is made from it). A CSV file
+        whose columns differ when short rows are padded with NULL is read that way. A file with
+        a column Dango reserves, or a row with more fields than its header, fails when its turn
+        comes, like a file with dates that do not match (``_date_failures``). A file that cannot
+        be read here is left to fail, as before, when it is read.
+        """
+        self._blank_files = set()
+        for filepath, _meta in classified["new"] + classified["updated"]:
+            if filepath in self._date_failures:
+                continue
+            if is_blank_file(filepath):
+                self._blank_files.add(filepath)
+                continue
+            try:
+                columns = self._get_file_columns(conn, filepath)
+                ragged = False
+                if filepath.lower().endswith(".csv") and filepath not in self._date_reads:
+                    # a row with a different number of fields upsets the delimiter DuckDB finds
+                    self._padded_reads.add(filepath)
+                    padded = self._get_file_columns(conn, filepath)
+                    ragged = padded != columns
+                    if not ragged:
+                        self._padded_reads.discard(filepath)
+                    columns = padded
+                    quote = is_big_enough(filepath) and late_quote(
+                        conn, self._sql_quote(filepath), padded=ragged
+                    )
+                    if quote:
+                        self._quoted_reads[filepath] = quote
+                        columns = self._get_file_columns(conn, filepath)
+                problem = shape_problem(
+                    filepath,
+                    columns,
+                    ragged=ragged,
+                    holds_value=partial(self._has_value, conn, filepath),
+                )
+            except Exception as exc:
+                reraise_if_interrupt(exc)
+                continue
+            if problem is not None:
+                self._date_failures[filepath] = problem
+
+    def _has_value(self, conn: duckdb.DuckDBPyConnection, filepath: str, column: str) -> bool:
+        """True if some row of the file has a value in *column* (an error counts as yes)."""
+        try:
+            row = conn.execute(
+                f"SELECT count({quote_identifier(column)}), count({_ROW}) "
+                f"FROM {self._read_source(filepath)} AS {_ROW}"
+            ).fetchone()
+        except duckdb.Error as exc:
+            reraise_if_interrupt(exc)
+            return True
+        return bool(row and row[0])
+
+    def _prepare_exact_reads(
+        self, conn: duckdb.DuckDBPyConnection, classified: dict[str, list], *, new_table: bool
+    ) -> None:
+        """Read a column as text where DuckDB's own type would change a value of the file.
+
+        A CSV file's columns are checked by ``csv_text_columns`` (DOUBLE columns in every file;
+        every typed column in a file big enough to have rows past DuckDB's 20,480-row sample). A
+        JSON file with a late value is read in full (``_prepare_json``). A file that cannot be
+        looked at is left to be read as it was.
+        """
+        for filepath, _meta in classified["new"] + classified["updated"]:
+            if filepath in self._date_failures or filepath in self._blank_files:
+                continue
+            read_function = self._get_read_function(filepath)
+            try:
+                if read_function == "read_json_auto":
+                    self._prepare_json(conn, filepath, new_table=new_table)
+                elif read_function == "read_csv_auto":
+                    text, fails_only = csv_text_columns(
+                        conn,
+                        partial(self._read_source, filepath),
+                        self._get_file_column_types(conn, filepath),
+                        big=is_big_enough(filepath),
+                        dates=filepath not in self._date_reads,
+                    )
+                    if text:
+                        self._text_columns[filepath] = text
+                        self._fails_only[filepath] = fails_only
+            except Exception as exc:
+                reraise_if_interrupt(exc)
+                continue
+
+    def _prepare_json(
+        self, conn: duckdb.DuckDBPyConnection, filepath: str, *, new_table: bool
+    ) -> None:
+        """Read a JSON file in full when a late value needs it, and a DOUBLE column as text when
+        it holds a whole number above 2^53 (every key is listed, so none is dropped).
+
+        For a table made in this run, a big file is first read once as it is: a late value that
+        does not fit (text in a number column, a list, a new key) fails that read, and the file
+        is read in full from the start, so the types chosen for the table are the ones it loads
+        with. Against an existing table such a file is read in full only when its load fails, and
+        fails by name if it then does not fit, as before.
+        """
+        quoted = self._sql_quote(filepath)
+        big = is_big_enough(filepath)
+        if big and new_table:
+            try:
+                conn.execute(
+                    f"SELECT count({_ROW}) FROM {self._read_source(filepath)} AS {_ROW}"
+                ).fetchone()
+            except duckdb.Error as exc:
+                reraise_if_interrupt(exc)
+                if not can_read_wider(filepath, exc):
+                    raise
+                self._wide_reads.add(filepath)
+        if (
+            big
+            and filepath not in self._wide_reads
+            and json_has_late_value(conn, quoted, self._get_file_column_types(conn, filepath))
+        ):
+            self._wide_reads.add(filepath)  # explicit columns would drop a key first seen late
+        types = self._get_file_column_types(conn, filepath)
+        text = json_text_columns(conn, quoted, types)
+        if not text:
+            return
+        if big and filepath not in self._wide_reads:
+            self._wide_reads.add(filepath)  # the keys of every row, not only of the sample
+            types = self._get_file_column_types(conn, filepath)
+        if types:
+            self._json_columns[filepath] = {**types, **dict.fromkeys(text, TEXT)}
+
+    def _snapshot_reads(self) -> tuple[frozenset[str], tuple[tuple[str, frozenset[str]], ...], str]:
+        """What decides how files are read (full JSON reads, text and typed columns)."""
+        text = tuple(sorted((f, frozenset(c)) for f, c in self._text_columns.items()))
+        return (
+            frozenset(self._wide_reads),
+            text,
+            repr(sorted((f, sorted(c.items())) for f, c in self._typed_reads.items())),
+        )
+
+    def _is_csv(self, filepath: str) -> bool:
+        return self._get_read_function(filepath) == "read_csv_auto"
+
+    def _settle_types(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        files: list[str],
+        target_table: str | None,
+        keep: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Choose one type for each column not in the table yet; return ``{column: type}``.
+
+        *target_table* is None when this run makes the table: every column is chosen. Each file
+        that holds a value in the column votes with the type it reads it as (``settled_type``):
+        when CSV files disagree, the column is text and every CSV file reads it as text, unless
+        every value of every file fits a DOUBLE or TIMESTAMP unchanged (``lossless_type``, also
+        for a column Dango reads as text because of a value past DuckDB's sample). A column the
+        table already holds as text is read as text from every CSV file. A column the table
+        holds with another type keeps the file's normal read when its only odd values are ones
+        that make that read fail by name; a file's text column whose values all fit the table's
+        DOUBLE or TIMESTAMP unchanged is read as that type. *keep* (a full refresh: the live
+        table's types) gives a new column the live type when every value fits it unchanged
+        (``_fits_type``); otherwise the type chosen here stays and the change is reported.
+        Nothing is loaded.
+        """
+        table_types = self._get_table_column_types(conn, target_table) if target_table else {}
+        types_of = {f: self._read_types(conn, f) for f in files}
+        settled: dict[str, str] = {}
+        candidates: dict[str, list[str]] = {}  # columns that may take a type every value fits
+        later: dict[str, list[str]] = {}  # table columns some files read as text
+        for column in dict.fromkeys(c for f in files for c in types_of[f]):
+            holders = [f for f in files if column in types_of[f]]
+            if column in table_types:
+                if table_types[column] == TEXT:
+                    self._read_as_text(column, holders, types_of)
+                    continue
+                for filepath in holders:
+                    if column in self._fails_only.get(filepath, ()):
+                        # the normal read fails on that value and names its line, as before
+                        self._text_columns[filepath].discard(column)
+                if table_types[column] in FITS:
+                    later[column] = [f for f in holders if self._is_text_read(f, column)]
+                continue
+            votes = [(f, types_of[f][column]) for f in holders]
+            if len({kind for _f, kind in votes}) > 1:
+                votes = [(f, kind) for f, kind in votes if self._votes(conn, f, column, kind)]
+            kind, text = settled_type(conn, [(k, self._is_csv(f)) for f, k in votes])
+            if text:
+                self._read_as_text(column, holders, types_of)
+            if kind is not None:
+                settled[column] = kind
+            if all(self._may_check(f) for f in holders) and (
+                text or any(self._is_text_read(f, column) for f in holders)
+            ):
+                candidates[column] = holders
+        shapes = self._value_shapes(conn, {**candidates, **later})
+        for column, holders in candidates.items():
+            kind = lossless_type([shapes.get((f, column)) for f in holders])
+            if kind is not None:
+                self._read_with_type(column, holders, kind)
+                settled[column] = kind
+        for column, holders in later.items():
+            for filepath in holders:
+                if lossless_type([shapes.get((filepath, column))]) in FITS[table_types[column]]:
+                    self._read_with_type(column, [filepath], table_types[column])
+        self._kept_types = set()
+        for column, kind in (keep or {}).items():
+            holders = [f for f in files if column in types_of[f]]
+            if column in table_types or not holders or settled.get(column) == kind:
+                continue
+            if self._fits_type(conn, column, holders, kind):
+                settled[column] = kind
+                self._kept_types.add(column)
+        return settled
+
+    def _live_types(
+        self, conn: duckdb.DuckDBPyConnection, schema: str, source_name: str, table_name: str
+    ) -> dict[str, str]:
+        """The live table's column types when this load builds another table (a full refresh)."""
+        if table_name == source_name or not self._check_table_exists(conn, schema, source_name):
+            return {}
+        live = f"{quote_identifier(schema)}.{quote_identifier(source_name)}"
+        return self._get_table_column_types(conn, live)
+
+    def _fits_type(
+        self, conn: duckdb.DuckDBPyConnection, column: str, files: list[str], kind: str
+    ) -> bool:
+        """True when every value of *column* in *files* is unchanged as *kind* (cast and back).
+
+        Text: a CSV file reads the column as text, exactly as written (set here when it fits).
+        """
+        checked = [f for f in files if kind != TEXT or not self._is_csv(f)]
+        for filepath in checked:
+            now = self._read_types(conn, filepath).get(column)
+            if now is None:
+                return False
+            if now == kind:
+                continue
+            try:
+                verdict = self._column_verdict(conn, filepath, quote_identifier(column), kind, now)
+            except duckdb.Error as exc:
+                reraise_if_interrupt(exc)
+                return False
+            if verdict:
+                return False
+        if kind == TEXT:
+            for filepath in files:
+                if self._is_csv(filepath):
+                    self._text_columns.setdefault(filepath, set()).add(column)
+        return True
+
+    def _may_check(self, filepath: str) -> bool:
+        """A CSV file read without a declared date format (its values can be checked as text)."""
+        return self._is_csv(filepath) and filepath not in self._date_reads
+
+    def _is_text_read(self, filepath: str, column: str) -> bool:
+        """True when Dango reads *column* of the file as text (DuckDB's own type would change)."""
+        return self._may_check(filepath) and column in self._text_columns.get(filepath, ())
+
+    def _value_shapes(
+        self, conn: duckdb.DuckDBPyConnection, wanted: dict[str, list[str]]
+    ) -> dict[tuple[str, str], Shape]:
+        """``value_shapes`` of each file's columns in *wanted* (one read per file); a file that
+        cannot be read is left out, so its columns keep the reads they have."""
+        by_file: dict[str, list[str]] = {}
+        for column, files in wanted.items():
+            for filepath in files:
+                by_file.setdefault(filepath, []).append(column)
+        shapes: dict[tuple[str, str], Shape] = {}
+        for filepath, columns in by_file.items():
+            source = self._read_source(filepath, dict.fromkeys(columns, TEXT))
+            try:
+                found = value_shapes(conn, source, columns)
+            except duckdb.Error as exc:
+                reraise_if_interrupt(exc)
+                continue
+            shapes.update(((filepath, column), shape) for column, shape in found.items())
+        return shapes
+
+    def _read_with_type(self, column: str, files: list[str], kind: str) -> None:
+        """Read *column* of each CSV file as *kind* (every value was checked to fit it)."""
+        for filepath in files:
+            self._text_columns.get(filepath, set()).discard(column)
+            self._fails_only.get(filepath, set()).discard(column)
+            self._typed_reads.setdefault(filepath, {})[column] = kind
+
+    def _read_types(self, conn: duckdb.DuckDBPyConnection, filepath: str) -> dict[str, str]:
+        """A file's column types, read without writing anything; {} if it cannot be read.
+
+        A file that cannot be read has no say in the types, and fails by name when it loads. A
+        file whose column names hold control characters is not text: it is left out of the load
+        (``_get_file_columns``), so it has no say either.
+        """
+        try:
+            rows = conn.execute(
+                f"DESCRIBE SELECT * FROM {self._read_source(filepath)} LIMIT 0"
+            ).fetchall()
+        except duckdb.Error as exc:
+            reraise_if_interrupt(exc)
+            return {}
+        if any(_has_control_character(row[0]) for row in rows):
+            return {}
+        return {row[0]: row[1] for row in rows}
+
+    def _votes(
+        self, conn: duckdb.DuckDBPyConnection, filepath: str, column: str, kind: str
+    ) -> bool:
+        """False for a column DuckDB typed as text only because it holds no value in the file."""
+        if kind not in (TEXT, "JSON") or column in self._text_columns.get(filepath, ()):
+            return True
+        return self._has_value(conn, filepath, column)
+
+    def _read_as_text(
+        self, column: str, files: list[str], types_of: dict[str, dict[str, str]]
+    ) -> None:
+        """Read *column* as text, exactly as written, from each CSV file of *files*."""
+        for filepath in files:
+            if self._is_csv(filepath) and types_of[filepath].get(column) != TEXT:
+                self._text_columns.setdefault(filepath, set()).add(column)
+
+    def _set_column_types(
+        self, conn: duckdb.DuckDBPyConnection, target_table: str, settled: dict[str, str]
+    ) -> None:
+        """Give the EMPTY table made in this run the chosen type of each column.
+
+        An error is not caught: a table left with another type than the one chosen would load
+        the files differently, so the load fails instead (a full refresh keeps the old table).
+        """
+        current = self._get_table_column_types(conn, target_table)
+        for column, kind in settled.items():
+            if column not in current or current[column] == kind:
+                continue
+            conn.execute(
+                f"ALTER TABLE {target_table} ALTER COLUMN {quote_identifier(column)} "
+                f"SET DATA TYPE {kind}"
+            )
+
     def _has_rows(self, conn: duckdb.DuckDBPyConnection, filepath: str) -> bool:
         """True if the file reads cleanly and has at least one row."""
+        if is_blank_file(filepath):
+            return False
         try:
             source = self._read_source(filepath)
             return bool(conn.execute(f"SELECT COUNT(*) FROM {source}").fetchone()[0])
@@ -716,6 +1209,8 @@ class CSVLoader:
             )
             columns = [col[0] for col in conn.execute(f"DESCRIBE {temp_view}").fetchall()]
             conn.execute(f"DROP VIEW {temp_view}")
+            if any(_has_control_character(col) for col in columns):
+                raise OSError(0, _NOT_TEXT_REASON)
             return columns
         except Exception as e:
             reraise_if_interrupt(e)
@@ -875,14 +1370,25 @@ class CSVLoader:
         filepaths = [f[0] for f in files]
 
         # Get schema from first file (or existing table)
+        reference_file: str | None = None
         if table_exists:
             # Incremental load: all files must match existing table
             reference_columns = self._get_table_columns(conn, target_table)
             reference_name = "existing table"
         else:
-            # First load: all files must match first file
-            reference_columns = self._get_file_columns(conn, filepaths[0])
-            reference_name = os.path.basename(filepaths[0])
+            # First load: all files must match the first file that can be read
+            reference_columns = []
+            for candidate in filepaths:
+                try:
+                    reference_columns = self._get_file_columns(conn, candidate)
+                except FileReadError as unreadable:
+                    self._leave_out_unreadable(candidate, unreadable)
+                    continue
+                reference_file = candidate
+                break
+            if reference_file is None:
+                return {}
+            reference_name = os.path.basename(reference_file)
 
         reference_set = set(reference_columns)
 
@@ -894,8 +1400,8 @@ class CSVLoader:
         for filepath in filepaths:
             filename = os.path.basename(filepath)
 
-            # Skip reference file for first load
-            if not table_exists and filepath == filepaths[0]:
+            # Skip the reference file for first load, and files already found unreadable
+            if filepath in self._unreadable or (not table_exists and filepath == reference_file):
                 continue
 
             try:
@@ -912,7 +1418,7 @@ class CSVLoader:
                             file_types = self._get_file_column_types(conn, filepath)
                             for col in new_columns:
                                 if col in file_types:
-                                    all_new_columns[col] = file_types[col]
+                                    all_new_columns.setdefault(col, file_types[col])
                         # Missing columns are allowed (will be NULL)
                         # Don't add to mismatched_files
                     else:
@@ -932,9 +1438,11 @@ class CSVLoader:
                     # _load_new_file/_reload_updated_file skip _validate_schema_match
                     # entirely (skip_schema_check=allow_schema_changes) on this path.
                     self._check_column_types(conn, filepath, target_table, source_name)
+            except FileReadError as unreadable:
+                # One unreadable file leaves only itself out; the others load
+                self._leave_out_unreadable(filepath, unreadable)
             except Exception as e:
                 reraise_if_interrupt(e)
-                # If we can't read the file schema, treat as mismatch
                 shown = str(e) if isinstance(e, CSVSchemaMismatchError) else describe_file_error(e)
                 mismatched_files.append({"filename": filename, "error": shown})
 
@@ -1000,6 +1508,14 @@ class CSVLoader:
 
         return all_new_columns
 
+    def _leave_out_unreadable(self, filepath: str, error: FileReadError) -> None:
+        """Record a file whose columns cannot be read as failed and keep it out of this load."""
+        console.print(
+            f"    ❌ Failed to read {os.path.basename(filepath)}: {self._printable_error(error)}"
+        )
+        self._unreadable.add(filepath)
+        self._record_failed_file(filepath, error)
+
     @staticmethod
     def _schema_fix_instructions(source_name: str) -> list[str]:
         """Standard 4-step recovery instructions shown in every schema-mismatch error.
@@ -1023,8 +1539,11 @@ class CSVLoader:
         filepath: str,
         target_table: str,
         source_name: str,
+        only: set[str] | None = None,
     ) -> None:
         """Check a file's column types against an existing table's locked-in types.
+
+        *only*: check just these columns (the ones ``--allow-schema-changes`` added in this run).
 
         Raises CSVSchemaMismatchError if any column's data can't be cast to the
         table's type. Only checks columns present in BOTH the file and the table —
@@ -1042,6 +1561,8 @@ class CSVLoader:
             CSVSchemaMismatchError: If a type mismatch is found or can't be ruled out
         """
         table_types = self._get_table_column_types(conn, target_table)
+        if only is not None:
+            table_types = {c: t for c, t in table_types.items() if c in only}
         file_types = self._get_file_column_types(conn, filepath)
 
         if not file_types:
@@ -1069,12 +1590,11 @@ class CSVLoader:
             col_ident = quote_identifier(col)
 
             try:
-                bad_value = conn.execute(
-                    f"SELECT {col_ident} FROM {self._read_source(filepath)} "
-                    f"WHERE {col_ident} IS NOT NULL AND "
-                    f"TRY_CAST({col_ident} AS {table_types[col]}) IS NULL "
-                    f"LIMIT 1"
-                ).fetchone()
+                verdict = self._column_verdict(
+                    conn, filepath, col_ident, table_types[col], file_types[col]
+                )
+                bad_value = 1 if verdict == 2 else None
+                changed = verdict == 1
             except duckdb.Error as scan_error:
                 reraise_if_interrupt(scan_error)
                 # DuckDB's read_csv_auto infers a column's type from a sample of
@@ -1082,7 +1602,11 @@ class CSVLoader:
                 # fit the inferred type makes the scan itself raise a raw
                 # ConversionException — before TRY_CAST ever sees the value. Don't
                 # let that raw DuckDB error escape from validation code whose whole
-                # point is producing a *clear* error: raise our own instead.
+                # point is producing a *clear* error: raise our own instead. A value
+                # past the sample may still fit once the types come from every row.
+                if self._read_differently(filepath, scan_error):
+                    self._check_column_types(conn, filepath, target_table, source_name, only)
+                    return
                 filename = os.path.basename(filepath)
                 raise CSVSchemaMismatchError(
                     "\n".join(
@@ -1103,16 +1627,18 @@ class CSVLoader:
                     )
                 ) from None
 
-            if bad_value is not None:
+            if bad_value is not None or changed:
                 filename = os.path.basename(filepath)
                 raise CSVSchemaMismatchError(
                     "\n".join(
                         [
-                            f"❌ Column type mismatch detected in '{filename}'",
+                            *mismatch_text(filename, col, table_types[col], changed),
                             "",
-                            f"Column '{col}' is type {table_types[col]} in the existing table, "
-                            "but this file has a value in that column that cannot be "
-                            "converted to that type.",
+                            "To rebuild the table from every file (the current table stays until "
+                            f"the new one is ready): dango sync {source_name} --full-refresh",
+                            "A CSV column whose files hold values of different types then loads "
+                            "as text, exactly as written. A JSON file's values must have the "
+                            "table's type (only new fields of an object are added).",
                             "",
                             "To update the table schema:",
                             *self._schema_fix_instructions(source_name),
@@ -1122,6 +1648,64 @@ class CSVLoader:
                         ]
                     )
                 )
+
+    def _column_verdict(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        filepath: str,
+        col_ident: str,
+        table_type: str,
+        file_type: str,
+    ) -> int:
+        """How a file's column fits *table_type*: 0 every value, 1 some value would change
+        (rounded, zeros dropped, fields dropped), 2 some value cannot be converted."""
+        row = conn.execute(
+            f"SELECT max(CASE WHEN {unconvertible_where(col_ident, table_type)} "
+            f"THEN 2 WHEN {changed_where(col_ident, table_type, file_type)} "
+            f"THEN 1 ELSE 0 END), count({_ROW}) FROM {self._read_source(filepath)} AS {_ROW}"
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def _report_type_changes(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        target_schema: str,
+        source_name: str,
+        table_name: str,
+        files: list[str],
+    ) -> list[str]:
+        """Print one line per column of the table made in this run that is not DuckDB's own type.
+
+        A build table (``table_name=``, a full refresh) is compared with the live table, column
+        by column: each column whose type differs is printed and returned as ``column: old ->
+        new``. Any other column that some file reads as text is printed as text.
+        """
+        target = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
+        now = self._get_table_column_types(conn, target)
+        changes: list[str] = []
+        if table_name != source_name and self._check_table_exists(conn, target_schema, source_name):
+            live = self._get_table_column_types(
+                conn, f"{quote_identifier(target_schema)}.{quote_identifier(source_name)}"
+            )
+            changes = [
+                f"{column}: {live[column]} -> {kind}"
+                for column, kind in now.items()
+                if column in live and live[column] != kind
+            ]
+        changed = {line.split(": ", 1)[0] for line in changes}
+        for line in changes:
+            console.print(
+                f"  [yellow]Column type changed: {escape(line)}. Models that use the column "
+                "may need a cast.[/yellow]"
+            )
+        text = dict.fromkeys(c for f in files for c in sorted(self._text_columns.get(f, ())))
+        for column in text:
+            if column not in changed and column not in self._kept_types and now.get(column) == TEXT:
+                console.print(
+                    f"  [yellow]Column {escape(column)} is text, exactly as written: its values "
+                    "do not all fit one type[/yellow]"
+                )
+        return changes
 
     def _validate_schema_match(
         self, conn: duckdb.DuckDBPyConnection, filepath: str, target_table: str, source_name: str
@@ -1182,6 +1766,72 @@ class CSVLoader:
         # Column names match. Check types.
         self._check_column_types(conn, filepath, target_table, source_name)
 
+    def _read_differently(self, filepath: str, error: BaseException) -> bool:
+        """After a read failed on a value past DuckDB's sample, read the file so it fits.
+
+        A CSV file reads the column the error names as text; a JSON file is read with its types
+        worked out from every row. False when that was done already or cannot help.
+        """
+        if self._is_csv(filepath):
+            column = converting_column(error)
+            text = self._text_columns.setdefault(filepath, set())
+            if column is None or column in text:
+                return False
+            text.add(column)
+            return True
+        if filepath in self._wide_reads or not can_read_wider(filepath, error):
+            return False
+        self._wide_reads.add(filepath)
+        return True
+
+    def _create_temp_table(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        temp_table: str,
+        filepath: str,
+        filename_escaped: str,
+        metadata: dict[str, Any],
+        target_table: str | None = None,
+        source_name: str = "",
+    ) -> None:
+        """Read *filepath* into *temp_table* with Dango's metadata columns.
+
+        DuckDB works out column types from the first 20,480 rows, so a value further down that
+        does not fit fails the read. The read is then repeated with that column as text (CSV) or
+        with the types worked out from every row (JSON). Against an existing table
+        (*target_table*) the file is checked again first, because its types and columns may now
+        differ from the table's; if they no longer fit, the file fails with the original error
+        (which says which value did not fit). A read that still fails raises its own error.
+        """
+        create = f"""
+            CREATE TEMP TABLE {temp_table} AS
+            SELECT
+                *,
+                '{filename_escaped}' AS _dango_filename,
+                TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
+                CURRENT_TIMESTAMP AS _dango_loaded_at,
+                false AS _dango_deleted
+            FROM """
+        # only this connection's temp copy: a same-named warehouse table is temp_leftovers' to judge
+        conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
+        first: duckdb.Error | None = None
+        while True:
+            try:
+                conn.execute(create + self._read_source(filepath))
+                return
+            except duckdb.Error as exc:
+                reraise_if_interrupt(exc)
+                first = first or exc
+                if not self._read_differently(filepath, exc):
+                    raise
+            conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
+            if target_table is not None:
+                try:
+                    self._validate_schema_match(conn, filepath, target_table, source_name)
+                except Exception as check:
+                    reraise_if_interrupt(check)
+                    raise first from None
+
     def _create_table_from_file(
         self,
         conn: duckdb.DuckDBPyConnection,
@@ -1197,16 +1847,7 @@ class CSVLoader:
 
         try:
             # Load to temp table with metadata columns
-            conn.execute(f"""
-                CREATE TEMP TABLE {temp_table} AS
-                SELECT
-                    *,
-                    '{filename_escaped}' AS _dango_filename,
-                    TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
-                    CURRENT_TIMESTAMP AS _dango_loaded_at,
-                    false AS _dango_deleted
-                FROM {self._read_source(filepath)}
-            """)
+            self._create_temp_table(conn, temp_table, filepath, filename_escaped, metadata)
 
             # Create target table from temp (empty)
             conn.execute(f"""
@@ -1237,32 +1878,39 @@ class CSVLoader:
         source_name: str,
         skip_schema_check: bool = False,
         record_as: str | None = None,
+        replaces: list[str] | None = None,
     ) -> bool:
-        """Load a new file; its file record is written under *record_as* (default *source_name*)"""
+        """Load a new file; its file record is written under *record_as* (default *source_name*).
+
+        *replaces* are old paths of a moved file with this name: their rows and records go in
+        the same transaction as the new rows, so a failed load keeps them.
+        """
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
         try:
             self._raise_date_failure(filepath)
-            # Validate schema matches table (strict mode - fail on any mismatch)
-            # Skipped when allow_schema_changes=True (pre-validation already handled)
+            if filepath in self._blank_files:
+                console.print(f"    ⚠️  Skipping {filename} (0 rows)")
+                self.empty_files.append(filename)
+                return False
+            # Validate schema matches table (strict mode - fail on any mismatch). With
+            # allow_schema_changes the names may differ: the pre-validation checked the columns
+            # the table had; a column added in this run must still fit the type it was added as
             if not skip_schema_check:
                 self._validate_schema_match(conn, filepath, target_table, source_name)
+            elif self._added_columns:
+                self._check_column_types(
+                    conn, filepath, target_table, source_name, only=self._added_columns
+                )
 
             metadata = self._get_file_metadata(filepath)
             filename_escaped = self._sql_quote(filename)
 
             # Load to temp table
-            conn.execute(f"""
-                CREATE TEMP TABLE {temp_table} AS
-                SELECT
-                    *,
-                    '{filename_escaped}' AS _dango_filename,
-                    TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
-                    CURRENT_TIMESTAMP AS _dango_loaded_at,
-                    false AS _dango_deleted
-                FROM {self._read_source(filepath)}
-            """)
+            self._create_temp_table(
+                conn, temp_table, filepath, filename_escaped, metadata, target_table, source_name
+            )
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]
 
@@ -1283,6 +1931,7 @@ class CSVLoader:
             # between them keeps neither, so the next sync loads the file exactly once.
             conn.execute("BEGIN TRANSACTION")
             try:
+                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
                 conn.execute(insert_sql)
                 conn.execute(
                     """
@@ -1338,44 +1987,65 @@ class CSVLoader:
         source_name: str,
         skip_schema_check: bool = False,
         record_as: str | None = None,
+        replaces: list[str] | None = None,
     ) -> bool:
-        """Reload an updated file (transactional); record under *record_as* (default *source_name*)"""
+        """Reload an updated file (transactional); record under *record_as* (default *source_name*)
+
+        *replaces* are old paths of a moved file with this name, marked deleted in the same
+        transaction (the delete below already clears the rows).
+        """
         filename = os.path.basename(filepath)
         temp_table = quote_identifier(f"_temp_{source_name}_{int(datetime.now().timestamp())}")
 
         try:
             self._raise_date_failure(filepath)
-            # Validate schema matches table (strict mode - fail on any mismatch)
-            # Skipped when allow_schema_changes=True (pre-validation already handled)
+            if filepath in self._blank_files:
+                console.print(f"    ⚠️  Skipping {filename} (0 rows, keeping old version)")
+                self._record_failed_file(
+                    filepath,
+                    None,
+                    reason="the file now has no rows (empty or header only); its earlier rows "
+                    "were kept",
+                )
+                return False
+            # Validate schema matches table (strict mode - fail on any mismatch). With
+            # allow_schema_changes the names may differ: the pre-validation checked the columns
+            # the table had; a column added in this run must still fit the type it was added as
             if not skip_schema_check:
                 self._validate_schema_match(conn, filepath, target_table, source_name)
+            elif self._added_columns:
+                self._check_column_types(
+                    conn, filepath, target_table, source_name, only=self._added_columns
+                )
 
             metadata = self._get_file_metadata(filepath)
             filename_escaped = self._sql_quote(filename)
 
             # Load to temp table
-            conn.execute(f"""
-                CREATE TEMP TABLE {temp_table} AS
-                SELECT
-                    *,
-                    '{filename_escaped}' AS _dango_filename,
-                    TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
-                    CURRENT_TIMESTAMP AS _dango_loaded_at,
-                    false AS _dango_deleted
-                FROM {self._read_source(filepath)}
-            """)
+            self._create_temp_table(
+                conn, temp_table, filepath, filename_escaped, metadata, target_table, source_name
+            )
 
             row_count = conn.execute(f"SELECT COUNT(*) FROM {temp_table}").fetchone()[0]
 
             if row_count == 0:
                 console.print(f"    ⚠️  Skipping {filename} (0 rows, keeping old version)")
                 conn.execute(f"DROP TABLE {temp_table}")
+                self._record_failed_file(
+                    filepath,
+                    None,
+                    reason="the file now has no rows (empty or header only); its earlier rows "
+                    "were kept",
+                )
                 return False
 
             # Atomic swap
             conn.execute("BEGIN TRANSACTION")
 
             try:
+                # A moved file's old paths go first: the delete below is by name
+                self._drop_replaced(conn, replaces, target_table, record_as or source_name)
+
                 # Delete old data
                 conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
 
@@ -1425,6 +2095,18 @@ class CSVLoader:
             self._record_failed_file(filepath, e)
             return False
 
+    def _drop_replaced(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        replaces: list[str] | None,
+        target_table: str,
+        record: str,
+    ) -> None:
+        """Inside the load transaction: remove the rows and records of a moved file's old paths."""
+        for old_path in replaces or []:
+            if not self._delete_file_data(conn, old_path, target_table, record):
+                raise RuntimeError("could not remove the rows of the file's earlier location")
+
     def _delete_file_data(
         self,
         conn: duckdb.DuckDBPyConnection,
@@ -1461,10 +2143,6 @@ def check_duplicate_filenames(project_root: Path, config: CSVSourceConfig) -> di
     directory = config.directory
     if not directory.is_absolute():
         directory = project_root / directory
-    files = [
-        f
-        for f in sorted(glob.glob(str(directory / config.file_pattern)))
-        if Path(f).suffix.lower() in SUPPORTED_READ_FUNCTIONS
-    ]
+    files = list_source_files(directory, config.file_pattern, SUPPORTED_READ_FUNCTIONS).files
     dupes = {n: p for n, p in CSVLoader._group_by_name(files).items() if len(p) > 1}
     return CSVLoader._duplicate_filename_error(directory, dupes) if dupes else None

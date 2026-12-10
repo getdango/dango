@@ -8,7 +8,6 @@ never the warehouse, its sidecar files or application state.
 
 from __future__ import annotations
 
-import glob
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -49,17 +48,16 @@ def check_deletable_source_file(
     if resolved == state_dir or state_dir in resolved.parents:
         raise _refuse("Application state files cannot be deleted through a source")
 
-    # Exactly what the loader reads: glob(directory / file_pattern) (not recursive unless the
-    # pattern says so), in a format it can read.
+    # What the loader matches (its own listing, so ``**`` and glob characters in the folder name
+    # behave the same), in a format it can read; files it leaves out are still the source's files.
     from dango.ingestion.csv_loader import SUPPORTED_READ_FUNCTIONS
+    from dango.ingestion.file_listing import list_source_files
 
     if resolved.suffix.lower() not in SUPPORTED_READ_FUNCTIONS:
         raise _refuse("This file type is not an input file of the source")
-    loaded = {
-        Path(match).resolve()
-        for match in glob.glob(str(source_dir / file_pattern))
-        if Path(match).suffix.lower() in SUPPORTED_READ_FUNCTIONS
-    }
+    listing = list_source_files(source_dir, file_pattern, SUPPORTED_READ_FUNCTIONS)
+    matched = [*listing.files, *listing.kept, *listing.duplicates]
+    loaded = {Path(match).resolve() for match in matched}
     if resolved not in loaded:
         raise _refuse("This file is not one the source loads (directory and file pattern)")
 

@@ -15,6 +15,7 @@ Marimo notebook server lifecycle, DuckDB read-only snapshots, file-level locking
 | `manager.py` | ~472 | Marimo process lifecycle (PID file, start/stop/status) + idle auto-shutdown + cloud base-url | `get_marimo_pid_file_path()`, `start_marimo()`, `stop_marimo()`, `get_marimo_status()`, `start_idle_checker()`, `stop_idle_checker()` |
 | `snapshot.py` | ~175 | DuckDB snapshot management | `create_snapshot()`, `list_snapshots()`, `cleanup_snapshots()` |
 | `locking.py` | ~285 | File-level notebook locking via `notebook_locks` table | `acquire_lock()`, `release_lock()`, `refresh_lock()`, `force_release_lock()`, `expire_stale_locks()`, `is_locked()`, `get_lock_info()`, `copy_locked_notebook()` |
+| `safe_files.py` | ~110 | Copies a notebook file without following links: the source must be a regular file, and the destination must not exist (a dangling link counts as existing; checked with `lstat` first because a Windows create follows a link at the name and has no `O_NOFOLLOW`). Used by notebook create and `copy_locked_notebook`. Local code: Windows, macOS, Linux | `copy_regular_file()`, `UnsafeFileError` |
 | `proxy.py` | ~186 | HTTP + WebSocket reverse proxy to Marimo | `proxy_to_marimo()`, `proxy_websocket_to_marimo()` |
 | `templates/__init__.py` | ~5 | Package marker | — |
 | `templates/explore.py` | ~57 | Data exploration starter template | `app` (marimo.App) |
