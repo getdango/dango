@@ -79,8 +79,9 @@ def kill(
         timeout=fc.CHILD_TIMEOUT,
         check=False,
     )
-    tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
-    assert done.returncode == KILL_EXIT_CODE, f"child did not reach the point: {tail}"
+    assert done.returncode == KILL_EXIT_CODE, fc.child_end(
+        done.returncode, done.stdout + done.stderr
+    )
 
 
 def follow(project: Path, name: str) -> Any:

@@ -6,6 +6,10 @@ throws away uncommitted work, and the row check reports lost, doubled and backup
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import textwrap
 from collections import Counter
 from pathlib import Path
 
@@ -14,6 +18,7 @@ import pytest
 
 from tests.factories import failure_file_scenarios as files
 from tests.factories.failure_cases import (
+    REPO_ROOT,
     Outcome,
     References,
     Scenario,
@@ -26,6 +31,7 @@ from tests.factories.failure_injection import (
     EXCEPTION,
     INTERRUPT,
     KILL,
+    KILL_EXIT_CODE,
     PERSISTENT,
     InjectedFailure,
     Injector,
@@ -55,6 +61,60 @@ def test_an_exception_at_a_write_stops_that_write(tmp_path: Path) -> None:
     assert outcome.fired and outcome.status == "partial"
     # the next sync loaded it, so the rows are there now
     assert files.read(refs.project)["c.csv"] == Counter({(5, "e"): 1})
+
+
+# A process like a killed sync: a DuckDB write committed, a statement still running on another
+# thread, an atexit handler and a ``finally`` waiting. The kill must end it with the kill code and run
+# none of them.
+KILLED = textwrap.dedent(
+    """
+    import atexit, sys, threading
+    from pathlib import Path
+    import duckdb
+    from tests.factories.failure_injection import hard_kill
+
+    marks = Path(sys.argv[1])
+    atexit.register(lambda: (marks / "atexit").write_text("ran"))
+    con = duckdb.connect(str(marks / "w.duckdb"))
+    con.execute("CREATE TABLE t AS SELECT 1 AS x")
+    running = threading.Event()
+
+    def work():
+        cursor = con.cursor()
+        running.set()
+        cursor.execute("SELECT count(*) FROM range(10000000000)").fetchall()
+
+    threading.Thread(target=work, daemon=True).start()
+    running.wait()
+    try:
+        hard_kill()
+    finally:
+        (marks / "finally").write_text("ran")
+    """
+)
+
+
+def test_a_hard_kill_ends_with_its_code_and_runs_no_cleanup(tmp_path: Path) -> None:
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    for n in range(5):  # on Windows os._exit ended such a process with 0xC0000005 now and then
+        marks = tmp_path / str(n)
+        marks.mkdir()
+        # Our own interpreter, fixed script
+        done = subprocess.run(
+            [sys.executable, "-c", KILLED, str(marks)],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == KILL_EXIT_CODE, done.stderr.decode(errors="replace")
+        assert not (marks / "atexit").exists() and not (marks / "finally").exists()
+        con = duckdb.connect(str(marks / "w.duckdb"), read_only=True)
+        try:
+            assert con.execute("SELECT x FROM t").fetchall() == [(1,)]  # committed: kept
+        finally:
+            con.close()
 
 
 def test_a_kill_inside_a_transaction_keeps_nothing_of_it(tmp_path: Path) -> None:

@@ -4,7 +4,7 @@ A real project (dlt incremental append source, DuckDB warehouse), a backup of it
 and a way to stop `dango backup restore` at any write it makes (exception, Ctrl+C or a hard kill).
 
 Run as a script (``python -m tests.factories.restore_stop_runs PROJECT ARCHIVE N``) it restores and
-dies with ``os._exit`` just before the N-th write: no ``except``, no ``finally``, as with SIGKILL.
+dies (``hard_kill``) just before the N-th write: no ``except``, no ``finally``, as with SIGKILL.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from dango.cli.commands.local_backup import _restore_locked
 from dango.config.models import DataSource, DltNativeConfig, SourceType
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.dlt_state_projects import FIXTURE_MODULE, entry, ids, write_sources
+from tests.factories.failure_injection import hard_kill
 from tests.factories.refresh_cursor_runs import events
 
 NAME = "ev"
@@ -122,7 +123,7 @@ def stop_at(project: Path, number: int, failure: type[BaseException] | None) -> 
                 if len(seen) == number:
                     counting[0] = failure is not None  # a later write may still fail the cleanup
                     if failure is None:
-                        os._exit(KILL_CODE)
+                        hard_kill(KILL_CODE)
                     raise failure(f"injected at {seen[-1]}")
             return real(*args, **kwargs)
 
