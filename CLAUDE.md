@@ -363,7 +363,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `config/schedules.py` | 707 | — (R2-D13b: trigger comparison in reload) |
 | `web/routes/schedules.py` | 721 | — (schedule read-only, history, trigger, notifications) |
 | `web/routes/notebooks.py` | 702 | — (notebook management API + heartbeat lock expiry + WS notify) |
-| `web/routes/upload.py` | 778 | — (extracted from app.py by TASK-085) |
+| `web/routes/upload.py` | 874 | — (extracted from app.py by TASK-085) |
 | `oauth/providers.py` | 762 | — |
 | `platform/cloud/ssh.py` | 910 | — (SSH key mgmt, TOFU, exec/SFTP) |
 | `cli/commands/source.py` | 1271 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |
