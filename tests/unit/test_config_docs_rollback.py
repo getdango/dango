@@ -165,7 +165,7 @@ class TestRollbackKeepsParallelDocs:
             "    description: 'old'\n"
             "  - name: mb\n"
         )
-        schema.write_text(text, encoding="utf-8")
+        schema.write_bytes(text.encode("utf-8"))  # the same bytes on every platform
         sql = _marts(tmp_path) / "ma.sql"
         parse = _Parse(SecondWriter(action=lambda: None))
 
@@ -181,7 +181,7 @@ class TestRollbackKeepsParallelDocs:
     def test_a_failed_create_puts_the_docs_file_back_byte_for_byte(self, tmp_path: Path) -> None:
         schema = _models_project(tmp_path)
         text = "# marts docs\nversion: 2\nmodels:\n- name: ma  # first\n- name: mb\n"
-        schema.write_text(text, encoding="utf-8")
+        schema.write_bytes(text.encode("utf-8"))  # the same bytes on every platform
         parse = _Parse(SecondWriter(action=lambda: None))
 
         with patch.object(model_service, "parse_project", parse):

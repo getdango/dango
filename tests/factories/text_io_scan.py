@@ -17,6 +17,8 @@ Rules (local code only; the excluded prefixes are server-only or vendored):
   read or rewrite the project ``.env`` and fail with a raw codec error on a non-UTF-8 file; use
   the helpers in ``dango.utils.project_env``. ``get_key``/``set_key``/``unset_key`` are only
   flagged when they come from ``dotenv`` (a local function of that name is not python-dotenv).
+  ``set_key``/``unset_key`` are flagged in that module too: they write the platform's line
+  endings (CRLF on Windows); it writes the text itself with LF.
 
 Keywords carried by ``**NAME`` (a module-level dict literal) or ``**{...}`` are followed.
 
@@ -44,7 +46,8 @@ EXCLUDED_PREFIXES = (
 # The only modules that may call python-dotenv's readers (the safe project ``.env`` loader).
 DOTENV_HELPER_MODULES = ("dango/utils/project_env.py",)
 _DOTENV_READERS = {"load_dotenv", "dotenv_values", "find_dotenv", "DotEnv"}
-_DOTENV_FUNCS = _DOTENV_READERS | {"get_key", "set_key", "unset_key"}
+_DOTENV_WRITERS = {"set_key", "unset_key"}
+_DOTENV_FUNCS = _DOTENV_READERS | {"get_key"} | _DOTENV_WRITERS
 
 _MODE_RE = re.compile(r"^[rwaxbtU+]+$")
 # dotted name -> (mode index, encoding index, errors index, newline index or None)
@@ -351,6 +354,18 @@ def _dotenv_partial_problem(node: ast.Call, names: dict[str, str]) -> str | None
     )
 
 
+def _dotenv_writer_problem(node: ast.Call, names: dict[str, str]) -> str | None:
+    """python-dotenv's ``set_key``/``unset_key`` (also in ``functools.partial``), in any module."""
+    partial = _dotted(node.func, names) == "functools.partial" and node.args
+    name = _dotenv_name(node.args[0] if partial else node.func, names)
+    if name not in _DOTENV_WRITERS:
+        return None
+    return (
+        f"{name}() writes the .env with the platform's line endings (CRLF on Windows); "
+        "write the text with LF as dango.utils.project_env does"
+    )
+
+
 def _partial_problem(node: ast.Call, names: dict[str, str]) -> str | None:
     if _dotted(node.func, names) != "functools.partial" or not node.args:
         return None
@@ -384,6 +399,8 @@ def scan_source(source: str, label: str = "<src>", *, check_lf: bool = True) -> 
         if label not in DOTENV_HELPER_MODULES:
             extras.append(_dotenv_problem(node, names))
             extras.append(_dotenv_partial_problem(node, names))
+        else:
+            extras.append(_dotenv_writer_problem(node, names))
         for extra in extras:
             if extra is not None:
                 problems.append(extra)
