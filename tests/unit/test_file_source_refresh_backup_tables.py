@@ -121,14 +121,30 @@ def test_catalog_raw_table_discovery_leaves_out_the_backup(orphaned):
     assert not [t for t in found if "pre_refresh_backup" in t["table"]]
 
 
-def test_next_sync_works_and_keeps_the_orphan_untouched(orphaned):
+def test_next_sync_works_and_keeps_the_orphan_untouched(orphaned, orphan_state):
+    """With the live table gone (backup_only), a plain sync is refused before any write: a.csv is
+    recorded as loaded, so a table rebuilt from b.csv alone would lack its rows (WP-162 r1 O1).
+    The message names the backup and the full refresh, which loads every file."""
     tmp_path, runner, src = orphaned
     (tmp_path / "uploads" / "b.csv").write_text("id,item\n3,c\n", encoding="utf-8")
 
     result = _sync(runner, src)
 
+    if orphan_state == "backup_only":
+        assert result["status"] == "error"
+        assert f"{SCHEMA}.{BACKUP}" in result["error"] and "--full-refresh" in result["error"]
+        assert f"{SCHEMA}.{NAME}" not in _tables(runner.duckdb_path)
+        result = _sync(runner, src, full_refresh=True)
     assert result["status"] == "success"
     assert f"{SCHEMA}.{BACKUP}" in _tables(runner.duckdb_path)  # never deleted automatically
+    conn = duckdb.connect(str(runner.duckdb_path), config={"access_mode": "read_only"})
+    try:
+        ids = [
+            r[0] for r in conn.execute(f'SELECT id FROM "{SCHEMA}"."{NAME}" ORDER BY id').fetchall()
+        ]
+    finally:
+        conn.close()
+    assert ids == [1, 2, 3]
     DbtModelGenerator(tmp_path).generate_all_models([src])
     staging = tmp_path / "dbt" / "models" / "staging"
     assert not list(staging.glob("*pre_refresh_backup*"))
