@@ -149,6 +149,20 @@ def fresh_dlt_runtime(monkeypatch: pytest.MonkeyPatch):
     _reset()
 
 
+@pytest.fixture
+def rsync_available(monkeypatch):
+    """Let ``deploy`` / ``remote push`` code run on Windows in tests that are not about the refusal.
+
+    ``require_push_supported()`` refuses on native Windows (no rsync). Tests of flag checks, the
+    wizard or MCP guards exercise code that runs on Windows up to that point, so they get the
+    check answered as on Linux. Tests of the refusal itself (test_windows_deploy_refusal.py) do
+    not use this fixture.
+    """
+    from dango.platform.cloud import rsync_transport
+
+    monkeypatch.setattr(rsync_transport, "native_windows", lambda: False)
+
+
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
     """On Windows, do not import the files listed as unable to load there."""
     if not windows_exclusions.active() or not collection_path.is_relative_to(config.rootpath):

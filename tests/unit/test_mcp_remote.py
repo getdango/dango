@@ -17,6 +17,8 @@ import pytest
 
 from dango.cli.commands import mcp_remote
 
+pytestmark = pytest.mark.usefixtures("rsync_available")
+
 
 def _res(stdout: str = "", stderr: str = "", code: int = 0) -> SimpleNamespace:
     return SimpleNamespace(stdout=stdout, stderr=stderr, exit_code=code, success=code == 0)

@@ -261,6 +261,14 @@ tests:
     - TestHostDetection::test_good_interpreter_is_reported
     - TestHostDetection::test_in_range_python_without_venv_is_named_but_not_chosen
     - TestScriptsParse::test_venv_trust_scripts_still_parse
+    tests/unit/test_service_guard.py:
+    - test_a_step_outside_dango_web_counts_as_busy
+    - test_a_step_seen_again_restarts_the_quiet_count
+    - test_a_step_that_never_ends_gets_two_hours_then_the_site_starts
+    - test_dango_web_and_its_children_alone_do_not_count
+    - test_nothing_running_does_not_count
+    - test_the_script_starts_dango_web_once_after_a_quiet_minute
+    - test_the_script_writes_its_marker_before_it_starts_the_site
   sends SIGTERM:
     tests/unit/test_sync_interrupt_callers.py:
     - TestRealSigtermToTheSyncSubprocess::test_sigterm_during_load_leaves_a_clean_stopped_sync

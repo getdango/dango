@@ -29,7 +29,7 @@ from tests.factories.interruption_fakes import (
 )
 from tests.unit.test_interruption_matrix_push_deploy import _fake_sync
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("rsync_available")]
 
 
 @pytest.fixture(autouse=True)
