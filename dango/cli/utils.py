@@ -6,6 +6,7 @@ CLI display helpers and project context utilities.
 import subprocess
 import sys
 from pathlib import Path
+from typing import TextIO
 
 import click
 from rich.console import Console
@@ -55,9 +56,34 @@ def stdin_is_interactive() -> bool:
     """
     stream = sys.stdin
     try:
-        return stream is not None and not stream.closed and bool(stream.isatty())
+        if stream is None or stream.closed or not stream.isatty():
+            return False
     except (ValueError, OSError, AttributeError):
         return False
+    # Windows also calls the NUL device a terminal (``stdin=DEVNULL``, ``< NUL``)
+    return sys.platform != "win32" or _is_windows_console(stream)
+
+
+def _is_windows_console(stream: TextIO) -> bool:
+    """Windows: False when the stream's handle is not a console (the NUL device, for one).
+
+    A stream without a file descriptor (an IDE's input window) is taken at its ``isatty()``.
+    """
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    import msvcrt
+
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, OSError):
+        return True
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return False
+    mode = ctypes.c_ulong()
+    return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
 
 
 def require_project_context(ctx: click.Context) -> Path:

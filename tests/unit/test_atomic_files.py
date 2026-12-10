@@ -290,3 +290,98 @@ def test_the_temporary_name_matches_the_gitignore_patterns(
     assert temporary.parent == tmp_path
     assert fnmatch.fnmatchcase(temporary.name, ".env*.tmp")
     assert fnmatch.fnmatchcase(temporary.name, ".env.*.tmp")
+
+
+# --- allow_read_only on Windows: os.replace cannot replace a file marked read-only -------------
+
+
+def _windows_replace(monkeypatch: pytest.MonkeyPatch, *, held_open: bool = False) -> list[str]:
+    """Emulate Windows: os.replace refuses a read-only target (WinError 5), or a held-open one."""
+    real = os.replace
+    seen: list[str] = []
+    monkeypatch.setattr(atomic_files, "_IS_WINDOWS", True)
+    monkeypatch.setattr(atomic_files.time, "sleep", lambda _s: None)
+
+    def replace(src: Any, dst: Any) -> None:
+        writable = bool(stat.S_IMODE(os.stat(dst).st_mode) & stat.S_IWRITE)
+        seen.append("writable" if writable else "read-only")
+        if held_open or not writable:
+            raise PermissionError(errno.EACCES, "Access is denied", str(dst))
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return seen
+
+
+def test_windows_allow_read_only_clears_the_flag_just_for_the_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "sources.yml"
+    target.write_text("old\n", encoding="utf-8")
+    os.chmod(target, stat.S_IREAD)
+    seen = _windows_replace(monkeypatch)
+    try:
+        write_text_atomic(target, "new\n", allow_read_only=True)
+        assert seen == ["writable"]
+        assert target.read_text(encoding="utf-8") == "new\n"
+        assert stat.S_IMODE(target.stat().st_mode) & stat.S_IWRITE  # writable, as documented
+        assert _names(tmp_path) == ["sources.yml"]
+    finally:
+        os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_windows_failed_swap_puts_the_read_only_flag_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "sources.yml"
+    target.write_text("old\n", encoding="utf-8")
+    os.chmod(target, stat.S_IREAD)
+    before = stat.S_IMODE(target.stat().st_mode)
+    seen = _windows_replace(monkeypatch, held_open=True)
+    try:
+        with pytest.raises(PermissionError):
+            write_text_atomic(target, "new\n", allow_read_only=True)
+        assert seen and set(seen) == {"writable"}  # every try saw the flag cleared
+        assert target.read_text(encoding="utf-8") == "old\n"
+        assert stat.S_IMODE(target.stat().st_mode) == before
+        assert _names(tmp_path) == ["sources.yml"]
+    finally:
+        os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+
+
+@pytest.mark.parametrize("allow_read_only", [True, False])
+def test_windows_a_writable_target_is_never_chmodded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_read_only: bool
+) -> None:
+    target = tmp_path / "sources.yml"
+    target.write_text("old\n", encoding="utf-8")
+    _windows_replace(monkeypatch)
+    real_chmod = os.chmod
+    chmodded: list[str] = []
+
+    def chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        chmodded.append(Path(path).name)
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", chmod)
+    write_text_atomic(target, "new\n", allow_read_only=allow_read_only)
+    assert "sources.yml" not in chmodded  # only the temporary file's mode is set
+    assert target.read_text(encoding="utf-8") == "new\n"
+
+
+def test_windows_read_only_without_allow_is_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "locked.yml"
+    target.write_text("old\n", encoding="utf-8")
+    os.chmod(target, stat.S_IREAD)
+    seen = _windows_replace(monkeypatch)
+    try:
+        with pytest.raises(PermissionError):
+            write_text_atomic(target, "new\n")
+        assert seen == []
+        assert stat.S_IMODE(target.stat().st_mode) & stat.S_IWRITE == 0
+        assert target.read_text(encoding="utf-8") == "old\n"
+        assert _names(tmp_path) == ["locked.yml"]
+    finally:
+        os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
