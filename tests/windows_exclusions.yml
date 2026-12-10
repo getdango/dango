@@ -109,6 +109,8 @@ tests:
     - test_unreadable_file_is_never_rewritten[utf16_with_bom-set]
     - test_unreadable_file_is_never_rewritten[utf16_without_bom-set]
   file name uses characters Windows does not allow:
+    tests/unit/test_file_sync_hostkey.py:
+    - TestRemoteSshKnownHosts::test_remote_ssh_refuses_known_hosts_path_with_quote
     tests/unit/test_csv_date_checks.py:
     - TestWarningText::test_a_newline_in_a_file_name_does_not_split_the_line
     tests/unit/test_scripts_unisolated_label.py:
@@ -754,32 +756,25 @@ tests:
     - test_restore_moves_wal_aside_when_safety_backup_failed
     - test_restore_skips_missing_optional_files
     tests/unit/test_backup_coverage.py:
-    - "test_backup_skips_symlinks_out_of_writable_trees[server]"
+    - test_backup_skips_symlinks_out_of_writable_trees
     - test_data_symlink_to_foreign_directory_fails_the_backup
-    - "test_data_symlink_to_service_user_storage_is_backed_up[server]"
-    - "test_data_uploads_in_backup[server]"
-    - "test_dlt_pipelines_not_in_backup[server]"
+    - test_data_symlink_to_service_user_storage_is_backed_up
+    - test_data_uploads_in_backup
+    - test_dlt_pipelines_not_in_backup
     - test_server_backup_checkpoints_every_database
-    - "test_wal_files_excluded_from_archive[server]"
+    - test_wal_files_excluded_from_archive
     tests/unit/test_backup_restore_archive_safety.py:
     - test_server_restore_sanitizes_into_private_dir_outside_staging
     - test_spaces_restore_removes_staging_when_service_stop_fails
     tests/unit/test_backup_restore_coverage.py:
-    - "test_restore_brings_back_new_backup_contents[server]"
-    - "test_restore_brings_back_new_backup_contents[spaces]"
+    - test_restore_brings_back_new_backup_contents
     - test_restore_moves_live_pipeline_state_aside
-    - "test_restore_never_disables_auth_on_server[server]"
-    - "test_restore_never_disables_auth_on_server[spaces]"
-    - "test_restore_old_archive_layout_still_works[server]"
-    - "test_restore_old_archive_layout_still_works[spaces]"
-    - "test_restore_on_server_keeps_live_auth_when_archive_has_none[server]"
-    - "test_restore_on_server_keeps_live_auth_when_archive_has_none[spaces]"
-    - "test_restore_on_server_restores_auth_yml_that_keeps_auth_on[server]"
-    - "test_restore_on_server_restores_auth_yml_that_keeps_auth_on[spaces]"
-    - "test_restore_refuses_oversized_auth_yml[server]"
-    - "test_restore_refuses_oversized_auth_yml[spaces]"
-    - "test_restore_still_removes_warehouse_wal_after_list_change[server]"
-    - "test_restore_still_removes_warehouse_wal_after_list_change[spaces]"
+    - test_restore_never_disables_auth_on_server
+    - test_restore_old_archive_layout_still_works
+    - test_restore_on_server_keeps_live_auth_when_archive_has_none
+    - test_restore_on_server_restores_auth_yml_that_keeps_auth_on
+    - test_restore_refuses_oversized_auth_yml
+    - test_restore_still_removes_warehouse_wal_after_list_change
     - test_restore_without_warehouse_keeps_live_pipeline_state
     - test_two_restores_in_one_second_do_not_nest_pipeline_state
     tests/unit/test_backup_restore_service_user.py:
@@ -788,6 +783,8 @@ tests:
     - test_server_restore_writes_project_files_as_service_user
     tests/unit/test_destroy_mount_guard.py:
     - test_a_check_that_cannot_run_refuses
+    - test_a_failed_delete_is_not_reported_as_destroyed
+    - test_a_lost_connection_is_not_reported_as_destroyed
     - test_a_mount_appearing_before_userdel_keeps_the_user
     - test_a_mount_appearing_during_the_docker_teardown_keeps_the_files
     - test_a_mount_refuses_before_anything_is_stopped_or_deleted
@@ -808,6 +805,7 @@ tests:
     - test_a_rerun_completes_after_an_interrupted_file_removal
     - test_a_server_without_docker_or_volume_data_is_destroyed
     - test_a_stack_is_torn_down_and_other_projects_are_left_alone
+    - test_a_stack_under_this_projects_other_names_is_found
     - test_a_stopped_container_alone_is_reported
     - test_a_stopped_docker_daemon_is_not_a_destroy
     - test_a_volume_that_survives_a_successful_down_is_reported
@@ -861,34 +859,13 @@ tests:
     - test_private_dir_command_refuses_untrusted_srv_root
     - test_successful_restore_does_not_log_a_reapply_failure
     tests/unit/test_restore_leftover_mounts.py:
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore--remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore--sweep]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks-remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks-sweep]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/back\\\\040literal-remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/back\\\\040literal-sweep]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/back\\\\slash-remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/back\\\\slash-sweep]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/caf\\xe9-remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/caf\\xe9-sweep]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/ext-remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/ext-sweep]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/line\\nbreak-remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/line\\nbreak-sweep]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/tab\\there-remove]"
-    - "test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed[restore-notebooks/tab\\there-sweep]"
+    - test_a_leftover_with_a_mount_is_kept_and_the_others_are_removed
     - test_an_unreadable_mount_table_keeps_every_leftover
     - test_mounts_above_or_beside_do_not_keep_a_leftover
     - test_server_restore_with_a_mounted_leftover_still_succeeds
     tests/unit/test_restore_mount_guard.py:
     - test_a_missing_mount_table_refuses_the_replace_on_linux
-    - "test_a_mount_inside_the_directory_refuses_the_replace[project-back\\\\040literal]"
-    - "test_a_mount_inside_the_directory_refuses_the_replace[project-back\\\\slash]"
-    - "test_a_mount_inside_the_directory_refuses_the_replace[project-caf\\xe9]"
-    - "test_a_mount_inside_the_directory_refuses_the_replace[project-ext]"
-    - "test_a_mount_inside_the_directory_refuses_the_replace[project-line\\nbreak]"
-    - "test_a_mount_inside_the_directory_refuses_the_replace[project-sub/deeper/mnt]"
-    - "test_a_mount_inside_the_directory_refuses_the_replace[project-tab\\there]"
+    - test_a_mount_inside_the_directory_refuses_the_replace
     - test_a_mount_table_that_cannot_be_read_refuses_the_replace
     - test_a_symlinked_directory_is_renamed_as_a_link
     - test_a_symlinked_project_path_is_resolved_before_comparing
@@ -898,6 +875,7 @@ tests:
     - test_the_server_script_prints_each_warning_as_one_marked_line
     - test_the_server_script_turns_an_exception_into_one_marked_line
     tests/unit/test_restore_rename_guard.py:
+    - test_a_rename_that_fails_changes_nothing
     - test_failed_copy_renames_the_old_directory_back
     - test_ordinary_restore_renames_the_old_directory
     tests/unit/test_restore_staging_private.py:
@@ -925,16 +903,11 @@ tests:
     - test_the_sync_lock_holder_alone_does_not_keep_the_site_down
     tests/unit/test_source_lock_root_handover.py:
     - test_a_lock_file_with_a_second_name_is_not_handed_over
-    - "test_what_root_makes_for_a_lock_goes_to_the_projects_owner[0-1000-3]"
+    - test_what_root_makes_for_a_lock_goes_to_the_projects_owner
   "server-only module or POSIX call (fcntl, resource, getuid, mkfifo) that Windows does not have. Reopen: never for server-only code; the module becomes portable":
     tests/unit/test_backup_coverage.py:
     - test_backup_skips_device_symlinks
-    - "test_backup_skips_symlinks_out_of_writable_trees[scheduled]"
-    - "test_data_symlink_to_service_user_storage_is_backed_up[scheduled]"
-    - "test_data_uploads_in_backup[scheduled]"
-    - "test_dlt_pipelines_not_in_backup[scheduled]"
     - test_scheduled_backup_checkpoints_scheduler_db
-    - "test_wal_files_excluded_from_archive[scheduled]"
     tests/unit/test_backup_restore_archive_safety.py:
     - test_spaces_restore_never_uses_predictable_tmp_staging
     - test_spaces_restore_refuses_archive_with_link_member
@@ -997,10 +970,14 @@ tests:
   "journey harness fakes: dango/python/docker stand-ins are .cmd shims that cannot carry a multi-line -c argument, the installer step runs install.sh with bash, and fake servers are tracked by POSIX sessions and SIGTERM. Reopen: the fakes become a Windows-capable launcher (exe or py shim)":
     tests/unit/test_first_user_journey.py:
     - test_all_steps_pass_and_docker_is_skipped_by_default
+    - test_children_get_plain_terminal_settings
+    - test_children_get_utf8_stdio_but_keep_platform_file_encodings
+    - test_csv_is_utf8_with_lf_and_non_ascii_round_trips_into_the_log
     - test_bare_dango_name_is_resolved_on_path_and_its_venv_python_is_used
     - test_count_step_fails_when_the_non_ascii_value_was_mangled
     - test_count_step_fails_when_the_table_has_too_few_rows
     - test_count_step_fails_when_there_is_no_people_table
+    - test_existing_empty_workdir_is_accepted
     - test_failed_step_skips_dependents_and_exits_one
     - test_ports_are_changed_from_the_defaults_and_distinct
     - test_ports_option_sets_the_ports_the_project_uses
@@ -1012,28 +989,28 @@ tests:
     - test_web_child_that_ignores_terminate_is_killed
     - test_web_is_started_twice_and_every_process_and_the_port_are_gone
     tests/unit/test_first_user_journey_commands.py:
-    - "test_a_failing_command_fails_exactly_its_step[count-1]"
-    - "test_a_failing_command_fails_exactly_its_step[count-2]"
-    - "test_a_failing_command_fails_exactly_its_step[set-ports]"
-    - "test_a_failing_command_fails_exactly_its_step[sync-2]"
-    - "test_a_failing_command_fails_exactly_its_step[web-2]"
+    - test_a_failing_command_fails_exactly_its_step
     - test_a_failing_docker_step_command_fails_the_docker_step
-    - "test_a_hanging_command_times_out_in_exactly_its_step[set-ports]"
-    - "test_a_hanging_command_times_out_in_exactly_its_step[sync-2]"
+    - test_a_hanging_command_times_out_in_exactly_its_step
     tests/unit/test_first_user_journey_docker.py:
     - test_a_foreign_container_with_the_same_project_label_does_not_count_as_ours
     - test_a_stack_with_no_containers_while_running_cannot_pass
     - test_a_volume_that_existed_before_a_successful_start_survives_and_the_step_passes
     - test_containers_left_after_stop_fail_the_step_and_are_removed
     - test_containers_of_another_working_dir_are_neither_removed_nor_ignored
+    - test_docker_is_skipped_not_failed_when_init_failed
+    - test_docker_ps_failure_is_a_fail_not_zero_containers
     - test_docker_step_passes_and_leaves_nothing_behind
+    - test_docker_volume_ls_failure_is_a_fail
     - test_platform_is_started_on_the_ports_written_to_project_yml
     - test_platform_port_still_open_after_stop_fails_the_step
     - test_platform_port_that_never_answers_after_start_fails_the_step
+    - test_project_name_comes_from_the_compose_helper_not_a_guess
     - test_start_failure_fails_and_stop_is_still_called
     - test_status_failure_fails_and_stop_is_still_called
     - test_undecodable_docker_output_does_not_abort_the_cleanup
     - test_volumes_created_by_this_run_are_removed
+    - test_volumes_that_existed_before_a_failed_start_are_kept
     tests/unit/test_first_user_journey_installer.py:
     - test_error_text_in_a_successful_installer_run_fails_the_step
     - test_failed_installer_fails_the_step_and_skips_the_rest
@@ -1056,3 +1033,6 @@ tests:
   "a killed child stays listed by psutil while its Popen handle is open (Windows keeps the process object; the helper documents zombies as alive). Reopen: pid_alive learns to treat an exited process as dead on Windows":
     tests/unit/test_pid_alive.py:
     - test_helper_live_child_alive_then_dead
+  "sends a real SIGINT/SIGTERM to a child process: Windows send_signal cannot send SIGINT and terminate() is TerminateProcess, so the child never sees a catchable signal. Reopen: the test sends CTRL_BREAK_EVENT to a new process group":
+    tests/unit/test_file_source_real_signal.py:
+    - test_real_signal_in_a_file_load_is_an_interrupt_and_keeps_the_previous_data

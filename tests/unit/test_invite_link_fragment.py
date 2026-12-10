@@ -29,7 +29,9 @@ from tests.unit.test_web_auth_invite import (
 pytestmark = pytest.mark.unit
 
 PASSWORD = "Correct-Horse-Battery-9"
-_TOKEN_IN_LINK = re.compile(r"/invite/#([A-Za-z0-9_-]+)")
+# 43 characters = 32 random bytes; the length stops the match where the console writes no colour
+# codes (Windows) and the text after the link is joined onto it
+_TOKEN_IN_LINK = re.compile(r"/invite/#([A-Za-z0-9_-]{43})")
 
 
 def _token_of(link: str) -> str:
