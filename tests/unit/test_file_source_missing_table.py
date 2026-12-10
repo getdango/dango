@@ -244,6 +244,43 @@ def test_every_recorded_file_changed_rebuilds_a_complete_table(kind, uploads, ru
     ]
 
 
+@pytest.mark.parametrize(
+    "broken",
+    [b"\xff\xfe\x00garbage\x00\n", b"id,item\n2,b,extra,fields\n"],
+    ids=["not-utf8", "too-many-fields"],
+)
+def test_a_recorded_file_that_fails_to_reload_loads_again_once_restored(
+    kind, uploads, runner, tmp_path, broken
+) -> None:
+    """Every recorded file changed, so the table is rebuilt, but b.csv fails: it has no rows
+    anywhere, so its record must not stay `loaded`. Restored from a backup that keeps its size
+    and mtime (cp -p, rsync -a, unzip), it loads again instead of being skipped as unchanged."""
+    src = _source(kind, uploads)
+    a = _put(uploads, "one/a.csv", ["1,a"])
+    b = _put(uploads, "one/b.csv", ["2,b"])
+    assert _sync(runner, src)["status"] == "success"
+    backup = tmp_path / "b_backup.csv"
+    shutil.copy2(b, backup)
+    _drop_table(runner)
+    _put(uploads, "one/a.csv", ["1,a", "11,k"])
+    bump_mtime(a)
+    b.write_bytes(broken)
+    bump_mtime(b)
+
+    failed = _sync(runner, src)
+
+    assert failed["status"] in ("partial", "error")
+    assert "b.csv" in [f["file"] for f in failed.get("failed_files", [])]
+    assert _rows(runner) == [(1, "a", "a.csv"), (11, "k", "a.csv")]
+
+    shutil.copy2(backup, b)  # the user's restore keeps the original size and mtime
+    result = _sync(runner, src)
+
+    assert result["status"] == "success", result.get("error")
+    assert _rows(runner) == [(1, "a", "a.csv"), (2, "b", "b.csv"), (11, "k", "a.csv")]
+    assert _records(runner)["one/b.csv"] in ("loaded", "updated")
+
+
 def test_a_first_sync_beside_an_excel_lock_file_loads(kind, uploads, runner) -> None:
     """Control: a lock file left out of the listing was never loaded, so it has no rows to miss."""
     src = _source(kind, uploads)

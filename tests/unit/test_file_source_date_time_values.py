@@ -348,6 +348,21 @@ DECLARED_CASES = [
         ("d", "2024-01-07"),
         "2024-01-07 25:00:00",
     ),
+    # a second column of the declared kind that the format does not convert (ISO values under a
+    # local-layout format, or a value the format cannot read) is read by DuckDB's own parser
+    (
+        {"timestamp_format": "%d/%m/%Y %H:%M"},
+        ("ts", "TIMESTAMP", "07/01/2024 10:00"),
+        ("z", "2024-01-07 10:00:00"),
+        "2024-01-07 24:00:00",
+    ),
+    (
+        {"timestamp_format": "%d/%m/%Y %H:%M"},
+        ("ts", "TIMESTAMP", "07/01/2024 10:00"),
+        ("z", "2024-01-07 10:00:00"),
+        "2024-01-07 10:00:00.1234567",
+    ),
+    ({"date_format": "%Y-%m-%d"}, ("d", "DATE", "2024-01-07"), ("e", "2024-01-08"), "epoch"),
 ]
 
 
@@ -355,7 +370,15 @@ DECLARED_CASES = [
 @pytest.mark.parametrize(
     ("declared", "own", "other", "odd"),
     DECLARED_CASES,
-    ids=["ts-24h", "ts-7-digits", "time-zone", "date-invalid-time"],
+    ids=[
+        "ts-24h",
+        "ts-7-digits",
+        "time-zone",
+        "date-invalid-time",
+        "same-kind-ts-24h",
+        "same-kind-ts-7-digits",
+        "same-kind-date-epoch",
+    ],
 )
 def test_a_declared_format_still_checks_the_other_date_and_time_columns(
     tmp_path: Path, declared: dict, own: tuple, other: tuple, odd: str, rows: int
