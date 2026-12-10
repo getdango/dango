@@ -42,7 +42,7 @@ _ROW = "__dango_row"  # alias of a whole row of the file
 _NONE = "(empty)"  # how sniff_csv shows that no quote or escape character was found
 _TIME_KINDS = ("DATE", "TIMESTAMP", "TIME")
 # a time (minutes or seconds, a fraction) followed by more than spaces: a zone or other text
-_AFTER_TIME = ":[0-9]{2}([.][0-9]*)?[[:space:]]*[^[:space:]0-9.:]"
+_AFTER_TIME = ":[0-9]+([.][0-9]*)?[[:space:]]*[^[:space:]0-9.:]"
 _PAST_MICROSECONDS = "[.][0-9]{6}[0-9]*[1-9]"  # a digit DuckDB drops (it keeps microseconds)
 _CONVERTING = re.compile(r'Error when converting column "(.*?)"\. Could not convert')
 
