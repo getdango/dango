@@ -124,9 +124,10 @@ def hard_kill(code: int = KILL_EXIT_CODE) -> NoReturn:
     No ``finally``, ``except`` or atexit handler runs, and no library's own shutdown code either.
     On POSIX ``os._exit`` is such a kill. On Windows it is not: it calls ExitProcess, which stops
     the other threads (a dlt load worker, a DuckDB thread) wherever they are and then runs the
-    shutdown code of every loaded library against that half-stopped state; now and then that code
-    fails with an access violation, and the process ends with 0xC0000005 instead of *code* after the
-    point was reached. TerminateProcess, what a real kill on Windows does, runs none of it.
+    shutdown code of every loaded library against that half-stopped state. Now and then DuckDB's
+    shutdown code frees an object that a stopped thread left half-built, fails with an access
+    violation, and the process ends with 0xC0000005 instead of *code*, after the point was reached.
+    TerminateProcess, what a real kill on Windows does, runs none of that code.
     """
     sys.stdout.flush()
     if sys.platform == "win32":
