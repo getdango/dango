@@ -182,19 +182,21 @@ def make_duckdb(path: Path, value: str) -> None:
 def make_duckdb_with_leftover_wal(path: Path) -> Path:
     """Create a live DuckDB whose last write (table ``live_only``) exists only in its WAL.
 
-    The writer process is hard-killed (``os._exit``) so no checkpoint runs, as after a crash.
+    The writer process is hard-killed (``hard_kill``) so no checkpoint runs, as after a crash.
     Returns the WAL path.
     """
     make_duckdb(path, "live")
     script = (
-        "import duckdb, os, sys\n"
+        "import duckdb, sys\n"
+        "from tests.factories.failure_injection import hard_kill\n"
         "c = duckdb.connect(sys.argv[1])\n"
         "c.execute('PRAGMA disable_checkpoint_on_shutdown')\n"
         "c.execute(\"SET wal_autocheckpoint='1GB'\")\n"
         "c.execute('CREATE TABLE live_only AS SELECT 1 AS x')\n"
-        "os._exit(0)\n"
+        "hard_kill(0)\n"
     )
-    subprocess.run([sys.executable, "-c", script, str(path)], check=True)
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    subprocess.run([sys.executable, "-c", script, str(path)], env=env, check=True)
     wal = Path(f"{path}.wal")
     assert wal.exists(), "fixture failed to leave a DuckDB WAL behind"
     return wal

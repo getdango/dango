@@ -23,6 +23,7 @@ from tests.factories.failure_cases import (
     References,
     Scenario,
     check_after_run,
+    child_end,
     read_live,
     references,
     run_case,
@@ -115,6 +116,12 @@ def test_a_hard_kill_ends_with_its_code_and_runs_no_cleanup(tmp_path: Path) -> N
             assert con.execute("SELECT x FROM t").fetchall() == [(1,)]  # committed: kept
         finally:
             con.close()
+
+
+def test_a_child_that_did_not_end_at_its_point_is_reported_with_its_code() -> None:
+    # callers read an empty text as success, so a crash must never produce one
+    assert "0xc0000005" in child_end(0xC0000005, "last line")
+    assert "without reaching the point" in child_end(0, "")
 
 
 def test_a_kill_inside_a_transaction_keeps_nothing_of_it(tmp_path: Path) -> None:
