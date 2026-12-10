@@ -394,6 +394,38 @@ class TestALinkIsNeverDeletedThrough:
         assert resp.status_code == 403
         assert real.read_text() == "id\n3\n"
 
+    def test_a_link_the_pattern_does_not_match_is_refused(self, tmp_path: Path) -> None:
+        # its target is a source file, but the link itself is not one
+        root = _project(tmp_path)
+        real = _write(root / "data" / "a.csv", "id\n7\n")
+        _link(root / "data" / "zlink.csv", real)
+
+        resp = _delete(_client(root, pattern="a*.csv"), root / "data" / "zlink.csv")
+
+        assert resp.status_code == 403
+        assert (root / "data" / "zlink.csv").is_symlink()
+        assert real.read_text() == "id\n7\n"
+
+    def test_a_listed_folder_that_is_not_the_source_folder_is_ignored(self, tmp_path: Path) -> None:
+        from fastapi import HTTPException
+
+        from dango.web.source_file_guard import check_deletable_source_file
+
+        root = _project(tmp_path)
+        _write(root / "data" / "a.csv", "id\n7\n")
+        other = _write(root / "other" / "a.csv", "id\n8\n")
+
+        with pytest.raises(HTTPException):
+            check_deletable_source_file(
+                other,
+                source_dir=(root / "data").resolve(),
+                file_pattern="*.csv",
+                project_root=root.resolve(),
+                warehouse_path=(root / "data" / "warehouse.duckdb").resolve(),
+                listed_dir=root / "other",
+            )
+        assert other.read_text() == "id\n8\n"
+
     def test_a_source_folder_that_is_itself_a_link_keeps_its_files_deletable(
         self, tmp_path: Path
     ) -> None:

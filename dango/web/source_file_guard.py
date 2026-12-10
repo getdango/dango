@@ -4,19 +4,81 @@ Decides whether a file may be deleted through a file source (CSV / local files).
 
 Only the source's own input files qualify: right format, matching the source's file pattern, and
 never the warehouse, its sidecar files or application state.
+
+A link is never deleted through: removing a link (symlink) removes the link, never the file it
+points to, and a path that reaches its file through a linked folder (symlink or Windows junction)
+inside the source folder is refused, because removing it would remove the real file under another
+name. The real file stays deletable by its own path.
 """
 
 from __future__ import annotations
 
+import os
+from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import HTTPException
 
+from dango.utils import link_safe_read
+
 _DATABASE_SUFFIXES: frozenset[str] = frozenset({".duckdb", ".wal", ".db", ".sqlite"})
+
+
+@dataclass(frozen=True)
+class DeletableFile:
+    """What one delete removes.
+
+    ``path`` is the directory entry to remove: the requested path itself, never a link's target.
+    ``row_name`` is the ``_dango_filename`` whose rows go with it, or None when no rows may be
+    deleted (a link sharing its file name with another file of the source: those rows are the
+    other file's).
+    """
+
+    path: Path
+    row_name: str | None
 
 
 def _refuse(detail: str) -> HTTPException:
     return HTTPException(status_code=403, detail=detail)
+
+
+def _relative_to_source(
+    file_path: Path, source_dir: Path, listed_dir: Path | None
+) -> tuple[Path, Path]:
+    """The source folder as the request writes it, and the requested path below it (no link
+    followed)."""
+    if ".." in file_path.parts:
+        raise _refuse("A path with '..' cannot be deleted; use the path the file list shows")
+    requested = Path(os.path.abspath(file_path))
+    bases = [source_dir]
+    if listed_dir is not None and Path(listed_dir).resolve() == source_dir:
+        bases.insert(0, Path(os.path.abspath(listed_dir)))
+    for base in bases:
+        try:
+            return base, requested.relative_to(base)
+        except ValueError:
+            continue
+    raise _refuse(
+        "This path reaches the source folder through a link; delete the file by the path "
+        "the file list shows"
+    )
+
+
+def _check_no_linked_folder(source_root: Path, relative: Path) -> None:
+    """Refuse a path whose folder below the source folder is a link or junction."""
+    current = source_root
+    for part in relative.parts[:-1]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            raise HTTPException(status_code=404, detail="File not found") from None
+        if link_safe_read.is_link(info):
+            raise _refuse(
+                f"This path goes through the linked folder '{part}', so deleting it would delete "
+                "the real file it points to. Delete the real file by its own path, or remove "
+                "the folder link on disk."
+            )
 
 
 def check_deletable_source_file(
@@ -26,14 +88,21 @@ def check_deletable_source_file(
     file_pattern: str,
     project_root: Path,
     warehouse_path: Path,
-) -> Path:
-    """Return the resolved path of *file_path* if it may be deleted, else raise HTTP 403.
+    listed_dir: Path | None = None,
+) -> DeletableFile:
+    """Return what deleting *file_path* removes if it may be deleted, else raise HTTP 403.
 
-    ``source_dir`` and ``warehouse_path`` must already be resolved.
+    ``source_dir`` and ``warehouse_path`` must already be resolved. ``listed_dir`` is the source
+    folder as configured (before links are resolved), the form the file list shows paths in.
     """
-    resolved = file_path.resolve()
+    source_root, relative = _relative_to_source(file_path, source_dir, listed_dir)
+    _check_no_linked_folder(source_root, relative)
+    entry = source_root / relative
+
+    resolved = entry.resolve()
     if not resolved.is_file():
         raise HTTPException(status_code=404, detail="File not found")
+    entry_is_link = link_safe_read.is_link(os.lstat(entry))
 
     warehouse_name = warehouse_path.name
     if (
@@ -56,9 +125,13 @@ def check_deletable_source_file(
     if resolved.suffix.lower() not in SUPPORTED_READ_FUNCTIONS:
         raise _refuse("This file type is not an input file of the source")
     listing = list_source_files(source_dir, file_pattern, SUPPORTED_READ_FUNCTIONS)
-    matched = [*listing.files, *listing.kept, *listing.duplicates]
-    loaded = {Path(match).resolve() for match in matched}
-    if resolved not in loaded:
+    matched = {Path(match) for match in [*listing.files, *listing.kept, *listing.duplicates]}
+    # The entry itself must be listed (a link by its own path), not only the file it points to
+    if source_dir / relative not in matched:
         raise _refuse("This file is not one the source loads (directory and file pattern)")
 
-    return resolved
+    row_name: str | None = entry.name
+    if entry_is_link and any(m.name == entry.name and m != source_dir / relative for m in matched):
+        # Rows are tracked by file name: these rows are the other file's
+        row_name = None
+    return DeletableFile(path=entry, row_name=row_name)

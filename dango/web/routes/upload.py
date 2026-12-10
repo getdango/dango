@@ -463,9 +463,10 @@ async def delete_csv_file(
         default_pattern = "*" if source_type == "local_files" else "*.csv"
         file_pattern = source_dir_config.get("file_pattern", default_pattern)
 
-        # Resolve source directory relative to project root
-        source_dir = project_root / read_directory(project_root, source_directory)
-        source_dir = source_dir.resolve()
+        # Resolve source directory relative to project root (the file list shows paths under
+        # the folder as configured, before links are resolved)
+        listed_dir = project_root / read_directory(project_root, source_directory)
+        source_dir = listed_dir.resolve()
 
         try:
             file_to_delete.resolve().relative_to(source_dir)
@@ -482,14 +483,17 @@ async def delete_csv_file(
         duckdb_path_resolved = duckdb_path.resolve()
 
         # Only the source's own input files: never the warehouse, its sidecars, application
-        # state, or a file outside the source's formats and pattern.
-        file_to_delete = check_deletable_source_file(
+        # state, or a file outside the source's formats and pattern. A link is removed itself,
+        # never the file it points to; a path through a linked folder is refused.
+        deletable = check_deletable_source_file(
             file_to_delete,
             source_dir=source_dir,
             file_pattern=file_pattern,
             project_root=project_root,
             warehouse_path=duckdb_path_resolved,
+            listed_dir=listed_dir,
         )
+        file_to_delete = deletable.path
 
         # Delete data from database FIRST (before deleting file)
         # This ensures data is cleaned up immediately and user sees instant feedback
@@ -546,10 +550,14 @@ async def delete_csv_file(
                 > 0
             )
 
-            if table_exists:
+            if table_exists and deletable.row_name is None:
+                # a link sharing its name with another file of the source: the rows are that
+                # file's, so they stay
+                logger.info(f"Keeping rows named {filename}: another source file has that name")
+            elif table_exists:
                 # DuckDB reports the affected row count as the DELETE's own result row
                 deleted = conn.execute(
-                    f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename]
+                    f"DELETE FROM {target_table} WHERE _dango_filename = ?", [deletable.row_name]
                 ).fetchone()
                 rows_deleted = deleted[0] if deleted else 0
                 logger.info(f"Deleted {rows_deleted} rows from {target_table}")
