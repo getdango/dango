@@ -17,7 +17,14 @@ import pytest
 
 from dango.config.models import CSVSourceConfig
 from dango.ingestion.csv_loader import CSVLoader
-from tests.unit.test_g4f2_csv_delete_guard import _client, _delete, _link, _project, _write
+from tests.unit.test_g4f2_csv_delete_guard import (
+    _client,
+    _delete,
+    _link,
+    _project,
+    _stop_patches,  # noqa: F401 - autouse: _client starts patches that must be stopped
+    _write,
+)
 
 pytestmark = pytest.mark.unit
 
