@@ -355,7 +355,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `cli/commands/oauth.py` | 940 | — (renamed from auth.py by TASK-093) |
 | `web/app.py` | 580 | — (background Metabase sync in v1.0.1) |
 | `web/helpers.py` | 1153 | — (extracted from app.py by TASK-085) |
-| `ingestion/csv_loader.py` | 2264 | — |
+| `ingestion/csv_loader.py` | 2316 | — |
 | `platform/sync_process.py` | 682 | — (subprocess launch + crash handling) |
 | `platform/scheduling/jobs.py` | 1654 | — (module-level job functions) |
 | `utils/db_health.py` | 654 | — (R5-N5: unified orphan detection from cli/db_helpers.py) |

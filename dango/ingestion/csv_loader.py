@@ -24,6 +24,7 @@ from dango.ingestion.csv_date_types import DateReading
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
 from dango.ingestion.csv_late_values import (
+    TIME_KINDS,
     changed_dates_and_times,
     converting_column,
     csv_text_columns,
@@ -139,6 +140,7 @@ class CSVLoader:
         self.failed_files: list[dict[str, str]] = []
         self.empty_files: list[str] = []  # new files read with no rows
         self._date_reads: dict[str, str] = {}  # CSV files read with their declared date format
+        self._declared_kinds: set[str] = set()  # DATE / TIMESTAMP read by a declared format
         # files that cannot load as they are: dates that do not match the declared format, a
         # reserved column name, a row with more fields than the header
         self._date_failures: dict[str, Exception] = {}
@@ -413,6 +415,17 @@ class CSVLoader:
 
         # Create table on first run
         table_exists = self._check_table_exists(conn, target_schema, table_name)
+        unchanged = {f for f, _m in classified["unchanged"]}
+        missing = sorted((unchanged | set(listing.kept)) & loaded_paths)
+        if not table_exists and missing:
+            # Files recorded as loaded keep no row once the table is gone: a table made from this
+            # run's files alone would lack theirs. Refused before any write.
+            try:
+                return self._missing_table_result(
+                    conn, source_name, target_schema, table_name, missing
+                )
+            finally:
+                conn.close()
 
         # PRE-VALIDATE: Check ALL file schemas match before loading ANY data
         # This prevents partial data loading when schema mismatches exist
@@ -584,15 +597,16 @@ class CSVLoader:
                     return blocked
 
             # Delete removed files (one transaction each); a failed one is named, the load is
-            # partial and the next sync tries again. With no table there is no row to remove:
-            # only the record is marked, not counted, so the missing table is still reported.
-            has_table = self._check_table_exists(conn, target_schema, table_name)
+            # partial and the next sync tries again. A table missing at the start (none now, or
+            # made in this run from this run's files) holds no row of a removed file: only the
+            # record is marked, not counted (a same-named file just loaded keeps its rows).
+            own_rows = table_exists and self._check_table_exists(conn, target_schema, table_name)
             for filepath in classified["deleted"]:
                 if (
                     self._remove_gone_file(
-                        conn, filepath, target_table if has_table else None, record
+                        conn, filepath, target_table if own_rows else None, record
                     )
-                    and has_table
+                    and own_rows
                 ):
                     stats["deleted"] += 1
 
@@ -671,6 +685,37 @@ class CSVLoader:
             conn.close()
             raise
 
+    def _missing_table_result(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        source_name: str,
+        target_schema: str,
+        table_name: str,
+        missing: list[str],
+    ) -> dict[str, Any]:
+        """The result of a sync refused because the table is gone while *missing* (files still
+        recorded as loaded) have no rows anywhere in it; a full refresh loads every file again."""
+        from dango.ingestion.refresh_leftovers import missing_table_error
+
+        message = None
+        if target_schema == f"raw_{source_name}" and table_name == source_name:
+            message = missing_table_error(conn, self.project_root, source_name, len(missing))
+        message = message or (
+            f"{len(missing)} file(s) are recorded as loaded, but the table "
+            f"{target_schema}.{table_name} does not exist. Run 'dango sync {source_name} "
+            "--full-refresh' to load the files again."
+        )
+        console.print(f"  [red]✗ {escape(message)}[/red]")
+        return {
+            "status": "error",
+            "error": message,
+            "new": 0,
+            "updated": 0,
+            "deleted": 0,
+            "skipped": len(missing),
+            "total_rows": 0,
+        }
+
     def _prepare_dates(
         self,
         conn: duckdb.DuckDBPyConnection,
@@ -695,6 +740,8 @@ class CSVLoader:
         )
         self._date_reads, self._date_failures = plan.reads, plan.failures
         self._date_rereads = plan.rereads
+        declared = (("DATE", config.date_format), ("TIMESTAMP", config.timestamp_format))
+        self._declared_kinds = {kind for kind, fmt in declared if fmt}
         self.date_warnings, self.dates_scanned = plan.warnings, plan.scanned
         for message in self.date_warnings:
             console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
@@ -782,8 +829,15 @@ class CSVLoader:
                         big=is_big_enough(filepath),
                         dates=filepath not in self._date_reads,
                     )
-                    if filepath not in self._date_reads:
-                        text |= self._changed_times(conn, filepath, types, text)
+                    # DuckDB's own date/time reads (a declared format reads only its own kind)
+                    own = self._declared_kinds if filepath in self._date_reads else set()
+                    times = {
+                        column: kind
+                        for column, kind in types.items()
+                        if kind in TIME_KINDS and kind not in own and column not in text
+                    }
+                    if times:
+                        text |= self._changed_times(conn, filepath, types, times)
                     if text:
                         self._text_columns[filepath] = text
                         self._fails_only[filepath] = fails_only
@@ -796,16 +850,14 @@ class CSVLoader:
         conn: duckdb.DuckDBPyConnection,
         filepath: str,
         types: dict[str, str],
-        text: set[str],
+        times: dict[str, str],
     ) -> set[str]:
-        """The DATE, TIMESTAMP and TIME columns (not text yet) holding a value DuckDB's own read
-        changes, such as an invalid time it drops from a date; none if the file cannot be read
-        (its load then fails by name)."""
+        """The columns of *times* (DATE, TIMESTAMP or TIME, read by DuckDB's own parser) holding a
+        value that read changes, such as an invalid time it drops from a date; none if the file
+        cannot be read (its load then fails by name)."""
         try:
             return changed_dates_and_times(
-                conn,
-                self._read_source(filepath, dict.fromkeys(types, TEXT)),
-                {column: kind for column, kind in types.items() if column not in text},
+                conn, self._read_source(filepath, dict.fromkeys(types, TEXT)), times
             )
         except duckdb.Error as exc:
             reraise_if_interrupt(exc)

@@ -11,7 +11,7 @@ file once more with them as text (one parallel pass); the file is then loaded wi
 exactly as written. Dango never picks another number or date type. DuckDB's own DATE, TIMESTAMP
 and TIME reads also change some values anywhere in the file without an error (a DATE drops an
 invalid time such as ``25:00:00``); ``changed_dates_and_times`` finds those columns of any CSV file
-read without a declared date format, and they are read as text too. A JSON file with a late value
+(a declared date format reads its own kind, so only the other kinds), and they are read as text too. A JSON file with a late value
 is read in full (``json_has_late_value``, the keys and types come from every row), and a JSON
 DOUBLE column holding such a whole number is read as text (``json_text_columns``). Level 1 module;
 local code, runs on Windows, macOS and Linux.
@@ -40,7 +40,7 @@ _LEADING_ZERO_DECIMAL = "[+-]?0[0-9].*"  # 007.5: DuckDB reads it as text in its
 _EXACT_IN_DOUBLE = 9007199254740992  # 2^53: every whole number up to it is exact in a DOUBLE
 _ROW = "__dango_row"  # alias of a whole row of the file
 _NONE = "(empty)"  # how sniff_csv shows that no quote or escape character was found
-_TIME_KINDS = ("DATE", "TIMESTAMP", "TIME")
+TIME_KINDS = ("DATE", "TIMESTAMP", "TIME")  # the types DuckDB itself parses as dates and times
 # a time (minutes or seconds, a fraction) followed by more than spaces: a zone or other text
 _AFTER_TIME = ":[0-9]+([.][0-9]*)?[[:space:]]*[^[:space:]0-9.:]"
 _PAST_MICROSECONDS = "[.][0-9]{6}[0-9]*[1-9]"  # a digit DuckDB drops (it keeps microseconds)
@@ -230,7 +230,7 @@ def changed_dates_and_times(
     text; every value of the file is checked in one read (aggregates only). Read those columns as
     text: every value then stays exactly as written. Raises the read's error.
     """
-    columns = [c for c, kind in file_types.items() if kind in _TIME_KINDS]
+    columns = [c for c, kind in file_types.items() if kind in TIME_KINDS]
     if not columns:
         return set()
     checks = []
