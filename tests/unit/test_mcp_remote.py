@@ -246,7 +246,7 @@ def test_remote_sync_builds_cli_command(deployed: Any, known_source: str) -> Non
         "backfill_days": 14,
     }
     expected = (
-        "cd / && runuser -u dango -- env DANGO_CLOUD_MODE=true DANGO_PROJECT_ROOT=/srv/dango/project DLT_DATA_DIR=/srv/dango/project/.dlt"
+        "cd / && runuser -u dango -- timeout --kill-after=60 3600 env DANGO_CLOUD_MODE=true DANGO_PROJECT_ROOT=/srv/dango/project DLT_DATA_DIR=/srv/dango/project/.dlt"
         " /srv/dango/venv/bin/python3 -I -m dango.platform.scheduling.sync_trigger "
         + shlex.quote(json.dumps(payload))
     )
@@ -265,7 +265,7 @@ def test_remote_sync_no_wait_uses_background_launcher(deployed: Any, known_sourc
     script = shlex.split(cmd)[2]
     assert script.startswith("cd / || {")
     assert (
-        "\nnohup runuser -u dango -- env DANGO_CLOUD_MODE=true DANGO_PROJECT_ROOT=/srv/dango/project DLT_DATA_DIR=/srv/dango/project/.dlt "
+        "\nnohup runuser -u dango -- timeout --kill-after=60 3600 env DANGO_CLOUD_MODE=true DANGO_PROJECT_ROOT=/srv/dango/project DLT_DATA_DIR=/srv/dango/project/.dlt "
         in script
     )
     assert "nohup cd" not in script and "> /dev/null 2>&1 &\n" in script
@@ -437,3 +437,38 @@ def test_failed_operation_still_disconnects(deployed: Any) -> None:
     ):
         assert "error" in mcp_remote.remote_history()
     assert deployed.ssh.disconnected
+
+
+_LIMITED = "runuser -u dango -- timeout --kill-after=60 3600 env DANGO_CLOUD_MODE=true"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("wait", [True, False])
+def test_remote_sync_runs_under_the_server_limit(
+    deployed: Any, known_source: str, wait: bool
+) -> None:
+    deployed.ssh = FakeSSH(lambda c: _res(stdout='{"status": "success", "duration_seconds": 3}'))
+    mcp_remote.remote_sync(known_source, wait=wait)
+    assert _LIMITED in deployed.ssh.commands[0][0]
+
+
+@pytest.mark.unit
+def test_remote_sync_stopped_at_the_limit_says_so(deployed: Any, known_source: str) -> None:
+    # 124: the limit passed and the sync ended on the stop signal
+    deployed.ssh = FakeSSH(lambda c: _res(stdout="Interrupted", code=124))
+    out = mcp_remote.remote_sync(known_source)
+    assert out["status"] == "failed"
+    assert "stopped at the 60-minute limit" in out["error"]
+    assert out["output"] == "Interrupted"
+
+
+@pytest.mark.unit
+def test_remote_sync_killed_on_the_server_is_unknown_and_names_the_limit(
+    deployed: Any, known_source: str
+) -> None:
+    # 137: killed, by the limit after its grace or by anything else: the outcome is unknown
+    deployed.ssh = FakeSSH(lambda c: _res(stderr="Killed", code=137))
+    out = mcp_remote.remote_sync(known_source)
+    assert out["status"] == "unknown"
+    assert "outcome unknown" in out["message"]
+    assert "stopped at the 60-minute limit" in out["message"]

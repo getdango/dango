@@ -17,12 +17,6 @@ whole_files:
   tests/unit/test_server_compose.py: server Docker compose helper and render (fcntl, getuid, root-owned files, bash); cannot be imported on Windows
 tests:
   POSIX signals / SIGALRM / process groups / fork (Windows has none of these):
-    tests/unit/test_dlt_extract_timeout.py:
-    - test_a_timeout_during_extract_ends_the_sync_instead_of_succeeding
-    tests/unit/test_dlt_timeout_thread.py:
-    - test_worker_thread_logs_not_enforced_warning
-    tests/unit/test_dlt_timeout_windows_line.py:
-    - test_with_alarm_present_emits_no_platform_record
     tests/unit/test_marimo_readiness.py:
     - test_cloud_readiness_probe_uses_base_path
     - test_local_readiness_probe_unchanged
@@ -64,7 +58,6 @@ tests:
     - test_source_row_count_posix_arms_a_two_second_alarm
     - test_stop_marimo_process_posix_sends_term_then_kill_to_the_group
     - test_stop_unready_process_posix_sends_term_then_kill_to_the_group
-    - test_sync_timeout_posix_arms_and_cancels_the_alarm
     tests/unit/test_scripts_wait_for_completion.py:
     - TestWaitForCompletionRace::test_wait_for_completion_requires_kill
   asserts POSIX file permission bits (Windows has no such modes):

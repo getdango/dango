@@ -8,7 +8,7 @@ Supports CSV, JSON, JSONL, and Parquet formats via DuckDB's native readers.
 import contextlib
 import os
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -24,6 +24,8 @@ from dango.ingestion.csv_date_types import DateReading
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
 from dango.ingestion.csv_late_values import (
+    TIME_KINDS,
+    changed_dates_and_times,
     converting_column,
     csv_text_columns,
     is_big_enough,
@@ -138,6 +140,7 @@ class CSVLoader:
         self.failed_files: list[dict[str, str]] = []
         self.empty_files: list[str] = []  # new files read with no rows
         self._date_reads: dict[str, str] = {}  # CSV files read with their declared date format
+        self._date_converted: dict[str, set[str]] = {}  # file -> columns a declared format reads
         # files that cannot load as they are: dates that do not match the declared format, a
         # reserved column name, a row with more fields than the header
         self._date_failures: dict[str, Exception] = {}
@@ -161,6 +164,8 @@ class CSVLoader:
         self.type_changes: list[str] = []  # live columns whose type the current load() changes
         self.dates_scanned = False  # the current load() looked at a CSV file's dates
         self._unreadable: set[str] = set()  # files pre-validation could not read (left out)
+        self._undeleted: set[str] = set()  # names of removed files whose rows could not be removed
+        self._delete_problem = ""  # why the last delete failed (fixed wording, no table content)
 
     def _record_failed_file(
         self, filepath: str, error: BaseException | None, reason: str | None = None
@@ -179,15 +184,36 @@ class CSVLoader:
         self.failed_files.append({"file": name, "reason": reason})
 
     @staticmethod
-    def _failed_files_error(failed: list[dict[str, str]]) -> str:
-        """One line naming the failed files and why (the source's `error` text)."""
+    def _failed_files_error(
+        failed: list[dict[str, str]], undeleted_names: Collection[str] = ()
+    ) -> str:
+        """One line naming the failed files and why (the source's `error` text).
+
+        Files in *undeleted_names* (rows that could not be removed) are named in a sentence of
+        their own: they did not fail to load.
+        """
+        unloaded = [f for f in failed if f["file"] not in undeleted_names]
+        undeleted = [f for f in failed if f["file"] in undeleted_names]
+        parts = []
+        if unloaded:
+            parts.append(
+                f"{len(unloaded)} file(s) failed to load and were left out: "
+                f"{CSVLoader._listed(unloaded)}. Fix or remove the file(s); the next sync tries "
+                "them again."
+            )
+        if undeleted:
+            parts.append(
+                f"The rows of {len(undeleted)} file(s) no longer picked up could not be removed "
+                f"and were kept: {CSVLoader._listed(undeleted)}. The next sync tries again."
+            )
+        return " ".join(parts)
+
+    @staticmethod
+    def _listed(failed: list[dict[str, str]]) -> str:
+        """The first failed files with their reasons, and how many more there are."""
         shown = "; ".join(f"{f['file']} ({f['reason']})" for f in failed[:_MAX_LISTED_FAILED_FILES])
         more = len(failed) - _MAX_LISTED_FAILED_FILES
-        extra = f"; and {more} more" if more > 0 else ""
-        return (
-            f"{len(failed)} file(s) failed to load and were left out: {shown}{extra}. "
-            "Fix or remove the file(s); the next sync tries them again."
-        )
+        return shown + (f"; and {more} more" if more > 0 else "")
 
     def _printable_error(self, error: BaseException) -> str:
         """*error* for ``console.print`` (output is kept in sync logs): no file contents."""
@@ -282,7 +308,7 @@ class CSVLoader:
         self._text_columns, self._json_columns, self._fails_only = {}, {}, {}
         self._typed_reads = {}
         self._added_columns = set()
-        self._unreadable = set()
+        self._unreadable, self._undeleted = set(), set()
         record = record_as or source_name
 
         # Resolve directory path (relative to project root if not absolute)
@@ -320,8 +346,9 @@ class CSVLoader:
         # Setup metadata tracking
         self._setup_metadata_table(conn)
 
-        # A previously loaded file that still exists (but no longer matches) and shares
-        # a name with a current file is the same ambiguity; a gone file is a normal delete.
+        # A previously loaded file that still exists (but no longer matches, or is a link that
+        # cannot be followed: its rows stay) and shares a name with a current file is the same
+        # ambiguity; a gone file is a normal delete.
         prev_loaded = conn.execute(
             "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
@@ -337,7 +364,7 @@ class CSVLoader:
             )
             self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
         for (old_path,) in prev_loaded:
-            if old_path not in current_set and os.path.exists(old_path):
+            if old_path not in current_set and os.path.lexists(old_path):
                 clash = by_name.get(os.path.basename(old_path))
                 if clash:
                     conn.close()
@@ -389,6 +416,20 @@ class CSVLoader:
 
         # Create table on first run
         table_exists = self._check_table_exists(conn, target_schema, table_name)
+        unchanged = {f for f, _m in classified["unchanged"]}
+        missing = sorted((unchanged | set(listing.kept)) & loaded_paths)
+        if not table_exists and missing:
+            # Files recorded as loaded keep no row once the table is gone: a table made from this
+            # run's files alone would lack theirs. Refused before any write.
+            try:
+                return self._missing_table_result(
+                    conn, source_name, target_schema, table_name, missing
+                )
+            finally:
+                conn.close()
+
+        if table_exists:
+            self._reload_shared_names(classified, by_name, loaded_paths)
 
         # PRE-VALIDATE: Check ALL file schemas match before loading ANY data
         # This prevents partial data loading when schema mismatches exist
@@ -518,11 +559,11 @@ class CSVLoader:
                     stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
 
-            # Reload updated files
+            # Reload updated files. With no table at the start of the run (every recorded file
+            # changed), a file that fails has no rows anywhere: its record is marked deleted so it
+            # loads again even once restored with its old size and time (cp -p, rsync -a, unzip).
             for filepath, _metadata in classified["updated"]:
-                if filepath in self._unreadable:
-                    continue
-                if self._reload_updated_file(
+                if filepath not in self._unreadable and self._reload_updated_file(
                     conn,
                     filepath,
                     target_table,
@@ -534,6 +575,8 @@ class CSVLoader:
                     stats["updated"] += 1
                     stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
+                elif not table_exists:  # still the value at the start of the run
+                    self._mark_deleted(conn, filepath, record)
 
             # A path that is the same real file as another match is dropped from the table only
             # once the file kept in its place is there (loaded now or already unchanged)
@@ -559,9 +602,18 @@ class CSVLoader:
                 if blocked:
                     return blocked
 
-            # Delete removed files
+            # Delete removed files (one transaction each); a failed one is named, the load is
+            # partial and the next sync tries again. A table missing at the start (none now, or
+            # made in this run from this run's files) holds no row of a removed file: only the
+            # record is marked, not counted (a same-named file just loaded keeps its rows).
+            own_rows = table_exists and self._check_table_exists(conn, target_schema, table_name)
             for filepath in classified["deleted"]:
-                if self._delete_file_data(conn, filepath, target_table, record):
+                if (
+                    self._remove_gone_file(
+                        conn, filepath, target_table if own_rows else None, record
+                    )
+                    and own_rows
+                ):
                     stats["deleted"] += 1
 
             # Get final row count (only if table exists)
@@ -588,7 +640,7 @@ class CSVLoader:
                     # name the files: this is every sync after a partial one until it is fixed
                     error_msg = (
                         f"No data loaded from {files_attempted} file(s): "
-                        f"{self._failed_files_error(failed)}"
+                        f"{self._failed_files_error(failed, self._undeleted)}"
                     )
                 console.print(f"  [red]✗ {escape(error_msg)}[/red]")
                 no_data: dict[str, Any] = {"status": "error", "error": error_msg, **stats}
@@ -619,7 +671,7 @@ class CSVLoader:
                 result.update(
                     status="partial",
                     failed_files=failed,
-                    error=self._failed_files_error(failed),
+                    error=self._failed_files_error(failed, self._undeleted),
                 )
             return result
 
@@ -638,6 +690,56 @@ class CSVLoader:
             # An interrupt or unexpected failure: release the warehouse file before it propagates
             conn.close()
             raise
+
+    @staticmethod
+    def _reload_shared_names(
+        classified: dict[str, list], by_name: dict[str, list[str]], loaded_paths: set[str]
+    ) -> None:
+        """A gone file still recorded as loaded under the name of an unchanged file on disk (two
+        files' rows under one name, left by an earlier version): the file on disk is loaded again,
+        so its load replaces every row of that name (``replaces``) and marks the gone one deleted.
+        """
+        loading = {os.path.basename(f) for f, _m in classified["new"] + classified["updated"]}
+        shared = {
+            os.path.basename(f)
+            for f in classified["deleted"]
+            if f in loaded_paths and os.path.basename(f) in by_name
+        }
+        again = [e for e in classified["unchanged"] if os.path.basename(e[0]) in shared - loading]
+        if again:
+            classified["unchanged"] = [e for e in classified["unchanged"] if e not in again]
+            classified["updated"] = classified["updated"] + again
+
+    def _missing_table_result(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        source_name: str,
+        target_schema: str,
+        table_name: str,
+        missing: list[str],
+    ) -> dict[str, Any]:
+        """The result of a sync refused because the table is gone while *missing* (files still
+        recorded as loaded) have no rows anywhere in it; a full refresh loads every file again."""
+        from dango.ingestion.refresh_leftovers import missing_table_error
+
+        message = None
+        if target_schema == f"raw_{source_name}" and table_name == source_name:
+            message = missing_table_error(conn, self.project_root, source_name, len(missing))
+        message = message or (
+            f"{len(missing)} file(s) are recorded as loaded, but the table "
+            f"{target_schema}.{table_name} does not exist. Run 'dango sync {source_name} "
+            "--full-refresh' to load the files again."
+        )
+        console.print(f"  [red]✗ {escape(message)}[/red]")
+        return {
+            "status": "error",
+            "error": message,
+            "new": 0,
+            "updated": 0,
+            "deleted": 0,
+            "skipped": len(missing),
+            "total_rows": 0,
+        }
 
     def _prepare_dates(
         self,
@@ -662,7 +764,7 @@ class CSVLoader:
             classified["unchanged"],
         )
         self._date_reads, self._date_failures = plan.reads, plan.failures
-        self._date_rereads = plan.rereads
+        self._date_rereads, self._date_converted = plan.rereads, plan.converted
         self.date_warnings, self.dates_scanned = plan.warnings, plan.scanned
         for message in self.date_warnings:
             console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
@@ -742,19 +844,48 @@ class CSVLoader:
                 if read_function == "read_json_auto":
                     self._prepare_json(conn, filepath, new_table=new_table)
                 elif read_function == "read_csv_auto":
+                    types = self._get_file_column_types(conn, filepath)
                     text, fails_only = csv_text_columns(
                         conn,
                         partial(self._read_source, filepath),
-                        self._get_file_column_types(conn, filepath),
+                        types,
                         big=is_big_enough(filepath),
                         dates=filepath not in self._date_reads,
                     )
+                    # DuckDB's own date/time reads (a declared format reads only the columns it
+                    # converts: an ISO column under a local-layout format is DuckDB's)
+                    own = self._date_converted.get(filepath, set())
+                    times = {
+                        column: kind
+                        for column, kind in types.items()
+                        if kind in TIME_KINDS and column not in own and column not in text
+                    }
+                    if times:
+                        text |= self._changed_times(conn, filepath, types, times)
                     if text:
                         self._text_columns[filepath] = text
                         self._fails_only[filepath] = fails_only
             except Exception as exc:
                 reraise_if_interrupt(exc)
                 continue
+
+    def _changed_times(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        filepath: str,
+        types: dict[str, str],
+        times: dict[str, str],
+    ) -> set[str]:
+        """The columns of *times* (DATE, TIMESTAMP or TIME, read by DuckDB's own parser) holding a
+        value that read changes, such as an invalid time it drops from a date; none if the file
+        cannot be read (its load then fails by name)."""
+        try:
+            return changed_dates_and_times(
+                conn, self._read_source(filepath, dict.fromkeys(types, TEXT)), times
+            )
+        except duckdb.Error as exc:
+            reraise_if_interrupt(exc)
+            return set()
 
     def _prepare_json(
         self, conn: duckdb.DuckDBPyConnection, filepath: str, *, new_table: bool
@@ -2107,6 +2238,69 @@ class CSVLoader:
             if not self._delete_file_data(conn, old_path, target_table, record):
                 raise RuntimeError("could not remove the rows of the file's earlier location")
 
+    def _remove_gone_file(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        filepath: str,
+        target_table: str | None,
+        record: str,
+    ) -> bool:
+        """A file that is no longer picked up: remove its rows and mark its record deleted.
+
+        One transaction: a failure (or interrupt) keeps both as they were, so the file stays
+        recorded and the next sync tries again. A failure is named in ``failed_files`` (the
+        load is then ``partial``) and False is returned. *target_table* None: the table is gone,
+        there is no row to remove, only the record is marked.
+        """
+        filename = os.path.basename(filepath)
+        self._delete_problem = "the warehouse refused the change"
+        try:
+            conn.execute("BEGIN TRANSACTION")
+            try:
+                if target_table is None:
+                    self._mark_deleted(conn, filepath, record)
+                    removed = True
+                else:
+                    removed = self._delete_file_data(conn, filepath, target_table, record)
+                conn.execute("COMMIT" if removed else "ROLLBACK")
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    conn.execute("ROLLBACK")
+                raise
+        except Exception as e:
+            reraise_if_interrupt(e)
+            console.print(f"    ❌ Failed to delete {filename}: {self._printable_error(e)}")
+            self._delete_problem = self._delete_problem_text(e)
+            removed = False
+        if not removed:
+            self._record_failed_file(
+                filepath,
+                None,
+                reason=f"the file is no longer picked up, but its rows could not be removed "
+                f"({self._delete_problem}); they were kept",
+            )
+            self._undeleted.add(filename)
+        return removed
+
+    @staticmethod
+    def _delete_problem_text(error: BaseException) -> str:
+        """Why a delete failed, holding nothing from the table (DuckDB's text can quote a key)."""
+        if isinstance(error, duckdb.Error):
+            return describe_file_error(error)
+        return type(error).__name__
+
+    @staticmethod
+    def _mark_deleted(conn: duckdb.DuckDBPyConnection, filepath: str, source_name: str) -> None:
+        """Mark a file's record deleted (its rows are gone)."""
+        conn.execute(
+            """
+            UPDATE _dango_file_metadata
+            SET status = 'deleted', loaded_at = CURRENT_TIMESTAMP
+            WHERE source_name = ? AND file_path = ?
+        """,
+            [source_name, filepath],
+        )
+
     def _delete_file_data(
         self,
         conn: duckdb.DuckDBPyConnection,
@@ -2114,20 +2308,17 @@ class CSVLoader:
         target_table: str,
         source_name: str,
     ) -> bool:
-        """Remove data from a deleted file"""
+        """Remove a file's rows (by file name) and mark its record deleted.
+
+        Runs inside the caller's transaction (``_remove_gone_file``, ``_drop_replaced``): on a
+        failure it prints the reason and returns False, and the caller rolls back.
+        """
         filename = os.path.basename(filepath)
 
         try:
             conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
 
-            conn.execute(
-                """
-                UPDATE _dango_file_metadata
-                SET status = 'deleted', loaded_at = CURRENT_TIMESTAMP
-                WHERE source_name = ? AND file_path = ?
-            """,
-                [source_name, filepath],
-            )
+            self._mark_deleted(conn, filepath, source_name)
 
             console.print(f"    🗑️  {filename} (removed)")
             return True
@@ -2135,6 +2326,7 @@ class CSVLoader:
         except Exception as e:
             reraise_if_interrupt(e)
             console.print(f"    ❌ Failed to delete {filename}: {self._printable_error(e)}")
+            self._delete_problem = self._delete_problem_text(e)
             return False
 
 

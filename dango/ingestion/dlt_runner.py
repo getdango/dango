@@ -6,10 +6,8 @@ Generic runner for all dlt verified sources + custom CSV/REST API sources.
 import importlib
 import logging as _logging
 import os
-import signal
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta, timezone
@@ -31,7 +29,7 @@ from dango.config.models import (
     SourceType,
 )
 from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schemas
-from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError, SyncTimeoutError
+from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.empty_guard import (
@@ -54,7 +52,6 @@ from dango.ingestion.file_refresh import (
     run_in_write_window,
 )
 from dango.ingestion.interrupts import (
-    find_sync_timeout,
     interrupts_stay_interrupts,
     reraise_if_interrupt,
     sigterm_as_interrupt,
@@ -656,66 +653,12 @@ class DltPipelineRunner:
 
         return len(missing) == 0, missing
 
-    def _run_with_timeout(self, func, timeout_minutes: int, *args, **kwargs):
-        """
-        Run a function with timeout (Unix-only using signals)
-
-        Args:
-            func: Function to execute
-            timeout_minutes: Timeout in minutes
-            *args, **kwargs: Arguments to pass to function
-
-        Returns:
-            Function result
-
-        Raises:
-            SyncTimeoutError: If execution exceeds timeout
-        """
-        # SIGALRM and signal.alarm exist on POSIX only (not on Windows)
-        sigalrm = getattr(signal, "SIGALRM", None)
-        alarm = getattr(signal, "alarm", None)
-
-        if sigalrm is None or alarm is None:
-            # Windows: no timeout (signal.alarm not available); not shown per sync
-            _logging.getLogger(__name__).debug(
-                "dlt sync: timeout not enforced on this platform (no SIGALRM)"
-            )
-            return func(*args, **kwargs)
-
-        if threading.current_thread() is not threading.main_thread():
-            # signal.signal() only works on the main thread (MCP tools run on a worker
-            # thread). A running thread cannot be interrupted safely, so no timeout.
-            _logging.getLogger(__name__).warning(
-                "dlt sync: timeout not enforced when running off the main thread"
-            )
-            return func(*args, **kwargs)
-
-        def timeout_handler(signum, frame):
-            """Raise SyncTimeoutError when SIGALRM fires."""
-            raise SyncTimeoutError(f"Sync exceeded {timeout_minutes} minute timeout")
-
-        # Set up signal handler
-        old_handler = signal.signal(sigalrm, timeout_handler)
-        alarm(timeout_minutes * 60)
-
-        try:
-            result = func(*args, **kwargs)
-            alarm(0)  # Cancel alarm
-            return result
-        except SyncTimeoutError:
-            console.print(f"[red]⏱️  Sync timeout after {timeout_minutes} minutes[/red]")
-            raise
-        finally:
-            alarm(0)  # Ensure alarm is cancelled
-            signal.signal(sigalrm, old_handler)  # Restore old handler
-
     def run_source(
         self,
         source_config: DataSource,
         start_date: datetime | None = None,
         end_date: datetime | None = None,
         full_refresh: bool = False,
-        timeout_minutes: int = 60,
         limit: int | None = None,
         allow_empty_replace: bool | None = None,
         max_lock_wait: int = 300,
@@ -728,7 +671,6 @@ class DltPipelineRunner:
             start_date: Override start date for incremental loading
             end_date: Override end date for incremental loading
             full_refresh: Drop existing data and reload from scratch
-            timeout_minutes: Timeout in minutes (default: 60)
             limit: Max rows to load (dev testing, applies to dlt sources only)
             allow_empty_replace: If True, allow 0-row syncs to replace existing data.
                 If None, falls back to the source's persisted `empty_sync_policy`.
@@ -747,7 +689,6 @@ class DltPipelineRunner:
         source_name = source_config.name
         source_type = source_config.type
         start_time = datetime.now(tz=timezone.utc)
-        self._state_outcome: str | None = None
 
         console.print(f"\n{'=' * 60}")
         console.print(f"🍡 Syncing: [bold]{source_name}[/bold] ({source_type.value})")
@@ -936,92 +877,25 @@ class DltPipelineRunner:
                     )
             # DLT_NATIVE: Advanced registry bypass
             elif source_type == SourceType.DLT_NATIVE:
-                try:
-                    result = self._run_with_timeout(
-                        self._run_dlt_native_source,
-                        timeout_minutes,
-                        source_config,
-                        full_refresh,
-                        limit=limit,
-                        allow_empty_replace=allow_empty_replace,
-                        max_lock_wait=max_lock_wait,
-                    )
-                except SyncTimeoutError as e:
-                    error_message = str(e)
-                    console.print(f"[red]❌ {self._rich_err(e)}[/red]")
-                    console.print(f"[yellow]ℹ️  {self._state_outcome_text()}[/yellow]")
-
-                    # Return failure result
-                    duration = (datetime.now(tz=timezone.utc) - start_time).total_seconds()
-                    history_entry = {
-                        "timestamp": start_time.isoformat(),
-                        "status": "failed",
-                        "duration_seconds": round(duration, 2),
-                        "rows_processed": 0,
-                        "full_refresh": full_refresh,
-                        "error_message": error_message,
-                    }
-                    save_sync_history_entry(self.project_root, source_name, history_entry)
-
-                    log_activity(
-                        project_root=self.project_root,
-                        level="error",
-                        source=source_name,
-                        message=f"Sync timeout: {error_message}",
-                    )
-
-                    timed_out = {
-                        "status": "failed",
-                        "source": source_name,
-                        "error": error_message,
-                        "rows_loaded": 0,
-                    }
-                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
-            # All other sources: dlt pipelines with timeout
+                result = self._run_dlt_native_source(
+                    source_config,
+                    full_refresh,
+                    limit=limit,
+                    allow_empty_replace=allow_empty_replace,
+                    max_lock_wait=max_lock_wait,
+                )
+            # All other sources: dlt pipelines. No time limit here: only the process that started
+            # the sync enforces one, by stopping this process (platform/sync_deadline.py)
             else:
-                try:
-                    result = self._run_with_timeout(
-                        self._run_dlt_source,
-                        timeout_minutes,
-                        source_config,
-                        start_date,
-                        end_date,
-                        full_refresh,
-                        limit=limit,
-                        allow_empty_replace=allow_empty_replace,
-                        max_lock_wait=max_lock_wait,
-                    )
-                except SyncTimeoutError as e:
-                    error_message = str(e)
-                    console.print(f"[red]❌ {self._rich_err(e)}[/red]")
-                    console.print(f"[yellow]ℹ️  {self._state_outcome_text()}[/yellow]")
-
-                    # Return failure result
-                    duration = (datetime.now(tz=timezone.utc) - start_time).total_seconds()
-                    history_entry = {
-                        "timestamp": start_time.isoformat(),
-                        "status": "failed",
-                        "duration_seconds": round(duration, 2),
-                        "rows_processed": 0,
-                        "full_refresh": full_refresh,
-                        "error_message": error_message,
-                    }
-                    save_sync_history_entry(self.project_root, source_name, history_entry)
-
-                    log_activity(
-                        project_root=self.project_root,
-                        level="error",
-                        source=source_name,
-                        message=f"Sync timeout: {error_message}",
-                    )
-
-                    timed_out = {
-                        "status": "failed",
-                        "source": source_name,
-                        "error": error_message,
-                        "rows_loaded": 0,
-                    }
-                    return self._show_possible_duplicates(source_name, timed_out, full_refresh)
+                result = self._run_dlt_source(
+                    source_config,
+                    start_date,
+                    end_date,
+                    full_refresh,
+                    limit=limit,
+                    allow_empty_replace=allow_empty_replace,
+                    max_lock_wait=max_lock_wait,
+                )
 
             # Calculate duration
             duration = (datetime.now(tz=timezone.utc) - start_time).total_seconds()
@@ -1844,7 +1718,6 @@ class DltPipelineRunner:
             ):
                 console.print("  ⚠️  Restoring pipeline state (failed load)")
                 self._restore_dlt_state(state_backup)
-                self._state_outcome = "restored"
             raise
 
     def _recount_under_lock(
@@ -2606,7 +2479,6 @@ class DltPipelineRunner:
             if not self._keep_state_for_new_package(pipeline, state_backup, packages_before):
                 console.print("  🔄 Restoring previous state...")
                 self._restore_dlt_state(state_backup)
-                self._state_outcome = "restored"
             raise
 
     # Sources with complex credential objects that need restructuring.
@@ -3605,10 +3477,6 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 return
 
             except Exception as e:
-                timeout = find_sync_timeout(e)
-                if timeout is not None:
-                    # The timeout alarm fires once: a retry would run with no time limit.
-                    raise timeout from None
                 last_exception = e
                 console.print(f"  ⚠️  Attempt {attempt} failed: {self._rich_err(e)}")
 
@@ -4207,17 +4075,6 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 ) from e
             console.print(f"  ⚠️  Could not clear local pipeline cache: {self._rich_err(e)}")
 
-    def _state_outcome_text(self) -> str:
-        """What the last failed run did with the pipeline state (for the timeout message)."""
-        outcome = getattr(self, "_state_outcome", None)
-        if outcome == "kept":
-            return "Pipeline state was kept with the extracted data, which the next run loads"
-        if outcome == "committed":
-            return "Pipeline state was kept: the data was already loaded into the warehouse"
-        if outcome == "restored":
-            return "Pipeline state has been restored to prevent corruption"
-        return "Pipeline state was not changed"
-
     def _keep_state_for_new_package(
         self, pipeline: Any, backup_dir: Path | None, packages_before: frozenset[str] | None
     ) -> bool:
@@ -4234,16 +4091,13 @@ Need help? Visit: https://github.com/getdango/dango/issues
         after = _pending_package_ids(pipeline)
         run_load = getattr(self, "_run_load", None)
         if packages_before is not None and after is not None and after - packages_before:
-            outcome = "kept"
             reason = "it matches the extracted data, which is kept for the next run"
         elif run_load is not None and run_load.committed(pipeline):
-            outcome = "committed"
             reason = "the data was already loaded into the warehouse"
         else:
             return False
         console.print(f"  [dim]Keeping pipeline state: {reason}[/dim]")
         self._cleanup_state_backup(backup_dir)
-        self._state_outcome = outcome
         return True
 
     def _restore_dlt_state(self, backup_dir: Path | None):

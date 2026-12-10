@@ -355,7 +355,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `cli/commands/oauth.py` | 940 | — (renamed from auth.py by TASK-093) |
 | `web/app.py` | 580 | — (background Metabase sync in v1.0.1) |
 | `web/helpers.py` | 1153 | — (extracted from app.py by TASK-085) |
-| `ingestion/csv_loader.py` | 2148 | — |
+| `ingestion/csv_loader.py` | 2340 | — |
 | `platform/sync_process.py` | 682 | — (subprocess launch + crash handling) |
 | `platform/scheduling/jobs.py` | 1654 | — (module-level job functions) |
 | `utils/db_health.py` | 654 | — (R5-N5: unified orphan detection from cli/db_helpers.py) |
@@ -363,7 +363,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `config/schedules.py` | 707 | — (R2-D13b: trigger comparison in reload) |
 | `web/routes/schedules.py` | 721 | — (schedule read-only, history, trigger, notifications) |
 | `web/routes/notebooks.py` | 702 | — (notebook management API + heartbeat lock expiry + WS notify) |
-| `web/routes/upload.py` | 778 | — (extracted from app.py by TASK-085) |
+| `web/routes/upload.py` | 874 | — (extracted from app.py by TASK-085) |
 | `oauth/providers.py` | 762 | — |
 | `platform/cloud/ssh.py` | 910 | — (SSH key mgmt, TOFU, exec/SFTP) |
 | `cli/commands/source.py` | 1271 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |

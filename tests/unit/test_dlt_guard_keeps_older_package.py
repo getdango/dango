@@ -18,7 +18,6 @@ import dlt
 import pytest
 
 from dango.config.models import DataSource, DltNativeConfig, SourceType
-from dango.exceptions import SyncTimeoutError
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.empty_guard_runs import METHODS, ids, sync
 
@@ -111,8 +110,9 @@ def native_config() -> DataSource:
     )
 
 
-def run_source_with_timeout(tmp_path: Any, where: str) -> str:
-    """Everything printed by `run_source` when a timeout fires `where` ("load" or "extract")."""
+def run_source_with_error(tmp_path: Any, where: str) -> str:
+    """Everything printed by `run_source` when an error stops the sync at `where` ("load" or
+    "extract"). A sync has no time limit of its own: a stop from outside is an interrupt."""
     runner = DltPipelineRunner(tmp_path)
     assert sync(runner, "native", NAME, source(5, 3))["status"] == "success"
     module = types.SimpleNamespace(make=lambda: source(8, 3))
@@ -122,10 +122,10 @@ def run_source_with_timeout(tmp_path: Any, where: str) -> str:
         return module if name == "fixture_module" else real_import(name, *args, **kwargs)
 
     patched = (
-        patch.object(DltPipelineRunner, "_load_with_lock", side_effect=SyncTimeoutError("t"))
+        patch.object(DltPipelineRunner, "_load_with_lock", side_effect=RuntimeError("t"))
         if where == "load"
         else patch.object(
-            DltPipelineRunner, "_run_extract_with_retry", side_effect=SyncTimeoutError("t")
+            DltPipelineRunner, "_run_extract_with_retry", side_effect=RuntimeError("t")
         )
     )
     with (
@@ -138,15 +138,15 @@ def run_source_with_timeout(tmp_path: Any, where: str) -> str:
     return "\n".join(" ".join(str(a) for a in c.args) for c in printed.print.call_args_list)
 
 
-class TestTimeoutMessage:
-    def test_a_timeout_after_extraction_says_the_state_was_kept(self, tmp_path: Any) -> None:
-        output = run_source_with_timeout(tmp_path, "load")
-        assert "Pipeline state was kept with the extracted data" in output
-        assert "has been restored" not in output
+class TestStateMessage:
+    def test_an_error_after_extraction_says_the_state_was_kept(self, tmp_path: Any) -> None:
+        output = run_source_with_error(tmp_path, "load")
+        assert "Keeping pipeline state: it matches the extracted data" in output
+        assert "Restoring pipeline state" not in output
 
-    def test_a_timeout_before_a_package_exists_says_the_state_was_restored(
+    def test_an_error_before_a_package_exists_says_the_state_was_restored(
         self, tmp_path: Any
     ) -> None:
-        output = run_source_with_timeout(tmp_path, "extract")
-        assert "Pipeline state has been restored" in output
-        assert "was kept with the extracted data" not in output
+        output = run_source_with_error(tmp_path, "extract")
+        assert "Restoring pipeline state" in output
+        assert "Keeping pipeline state" not in output

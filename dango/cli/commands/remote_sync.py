@@ -34,6 +34,38 @@ OUTCOME_UNKNOWN = (
 )
 
 
+def server_sync_command(payload: dict[str, object]) -> str:
+    """The server command of a remote sync (CLI and MCP), to run from ``/``.
+
+    As the dango user (not root), isolated (-I): root never enters or imports from the
+    dango-owned project directory. DANGO_CLOUD_MODE makes sync_trigger stop Metabase before
+    writing; the project root is in the payload. The client cannot stop the sync (closing the
+    connection does not), so the server limits it: ``timeout`` runs right before the sync, as the
+    same user, and stops its whole process group at the limit (``sync_deadline``).
+    """
+    from dango.platform.sync_deadline import server_limit_prefix
+
+    return (
+        f"runuser -u dango -- {server_limit_prefix()} {SERVICE_ENV}"
+        f" {_VENV_PYTHON} -m dango.platform.scheduling.sync_trigger"
+        f" {shlex.quote(json.dumps(payload))}"
+    )
+
+
+def stopped_at_server_limit(exit_code: Any) -> str | None:
+    """Why the sync ended, when *exit_code* says the server limit stopped it; else None."""
+    from dango.platform.sync_deadline import SERVER_LIMIT_EXIT_CODE, server_limit_message
+
+    return server_limit_message() if exit_code == SERVER_LIMIT_EXIT_CODE else None
+
+
+def killed_on_server(exit_code: Any) -> str | None:
+    """What a kill on the server can mean (the limit's, or another), when *exit_code* is one."""
+    from dango.platform.sync_deadline import SERVER_KILLED_EXIT_CODE, server_killed_hint
+
+    return server_killed_hint() if exit_code == SERVER_KILLED_EXIT_CODE else None
+
+
 def _as_result(text: str) -> dict[str, Any] | None:
     try:
         data = json.loads(text)
@@ -78,6 +110,11 @@ def _report_result(source: str, result: Any) -> None:
     if other:
         click.echo(other)  # server text, printed as it is (no Rich markup)
 
+    limit = stopped_at_server_limit(getattr(result, "exit_code", None))
+    if not result.success and limit is not None:
+        console.print(f"[red]Sync failed[/red] for [bold]{escape(source)}[/bold]: {escape(limit)}")
+        raise SystemExit(1)
+
     status = data["status"] if data is not None else None
     if data is not None and status == "success":
         duration = data.get("duration_seconds", 0)
@@ -96,6 +133,9 @@ def _report_result(source: str, result: Any) -> None:
     if stderr and (not result.success or not stdout):
         console.print(f"[red]Error:[/red] {escape(stderr)}")
     _print_unknown(source)
+    killed = None if result.success else killed_on_server(getattr(result, "exit_code", None))
+    if killed is not None:
+        console.print(escape(killed), highlight=False)
     raise SystemExit(1)
 
 
@@ -169,14 +209,7 @@ def remote_sync(
     if backfill_days is not None:
         payload["backfill_days"] = backfill_days
 
-    escaped_payload = shlex.quote(json.dumps(payload))
-    # Run as the dango user (not root) from /, isolated (-I): root never enters or
-    # imports from the dango-owned project directory. DANGO_CLOUD_MODE makes
-    # sync_trigger stop Metabase before writing; the project root is in the payload.
-    sudo_cmd = (
-        f"runuser -u dango -- {SERVICE_ENV}"
-        f" {_VENV_PYTHON} -m dango.platform.scheduling.sync_trigger {escaped_payload}"
-    )
+    sudo_cmd = server_sync_command(payload)
     cmd = f"cd / && {sudo_cmd}"
 
     try:

@@ -10,12 +10,16 @@ POSIX: SIGTERM first. The sync subprocess turns it into an interrupt (and dlt fi
 jobs that are running), so locks are released and Metabase is started again by the sync itself.
 SIGKILL follows after ``STOP_GRACE_SECONDS``. Windows has no catchable SIGTERM:
 ``terminate()`` ends the process at once.
+
+``run_with_limit`` runs a command (the watcher's ``dango sync``) under a time limit, with this stop
+at the limit and no unbounded read of its output.
 """
 
 from __future__ import annotations
 
 import contextlib
 import subprocess
+import threading
 import time
 import weakref
 from pathlib import Path
@@ -59,13 +63,14 @@ def request_stop(process: subprocess.Popen[Any]) -> None:
 def stop_sync_process(
     project_root: Path,
     process: subprocess.Popen[Any],
-    sync_id: str,
+    sync_id: str | None,
     *,
     reported: bool = False,
 ) -> None:
     """Make sure *process* and its descendants have ended; return only after that.
 
-    *reported* is True when the sync already told the poller how it ended: it then gets
+    *sync_id* names the sync's status file; None for a sync that writes none (``dango sync``
+    started by the file watcher). *reported* is True when the sync already told the poller how it ended: it then gets
     ``SELF_EXIT_SECONDS`` to exit by itself and is left alone if it does. A scheduler timeout or
     cancellation delivered while this runs is raised again after the process has ended. A sync
     that had to be stopped gets Metabase started again if it had stopped it.
@@ -87,7 +92,7 @@ def stop_sync_process(
 
 
 def _stop(
-    project_root: Path, process: subprocess.Popen[Any], sync_id: str, wait_first: float
+    project_root: Path, process: subprocess.Popen[Any], sync_id: str | None, wait_first: float
 ) -> None:
     if process not in _signalled:
         if process.poll() is not None:
@@ -151,7 +156,7 @@ def _end_descendants(found: set[psutil.Process]) -> None:
 def _release(
     project_root: Path,
     process: subprocess.Popen[Any],
-    sync_id: str,
+    sync_id: str | None,
     descendants: set[psutil.Process],
 ) -> None:
     """Restore what a stopped sync may have left behind (the warehouse lock ends with it)."""
@@ -159,8 +164,74 @@ def _release(
     from dango.platform.sync_process import cleanup_sync_status, read_sync_status
 
     pids = {process.pid} | {child.pid for child in descendants}
-    status = read_sync_status(project_root, sync_id)
+    status = read_sync_status(project_root, sync_id) if sync_id else None
     if status is not None and isinstance(status.get("pid"), int):
         pids.add(status["pid"])  # on Windows the venv launcher's child is the real interpreter
     restore_metabase_stopped_by(project_root, pids)
-    cleanup_sync_status(project_root, sync_id=sync_id)
+    if sync_id:
+        cleanup_sync_status(project_root, sync_id=sync_id)
+
+
+#: How long the output of a command that has ended is still read before it is given up.
+LIMITED_DRAIN_SECONDS = 10.0
+#: Beyond the stop grace: the kill, and the wait for the command's children.
+_LIMITED_STOP_SLACK_SECONDS = 30.0
+
+
+def run_with_limit(
+    project_root: Path, argv: list[str], env: dict[str, str], limit_seconds: float
+) -> subprocess.CompletedProcess[str] | None:
+    """Run *argv*; past *limit_seconds* end it and its children and return None.
+
+    For the watcher's ``dango sync``. The stop (``stop_sync_process``: stop signal, then a kill
+    after the grace period, then every child it started) runs beside the read of its output, so
+    a command that keeps writing while it unwinds is not blocked on a full pipe. A command that has exited is judged
+    by its exit status, even when a process it left behind still holds its output open.
+    """
+    from dango.utils.stdio import utf8_stdio_env
+
+    process = subprocess.Popen(
+        argv,
+        cwd=project_root,
+        env=utf8_stdio_env(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=limit_seconds)
+    except subprocess.TimeoutExpired:
+        if process.poll() is None:
+            _stop_and_drain(project_root, process)
+            return None
+        # it exited; only something it left behind keeps its output open
+        stdout, stderr = _drain(process, LIMITED_DRAIN_SECONDS)
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
+
+def _stop_and_drain(project_root: Path, process: subprocess.Popen[str]) -> None:
+    stopper = threading.Thread(
+        target=stop_sync_process, args=(project_root, process, None), daemon=True
+    )
+    stopper.start()
+    _drain(process, STOP_GRACE_SECONDS + _LIMITED_STOP_SLACK_SECONDS + LIMITED_DRAIN_SECONDS)
+    stopper.join()
+
+
+def _drain(process: subprocess.Popen[str], seconds: float) -> tuple[str, str]:
+    """Read what is left of the command's output for at most *seconds*; then stop reading."""
+    try:
+        stdout, stderr = process.communicate(timeout=seconds)
+        return stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        for pipe in (process.stdout, process.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except OSError:
+                pass
+        process.wait()
+        return "", ""

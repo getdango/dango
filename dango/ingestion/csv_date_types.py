@@ -66,6 +66,7 @@ class DateReading:
 
     source: str | None = None  # None: read the file as before
     warnings: list[str] = field(default_factory=list)
+    converted: set[str] = field(default_factory=set)  # columns read by a declared format
 
 
 def _time_layout(text: str) -> str | None:
