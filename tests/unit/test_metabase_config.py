@@ -5,6 +5,7 @@ Unit tests for the Metabase metadata and credential access boundary.
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 from unittest.mock import Mock
@@ -207,7 +208,8 @@ class TestMetabaseConfig:
 
         path = project_root / ".dango" / "metabase.yml"
         assert load_metabase_metadata(project_root) == metadata
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     def test_malformed_metadata_raises_specific_error(self, project_root: Path) -> None:
         (project_root / ".dango" / "metabase.yml").write_text("admin: [", encoding="utf-8")

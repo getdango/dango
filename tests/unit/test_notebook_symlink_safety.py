@@ -79,7 +79,8 @@ class TestCopyLockedNotebook:
         dst = project / "notebooks" / name
         assert stat.S_ISREG(os.lstat(dst).st_mode)
         assert dst.read_text() == "print(1)\n"
-        assert stat.S_IMODE(os.lstat(dst).st_mode) == 0o644
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            assert stat.S_IMODE(os.lstat(dst).st_mode) == 0o644
 
     def test_missing_source_still_not_found(self, project: Path) -> None:
         with pytest.raises(FileNotFoundError):
@@ -110,7 +111,8 @@ class TestCreateNotebook:
             os.umask(old)
         target = project / "notebooks" / "fresh.py"
         assert stat.S_ISREG(os.lstat(target).st_mode)
-        assert stat.S_IMODE(os.lstat(target).st_mode) == 0o644
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            assert stat.S_IMODE(os.lstat(target).st_mode) == 0o644
 
     def test_existing_file_still_reports_exists(self, project: Path) -> None:
         (project / "notebooks" / "dup.py").write_text("x")

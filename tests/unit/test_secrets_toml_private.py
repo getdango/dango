@@ -29,9 +29,9 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(os.stat(path).st_mode)
 
 
-def _private(path: Path, before: int) -> bool:
-    """0600 where POSIX mode bits exist; on Windows the mode is not enforced and not touched."""
-    return _mode(path) == (0o600 if os.name == "posix" else before)
+def _private(path: Path) -> bool:
+    """The file is there, and is 0600 where POSIX mode bits exist (Windows has none)."""
+    return path.is_file() and (os.name == "nt" or _mode(path) == 0o600)
 
 
 def _loose_file(root: Path) -> Path:
@@ -52,21 +52,21 @@ def test_a_fresh_init_creates_secrets_toml_owner_only(
     root = build_fresh_project(tmp_path_factory)
     path = root / ".dlt" / "secrets.toml"
     assert path.exists()
-    assert _private(path, 0o644)
+    assert _private(path)
     assert _leftovers(path.parent) == ["config.toml"]
 
 
 def test_init_dlt_directory_creates_it_owner_only(tmp_path: Path) -> None:
     CredentialManager(tmp_path).init_dlt_directory()
-    assert _private(tmp_path / ".dlt" / "secrets.toml", 0o644)
+    assert _private(tmp_path / ".dlt" / "secrets.toml")
 
 
 def test_oauth_storage_creates_and_saves_owner_only(tmp_path: Path) -> None:
     storage = OAuthStorage(tmp_path)
     path = tmp_path / ".dlt" / "secrets.toml"
-    assert _private(path, 0o644)
+    assert _private(path)
     assert storage.save(make_oauth_credential())
-    assert _private(path, 0o644)
+    assert _private(path)
     assert storage.get("google_sheets") is not None
     assert _leftovers(path.parent) == []
 
@@ -76,7 +76,7 @@ def test_an_existing_loose_file_is_tightened_on_the_next_write_with_its_content(
 ) -> None:
     path = _loose_file(tmp_path)
     assert OAuthStorage(tmp_path).save(make_oauth_credential())
-    assert _private(path, 0o644)
+    assert _private(path)
     data = toml.loads(path.read_text(encoding="utf-8"))
     assert data["custom"] == {"keep": "fake-value-1"}
     assert data["sources"]["google_sheets"]["credentials"]["refresh_token"] == "test-refresh-token"
@@ -88,7 +88,8 @@ def test_reading_never_changes_the_mode(tmp_path: Path) -> None:
     storage.list()
     storage.get("google_sheets")
     storage.exists("google_sheets")
-    assert _mode(path) == 0o644
+    if os.name != "nt":  # Windows has no POSIX mode bits
+        assert _mode(path) == 0o644
     assert path.read_text(encoding="utf-8") == EXISTING
 
 
@@ -127,7 +128,7 @@ def test_the_source_template_is_appended_owner_only_and_keeps_existing_content(
     save_config(sample_config, tmp_path)
     path = _loose_file(tmp_path)
     create_source(tmp_path, "salesforce", "sf", {})
-    assert _private(path, 0o644)
+    assert _private(path)
     text = path.read_text(encoding="utf-8")
     assert text.startswith(EXISTING.rstrip())
     assert "[sources.sf.credentials]" in text

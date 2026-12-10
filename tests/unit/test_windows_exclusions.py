@@ -87,6 +87,16 @@ def test_the_list_applies_on_windows_only(
     assert windows_exclusions.active() is expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["tests:\n  a reason:\n    x.py: [t]\n  a reason:\n    y.py: [u]\n", "tests: {}\ntests: {}\n"],
+    ids=["group", "section"],
+)
+def test_a_repeated_key_is_refused(text: str) -> None:
+    with pytest.raises(ValueError, match="duplicate key"):
+        windows_exclusions.load(text)
+
+
 def test_a_stale_entry_is_reported() -> None:
     """The check itself: a renamed test, a gone parameter and a live one."""
     collected = {"tests/unit/test_a.py::test_one[x]", "tests/unit/test_a.py::TestB::test_two"}

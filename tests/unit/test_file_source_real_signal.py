@@ -24,6 +24,7 @@ from dango.config.models import (
     SourceType,
 )
 from dango.ingestion.dlt_runner import DltPipelineRunner
+from tests.factories.console_interrupt import ACCEPT_CTRL_C, OWN_CONSOLE, press_ctrl_c
 
 NAME = "orders"
 SCHEMA = f"raw_{NAME}"
@@ -31,7 +32,9 @@ _TABLES_SQL = f"SELECT table_name FROM information_schema.tables WHERE table_sch
 
 # The child interrupts nothing itself: it only announces (marker file) that a slow DuckDB query
 # for big.csv is running, and waits there for the parent's real signal.
-CHILD = """
+CHILD = (
+    ACCEPT_CTRL_C
+    + """
 import json, os, signal, sys, threading, time
 from pathlib import Path
 from dango.config.models import CSVSourceConfig, DataSource, LocalFilesSourceConfig, SourceType
@@ -86,6 +89,7 @@ else:
 result = DltPipelineRunner(root).run_source(src, full_refresh=refresh)
 print("RESULT:" + json.dumps({"status": result.get("status")}))
 """
+)
 
 
 def _source(kind: str, root: Path) -> DataSource:
@@ -124,6 +128,7 @@ def _run_child_and_signal(root: Path, kind: str, refresh: bool, sig: int) -> tup
         text=True,
         encoding="utf-8",
         env=env,
+        creationflags=OWN_CONSOLE,
     )
     try:
         deadline = time.monotonic() + 90
@@ -133,7 +138,10 @@ def _run_child_and_signal(root: Path, kind: str, refresh: bool, sig: int) -> tup
             proc.kill()
             out, _ = proc.communicate()
             raise AssertionError(f"child never reached the load; its output:\n{out[-2000:]}")
-        proc.send_signal(sig)
+        if sig == signal.SIGINT:
+            press_ctrl_c(proc)  # Ctrl+C, on Windows too
+        else:
+            proc.send_signal(sig)
         out, _ = proc.communicate(timeout=60)
         return proc.returncode, out
     finally:
