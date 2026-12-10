@@ -55,9 +55,32 @@ def test_scanner_flags_a_bare_dotenv_call(name: str) -> None:
     assert found[0].startswith("dango/ingestion/x.py:")
 
 
-@pytest.mark.parametrize("name", sorted(BARE))
+# python-dotenv's writers use the platform's line endings (CRLF on Windows): not even the helper
+WRITERS = {
+    "set_key",
+    "set_key_alias",
+    "unset_key",
+    "unset_key_module",
+    "unset_key_in_function",
+    "partial_module_attribute",
+}
+
+
+@pytest.mark.parametrize("name", sorted(set(BARE) - WRITERS))
 def test_scanner_passes_the_same_call_inside_the_helper(name: str) -> None:
     assert scan_source(BARE[name], HELPER, check_lf=False) == [], name
+
+
+@pytest.mark.parametrize("name", sorted(WRITERS))
+def test_scanner_flags_a_dotenv_writer_even_inside_the_helper(name: str) -> None:
+    found = scan_source(BARE[name], HELPER, check_lf=False)
+    assert len(found) == 1, (name, found)
+    assert "line endings" in found[0] and found[0].startswith(f"{HELPER}:")
+
+
+def test_writers_are_exactly_the_set_and_unset_cases() -> None:
+    assert WRITERS <= set(BARE)
+    assert {n for n in BARE if "set_key" in BARE[n]} == WRITERS
 
 
 @pytest.mark.parametrize("name", sorted(OK))
