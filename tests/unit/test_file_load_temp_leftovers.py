@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from dango.utils.stdio import utf8_stdio_env
 from tests.factories.file_load_leftovers import (
     NAME,
     SCHEMA,
@@ -90,7 +91,7 @@ CHILD = textwrap.dedent(
 
 
 def test_a_hard_kill_during_a_file_load_leaves_no_temp_table(root: Path) -> None:
-    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    env = utf8_stdio_env({**os.environ, "PYTHONPATH": str(REPO)})  # the sync prints emoji
     done = subprocess.run(
         [sys.executable, "-c", CHILD, str(root)], env=env, capture_output=True, timeout=120
     )
