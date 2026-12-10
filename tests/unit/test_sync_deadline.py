@@ -322,6 +322,95 @@ def test_web_sync_at_its_limit_stops_the_whole_tree_and_closes_the_row(
 
 
 # ---------------------------------------------------------------------------
+# The first sync after deploy: the web server starts it, so the web limit applies
+# ---------------------------------------------------------------------------
+
+# A stand-in sync process that holds the source's sync lock, ignores SIGTERM and has a child.
+STUBBORN_LOCKED = textwrap.dedent(
+    """
+    import signal, subprocess, sys, time
+    from pathlib import Path
+
+    from dango.ingestion.source_lock import source_sync_lock
+
+    root = Path(sys.argv[1])
+    with source_sync_lock(root, "src1") as busy:
+        assert busy is None, busy
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, lambda *_: None)
+        grand = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        (root / "grandchild.pid").write_text(str(grand.pid), encoding="utf-8")
+        (root / "ready").write_text("yes", encoding="utf-8")
+        end = time.time() + 120
+        while time.time() < end:
+            time.sleep(0.1)
+    """
+)
+
+
+def test_initial_sync_at_its_limit_stops_the_whole_tree_and_records_why(
+    tmp_path: Path, started: Started, short_stop: None
+) -> None:
+    from dango.ingestion.source_lock import source_sync_lock
+    from dango.utils.sync_history import load_sync_history
+    from dango.web.routes import initial_sync
+
+    root = tmp_path
+    (root / ".dango" / "state").mkdir(parents=True)
+    db_path = _create_db(root / ".dango")
+    script = root / "stubborn_locked.py"
+    script.write_text(STUBBORN_LOCKED, encoding="utf-8")
+
+    def launch(*_args: Any, **_kwargs: Any) -> Any:
+        child = started.start([sys.executable, str(script), str(root)], env=_env())
+        return child, "i1", None
+
+    def in_this_process(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("the initial sync ran inside the web server process")
+
+    real_poll = sync_process.poll_sync_status
+
+    async def short_poll(*args: Any, **kwargs: Any) -> Any:
+        kwargs["max_poll_time"] = 1.0
+        kwargs["poll_interval"] = 0.2
+        return await real_poll(*args, **kwargs)
+
+    ws = MagicMock()
+    ws.broadcast = AsyncMock()
+    config = MagicMock()
+    with (
+        patch("dango.config.helpers.load_config", return_value=config),
+        patch("dango.ingestion.run_sync", in_this_process),
+        patch("dango.platform.sync_process.launch_sync_subprocess", launch),
+        patch("dango.platform.sync_process.poll_sync_status", short_poll),
+        patch("dango.web.routes.websocket.ws_manager", ws),
+        pytest.raises(Exception) as raised,
+    ):
+        asyncio.run(initial_sync._sync_single_source(root, "src1"))
+
+    assert started.children, "no sync process was started: the sync ran in the web server"
+    assert "60-minute limit" in str(raised.value)
+    child = started.children[0]
+    grand = started.grandchild()
+    assert child.poll() is not None, "the sync process outlived the initial sync that started it"
+    assert grand is not None and not _alive(grand), "its child process was left running"
+    with source_sync_lock(root, "src1") as busy:
+        assert busy is None, "the source's sync lock was left held"
+    newest = load_sync_history(root, "src1", limit=1)
+    assert newest and newest[0]["status"] == "failed"
+    assert "60-minute limit" in newest[0]["error_message"]
+    conn = sqlite3.connect(db_path)
+    try:
+        status, error = conn.execute(
+            "select status, coalesce(error, '') from execution_history order by id desc limit 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert status == "failed"
+    assert "60-minute limit" in error
+
+
+# ---------------------------------------------------------------------------
 # File watcher syncs: its limit stops the sync gracefully, with its children
 # ---------------------------------------------------------------------------
 
