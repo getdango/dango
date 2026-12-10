@@ -95,7 +95,7 @@ def _run_with_limit(
     project_root: Path, argv: list[str], env: dict[str, str]
 ) -> subprocess.CompletedProcess[str] | None:
     """Run the sync command; past ``SYNC_LIMIT_SECONDS`` end it and its children, return None."""
-    from dango.platform.local.limited_run import run_with_limit
+    from dango.platform.sync_stop import run_with_limit
 
     return run_with_limit(project_root, argv, env, SYNC_LIMIT_SECONDS)
 
