@@ -388,7 +388,7 @@ def test_retry_without_the_failing_resource_then_a_later_error(tmp_path: Any) ->
     assert events(runner) == events(runner, "other") == upto(5)
 
 
-def test_timeout_message_says_the_data_was_loaded(
+def test_error_message_says_the_data_was_loaded(
     tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
     runner = DltPipelineRunner(tmp_path)
@@ -404,10 +404,10 @@ def test_timeout_message_says_the_data_was_loaded(
         patch.object(runner, "_check_oauth_token_expiry", return_value=None),
         patch.object(runner, "_inject_oauth_credentials", side_effect=lambda t, k: k),
         patch(f"{LIFECYCLE}.stop_metabase_for_writes", return_value=True),
-        patch(f"{LIFECYCLE}.start_metabase_after_writes", side_effect=SyncTimeoutError("t")),
+        patch(f"{LIFECYCLE}.start_metabase_after_writes", side_effect=RuntimeError("t")),
     ):
         result = runner.run_source(config)
     assert result["status"] == "failed"
     out = " ".join(capsys.readouterr().out.split())
-    assert "Pipeline state was kept: the data was already loaded" in out
+    assert "Keeping pipeline state: the data was already loaded" in out
     assert "Restoring" not in out

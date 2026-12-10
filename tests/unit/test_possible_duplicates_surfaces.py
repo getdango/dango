@@ -61,7 +61,8 @@ def run_source(
     sync = {"side_effect": raising} if raising is not None else {"return_value": outcome}
     with (
         patch.object(runner, "_check_dependencies", return_value=(True, [])),
-        patch.object(runner, "_run_with_timeout", **sync),
+        patch.object(runner, "_run_dlt_native_source", **sync),
+        patch.object(runner, "_run_dlt_source", **sync),
         patch("dango.ingestion.dlt_runner.console") as printed,
     ):
         result = runner.run_source(config or native_config(), full_refresh=full_refresh)

@@ -132,6 +132,7 @@ def run_manual_sync(
     sync_id: str | None = None,
     record_id: int | None = None,
     allow_empty_replace: bool | None = None,
+    record_execution: bool = True,
 ) -> dict[str, Any]:
     """Execute a manual sync with execution history tracking.
 
@@ -148,6 +149,8 @@ def run_manual_sync(
         max_lock_wait: Max seconds to wait for lock (0 = use default of 300s).
         sync_id: Unique identifier for the status file (avoids concurrent clobber).
         record_id: Existing execution history record ID to reuse (avoids double records).
+        record_execution: False when the caller keeps the execution record itself (a
+            scheduled job): no row is made, and none is closed here.
 
     Returns:
         Dict with ``record_id``, ``status``, ``duration_seconds``, and optionally
@@ -159,9 +162,14 @@ def run_manual_sync(
 
     state_dir = project_root / ".dango" / "state"
     db_path = get_scheduler_db_path(project_root)
-    if record_id is None:
+    if record_id is None and record_execution:
         record_id = record_start(db_path, source_label, sources=sources)
     start_time = time.time()
+
+    def _close_record(finish: Any, *args: Any) -> None:
+        """Close this run's execution row, when this process keeps one."""
+        if record_id is not None:
+            finish(db_path, record_id, *args)
 
     def _progress(phase: str, message: str, **extra: Any) -> None:
         if write_progress:
@@ -189,7 +197,7 @@ def run_manual_sync(
         """
         where = f" (source '{source_name}')" if source_name else ""
         msg = f"Sync stopped by a signal before it finished{where}"
-        record_failure(db_path, record_id, msg)
+        _close_record(record_failure, msg)
         _progress("failed", msg, error=msg)
         return {
             "record_id": record_id,
@@ -214,7 +222,7 @@ def run_manual_sync(
             project_root, f"OAuth validation failed: {oauth_err.user_message}"
         )
         _write_failed_sync_history(project_root, sources, error_msg)
-        record_failure(db_path, record_id, error_msg)
+        _close_record(record_failure, error_msg)
         duration = round(time.time() - start_time, 1)
         _progress("failed", error_msg, error=error_msg)
         return {
@@ -242,7 +250,7 @@ def run_manual_sync(
             )
             logger.warning("manual_sync_no_sources", source_names=sources)
             _write_failed_sync_history(project_root, sources, msg)
-            record_failure(db_path, record_id, msg)
+            _close_record(record_failure, msg)
             duration = round(time.time() - start_time, 1)
             _progress("failed", msg, error=msg)
             return {
@@ -306,7 +314,7 @@ def run_manual_sync(
 
         if _dbt_failed:
             error_msg = "dbt models failed"
-            record_failure(db_path, record_id, error_msg)
+            _close_record(record_failure, error_msg)
             _progress("failed", error_msg, rows_loaded=rows_loaded, dbt_error=True)
             return {
                 "record_id": record_id,
@@ -320,7 +328,7 @@ def run_manual_sync(
             error_msg = redact_project_text(
                 project_root, "; ".join(f["error"] for f in failed_sources if isinstance(f, dict))
             )
-            record_failure(db_path, record_id, error_msg)
+            _close_record(record_failure, error_msg)
             # Only meaningful when exactly one source is in this batch — jobs.py's scheduled-sync
             # loop is the only caller that relies on this key, and it always calls with a single
             # source. Do not extend this to multi-source batches without a real per-source schema
@@ -348,7 +356,7 @@ def run_manual_sync(
                 result["error_type"] = error_type
             return result
 
-        record_completion(db_path, record_id)
+        _close_record(record_completion)
         # Always write phase="completed" so poll_sync_status_blocking recognises
         # the terminal state.  The return dict carries the semantic status.
         msg = "Data loaded (dbt deferred)" if skip_dbt else "Sync completed successfully"
@@ -365,7 +373,7 @@ def run_manual_sync(
     except Exception as exc:
         logger.warning("manual_sync_failed", error=str(exc), exc_info=True)
         error_msg = redact_project_text(project_root, str(exc))
-        record_failure(db_path, record_id, error_msg)
+        _close_record(record_failure, error_msg)
         _write_failed_sync_history(project_root, sources, error_msg)
 
         duration = round(time.time() - start_time, 1)
@@ -417,6 +425,7 @@ if __name__ == "__main__":
             sync_id=args.get("sync_id"),
             record_id=args.get("record_id"),
             allow_empty_replace=args.get("allow_empty_replace", None),
+            record_execution=args.get("record_execution", True),
         )
     out.finish()
     err.finish()

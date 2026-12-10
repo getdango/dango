@@ -59,13 +59,14 @@ def request_stop(process: subprocess.Popen[Any]) -> None:
 def stop_sync_process(
     project_root: Path,
     process: subprocess.Popen[Any],
-    sync_id: str,
+    sync_id: str | None,
     *,
     reported: bool = False,
 ) -> None:
     """Make sure *process* and its descendants have ended; return only after that.
 
-    *reported* is True when the sync already told the poller how it ended: it then gets
+    *sync_id* names the sync's status file; None for a sync that writes none (``dango sync``
+    started by the file watcher). *reported* is True when the sync already told the poller how it ended: it then gets
     ``SELF_EXIT_SECONDS`` to exit by itself and is left alone if it does. A scheduler timeout or
     cancellation delivered while this runs is raised again after the process has ended. A sync
     that had to be stopped gets Metabase started again if it had stopped it.
@@ -87,7 +88,7 @@ def stop_sync_process(
 
 
 def _stop(
-    project_root: Path, process: subprocess.Popen[Any], sync_id: str, wait_first: float
+    project_root: Path, process: subprocess.Popen[Any], sync_id: str | None, wait_first: float
 ) -> None:
     if process not in _signalled:
         if process.poll() is not None:
@@ -151,7 +152,7 @@ def _end_descendants(found: set[psutil.Process]) -> None:
 def _release(
     project_root: Path,
     process: subprocess.Popen[Any],
-    sync_id: str,
+    sync_id: str | None,
     descendants: set[psutil.Process],
 ) -> None:
     """Restore what a stopped sync may have left behind (the warehouse lock ends with it)."""
@@ -159,8 +160,9 @@ def _release(
     from dango.platform.sync_process import cleanup_sync_status, read_sync_status
 
     pids = {process.pid} | {child.pid for child in descendants}
-    status = read_sync_status(project_root, sync_id)
+    status = read_sync_status(project_root, sync_id) if sync_id else None
     if status is not None and isinstance(status.get("pid"), int):
         pids.add(status["pid"])  # on Windows the venv launcher's child is the real interpreter
     restore_metabase_stopped_by(project_root, pids)
-    cleanup_sync_status(project_root, sync_id=sync_id)
+    if sync_id:
+        cleanup_sync_status(project_root, sync_id=sync_id)

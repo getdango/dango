@@ -37,6 +37,16 @@ def _stderr_excerpt(project_root: Path, stderr: str) -> str:
     return redact_project_text(project_root, stderr)[:500]
 
 
+def _sync_limit_seconds() -> int:
+    from dango.platform.sync_deadline import WATCHER_SYNC_LIMIT_MINUTES
+
+    return WATCHER_SYNC_LIMIT_MINUTES * 60
+
+
+#: Seconds a watcher sync may run before it is stopped (the watcher started it, so it enforces it).
+SYNC_LIMIT_SECONDS = _sync_limit_seconds()
+
+
 def _refused_sources(printed: str) -> list[str]:
     """Names of the sources a sync did not run because a sync of them was already running."""
     from dango.ingestion.source_lock import ALREADY_RUNNING_PHRASE
@@ -55,16 +65,16 @@ def _run_sync_once(project_root: Path, source: str | None = None) -> tuple[bool,
     from dango.utils.stdio import utf8_stdio_env
 
     try:
-        result = subprocess.run(
+        result = _run_with_limit(
+            project_root,
             [sys.executable, "-m", "dango.cli.main", "sync", *([source] if source else [])],
-            cwd=project_root,
-            env=utf8_stdio_env(),
-            capture_output=True,
-            text=True,
-            timeout=3600,  # 1 hour timeout
-            encoding="utf-8",
-            errors="replace",
+            utf8_stdio_env(),
         )
+        if result is None:
+            from dango.platform.sync_deadline import watcher_limit_message
+
+            print(f"[FileWatcher] {watcher_limit_message()}")
+            return False, []
 
         if result.returncode == 0:
             print("[FileWatcher] Sync completed successfully")
@@ -76,12 +86,44 @@ def _run_sync_once(project_root: Path, source: str | None = None) -> tuple[bool,
         printed = " ".join(f"{result.stdout or ''} {result.stderr or ''}".split())
         return False, _refused_sources(printed)
 
-    except subprocess.TimeoutExpired:
-        print("[FileWatcher] Sync timed out after 1 hour")
-        return False, []
     except Exception as e:
         print(f"[FileWatcher] Sync error: {e}")
         return False, []
+
+
+def _run_with_limit(
+    project_root: Path, argv: list[str], env: dict[str, str]
+) -> subprocess.CompletedProcess[str] | None:
+    """Run the sync command; past ``SYNC_LIMIT_SECONDS`` end it and its children, return None.
+
+    The stop (``sync_stop.stop_sync_process``: stop signal, then a kill after the grace period,
+    then every child it started) runs beside the read of its output, so a sync that keeps writing
+    while it unwinds is not blocked on a full pipe.
+    """
+    process = subprocess.Popen(
+        argv,
+        cwd=project_root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=SYNC_LIMIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        from dango.platform.sync_stop import stop_sync_process
+
+        stopper = threading.Thread(
+            target=stop_sync_process, args=(project_root, process, None), daemon=True
+        )
+        stopper.start()
+        process.communicate()
+        stopper.join()
+        return None
+    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
 
 def run_sync_command(project_root: Path) -> bool:

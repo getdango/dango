@@ -99,12 +99,15 @@ def launch_sync_subprocess(
     max_lock_wait: int = 0,
     record_id: int | None = None,
     allow_empty_replace: bool | None = None,
+    record_execution: bool = True,
 ) -> tuple[subprocess.Popen, str, Path]:
     """Spawn sync subprocess via sys.executable.
 
     Returns (Popen handle, sync_id, log_path). The sync_id uniquely identifies
     the status file so concurrent syncs don't clobber each other. The log_path
     captures stdout+stderr so crash output is available for diagnostics.
+    With *record_execution* False the subprocess writes no execution row (a
+    scheduled job records its own row).
 
     The subprocess runs ``python -m dango.platform.scheduling.sync_trigger``
     with write_progress=True.
@@ -142,6 +145,8 @@ def launch_sync_subprocess(
         args_dict["record_id"] = record_id
     if allow_empty_replace is not None:
         args_dict["allow_empty_replace"] = allow_empty_replace
+    if not record_execution:
+        args_dict["record_execution"] = False
 
     json_args = json.dumps(args_dict)
 
@@ -189,14 +194,17 @@ async def poll_sync_status(
     sync_id: str | None = None,
     poll_interval: float = 2.0,
     heartbeat_interval: float = 30.0,
-    max_poll_time: float = 3600.0,
+    max_poll_time: float | None = None,
     log_path: Path | None = None,
     sources: list[str] | None = None,
+    timeout_message: str | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Async poll — reads status file, broadcasts WS events on transitions.
 
     Emits heartbeat every ``heartbeat_interval`` seconds. Detects subprocess
-    crash via ``process.poll()``. Times out after ``max_poll_time`` seconds.
+    crash via ``process.poll()``. After ``max_poll_time`` seconds (None: no limit)
+    it sends the stop signal once and returns a result with ``timed_out``: the
+    caller then ends the whole sync and records it (``sync_deadline.finish_timed_out``).
     Returns (success, result_dict).
 
     When *log_path* is provided, crash output is read from the file and
@@ -218,11 +226,10 @@ async def poll_sync_status(
         while True:
             await asyncio.sleep(poll_interval)
 
-            # Check timeout
+            # The starter's limit: stop signal now, the caller waits for the whole sync to end
             elapsed = time.time() - start_time
-            if elapsed >= max_poll_time:
-                process.terminate()
-                error_msg = f"Sync timed out after {int(elapsed)}s"
+            if max_poll_time is not None and elapsed >= max_poll_time:
+                error_msg = _stop_at_limit(process, elapsed, timeout_message)
                 await ws_manager.broadcast(
                     {
                         "event": "sync_failed",
@@ -232,11 +239,9 @@ async def poll_sync_status(
                     },
                     log=False,
                 )
-                # Timeout is not a crash — don't call _handle_crash (the caller
-                # has its own timeout handling). Just keep the log for diagnostics.
                 if log_path:
                     _cleanup_sync_log(log_path, keep=True)
-                return False, {"error": error_msg, "phase": "failed"}
+                return False, {"error": error_msg, "phase": "failed", "timed_out": True}
 
             # Check if subprocess has exited
             exit_code = process.poll()
@@ -309,15 +314,17 @@ def poll_sync_status_blocking(
     sync_id: str | None = None,
     broadcast_fn: Callable[[dict[str, Any]], None] | None = None,
     poll_interval: float = 2.0,
-    max_poll_time: float = 3600.0,
+    max_poll_time: float | None = None,
     log_path: Path | None = None,
     sources: list[str] | None = None,
+    timeout_message: str | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Synchronous version for APScheduler thread pool. Returns (success, result_dict).
 
     Uses time.sleep() for polling. Calls optional broadcast_fn on phase transitions.
     When *log_path* is provided, crash output is captured and written to
-    activity log + sync history.
+    activity log + sync history. ``max_poll_time`` (None: no limit) works as in
+    ``poll_sync_status``.
     """
     source_list = sources or ([source_name] if source_name else [])
     last_phase: str | None = None
@@ -327,33 +334,10 @@ def poll_sync_status_blocking(
     while True:
         time.sleep(poll_interval)
 
-        # Check timeout
+        # The starter's limit: stop signal now, the caller waits for the whole sync to end
         elapsed = time.time() - start_time
-        if elapsed >= max_poll_time:
-            from dango.platform.sync_stop import request_stop
-
-            # the caller waits for the process to end (stop_sync_process)
-            request_stop(process)
-            error_msg = f"Sync timed out after {int(elapsed)}s"
-
-            from dango.utils.sync_history import save_sync_history_entry
-
-            for src in source_list:
-                try:
-                    save_sync_history_entry(
-                        project_root,
-                        src,
-                        {
-                            "timestamp": _ts(),
-                            "status": "failed",
-                            "duration_seconds": int(elapsed),
-                            "rows_processed": 0,
-                            "error_message": error_msg,
-                        },
-                    )
-                except Exception:
-                    logger.debug("sync_history_timeout_write_failed", source=src, exc_info=True)
-
+        if max_poll_time is not None and elapsed >= max_poll_time:
+            error_msg = _stop_at_limit(process, elapsed, timeout_message)
             if broadcast_fn is not None:
                 broadcast_fn(
                     {
@@ -363,11 +347,9 @@ def poll_sync_status_blocking(
                         "timestamp": _ts(),
                     }
                 )
-            # Timeout is not a crash — don't call _handle_crash (the caller
-            # has its own timeout handling). Just keep the log for diagnostics.
             if log_path:
                 _cleanup_sync_log(log_path, keep=True)
-            return False, {"error": error_msg, "phase": "failed"}
+            return False, {"error": error_msg, "phase": "failed", "timed_out": True}
 
         exit_code = process.poll()
         status = read_sync_status(project_root, sync_id)
@@ -421,6 +403,19 @@ def poll_sync_status_blocking(
 # ---------------------------------------------------------------------------
 # Crash handling helpers
 # ---------------------------------------------------------------------------
+
+
+def _stop_at_limit(
+    process: subprocess.Popen[Any], elapsed: float, timeout_message: str | None
+) -> str:
+    """Send the stop signal (once) to a sync past its limit; return why it is stopped.
+
+    Not a crash: the caller ends the sync and records it (``sync_deadline.finish_timed_out``).
+    """
+    from dango.platform.sync_stop import request_stop
+
+    request_stop(process)
+    return timeout_message or f"Sync timed out after {int(elapsed)}s"
 
 
 def _read_log_tail(log_path: Path, max_lines: int = 50) -> str:
