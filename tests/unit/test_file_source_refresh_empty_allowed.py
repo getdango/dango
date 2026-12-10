@@ -105,10 +105,6 @@ def _columns_differ(uploads: Path) -> None:
     (uploads / "b.csv").write_text("id,other\n3,x\n", encoding="utf-8")
 
 
-def _types_differ(uploads: Path) -> None:
-    write_good(uploads / "b.csv", ["zz,x"])
-
-
 def _no_files(uploads: Path) -> None:
     (uploads / "a.csv").unlink()
     (uploads / "b.csv").unlink()
@@ -136,7 +132,6 @@ def _header_only_and_unreadable(uploads: Path) -> None:
     [
         _one_unreadable_file,
         _columns_differ,
-        _types_differ,
         _no_files,
         _header_only_and_unreadable,
     ],
@@ -183,7 +178,7 @@ def test_allowed_empty_restores_after_an_interrupt(kind, uploads, runner, monkey
 def test_the_saved_allow_policy_does_not_skip_the_backup(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
     src.empty_sync_policy = "allow"
-    _types_differ(uploads)
+    _columns_differ(uploads)
 
     assert runner.run_source(src, full_refresh=True)["status"] == "failed"
     assert _ids(runner) == ORIGINAL
@@ -336,7 +331,6 @@ def test_both_old_backup_names_taken_do_not_block_and_are_not_touched(kind, uplo
     ("change", "cause"),
     [
         (_columns_differ, "Schema validation failed"),
-        (_types_differ, "Column type mismatch detected in 'b.csv'"),
         (_header_only_and_unreadable, "1 file(s) failed to load: b.csv"),
     ],
 )
@@ -353,6 +347,17 @@ def test_a_load_failure_is_reported_as_one(kind, uploads, runner, change, cause)
     assert "returned 0 rows" not in result["error"]
     assert result.get("error_type") != EMPTY_REPLACE_PROTECTION_ERROR_TYPE
     assert _ids(runner) == ORIGINAL
+    assert _tables(runner) == [NAME]
+
+
+def test_a_file_that_does_not_fit_the_old_type_loads_in_a_refresh(kind, uploads, runner):
+    src = _seed(kind, uploads, runner)
+    write_good(uploads / "b.csv", ["zz,x"])  # the id column no longer reads as a number
+
+    result = _full(runner, src, allow=False)
+
+    assert result["status"] == "success", result.get("error")
+    assert sorted(_sql(runner, f"SELECT id FROM {LIVE}"))[-1] == ("zz",)
     assert _tables(runner) == [NAME]
 
 
