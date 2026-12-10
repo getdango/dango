@@ -118,6 +118,7 @@ class TestSameNameRowsBelongToTheTrackedFile:
 
         assert resp.status_code == 200
         assert _rows(root) == {}
+        assert os.path.join("a", "c.csv") not in _records(root)
         assert resp.json().get("rows_kept") is False
 
     def test_a_moved_files_old_record_does_not_keep_the_rows(self, tmp_path: Path) -> None:
@@ -150,3 +151,33 @@ class TestSameNameRowsBelongToTheTrackedFile:
         assert resp.status_code == 200
         assert _rows(root) == {"c.csv": 2}
         assert resp.json()["rows_kept"] is True
+
+    def test_a_tracked_file_the_pattern_no_longer_matches_keeps_its_rows(
+        self, tmp_path: Path
+    ) -> None:
+        # a/c.csv was loaded under **/*.csv; the pattern is now b/*.csv, so a/c.csv is not on
+        # the list, but the rows named c.csv are still its rows
+        root = _fresh(tmp_path)
+        _write(root / "src" / "a" / "c.csv", "id,name\n1,x\n2,y\n")
+        assert _sync(root)["status"] == "success"
+        _write(root / "src" / "b" / "c.csv", "id,name\n3,z\n")
+
+        client = _client(root, pattern="b/*.csv", directory="src")
+        resp = _delete(client, root / "src" / "b" / "c.csv")
+
+        assert resp.status_code == 200
+        assert _rows(root) == {"c.csv": 2}
+        assert _records(root) == {os.path.join("a", "c.csv"): "loaded"}
+        assert resp.json()["rows_kept"] is True
+
+    def test_nothing_is_said_about_rows_when_nothing_was_synced(self, tmp_path: Path) -> None:
+        root = _fresh(tmp_path)
+        _write(root / "src" / "a" / "c.csv", "id,name\n1,x\n")
+        _write(root / "src" / "b" / "c.csv", "id,name\n3,z\n")
+
+        resp = _delete(_client_for(root), root / "src" / "b" / "c.csv")
+
+        assert resp.status_code == 200
+        assert not (root / "src" / "b" / "c.csv").exists()
+        assert resp.json()["rows_kept"] is False
+        assert resp.json()["message"] == "File deleted: c.csv"

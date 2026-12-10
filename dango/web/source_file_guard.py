@@ -29,13 +29,13 @@ class DeletableFile:
     """What one delete removes.
 
     ``path`` is the directory entry to remove: the requested path itself, never a link's target.
-    ``row_name`` is the ``_dango_filename`` whose rows go with it, or None when no rows may be
-    deleted (a link sharing its file name with another file of the source: those rows are the
-    other file's).
+    ``name_shared`` is True when another file of the source on disk has the same file name
+    (for a real file, its own links do not count): rows are tracked by file name, so rows of
+    that name are not known to be this file's unless the loader tracked them at this path.
     """
 
     path: Path
-    row_name: str | None
+    name_shared: bool
 
 
 def _refuse(detail: str) -> HTTPException:
@@ -130,8 +130,43 @@ def check_deletable_source_file(
     if source_dir / relative not in matched:
         raise _refuse("This file is not one the source loads (directory and file pattern)")
 
-    row_name: str | None = entry.name
-    if entry_is_link and any(m.name == entry.name and m != source_dir / relative for m in matched):
-        # Rows are tracked by file name: these rows are the other file's
-        row_name = None
-    return DeletableFile(path=entry, row_name=row_name)
+    this = source_dir / relative
+    here = os.path.realpath(this)
+    name_shared = any(
+        m.name == entry.name and m != this and (entry_is_link or os.path.realpath(m) != here)
+        for m in matched
+    )
+    return DeletableFile(path=entry, name_shared=name_shared)
+
+
+def _location(path: str | Path) -> str:
+    """The directory entry *path* names: its folder with links resolved, plus its own name."""
+    absolute = os.path.abspath(path)
+    folder = os.path.realpath(os.path.dirname(absolute))
+    return os.path.normcase(os.path.join(folder, os.path.basename(absolute)))
+
+
+def rows_belong_to_file(records: list[tuple[str, str | None]], deletable: DeletableFile) -> bool:
+    """True if the rows named like *deletable* may be deleted with it.
+
+    ``records`` are the source's ``(file_path, status)`` rows of ``_dango_file_metadata``.
+    Rows are deleted by file name, so they go only when the loader tracked this name at this
+    path, or nothing tracks the name and no other file on disk has it. When another tracked
+    file has the name, the rows are that file's and stay.
+    """
+    name = deletable.path.name
+    here = _location(deletable.path)
+    tracked_here = False
+    for file_path, status in records:
+        if os.path.basename(file_path) != name or status == "deleted":
+            continue
+        if _location(file_path) != here:
+            return False
+        tracked_here = True
+    return tracked_here or not deletable.name_shared
+
+
+def records_of_file(records: list[tuple[str, str | None]], deletable: DeletableFile) -> list[str]:
+    """The recorded paths in *records* that name the same directory entry as *deletable*."""
+    here = _location(deletable.path)
+    return [file_path for file_path, _status in records if _location(file_path) == here]
