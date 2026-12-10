@@ -61,7 +61,7 @@ class Env:
         con = duckdb.connect(str(self.db), read_only=True)
         try:
             return sorted(
-                r[0].split("/")[-1]
+                Path(r[0]).name  # the OS's separators (Windows paths use backslashes)
                 for r in con.execute("SELECT file_path FROM _dango_file_metadata").fetchall()
             )
         finally:

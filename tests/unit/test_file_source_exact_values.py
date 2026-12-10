@@ -31,7 +31,8 @@ class Env:
         self.config = CSVSourceConfig(directory=self.dir, file_pattern=pattern)
 
     def put(self, name: str, text: str) -> None:
-        (self.dir / name).write_text(text, encoding="utf-8")
+        # bytes as given: write_text would write CRLF line ends on Windows
+        (self.dir / name).write_bytes(text.encode("utf-8"))
 
     def sync(self, **kw: Any) -> dict[str, Any]:
         return self.loader.load("x", self.config, "raw_x", **kw)

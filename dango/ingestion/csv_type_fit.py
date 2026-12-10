@@ -26,6 +26,10 @@ import duckdb
 from dango.ingestion.interrupts import reraise_if_interrupt
 
 TEXT = "VARCHAR"
+_NUMBERS = frozenset(
+    "TINYINT SMALLINT INTEGER BIGINT HUGEINT UTINYINT USMALLINT UINTEGER UBIGINT UHUGEINT "
+    "FLOAT DOUBLE".split()
+)
 _ROW = "__dango_row"  # alias of a whole row: counting it reads every column (see csv_loader)
 _EXACT_IN_DOUBLE = 9007199254740992  # 2^53: every whole number up to it is exact in a DOUBLE
 _MOST_DIGITS = 15  # every decimal of up to 15 significant digits comes back from a DOUBLE
@@ -47,6 +51,8 @@ def unconvertible_where(column: str, table_type: str) -> str:
 
 def changed_where(column: str, table_type: str, file_type: str) -> str:
     """A ``WHERE`` condition true for a value that converts to *table_type* but not back unchanged."""
+    if _changes_meaning(table_type, file_type):
+        return f"{column} IS NOT NULL"
     cast = f"TRY_CAST({column} AS {table_type})"
     # a leading plus is how the number is written, not a different number
     same = f"regexp_replace({column}, '^[+]', '')" if file_type == "VARCHAR" else column
@@ -54,6 +60,21 @@ def changed_where(column: str, table_type: str, file_type: str) -> str:
         f"{column} IS NOT NULL AND {cast} IS NOT NULL AND "
         f"TRY_CAST({cast} AS {file_type}) IS DISTINCT FROM {same}"
     )
+
+
+def _changes_meaning(table_type: str, file_type: str) -> bool:
+    """True for a pair whose cast and back can hide a change: a time with a UTC offset and one
+    without (both are read in the machine's time zone), or true/false and a number."""
+    zoned = "TIMESTAMP WITH TIME ZONE"
+    if table_type != file_type and zoned in (table_type, file_type):
+        return True
+    kinds = {table_type, file_type}
+    return "BOOLEAN" in kinds and any(_is_number(kind) for kind in kinds)
+
+
+def _is_number(kind: str) -> bool:
+    """True for a DuckDB number type name."""
+    return kind in _NUMBERS or kind.startswith("DECIMAL")
 
 
 def mismatch_text(filename: str, column: str, table_type: str, changed: bool) -> list[str]:
@@ -162,7 +183,8 @@ def _shape_checks(value: str) -> list[str]:
 
     def every(condition: str) -> str:
         """True when *condition* holds for every value of the column (no value counts as true)."""
-        return f"coalesce(bool_and({value} IS NULL OR {condition}), true)"
+        # a check that gives NULL (TRY_CAST of 2024-02-30) is a value that does not fit
+        return f"coalesce(bool_and({value} IS NULL OR coalesce({condition}, false)), true)"
 
     return [
         f"count({value})",
