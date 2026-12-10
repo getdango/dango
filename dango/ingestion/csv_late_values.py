@@ -8,7 +8,10 @@ zeros of ``007``; a date column drops the time of a later timestamp) or fails th
 number too big for BIGINT). A DOUBLE column cannot hold every whole number above 2^53 and rounds it,
 wherever it is in the file. ``csv_text_columns`` finds those columns of a CSV file, by reading the
 file once more with them as text (one parallel pass); the file is then loaded with them as text,
-exactly as written. Dango never picks another number or date type. A JSON file with a late value
+exactly as written. Dango never picks another number or date type. DuckDB's own DATE, TIMESTAMP
+and TIME reads also change some values anywhere in the file without an error (a DATE drops an
+invalid time such as ``25:00:00``); ``changed_dates_and_times`` finds those columns of any CSV file
+(not a column a declared date format converts), and they are read as text too. A JSON file with a late value
 is read in full (``json_has_late_value``, the keys and types come from every row), and a JSON
 DOUBLE column holding such a whole number is read as text (``json_text_columns``). Level 1 module;
 local code, runs on Windows, macOS and Linux.
@@ -23,6 +26,7 @@ from pathlib import Path
 import duckdb
 
 from dango.ingestion.csv_read_options import read_expression
+from dango.ingestion.csv_type_fit import whole_file_checks
 
 SAMPLED_SUFFIXES = (".csv", ".json", ".jsonl", ".ndjson")
 # A file with more than 20,480 rows has at least one byte a row (a blank line is a row);
@@ -36,6 +40,10 @@ _LEADING_ZERO_DECIMAL = "[+-]?0[0-9].*"  # 007.5: DuckDB reads it as text in its
 _EXACT_IN_DOUBLE = 9007199254740992  # 2^53: every whole number up to it is exact in a DOUBLE
 _ROW = "__dango_row"  # alias of a whole row of the file
 _NONE = "(empty)"  # how sniff_csv shows that no quote or escape character was found
+TIME_KINDS = ("DATE", "TIMESTAMP", "TIME")  # the types DuckDB itself parses as dates and times
+# a time (minutes or seconds, a fraction) followed by more than spaces: a zone or other text
+_AFTER_TIME = ":[0-9]+([.][0-9]*)?[[:space:]]*[^[:space:]0-9.:]"
+_PAST_MICROSECONDS = "[.][0-9]{6}[0-9]*[1-9]"  # a digit DuckDB drops (it keeps microseconds)
 _CONVERTING = re.compile(r'Error when converting column "(.*?)"\. Could not convert')
 
 
@@ -184,6 +192,53 @@ def csv_text_columns(
                     changes.add(column)
         return text, text - changes
     return text, text - changes
+
+
+def _changed_time(value: str, kind: str) -> str:
+    """True for a value DuckDB reads as *kind* (DATE, TIMESTAMP or TIME) but not as written.
+
+    *value* is the column read as text, trimmed. Only DuckDB's own reading (no date format) is
+    looked at: a value it reads some other way is NULL in these casts and counts as unchanged
+    (DuckDB's read with a format fails on a value that does not match it). A DATE drops all that
+    follows the date: the date-and-time must be the date at midnight (an invalid time such as
+    ``25:00:00`` is not one). A TIMESTAMP moves ``24:00:00`` to the next day; a TIME drops
+    trailing text. All three drop a time zone or other text after the time, and digits past the
+    microsecond. A value with no digit (``infinity``, ``epoch``) is read as text too.
+    """
+    stamp = f"TRY_CAST({value} AS TIMESTAMP)"
+    lossy = [
+        f"regexp_matches({value}, '{_AFTER_TIME}')",
+        f"regexp_matches({value}, '{_PAST_MICROSECONDS}')",
+        f"NOT regexp_matches({value}, '[0-9]')",
+    ]
+    if kind == "DATE":
+        lossy.append(f"{stamp} IS DISTINCT FROM CAST(TRY_CAST({value} AS DATE) AS TIMESTAMP)")
+    elif kind == "TIMESTAMP":
+        lossy.append(f"regexp_matches({value}, '[ T]24:')")
+    else:
+        lossy.append(f"TRY_CAST('2000-01-01 ' || {value} AS TIMESTAMP) IS NULL")
+    return f"TRY_CAST({value} AS {kind}) IS NOT NULL AND ({' OR '.join(lossy)})"
+
+
+def changed_dates_and_times(
+    conn: duckdb.DuckDBPyConnection, source: str, file_types: dict[str, str]
+) -> set[str]:
+    """The DATE, TIMESTAMP and TIME columns of a CSV file holding a value DuckDB would change.
+
+    DuckDB reads such a value without an error: ``2024-01-07 25:00:00`` in a DATE column is
+    stored as 2024-01-07. *source* is the ``FROM`` text of the file with every column read as
+    text; every value of the file is checked in one read (aggregates only). Read those columns as
+    text: every value then stays exactly as written. Raises the read's error.
+    """
+    columns = [c for c, kind in file_types.items() if kind in TIME_KINDS]
+    if not columns:
+        return set()
+    checks = []
+    for column in columns:
+        value = f"NULLIF(trim({_ident(column)}), '')"
+        checks.append(f"coalesce(bool_or({_changed_time(value, file_types[column])}), false)")
+    found = whole_file_checks(conn, source, checks)
+    return {column for column, hit in zip(columns, found, strict=False) if hit}
 
 
 def json_has_late_value(
