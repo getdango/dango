@@ -281,6 +281,29 @@ def test_a_recorded_file_that_fails_to_reload_loads_again_once_restored(
     assert _records(runner)["one/b.csv"] in ("loaded", "updated")
 
 
+def test_a_failed_reload_into_an_existing_table_keeps_its_rows_and_record(
+    kind, uploads, runner, tmp_path
+) -> None:
+    """Control: with the table present, a file that fails to reload keeps its earlier rows, so
+    its record stays as it was; restored with its old mtime it is unchanged, never loaded twice."""
+    src = _source(kind, uploads)
+    _put(uploads, "one/a.csv", ["1,a"])
+    b = _put(uploads, "one/b.csv", ["2,b"])
+    assert _sync(runner, src)["status"] == "success"
+    backup = tmp_path / "b_backup.csv"
+    shutil.copy2(b, backup)
+    b.write_bytes(b"\xff\xfe\x00garbage\x00\n")
+    bump_mtime(b)
+
+    assert _sync(runner, src)["status"] in ("partial", "error")
+    assert _records(runner) == {"one/a.csv": "loaded", "one/b.csv": "loaded"}
+    assert _rows(runner) == [(1, "a", "a.csv"), (2, "b", "b.csv")]
+
+    shutil.copy2(backup, b)
+    assert _sync(runner, src)["status"] == "success"
+    assert _rows(runner) == [(1, "a", "a.csv"), (2, "b", "b.csv")]
+
+
 def test_a_first_sync_beside_an_excel_lock_file_loads(kind, uploads, runner) -> None:
     """Control: a lock file left out of the listing was never loaded, so it has no rows to miss."""
     src = _source(kind, uploads)
