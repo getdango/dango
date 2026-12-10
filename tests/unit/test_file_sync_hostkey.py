@@ -110,9 +110,11 @@ class TestRsyncSshArg:
             known_hosts_path=Path("/Users/John Smith/.dango %h/known_hosts"),
             port=2222,
         )
+        key = Path("/Users/John Smith/.dango/key")  # the platform's own spelling of the paths
+        hosts = Path("/Users/John Smith/.dango %h/known_hosts")
         assert arg == (
-            'ssh -i "/Users/John Smith/.dango/key" -p 2222 -o StrictHostKeyChecking=yes '
-            "-o 'UserKnownHostsFile=\"/Users/John Smith/.dango %%h/known_hosts\"' "
+            f'ssh -i "{key}" -p 2222 -o StrictHostKeyChecking=yes '
+            f"-o 'UserKnownHostsFile=\"{str(hosts).replace('%', '%%')}\"' "
             "-o BatchMode=yes"
         )
 
@@ -305,6 +307,7 @@ def _invoke_remote_ssh(
     home = tmp_path / home_name
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Path.home() on Windows reads this, not HOME
     cfg = MagicMock()
     cfg.droplet_ip = "1.2.3.4"
     cfg.ssh_key_path = key_rel

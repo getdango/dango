@@ -115,6 +115,7 @@ def _run_child_and_signal(root: Path, kind: str, refresh: bool, sig: int) -> tup
         "DANGO_TELEMETRY": "false",
         "RUNTIME__DLTHUB_TELEMETRY": "false",
         "DBT_SEND_ANONYMOUS_USAGE_STATS": "false",
+        "PYTHONUTF8": "1",  # the child prints emoji; a Windows pipe would use the ANSI code page
     }
     proc = subprocess.Popen(
         [sys.executable, str(script), str(root), str(marker), kind, "1" if refresh else "0"],
@@ -128,7 +129,10 @@ def _run_child_and_signal(root: Path, kind: str, refresh: bool, sig: int) -> tup
         deadline = time.monotonic() + 90
         while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)  # waiting for the child's marker, not ordering anything
-        assert marker.exists(), "child never reached the load"
+        if not marker.exists():
+            proc.kill()
+            out, _ = proc.communicate()
+            raise AssertionError(f"child never reached the load; its output:\n{out[-2000:]}")
         proc.send_signal(sig)
         out, _ = proc.communicate(timeout=60)
         return proc.returncode, out

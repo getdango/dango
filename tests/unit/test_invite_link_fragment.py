@@ -68,7 +68,8 @@ def test_cli_add_user_prints_a_link_with_the_token_after_the_hash(tmp_path: Path
     found = _TOKEN_IN_LINK.search("".join(result.output.split()))
     assert found, result.output
     user = db.get_user_by_email(db_path, "cli@example.com")
-    assert user is not None and user.invite_token_hash == hash_token(found.group(1))
+    assert user is not None
+    assert user.invite_token_hash == hash_token(found.group(1)), result.output
 
 
 class _AccessLog:

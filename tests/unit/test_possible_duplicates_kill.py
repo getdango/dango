@@ -54,6 +54,7 @@ def kill(
     """
     env = {**os.environ, **fc.QUIET_ENV, **fc.project_env(project)}
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(fc.REPO_ROOT), env.get("PYTHONPATH")]))
+    env["PYTHONUTF8"] = "1"  # the child prints emoji; a Windows pipe would use the ANSI code page
     env["MARKER_KILL_WHERE"] = where
     env["MARKER_KILL_FORMAT"] = "sql" if sql else ""
     if workers:

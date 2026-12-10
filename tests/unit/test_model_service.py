@@ -244,7 +244,9 @@ def test_create_model_with_sql_writes_file_and_docs(proj: Path) -> None:
         columns=[{"name": "id", "data_tests": ["unique", "not_null"]}],
         parse=False,
     )
-    assert res.status == "created" and res.path == "dbt/models/marts/fct_orders.sql"
+    assert (
+        res.status == "created" and Path(res.path).as_posix() == "dbt/models/marts/fct_orders.sql"
+    )
     assert res.refs == ["stg_orders__orders"]
     assert "config(" in (proj / res.path).read_text()
     data = yaml.safe_load((proj / "dbt/models/marts/schema.yml").read_text())

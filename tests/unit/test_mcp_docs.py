@@ -157,7 +157,7 @@ class TestModelAndSourceDocs:
     def test_get_model_docs_reports_undocumented_and_in_warehouse(self, project: Path) -> None:
         result = mcp_docs.get_model_docs("fct_sales")
         assert result["layer"] == "marts"
-        assert result["docs_path"] == "dbt/models/marts/schema.yml"
+        assert Path(result["docs_path"]).as_posix() == "dbt/models/marts/schema.yml"
         in_wh = {c["name"]: c["in_warehouse"] for c in result["columns"]}
         assert in_wh == {"region": True, "total": True, "ghost": False}
         assert result["undocumented_columns"] == ["extra"]
