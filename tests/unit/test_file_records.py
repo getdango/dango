@@ -117,6 +117,29 @@ def test_records_and_rows_are_compared_per_file_name(tmp_path, rows, records, na
     assert (found.names if found else None) == names
 
 
+@pytest.mark.parametrize(
+    ("records", "gone", "names"),
+    [
+        ([("/d/b.csv", 2, "loaded")], ["/d/b.csv"], None),
+        ([("/d/b.csv", 2, "loaded")], [], ["b.csv"]),
+        # two live records of one name: the run's deletes cannot settle it, so it stays checked
+        ([("/d/x/b.csv", 2, "loaded"), ("/d/y/b.csv", 1, "loaded")], ["/d/x/b.csv"], ["b.csv"]),
+        (
+            [("/d/x/b.csv", 2, "loaded"), ("/d/y/b.csv", 1, "loaded")],
+            ["/d/x/b.csv", "/d/y/b.csv"],
+            ["b.csv"],
+        ),
+    ],
+)
+def test_a_gone_name_is_left_out_only_with_one_live_record(tmp_path, records, gone, names) -> None:
+    conn = _warehouse(tmp_path, {"a.csv": 1}, [("/d/a.csv", 1, "loaded"), *records])
+    try:
+        found = records_disagree(conn, "s", "raw_s.s", True, gone)
+    finally:
+        conn.close()
+    assert (found.names if found else None) == names
+
+
 def test_a_refusal_writes_nothing_and_closes_the_connection(tmp_path) -> None:
     conn = _warehouse(tmp_path, {"a.csv": 1}, [("/d/a.csv", 2, "loaded")])
 

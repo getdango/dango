@@ -14,7 +14,10 @@ a file read with no rows.
   while the table is missing. Otherwise the sync is refused before anything is written (rows deleted
   or added outside a sync, a table dropped by hand, an earlier version's lost delete), naming the
   file names and ``--full-refresh``, which loads every file again. With no file of the source left,
-  ``--allow-empty-replace`` empties the table instead (``empty_table()``).
+  ``--allow-empty-replace`` empties the table instead (``empty_table()``). Not checked: a table
+  without ``_dango_filename`` (not the loader's: its schema check names it), and a name this run
+  deletes whose one live record is on the delete list while no file of that name is left (1.0.14
+  deleted the rows and marked the record in two statements: the run deletes and retires it anyway).
 - ``may_delete_rows()``: the one rule for deleting rows by file name (every loader delete and reload,
   and the upload page's delete): only when every live record of that name is one of the records the
   delete is for. A ``deleted`` record owns no rows, so it never makes a delete possible.
@@ -26,7 +29,8 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Callable, Iterable
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,6 +40,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from dango.ingestion.file_error_text import FileShapeError
+from dango.ingestion.shared_dataset import shared_dataset_note
 from dango.validation import quote_identifier
 
 console = Console()
@@ -101,9 +106,17 @@ class Disagreement:
 
 
 def records_disagree(
-    conn: duckdb.DuckDBPyConnection, source_name: str, target_table: str, table_exists: bool
+    conn: duckdb.DuckDBPyConnection,
+    source_name: str,
+    target_table: str,
+    table_exists: bool,
+    gone: Collection[str] = (),
 ) -> Disagreement | None:
-    """None when the rows of *target_table* match the live records of *source_name* by file name."""
+    """None when the rows of *target_table* match the live records of *source_name* by file name.
+
+    A name is left out when its only live record's path is in *gone* (paths this run deletes, of
+    names no file on disk has): the run deletes every row of it and retires the record anyway.
+    """
     records = list(
         conn.execute(
             "SELECT file_path, rows_loaded FROM _dango_file_metadata "
@@ -124,6 +137,12 @@ def records_disagree(
             f"SELECT _dango_filename, COUNT(*) FROM {target_table} GROUP BY _dango_filename"
         ).fetchall()
     )
+    per_name = Counter(os.path.basename(path) for path, _ in records)
+    for path, _ in records:
+        name = os.path.basename(path)
+        if path in gone and per_name[name] == 1:
+            expected.pop(name, None)
+            found.pop(name, None)
     names = [n for n in set(expected) | set(found) if expected.get(n, 0) != found.get(n, 0)]
     if not names:
         return None
@@ -191,6 +210,17 @@ def _count(conn: duckdb.DuckDBPyConnection, sql: str, params: list[Any]) -> int:
     return int(row[0]) if row else 0
 
 
+def _has_name_column(conn: duckdb.DuckDBPyConnection, schema: str, table: str) -> bool:
+    return bool(
+        _count(
+            conn,
+            "SELECT COUNT(*) FROM information_schema.columns WHERE lower(table_schema) = lower(?) "
+            "AND lower(table_name) = lower(?) AND lower(column_name) = '_dango_filename'",
+            [schema, table],
+        )
+    )
+
+
 def _missing_table_text(
     conn: duckdb.DuckDBPyConnection,
     project_root: Path,
@@ -221,19 +251,24 @@ def refusal_before_sync(
     table_exists: bool,
     files_left: bool,
     allow_empty_replace: bool,
+    gone: Collection[str] = (),
 ) -> dict[str, Any] | None:
     """A plain sync's result when the live table's rows and the records disagree, else None.
 
     The result is a refusal (nothing written), or, with no file left and *allow_empty_replace*,
     the table emptied. *conn* is closed when a result is returned or the check raises. With no
     file left and no table, nothing is checked: there is no row anywhere and nothing to load.
+    A table without ``_dango_filename`` is not checked (the schema check names it); *gone* is
+    passed to ``records_disagree()``.
     """
     if not files_left and not table_exists:
         return None
     target_table = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
     stats = {"new": 0, "updated": 0, "deleted": 0, "skipped": 0, "total_rows": 0}
     try:
-        found = records_disagree(conn, source_name, target_table, table_exists)
+        if table_exists and not _has_name_column(conn, target_schema, table_name):
+            return None
+        found = records_disagree(conn, source_name, target_table, table_exists, gone)
     except BaseException:
         conn.close()
         raise
@@ -252,6 +287,9 @@ def refusal_before_sync(
             return {**stats, "status": "success", "deleted": deleted}
         else:
             message = disagreement_text(source_name, label, found, files_left)
+            shared = shared_dataset_note(project_root, source_name, target_schema)
+            if shared:
+                message = f"{message} {shared}"
             result = {**stats, "status": "error", "error": message}
             result["error_type"] = DISAGREE_ERROR_TYPE
     finally:

@@ -241,5 +241,37 @@ def test_the_refusal_says_when_the_dataset_is_shared(monkeypatch, tmp_path) -> N
     error = error_of(sync_tables(root, [file_source("csv", "f")], {}), "f")
 
     assert "do not match the files recorded" in error
-    assert "share the dataset raw_f" in error
+    assert "shares the dataset raw_f" in error
     assert "Give 'a' a dataset_name of its own" in error
+
+
+def test_the_last_file_gone_with_its_rows_is_retired(kind, src_dir, runner) -> None:
+    """The older version's interrupted delete of the only file: nothing left to refuse over."""
+    src = _source(kind, src_dir)
+    _put(src_dir, "b.csv", ["3,b"])
+    assert run_method(runner, src)["status"] == "success"
+    _write_db(runner, f"DELETE FROM {TABLE}")
+    (src_dir / "b.csv").unlink()
+
+    result = run_method(runner, src)
+
+    assert result["status"] == "success", result.get("error")
+    assert _status(runner, src_dir) == {"b.csv": "deleted"}
+    assert _rows(runner) == []
+
+
+def test_an_unshared_dataset_adds_no_note(monkeypatch, tmp_path) -> None:
+    isolate_home(monkeypatch, tmp_path / "home")
+    root = project(tmp_path, "p", file_entry_of("csv", "f"), entry_of("dlt_native", "a", "raw_a"))
+    write_ids(root, "f", [100, 101])
+    assert not sync_tables(root, [file_source("csv", "f")], {})["failed_count"]
+    conn = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
+    try:
+        conn.execute("DELETE FROM raw_f.f WHERE id = 100")
+    finally:
+        conn.close()
+
+    error = error_of(sync_tables(root, [file_source("csv", "f")], {}), "f")
+
+    assert "do not match the files recorded" in error
+    assert "shares the dataset" not in error

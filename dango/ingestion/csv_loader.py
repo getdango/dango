@@ -414,6 +414,10 @@ class CSVLoader:
         # A plain sync trusts the records (an unchanged file is skipped): refused before any write
         # when the live table's rows do not match them (a full refresh builds a new table)
         if record == source_name and table_name == source_name:
+            # gone names (no listed, kept or duplicate path has them) are deleted and retired anyway
+            on_disk = {os.path.basename(p) for p in [*current_files, *listing.kept]}
+            on_disk.update(os.path.basename(p) for p in listing.duplicates)
+            gone = [f for f in classified["deleted"] if os.path.basename(f) not in on_disk]
             refused = refusal_before_sync(
                 conn,
                 self.project_root,
@@ -423,6 +427,7 @@ class CSVLoader:
                 table_exists=table_exists,
                 files_left=bool(current_files or listing.kept),
                 allow_empty_replace=allow_empty_replace,
+                gone=gone,
             )
             if refused is not None:
                 return refused
