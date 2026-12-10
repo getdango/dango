@@ -40,7 +40,11 @@ from dango.web.helpers import (
 )
 from dango.web.routes.sync import run_sync_task
 from dango.web.routes.websocket import ws_manager
-from dango.web.source_file_guard import check_deletable_source_file
+from dango.web.source_file_guard import (
+    check_deletable_source_file,
+    records_of_file,
+    rows_belong_to_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -463,9 +467,10 @@ async def delete_csv_file(
         default_pattern = "*" if source_type == "local_files" else "*.csv"
         file_pattern = source_dir_config.get("file_pattern", default_pattern)
 
-        # Resolve source directory relative to project root
-        source_dir = project_root / read_directory(project_root, source_directory)
-        source_dir = source_dir.resolve()
+        # Resolve source directory relative to project root (the file list shows paths under
+        # the folder as configured, before links are resolved)
+        listed_dir = project_root / read_directory(project_root, source_directory)
+        source_dir = listed_dir.resolve()
 
         try:
             file_to_delete.resolve().relative_to(source_dir)
@@ -482,14 +487,17 @@ async def delete_csv_file(
         duckdb_path_resolved = duckdb_path.resolve()
 
         # Only the source's own input files: never the warehouse, its sidecars, application
-        # state, or a file outside the source's formats and pattern.
-        file_to_delete = check_deletable_source_file(
+        # state, or a file outside the source's formats and pattern. A link is removed itself,
+        # never the file it points to; a path through a linked folder is refused.
+        deletable = check_deletable_source_file(
             file_to_delete,
             source_dir=source_dir,
             file_pattern=file_pattern,
             project_root=project_root,
             warehouse_path=duckdb_path_resolved,
+            listed_dir=listed_dir,
         )
+        file_to_delete = deletable.path
 
         # Delete data from database FIRST (before deleting file)
         # This ensures data is cleaned up immediately and user sees instant feedback
@@ -523,6 +531,7 @@ async def delete_csv_file(
             ) from e
 
         cleanup_failed = False
+        rows_kept = False
         conn = None
         try:
             conn = duckdb.connect(str(duckdb_path_resolved))
@@ -546,7 +555,26 @@ async def delete_csv_file(
                 > 0
             )
 
-            if table_exists:
+            metadata_table_exists = (
+                conn.execute(
+                    "SELECT COUNT(*) FROM information_schema.tables "
+                    "WHERE table_name = '_dango_file_metadata'"
+                ).fetchone()[0]
+                > 0
+            )
+            records: list[tuple[str, str | None]] = []
+            if metadata_table_exists:
+                records = conn.execute(
+                    "SELECT file_path, status FROM _dango_file_metadata WHERE source_name = ?",
+                    [source_name],
+                ).fetchall()
+            # Rows are deleted by file name: only when they are this file's (tracked at this
+            # path, or no other tracked or present file has the name)
+            rows_kept = table_exists and not rows_belong_to_file(records, deletable)
+
+            if rows_kept:
+                logger.info(f"Keeping rows named {filename}: another source file has that name")
+            elif table_exists:
                 # DuckDB reports the affected row count as the DELETE's own result row
                 deleted = conn.execute(
                     f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename]
@@ -558,22 +586,17 @@ async def delete_csv_file(
                     f"Table {target_table} doesn't exist - file was never synced. Skipping data deletion."
                 )
 
-            metadata_table_exists = (
-                conn.execute(
-                    "SELECT COUNT(*) FROM information_schema.tables "
-                    "WHERE table_name = '_dango_file_metadata'"
-                ).fetchone()[0]
-                > 0
-            )
             if metadata_table_exists:
-                removed = conn.execute(
-                    """
-                    DELETE FROM _dango_file_metadata
-                    WHERE source_name = ? AND file_path = ?
-                    """,
-                    [source_name, file_path],
-                ).fetchone()
-                logger.info(f"Deleted {removed[0] if removed else 0} metadata records")
+                # this file's own records (however its path was written), never another's
+                for recorded in {file_path, *records_of_file(records, deletable)}:
+                    conn.execute(
+                        """
+                        DELETE FROM _dango_file_metadata
+                        WHERE source_name = ? AND file_path = ?
+                        """,
+                        [source_name, recorded],
+                    )
+                logger.info("Deleted the file's metadata records")
 
             conn.execute("COMMIT")
             logger.info(f"DB cleanup complete for file: {filename}")
@@ -622,12 +645,15 @@ async def delete_csv_file(
         )
 
         # Log activity
+        log_message = f"Deleted file: {filename}"
+        if rows_kept:
+            log_message += "; its rows were kept (another file of this source has the same name)"
         append_log_entry(
             {
                 "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                 "level": "info",
                 "source": source_name,
-                "message": f"Deleted file: {filename}",
+                "message": log_message,
             }
         )
         _audit(
@@ -637,6 +663,7 @@ async def delete_csv_file(
             project_root,
             source_name=source_name,
             filename=filename,
+            rows_kept=rows_kept,
         )
 
         # Trigger dbt run for downstream models (in background)
@@ -644,9 +671,16 @@ async def delete_csv_file(
             background_tasks.add_task(run_dbt_after_delete, source_name)
             logger.info(f"Triggered dbt run for {source_name} after file deletion")
 
+        message = f"File deleted: {filename}"
+        if rows_kept:
+            message += (
+                f". Its rows were kept: another file of this source has the name {filename}, "
+                "so the rows with that name may be that file's"
+            )
         return {
             "success": True,
-            "message": f"File deleted: {filename}",
+            "message": message,
+            "rows_kept": rows_kept,
             "file_path": file_path,
             "source_name": source_name,
             "background_sync": True,
