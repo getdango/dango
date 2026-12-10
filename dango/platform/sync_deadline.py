@@ -101,6 +101,57 @@ async def finish_if_timed_out(
     )
 
 
+async def run_web_sync(project_root: Path, source_name: str, label: str) -> str | None:
+    """Sync *source_name* in a sync subprocess the web server starts, under the web limit.
+
+    Opens an execution row labelled *label* and polls the sync; past the limit it is stopped with
+    everything it started and recorded (``finish_if_timed_out``). Returns None when the sync
+    succeeded, else why it did not.
+    """
+    from dango.platform.scheduling.history import get_scheduler_db_path, record_start
+    from dango.platform.scheduling.history_close import record_failure_if_running
+    from dango.platform.sync_process import (
+        cleanup_sync_status,
+        launch_sync_subprocess,
+        poll_sync_status,
+    )
+
+    db_path = get_scheduler_db_path(project_root)
+    record_id = record_start(db_path, label, sources=[source_name])
+    launched_at = datetime.now(tz=timezone.utc)
+    process, sync_id, log_path = launch_sync_subprocess(
+        project_root=project_root,
+        sources=[source_name],
+        source_label=label,
+        record_id=record_id,
+        max_lock_wait=300,
+    )
+    try:
+        success, result = await poll_sync_status(
+            project_root,
+            process,
+            source_name,
+            sync_id=sync_id,
+            log_path=log_path,
+            sources=[source_name],
+            max_poll_time=WEB_SYNC_LIMIT_MINUTES * 60,
+            timeout_message=web_limit_message(),
+        )
+        await finish_if_timed_out(
+            project_root, process, sync_id, [source_name], result, launched_at, record_id
+        )
+    finally:
+        cleanup_sync_status(project_root, sync_id=sync_id)
+    if success:
+        return None
+    error = str((result or {}).get("error") or "Sync failed")
+    try:  # the process may have died before it closed its own row
+        record_failure_if_running(db_path, record_id, error)
+    except Exception:
+        logger.warning("web_sync_row_not_closed", source=source_name, exc_info=True)
+    return error
+
+
 def record_stopped_sync(
     project_root: Path,
     sources: list[str],

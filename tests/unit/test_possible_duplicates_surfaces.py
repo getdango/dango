@@ -112,12 +112,12 @@ class TestSyncOutputAndHistory:
         assert result["possible_duplicates"] == ["raw_ev.log"]
 
     @pytest.mark.parametrize("config", [native_config, registry_config])
-    def test_timed_out_sync_shows_and_records_it(self, tmp_path: Path, config: Any) -> None:
-        from dango.exceptions import SyncTimeoutError
-
+    def test_plain_sync_that_raised_shows_and_records_it_for_each_source_kind(
+        self, tmp_path: Path, config: Any
+    ) -> None:
         save_record(tmp_path)
         result, output = run_source(
-            tmp_path, None, False, raising=SyncTimeoutError("took too long"), config=config()
+            tmp_path, None, False, raising=RuntimeError("took too long"), config=config()
         )
 
         assert result["status"] == "failed"
