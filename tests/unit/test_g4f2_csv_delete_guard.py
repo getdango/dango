@@ -32,7 +32,12 @@ def _project(tmp_path: Path) -> Path:
     conn.execute('CREATE SCHEMA "raw_sales"')
     conn.execute('CREATE TABLE "raw_sales"."sales" (id INTEGER, _dango_filename VARCHAR)')
     conn.execute("INSERT INTO \"raw_sales\".\"sales\" VALUES (1, 'synced.csv'), (2, 'other.csv')")
-    conn.execute("CREATE TABLE _dango_file_metadata (source_name VARCHAR, file_path VARCHAR)")
+    # the loader's tracking table (CSVLoader._setup_metadata_table)
+    conn.execute(
+        "CREATE TABLE _dango_file_metadata (source_name VARCHAR, file_path VARCHAR, "
+        "file_size BIGINT, file_mtime TIMESTAMP, rows_loaded BIGINT, status VARCHAR, "
+        "loaded_at TIMESTAMP, error_message VARCHAR, PRIMARY KEY (source_name, file_path))"
+    )
     conn.close()
     (data / "warehouse.duckdb.wal").write_text("wal")
     (data / "synced.csv").write_text("id\n1\n")
