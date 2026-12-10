@@ -195,6 +195,19 @@ def _shape_checks(value: str) -> list[str]:
     ]
 
 
+def whole_file_checks(conn: duckdb.DuckDBPyConnection, source: str, checks: list[str]) -> list[Any]:
+    """The aggregates *checks* over one read of the whole file, then the number of rows.
+
+    *source* is the ``FROM`` text of the file. The whole row is counted: DuckDB 1.5 fails with an
+    internal error that closes the database when it reads only some columns of a big file with
+    bytes that are not UTF-8 past its sample. Raises the read's error.
+    """
+    row = conn.execute(
+        f"SELECT {', '.join(checks)}, count({_ROW}) FROM {source} AS {_ROW}"
+    ).fetchone()
+    return list(row or ())
+
+
 def value_shapes(
     conn: duckdb.DuckDBPyConnection, source: str, columns: list[str]
 ) -> dict[str, Shape]:
@@ -204,10 +217,7 @@ def value_shapes(
     error (the caller then keeps the columns as they were).
     """
     checks = [check for column in columns for check in _shape_checks(_ident(column))]
-    row = conn.execute(
-        f"SELECT {', '.join(checks)}, count({_ROW}) FROM {source} AS {_ROW}"
-    ).fetchone()
-    values = list(row or ())
+    values = whole_file_checks(conn, source, checks)
     shapes: dict[str, Shape] = {}
     for i, column in enumerate(columns):
         count, whole, number, date, stamp = values[i * 5 : i * 5 + 5]

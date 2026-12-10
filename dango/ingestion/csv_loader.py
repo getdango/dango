@@ -24,6 +24,7 @@ from dango.ingestion.csv_date_types import DateReading
 from dango.ingestion.csv_date_warnings import plan_dates
 from dango.ingestion.csv_dates import DateSettings
 from dango.ingestion.csv_late_values import (
+    changed_dates_and_times,
     converting_column,
     csv_text_columns,
     is_big_enough,
@@ -769,19 +770,42 @@ class CSVLoader:
                 if read_function == "read_json_auto":
                     self._prepare_json(conn, filepath, new_table=new_table)
                 elif read_function == "read_csv_auto":
+                    types = self._get_file_column_types(conn, filepath)
                     text, fails_only = csv_text_columns(
                         conn,
                         partial(self._read_source, filepath),
-                        self._get_file_column_types(conn, filepath),
+                        types,
                         big=is_big_enough(filepath),
                         dates=filepath not in self._date_reads,
                     )
+                    if filepath not in self._date_reads:
+                        text |= self._changed_times(conn, filepath, types, text)
                     if text:
                         self._text_columns[filepath] = text
                         self._fails_only[filepath] = fails_only
             except Exception as exc:
                 reraise_if_interrupt(exc)
                 continue
+
+    def _changed_times(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        filepath: str,
+        types: dict[str, str],
+        text: set[str],
+    ) -> set[str]:
+        """The DATE, TIMESTAMP and TIME columns (not text yet) holding a value DuckDB's own read
+        changes, such as an invalid time it drops from a date; none if the file cannot be read
+        (its load then fails by name)."""
+        try:
+            return changed_dates_and_times(
+                conn,
+                self._read_source(filepath, dict.fromkeys(types, TEXT)),
+                {column: kind for column, kind in types.items() if column not in text},
+            )
+        except duckdb.Error as exc:
+            reraise_if_interrupt(exc)
+            return set()
 
     def _prepare_json(
         self, conn: duckdb.DuckDBPyConnection, filepath: str, *, new_table: bool
