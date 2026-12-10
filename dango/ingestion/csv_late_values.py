@@ -11,7 +11,7 @@ file once more with them as text (one parallel pass); the file is then loaded wi
 exactly as written. Dango never picks another number or date type. DuckDB's own DATE, TIMESTAMP
 and TIME reads also change some values anywhere in the file without an error (a DATE drops an
 invalid time such as ``25:00:00``); ``changed_dates_and_times`` finds those columns of any CSV file
-(a declared date format reads its own kind, so only the other kinds), and they are read as text too. A JSON file with a late value
+(not a column a declared date format converts), and they are read as text too. A JSON file with a late value
 is read in full (``json_has_late_value``, the keys and types come from every row), and a JSON
 DOUBLE column holding such a whole number is read as text (``json_text_columns``). Level 1 module;
 local code, runs on Windows, macOS and Linux.

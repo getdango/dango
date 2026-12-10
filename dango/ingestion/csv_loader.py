@@ -140,7 +140,7 @@ class CSVLoader:
         self.failed_files: list[dict[str, str]] = []
         self.empty_files: list[str] = []  # new files read with no rows
         self._date_reads: dict[str, str] = {}  # CSV files read with their declared date format
-        self._declared_kinds: set[str] = set()  # DATE / TIMESTAMP read by a declared format
+        self._date_converted: dict[str, set[str]] = {}  # file -> columns a declared format reads
         # files that cannot load as they are: dates that do not match the declared format, a
         # reserved column name, a row with more fields than the header
         self._date_failures: dict[str, Exception] = {}
@@ -559,11 +559,11 @@ class CSVLoader:
                     stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
 
-            # Reload updated files
+            # Reload updated files. With no table at the start of the run (every recorded file
+            # changed), a file that fails has no rows anywhere: its record is marked deleted so it
+            # loads again even once restored with its old size and time (cp -p, rsync -a, unzip).
             for filepath, _metadata in classified["updated"]:
-                if filepath in self._unreadable:
-                    continue
-                if self._reload_updated_file(
+                if filepath not in self._unreadable and self._reload_updated_file(
                     conn,
                     filepath,
                     target_table,
@@ -575,6 +575,8 @@ class CSVLoader:
                     stats["updated"] += 1
                     stats["deleted"] += len(replaces.get(os.path.basename(filepath), []))
                     ok_paths.add(filepath)
+                elif not table_exists:  # still the value at the start of the run
+                    self._mark_deleted(conn, filepath, record)
 
             # A path that is the same real file as another match is dropped from the table only
             # once the file kept in its place is there (loaded now or already unchanged)
@@ -762,9 +764,7 @@ class CSVLoader:
             classified["unchanged"],
         )
         self._date_reads, self._date_failures = plan.reads, plan.failures
-        self._date_rereads = plan.rereads
-        declared = (("DATE", config.date_format), ("TIMESTAMP", config.timestamp_format))
-        self._declared_kinds = {kind for kind, fmt in declared if fmt}
+        self._date_rereads, self._date_converted = plan.rereads, plan.converted
         self.date_warnings, self.dates_scanned = plan.warnings, plan.scanned
         for message in self.date_warnings:
             console.print(f"  [yellow]⚠️  {escape(message)}[/yellow]")
@@ -852,12 +852,13 @@ class CSVLoader:
                         big=is_big_enough(filepath),
                         dates=filepath not in self._date_reads,
                     )
-                    # DuckDB's own date/time reads (a declared format reads only its own kind)
-                    own = self._declared_kinds if filepath in self._date_reads else set()
+                    # DuckDB's own date/time reads (a declared format reads only the columns it
+                    # converts: an ISO column under a local-layout format is DuckDB's)
+                    own = self._date_converted.get(filepath, set())
                     times = {
                         column: kind
                         for column, kind in types.items()
-                        if kind in TIME_KINDS and kind not in own and column not in text
+                        if kind in TIME_KINDS and column not in own and column not in text
                     }
                     if times:
                         text |= self._changed_times(conn, filepath, types, times)

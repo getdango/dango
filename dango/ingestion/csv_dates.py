@@ -453,4 +453,7 @@ def read_declared(
         f"ELSE CAST(try_strptime(TRIM({_ident(n)}), {sql_literal(f)}) AS {t}) END AS {_ident(n)}"
         for n, f, t in converted
     )
-    return DateReading(f"(SELECT * REPLACE ({replace}) FROM {_read(path, False, types=types)})")
+    return DateReading(
+        f"(SELECT * REPLACE ({replace}) FROM {_read(path, False, types=types)})",
+        converted={c[0] for c in converted},
+    )
