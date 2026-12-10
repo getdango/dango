@@ -284,8 +284,9 @@ def remote_sync(
 
     The server runs the config it was last pushed: sources or changes not yet pushed
     (remote_push) are not on the server. source_name must exist in the local sources.yml.
-    backfill: e.g. "7d", "2w", "1m". wait=True blocks until the sync finishes (up to 1 hour,
-    which can exceed the MCP client's own timeout; the sync keeps running on the server);
+    backfill: e.g. "7d", "2w", "1m". wait=True blocks until the sync finishes (the server stops
+    it at 60 minutes; that can exceed the MCP client's own timeout, and the sync keeps running
+    on the server until it ends or reaches that limit);
     wait=False starts it in the background and returns immediately.
 
     With wait=True, status "success" or "failed" is the server's own result. Status
@@ -314,12 +315,12 @@ def remote_sync(
 
     def go(ssh: Any, _cfg: Any, _root: Path) -> dict[str, Any]:
         """Operation body run over the connected SSH session."""
-        from dango.cli.commands.remote_mgmt import _VENV_PYTHON
         from dango.cli.commands.remote_sync import (
             _PROJECT_ROOT,
             OUTCOME_UNKNOWN,
-            SERVICE_ENV,
             read_sync_result,
+            server_sync_command,
+            stopped_at_server_limit,
         )
         from dango.exceptions import CloudSSHError
 
@@ -330,11 +331,7 @@ def remote_sync(
         }
         if backfill_days is not None:
             payload["backfill_days"] = backfill_days
-        sudo_cmd = (
-            f"runuser -u dango -- {SERVICE_ENV}"
-            f" {_VENV_PYTHON} -m dango.platform.scheduling.sync_trigger"
-            f" {shlex.quote(json.dumps(payload))}"
-        )
+        sudo_cmd = server_sync_command(payload)
         cmd = f"cd / && {sudo_cmd}"
         if not wait:
             from dango.platform.cloud.remote_launch import build_background_launch
@@ -349,6 +346,9 @@ def remote_sync(
             res = ssh.exec_command(cmd, timeout=3600, check=False)
         except CloudSSHError as e:
             return {**unknown, "error": f"SSH command failed: {_safe(str(e))}"}
+        limit = None if res.success else stopped_at_server_limit(res.exit_code)
+        if limit is not None:
+            return {"status": "failed", "error": limit}
         stdout = (res.stdout or "").strip()
         data, output = read_sync_result(stdout) if res.success else (None, stdout)
         if data is not None:

@@ -33,6 +33,41 @@ WATCHER_SYNC_LIMIT_MINUTES = 60
 DEFAULT_SCHEDULE_LIMIT_MINUTES = 60
 
 
+#: The limit of a sync started over SSH on a server (`dango remote sync`, MCP ``remote_sync``):
+#: the server enforces it, since the client cannot stop the sync (closing the connection does not).
+SERVER_SYNC_LIMIT_MINUTES = WEB_SYNC_LIMIT_MINUTES
+
+
+def server_limit_prefix(
+    limit_seconds: int = SERVER_SYNC_LIMIT_MINUTES * 60, kill_after: int | None = None
+) -> str:
+    """The coreutils ``timeout`` words that put a server-side sync command under its limit.
+
+    Placed right before the sync command (after ``runuser``, so ``timeout`` and the sync run as
+    the same user): at the limit ``timeout`` sends SIGTERM to its whole process group, the sync
+    and every process it started (the sync turns it into an orderly interrupt), then SIGKILL
+    after the same grace a local stop gives (``sync_stop.STOP_GRACE_SECONDS``). Its exit status
+    is then 124 (stopped) or 137 (killed).
+    """
+    if kill_after is None:
+        from dango.platform.sync_stop import STOP_GRACE_SECONDS
+
+        kill_after = int(STOP_GRACE_SECONDS)
+    return f"timeout --kill-after={int(kill_after)} {int(limit_seconds)}"
+
+
+#: Exit statuses of ``timeout`` when it stopped (124) or killed (128 + 9) the command.
+SERVER_LIMIT_EXIT_CODES = (124, 137)
+
+
+def server_limit_message(exit_code: int) -> str:
+    """Why a sync started over SSH ended with ``timeout``'s exit status *exit_code*."""
+    why = f"the sync was stopped at the {SERVER_SYNC_LIMIT_MINUTES}-minute limit for remote syncs"
+    if exit_code != 124:  # 137: killed after the grace, or killed on the server (out of memory)
+        why = f"{why}, or was killed on the server (for example when it ran out of memory)"
+    return f"Sync stopped: {why}. For a longer sync, use a schedule with a larger timeout_minutes"
+
+
 def schedule_limit_message(minutes: int) -> str:
     """Why a scheduled sync was stopped."""
     return (
@@ -109,7 +144,11 @@ async def run_web_sync(project_root: Path, source_name: str, label: str) -> str 
     succeeded, else why it did not: for a failed dbt transform, the reason the sync stored in the
     source's history (``transform_error``), not only "dbt models failed".
     """
-    from dango.platform.scheduling.history import get_scheduler_db_path, record_start
+    from dango.platform.scheduling.history import (
+        get_scheduler_db_path,
+        record_failure,
+        record_start,
+    )
     from dango.platform.scheduling.history_close import record_failure_if_running
     from dango.platform.sync_process import (
         cleanup_sync_status,
@@ -120,13 +159,23 @@ async def run_web_sync(project_root: Path, source_name: str, label: str) -> str 
     db_path = get_scheduler_db_path(project_root)
     record_id = record_start(db_path, label, sources=[source_name])
     launched_at = datetime.now(tz=timezone.utc)
-    process, sync_id, log_path = launch_sync_subprocess(
-        project_root=project_root,
-        sources=[source_name],
-        source_label=label,
-        record_id=record_id,
-        max_lock_wait=300,
-    )
+    try:
+        process, sync_id, log_path = launch_sync_subprocess(
+            project_root=project_root,
+            sources=[source_name],
+            source_label=label,
+            record_id=record_id,
+            max_lock_wait=300,
+        )
+    except Exception as exc:
+        # nothing started: the row would otherwise stay "running" until the stale-row cleanup
+        try:
+            from dango.utils.redact import redact_project_text
+
+            record_failure(db_path, record_id, redact_project_text(project_root, str(exc)))
+        except Exception:
+            logger.warning("web_sync_row_not_closed", source=source_name, exc_info=True)
+        raise
     try:
         success, result = await poll_sync_status(
             project_root,
@@ -189,9 +238,11 @@ def record_stopped_sync(
 
     if record_id is not None:
         try:
-            from dango.platform.scheduling.history import get_scheduler_db_path, record_failure
+            from dango.platform.scheduling.history import get_scheduler_db_path
+            from dango.platform.scheduling.history_close import record_failure_unless_succeeded
 
-            record_failure(get_scheduler_db_path(project_root), record_id, message)
+            # a sync that finished just as it was stopped keeps its own success
+            record_failure_unless_succeeded(get_scheduler_db_path(project_root), record_id, message)
         except Exception:
             logger.warning("stopped_sync_row_not_closed", record_id=record_id, exc_info=True)
 

@@ -226,23 +226,6 @@ async def poll_sync_status(
         while True:
             await asyncio.sleep(poll_interval)
 
-            # The starter's limit: stop signal now, the caller waits for the whole sync to end
-            elapsed = time.time() - start_time
-            if max_poll_time is not None and elapsed >= max_poll_time:
-                error_msg = _stop_at_limit(process, elapsed, timeout_message)
-                await ws_manager.broadcast(
-                    {
-                        "event": "sync_failed",
-                        "source": source_name,
-                        "message": error_msg,
-                        "timestamp": _ts(),
-                    },
-                    log=False,
-                )
-                if log_path:
-                    _cleanup_sync_log(log_path, keep=True)
-                return False, {"error": error_msg, "phase": "failed", "timed_out": True}
-
             # Check if subprocess has exited
             exit_code = process.poll()
 
@@ -302,6 +285,24 @@ async def poll_sync_status(
                     log=False,
                 )
                 return False, {"error": error_msg, "phase": "failed"}
+
+            # The starter's limit, checked after the status: a sync that finished in the last
+            # interval is a finished sync. Stop signal now; the caller waits for the whole sync
+            elapsed = time.time() - start_time
+            if max_poll_time is not None and elapsed >= max_poll_time:
+                error_msg = _stop_at_limit(process, elapsed, timeout_message)
+                await ws_manager.broadcast(
+                    {
+                        "event": "sync_failed",
+                        "source": source_name,
+                        "message": error_msg,
+                        "timestamp": _ts(),
+                    },
+                    log=False,
+                )
+                if log_path:
+                    _cleanup_sync_log(log_path, keep=True)
+                return False, {"error": error_msg, "phase": "failed", "timed_out": True}
     finally:
         if sync_id:
             _locally_polled.discard(sync_id)
@@ -333,23 +334,6 @@ def poll_sync_status_blocking(
 
     while True:
         time.sleep(poll_interval)
-
-        # The starter's limit: stop signal now, the caller waits for the whole sync to end
-        elapsed = time.time() - start_time
-        if max_poll_time is not None and elapsed >= max_poll_time:
-            error_msg = _stop_at_limit(process, elapsed, timeout_message)
-            if broadcast_fn is not None:
-                broadcast_fn(
-                    {
-                        "event": "sync_failed",
-                        "source": source_name,
-                        "message": error_msg,
-                        "timestamp": _ts(),
-                    }
-                )
-            if log_path:
-                _cleanup_sync_log(log_path, keep=True)
-            return False, {"error": error_msg, "phase": "failed", "timed_out": True}
 
         exit_code = process.poll()
         status = read_sync_status(project_root, sync_id)
@@ -398,6 +382,24 @@ def poll_sync_status_blocking(
                     }
                 )
             return False, {"error": error_msg, "phase": "failed"}
+
+        # The starter's limit, checked after the status: a sync that finished in the last
+        # interval is a finished sync. Stop signal now; the caller waits for the whole sync
+        elapsed = time.time() - start_time
+        if max_poll_time is not None and elapsed >= max_poll_time:
+            error_msg = _stop_at_limit(process, elapsed, timeout_message)
+            if broadcast_fn is not None:
+                broadcast_fn(
+                    {
+                        "event": "sync_failed",
+                        "source": source_name,
+                        "message": error_msg,
+                        "timestamp": _ts(),
+                    }
+                )
+            if log_path:
+                _cleanup_sync_log(log_path, keep=True)
+            return False, {"error": error_msg, "phase": "failed", "timed_out": True}
 
 
 # ---------------------------------------------------------------------------

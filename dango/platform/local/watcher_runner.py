@@ -94,36 +94,10 @@ def _run_sync_once(project_root: Path, source: str | None = None) -> tuple[bool,
 def _run_with_limit(
     project_root: Path, argv: list[str], env: dict[str, str]
 ) -> subprocess.CompletedProcess[str] | None:
-    """Run the sync command; past ``SYNC_LIMIT_SECONDS`` end it and its children, return None.
+    """Run the sync command; past ``SYNC_LIMIT_SECONDS`` end it and its children, return None."""
+    from dango.platform.local.limited_run import run_with_limit
 
-    The stop (``sync_stop.stop_sync_process``: stop signal, then a kill after the grace period,
-    then every child it started) runs beside the read of its output, so a sync that keeps writing
-    while it unwinds is not blocked on a full pipe.
-    """
-    process = subprocess.Popen(
-        argv,
-        cwd=project_root,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=SYNC_LIMIT_SECONDS)
-    except subprocess.TimeoutExpired:
-        from dango.platform.sync_stop import stop_sync_process
-
-        stopper = threading.Thread(
-            target=stop_sync_process, args=(project_root, process, None), daemon=True
-        )
-        stopper.start()
-        process.communicate()
-        stopper.join()
-        return None
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+    return run_with_limit(project_root, argv, env, SYNC_LIMIT_SECONDS)
 
 
 def run_sync_command(project_root: Path) -> bool:
