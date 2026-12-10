@@ -153,3 +153,21 @@ def test_a_broken_link_alone_keeps_its_rows_and_is_named(kind, uploads, tmp_path
     assert result["status"] in ("partial", "error")
     assert [f["file"] for f in result["failed_files"]] == ["c.csv"]
     assert _rows(runner) == [(1, "a", "c.csv"), (2, "b", "d.csv")]
+
+
+def test_a_moved_file_is_not_loaded_again_on_every_sync(kind, uploads, runner) -> None:
+    """Control: after a move the old path's record is marked deleted (its rows went with the
+    move), so the file on disk is not loaded again by the repair above."""
+    src = _source(kind, uploads)
+    _put(uploads, "a/c.csv", ["1,a"])
+    assert run_method(runner, src)["status"] == "success"
+    (uploads / "b").mkdir()
+    (uploads / "a" / "c.csv").rename(uploads / "b" / "c.csv")
+    assert run_method(runner, src)["status"] == "success"
+    assert _records(runner) == {"a/c.csv": "deleted", "b/c.csv": "loaded"}
+
+    later = run_method(runner, src)
+
+    assert later.get("updated", 0) == 0 and later.get("new", 0) == 0
+    assert _records(runner) == {"a/c.csv": "deleted", "b/c.csv": "loaded"}
+    assert _rows(runner) == [(1, "a", "c.csv")]
