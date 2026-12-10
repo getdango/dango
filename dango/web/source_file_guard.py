@@ -64,8 +64,8 @@ def _relative_to_source(
     )
 
 
-def _check_no_linked_folder(source_root: Path, relative: Path) -> None:
-    """Refuse a path whose folder below the source folder is a link or junction."""
+def _linked_folder(source_root: Path, relative: Path) -> str | None:
+    """The first folder of *relative* below the source folder that is a link or junction."""
     current = source_root
     for part in relative.parts[:-1]:
         current = current / part
@@ -74,11 +74,22 @@ def _check_no_linked_folder(source_root: Path, relative: Path) -> None:
         except OSError:
             raise HTTPException(status_code=404, detail="File not found") from None
         if link_safe_read.is_link(info):
-            raise _refuse(
-                f"This path goes through the linked folder '{part}', so deleting it would delete "
-                "the real file it points to. Delete the real file by its own path, or remove "
-                "the folder link on disk."
-            )
+            return part
+    return None
+
+
+def _refuse_linked_folder(part: str, real_is_listed: bool) -> HTTPException:
+    if real_is_listed:
+        return _refuse(
+            f"This path goes through the linked folder '{part}', so deleting it would delete "
+            "the real file it points to. Delete the real file by its own path, or remove "
+            "the folder link on disk."
+        )
+    return _refuse(
+        f"This file is reached only through the linked folder '{part}', so it cannot be "
+        "deleted here: that would delete the real file the link points to. Remove it on disk "
+        "by deleting the folder link, or change the source's file pattern."
+    )
 
 
 def check_deletable_source_file(
@@ -96,7 +107,8 @@ def check_deletable_source_file(
     folder as configured (before links are resolved), the form the file list shows paths in.
     """
     source_root, relative = _relative_to_source(file_path, source_dir, listed_dir)
-    _check_no_linked_folder(source_root, relative)
+    # a path through a linked folder is refused below (after the listing, for the message)
+    linked_part = _linked_folder(source_root, relative)
     entry = source_root / relative
 
     resolved = entry.resolve()
@@ -126,6 +138,9 @@ def check_deletable_source_file(
         raise _refuse("This file type is not an input file of the source")
     listing = list_source_files(source_dir, file_pattern, SUPPORTED_READ_FUNCTIONS)
     matched = {Path(match) for match in [*listing.files, *listing.kept, *listing.duplicates]}
+    if linked_part is not None:
+        real_entry = Path(os.path.realpath(entry.parent)) / entry.name
+        raise _refuse_linked_folder(linked_part, real_entry in matched)
     # The entry itself must be listed (a link by its own path), not only the file it points to
     if source_dir / relative not in matched:
         raise _refuse("This file is not one the source loads (directory and file pattern)")

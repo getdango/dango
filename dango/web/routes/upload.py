@@ -645,12 +645,15 @@ async def delete_csv_file(
         )
 
         # Log activity
+        log_message = f"Deleted file: {filename}"
+        if rows_kept:
+            log_message += "; its rows were kept (another file of this source has the same name)"
         append_log_entry(
             {
                 "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                 "level": "info",
                 "source": source_name,
-                "message": f"Deleted file: {filename}",
+                "message": log_message,
             }
         )
         _audit(
@@ -660,6 +663,7 @@ async def delete_csv_file(
             project_root,
             source_name=source_name,
             filename=filename,
+            rows_kept=rows_kept,
         )
 
         # Trigger dbt run for downstream models (in background)

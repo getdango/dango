@@ -305,6 +305,30 @@ class TestALinkIsNeverDeletedThrough:
         assert (root / "data" / "linkdir").is_symlink()
         assert {"c.csv", "d.csv"} <= set(_row_names(root))
 
+    def test_the_refusal_names_the_real_file_way_only_when_it_works(self, tmp_path: Path) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
+        _link(root / "data" / "linkdir", root / "data" / "sub", folder=True)
+        _add_rows(root, "c.csv")
+        through = root / "data" / "linkdir" / "c.csv"
+
+        reachable = _delete(_client(root, pattern="**/*.csv"), through)
+        # the pattern reaches only the linked folder: the real file has no row on the page
+        only_linked = _delete(_client(root, pattern="linkdir/*.csv"), through)
+        own_path = _delete(_client(root, pattern="linkdir/*.csv"), real)
+
+        assert (reachable.status_code, only_linked.status_code, own_path.status_code) == (
+            403,
+            403,
+            403,
+        )
+        assert "by its own path" in reachable.json()["detail"]
+        assert "by its own path" not in only_linked.json()["detail"]
+        assert "deleting the folder link" in only_linked.json()["detail"]
+        assert "file pattern" in only_linked.json()["detail"]
+        assert real.read_text() == "id\n3\n"
+        assert "c.csv" in _row_names(root)
+
     def test_the_real_file_stays_deletable_by_its_own_path(self, tmp_path: Path) -> None:
         root = _project(tmp_path)
         real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import duckdb
 import pytest
@@ -181,3 +182,21 @@ class TestSameNameRowsBelongToTheTrackedFile:
         assert not (root / "src" / "b" / "c.csv").exists()
         assert resp.json()["rows_kept"] is False
         assert resp.json()["message"] == "File deleted: c.csv"
+
+    def test_the_activity_log_and_audit_say_the_rows_were_kept(self, tmp_path: Path) -> None:
+        root = _two_files_one_name(tmp_path)
+        client = _client_for(root)
+
+        with (
+            patch("dango.web.routes.upload.append_log_entry") as log,
+            patch("dango.web.routes.upload._audit") as audit,
+        ):
+            kept = _delete(client, root / "src" / "b" / "c.csv")
+            gone = _delete(client, root / "src" / "a" / "c.csv")
+
+        assert (kept.status_code, gone.status_code) == (200, 200)
+        kept_line, gone_line = (c.args[0]["message"] for c in log.call_args_list)
+        assert "rows were kept" in kept_line
+        assert "/" not in kept_line and "\\" not in kept_line
+        assert gone_line == "Deleted file: c.csv"
+        assert [c.kwargs["rows_kept"] for c in audit.call_args_list] == [True, False]
