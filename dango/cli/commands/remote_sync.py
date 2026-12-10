@@ -19,12 +19,8 @@ from rich.status import Status
 
 from dango.cli import console
 from dango.cli.commands.remote import remote
-from dango.cli.commands.remote_mgmt import _VENV_PYTHON
+from dango.cli.commands.remote_consts import _PROJECT_ROOT, _VENV_PYTHON, SERVICE_ENV
 
-_PROJECT_ROOT = "/srv/dango/project"
-# Environment dango.service gives the web and scheduled syncs: dlt state under the project,
-# and logging/config rooted at the project even though SSH-launched commands start from /.
-SERVICE_ENV = f"env DANGO_CLOUD_MODE=true DANGO_PROJECT_ROOT={_PROJECT_ROOT} DLT_DATA_DIR={_PROJECT_ROOT}/.dlt"
 # How the server's result line starts (``sync_trigger`` prints ``json.dumps(result)``).
 _RESULT_PREFIX = '{"record_id": '
 OUTCOME_UNKNOWN = (
