@@ -14,7 +14,7 @@ from __future__ import annotations
 import fnmatch
 import glob
 import os
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -60,6 +60,43 @@ def _names_matching(folder: str, comp: str) -> list[str]:
     if not comp.startswith("."):
         names = [n for n in names if not n.startswith(".")]
     return sorted(fnmatch.filter(names, comp))
+
+
+def _name_fits(name: str, comp: str) -> bool:
+    """True if one path part is matched by a one-level pattern (what ``_names_matching`` picks)."""
+    if not glob.has_magic(comp):
+        return name == comp
+    if name.startswith(".") and not comp.startswith("."):
+        return False
+    return fnmatch.fnmatch(name, comp)
+
+
+def _fits(parts: Sequence[str], comps: list[str]) -> bool:
+    if not comps:
+        return not parts
+    if comps[0] == "**":  # any number of folders, none included; the last part is the file
+        if _fits(parts, comps[1:]):
+            return True
+        return len(parts) > 1 and not parts[0].startswith(".") and _fits(parts[1:], comps)
+    return bool(parts) and _name_fits(parts[0], comps[0]) and _fits(parts[1:], comps[1:])
+
+
+def is_name_pattern(pattern: str) -> bool:
+    """True for a pattern that is only a file name (``*.csv``): no folder part, no ``**``."""
+    return len(_components(pattern)) <= 1 and "**" not in pattern
+
+
+def matches_pattern(parts: Sequence[str], pattern: str) -> bool:
+    """True if the file at *parts* (its path below the source folder) is matched by *pattern*.
+
+    The same reading of the pattern as ``list_source_files``, decided from the path alone: the
+    pattern is read from the source folder, ``**`` is any number of folders (none included) and
+    a hidden folder is never walked.
+    """
+    comps = _components(pattern)
+    if comps and comps[-1] == "**":
+        comps.append("*")
+    return _fits(parts, comps)
 
 
 def _walk(
