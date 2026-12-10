@@ -451,11 +451,22 @@ def test_remote_sync_runs_under_the_server_limit(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("code", [124, 137])
-def test_remote_sync_stopped_at_the_limit_says_so(
-    deployed: Any, known_source: str, code: int
-) -> None:
-    deployed.ssh = FakeSSH(lambda c: _res(code=code))
+def test_remote_sync_stopped_at_the_limit_says_so(deployed: Any, known_source: str) -> None:
+    # 124: the limit passed and the sync ended on the stop signal
+    deployed.ssh = FakeSSH(lambda c: _res(stdout="Interrupted", code=124))
     out = mcp_remote.remote_sync(known_source)
     assert out["status"] == "failed"
     assert "stopped at the 60-minute limit" in out["error"]
+    assert out["output"] == "Interrupted"
+
+
+@pytest.mark.unit
+def test_remote_sync_killed_on_the_server_is_unknown_and_names_the_limit(
+    deployed: Any, known_source: str
+) -> None:
+    # 137: killed, by the limit after its grace or by anything else: the outcome is unknown
+    deployed.ssh = FakeSSH(lambda c: _res(stderr="Killed", code=137))
+    out = mcp_remote.remote_sync(known_source)
+    assert out["status"] == "unknown"
+    assert "outcome unknown" in out["message"]
+    assert "stopped at the 60-minute limit" in out["message"]

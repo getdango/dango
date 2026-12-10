@@ -287,10 +287,12 @@ class TestRemoteSyncServerLimit:
         CliRunner().invoke(cli, ["remote", "sync", *args], catch_exceptions=False)
         assert _LIMITED in ssh.exec_command.call_args[0][0]
 
-    @pytest.mark.parametrize("code", [124, 137])
+    @pytest.mark.parametrize(("code", "outcome"), [(124, "Sync failed"), (137, "outcome unknown")])
     @patch(f"{_PATCH_MGMT}._make_ssh_manager")
     @patch(f"{_PATCH_MGMT}._load_cloud_config_with_ip")
-    def test_a_sync_stopped_at_the_limit_says_so(self, mock_load, mock_ssh_maker, tmp_path, code):
+    def test_a_sync_stopped_at_the_limit_says_so(
+        self, mock_load, mock_ssh_maker, tmp_path, code, outcome
+    ):
         mock_load.return_value = (_make_cloud_cfg(), tmp_path)
         ssh = _make_ssh_mock(stdout="", success=False)
         ssh.exec_command.return_value.exit_code = code
@@ -299,3 +301,4 @@ class TestRemoteSyncServerLimit:
         assert result.exit_code == 1
         plain = " ".join(_ANSI_RE.sub("", result.output).split())
         assert "stopped at the 60-minute limit" in plain
+        assert outcome in plain

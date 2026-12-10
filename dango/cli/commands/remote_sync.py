@@ -53,12 +53,17 @@ def server_sync_command(payload: dict[str, object]) -> str:
 
 
 def stopped_at_server_limit(exit_code: Any) -> str | None:
-    """Why the sync ended, when *exit_code* is the server limit's (``timeout``); else None."""
-    from dango.platform.sync_deadline import SERVER_LIMIT_EXIT_CODES, server_limit_message
+    """Why the sync ended, when *exit_code* says the server limit stopped it; else None."""
+    from dango.platform.sync_deadline import SERVER_LIMIT_EXIT_CODE, server_limit_message
 
-    if isinstance(exit_code, int) and exit_code in SERVER_LIMIT_EXIT_CODES:
-        return server_limit_message(exit_code)
-    return None
+    return server_limit_message() if exit_code == SERVER_LIMIT_EXIT_CODE else None
+
+
+def killed_on_server(exit_code: Any) -> str | None:
+    """What a kill on the server can mean (the limit's, or another), when *exit_code* is one."""
+    from dango.platform.sync_deadline import SERVER_KILLED_EXIT_CODE, server_killed_hint
+
+    return server_killed_hint() if exit_code == SERVER_KILLED_EXIT_CODE else None
 
 
 def _as_result(text: str) -> dict[str, Any] | None:
@@ -128,6 +133,9 @@ def _report_result(source: str, result: Any) -> None:
     if stderr and (not result.success or not stdout):
         console.print(f"[red]Error:[/red] {escape(stderr)}")
     _print_unknown(source)
+    killed = None if result.success else killed_on_server(getattr(result, "exit_code", None))
+    if killed is not None:
+        console.print(escape(killed), highlight=False)
     raise SystemExit(1)
 
 

@@ -56,16 +56,28 @@ def server_limit_prefix(
     return f"timeout --kill-after={int(kill_after)} {int(limit_seconds)}"
 
 
-#: Exit statuses of ``timeout`` when it stopped (124) or killed (128 + 9) the command.
-SERVER_LIMIT_EXIT_CODES = (124, 137)
+#: Exit status of ``timeout`` when the limit passed and the command ended on the stop signal.
+SERVER_LIMIT_EXIT_CODE = 124
+#: Exit status (128 + 9) of a command killed: by ``timeout`` after the grace, or by anything else
+#: on the server (out of memory). A killed sync's outcome is unknown, so this is only a hint.
+SERVER_KILLED_EXIT_CODE = 137
 
 
-def server_limit_message(exit_code: int) -> str:
-    """Why a sync started over SSH ended with ``timeout``'s exit status *exit_code*."""
-    why = f"the sync was stopped at the {SERVER_SYNC_LIMIT_MINUTES}-minute limit for remote syncs"
-    if exit_code != 124:  # 137: killed after the grace, or killed on the server (out of memory)
-        why = f"{why}, or was killed on the server (for example when it ran out of memory)"
-    return f"Sync stopped: {why}. For a longer sync, use a schedule with a larger timeout_minutes"
+def server_limit_message() -> str:
+    """Why a sync started over SSH ended with exit status ``SERVER_LIMIT_EXIT_CODE``."""
+    return (
+        f"Sync stopped: the sync was stopped at the {SERVER_SYNC_LIMIT_MINUTES}-minute limit for "
+        "remote syncs. For a longer sync, use a schedule with a larger timeout_minutes"
+    )
+
+
+def server_killed_hint() -> str:
+    """What exit status ``SERVER_KILLED_EXIT_CODE`` can mean, beside an unknown outcome."""
+    return (
+        "The sync was killed on the server: it may have been stopped at the "
+        f"{SERVER_SYNC_LIMIT_MINUTES}-minute limit for remote syncs (and killed after the stop "
+        "grace), or killed for another reason (for example when the server ran out of memory)."
+    )
 
 
 def schedule_limit_message(minutes: int) -> str:

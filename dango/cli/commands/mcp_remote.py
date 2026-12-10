@@ -318,6 +318,7 @@ def remote_sync(
         from dango.cli.commands.remote_sync import (
             _PROJECT_ROOT,
             OUTCOME_UNKNOWN,
+            killed_on_server,
             read_sync_result,
             server_sync_command,
             stopped_at_server_limit,
@@ -346,11 +347,15 @@ def remote_sync(
             res = ssh.exec_command(cmd, timeout=3600, check=False)
         except CloudSSHError as e:
             return {**unknown, "error": f"SSH command failed: {_safe(str(e))}"}
-        limit = None if res.success else stopped_at_server_limit(res.exit_code)
-        if limit is not None:
-            return {"status": "failed", "error": limit}
         stdout = (res.stdout or "").strip()
         data, output = read_sync_result(stdout) if res.success else (None, stdout)
+        limit = None if res.success else stopped_at_server_limit(res.exit_code)
+        if limit is not None:
+            stopped = {"status": "failed", "error": limit}
+            return {**stopped, "output": _safe(output)} if output else stopped
+        killed = None if res.success else killed_on_server(res.exit_code)
+        if killed is not None:
+            unknown["message"] = f"{unknown['message']} {killed}"
         if data is not None:
             if "error" in data:
                 data["error"] = _safe(str(data["error"]))
