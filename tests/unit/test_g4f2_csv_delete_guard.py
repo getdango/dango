@@ -7,6 +7,7 @@ unlinks a file when the database cleanup for it failed.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -31,7 +32,12 @@ def _project(tmp_path: Path) -> Path:
     conn.execute('CREATE SCHEMA "raw_sales"')
     conn.execute('CREATE TABLE "raw_sales"."sales" (id INTEGER, _dango_filename VARCHAR)')
     conn.execute("INSERT INTO \"raw_sales\".\"sales\" VALUES (1, 'synced.csv'), (2, 'other.csv')")
-    conn.execute("CREATE TABLE _dango_file_metadata (source_name VARCHAR, file_path VARCHAR)")
+    # the loader's tracking table (CSVLoader._setup_metadata_table)
+    conn.execute(
+        "CREATE TABLE _dango_file_metadata (source_name VARCHAR, file_path VARCHAR, "
+        "file_size BIGINT, file_mtime TIMESTAMP, rows_loaded BIGINT, status VARCHAR, "
+        "loaded_at TIMESTAMP, error_message VARCHAR, PRIMARY KEY (source_name, file_path))"
+    )
     conn.close()
     (data / "warehouse.duckdb.wal").write_text("wal")
     (data / "synced.csv").write_text("id\n1\n")
@@ -232,3 +238,233 @@ class TestDeletionSetIsTheLoadersFileSet:
         )
         assert resp.status_code == 200
         assert not (root / "data" / "p.parquet").exists()
+
+
+def _link(link: Path, target: Path, *, folder: bool = False) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=folder)
+    except (OSError, NotImplementedError) as exc:  # Windows without the symlink privilege
+        pytest.skip(f"symlinks are not available here: {exc}")
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def _add_rows(root: Path, *names: str) -> None:
+    conn = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
+    for i, name in enumerate(names):
+        conn.execute('INSERT INTO "raw_sales"."sales" VALUES (?, ?)', [100 + i, name])
+    conn.close()
+
+
+def _row_names(root: Path) -> list[str]:
+    conn = duckdb.connect(str(root / "data" / "warehouse.duckdb"), read_only=True)
+    rows = conn.execute('SELECT _dango_filename FROM "raw_sales"."sales" ORDER BY 1').fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+@pytest.mark.unit
+class TestALinkIsNeverDeletedThrough:
+    """Removing a link removes the link; a path through a linked folder is refused (WP-166).
+
+    The real file keeps its content and its rows, and stays deletable by its own path.
+    """
+
+    def test_a_file_link_beside_its_target_removes_only_the_link(self, tmp_path: Path) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "a.csv", "id\n7\n")
+        _link(root / "data" / "link.csv", real)
+        _add_rows(root, "a.csv")
+
+        resp = _delete(_client(root, pattern="*.csv"), root / "data" / "link.csv")
+
+        assert resp.status_code == 200
+        assert not os.path.lexists(root / "data" / "link.csv")
+        assert real.read_text() == "id\n7\n"
+        assert "a.csv" in _row_names(root)
+
+    @pytest.mark.parametrize("rel", ["linkdir/c.csv", "linkdir/deep/d.csv"])
+    def test_a_path_through_a_linked_folder_is_refused(self, tmp_path: Path, rel: str) -> None:
+        root = _project(tmp_path)
+        _write(root / "data" / "sub" / "c.csv", "id\n3\n")
+        _write(root / "data" / "sub" / "deep" / "d.csv", "id\n4\n")
+        _link(root / "data" / "linkdir", root / "data" / "sub", folder=True)
+        _add_rows(root, "c.csv", "d.csv")
+        real = root / "data" / rel.replace("linkdir", "sub")
+
+        resp = _delete(_client(root, pattern="**/*.csv"), root / "data" / rel)
+
+        assert resp.status_code == 403
+        assert "link" in resp.json()["detail"]
+        assert real.read_text() in ("id\n3\n", "id\n4\n")
+        assert (root / "data" / "linkdir").is_symlink()
+        assert {"c.csv", "d.csv"} <= set(_row_names(root))
+
+    def test_the_refusal_names_the_real_file_way_only_when_it_works(self, tmp_path: Path) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
+        _link(root / "data" / "linkdir", root / "data" / "sub", folder=True)
+        _add_rows(root, "c.csv")
+        through = root / "data" / "linkdir" / "c.csv"
+
+        reachable = _delete(_client(root, pattern="**/*.csv"), through)
+        # the pattern reaches only the linked folder: the real file has no row on the page
+        only_linked = _delete(_client(root, pattern="linkdir/*.csv"), through)
+        own_path = _delete(_client(root, pattern="linkdir/*.csv"), real)
+
+        assert (reachable.status_code, only_linked.status_code, own_path.status_code) == (
+            403,
+            403,
+            403,
+        )
+        assert "by its own path" in reachable.json()["detail"]
+        assert "by its own path" not in only_linked.json()["detail"]
+        assert "deleting the folder link" in only_linked.json()["detail"]
+        assert "file pattern" in only_linked.json()["detail"]
+        assert real.read_text() == "id\n3\n"
+        assert "c.csv" in _row_names(root)
+
+    def test_the_real_file_stays_deletable_by_its_own_path(self, tmp_path: Path) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
+        _link(root / "data" / "linkdir", root / "data" / "sub", folder=True)
+        _add_rows(root, "c.csv")
+
+        resp = _delete(_client(root, pattern="**/*.csv"), real)
+
+        assert resp.status_code == 200
+        assert not real.exists()
+        assert "c.csv" not in _row_names(root)
+
+    def test_a_link_sharing_the_real_files_name_keeps_the_real_files_rows(
+        self, tmp_path: Path
+    ) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
+        _link(root / "data" / "other" / "c.csv", real)
+        _add_rows(root, "c.csv")
+
+        resp = _delete(_client(root, pattern="**/*.csv"), root / "data" / "other" / "c.csv")
+
+        assert resp.status_code == 200
+        assert not os.path.lexists(root / "data" / "other" / "c.csv")
+        assert real.read_text() == "id\n3\n"
+        assert "c.csv" in _row_names(root)
+
+    def test_a_loaded_link_loses_its_own_rows_and_keeps_its_target(self, tmp_path: Path) -> None:
+        # the pattern does not reach the target, so the link was loaded under its own name
+        root = _project(tmp_path)
+        target = _write(root / "data" / "archive" / "x.csv", "id\n9\n")
+        _link(root / "data" / "latest.csv", target)
+        _add_rows(root, "latest.csv", "x.csv")
+
+        resp = _delete(_client(root, pattern="*.csv"), root / "data" / "latest.csv")
+
+        assert resp.status_code == 200
+        assert not os.path.lexists(root / "data" / "latest.csv")
+        assert target.read_text() == "id\n9\n"
+        names = _row_names(root)
+        assert "latest.csv" not in names
+        assert "x.csv" in names
+
+    def test_a_folder_link_back_to_the_source_folder_is_refused(self, tmp_path: Path) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "a.csv", "id\n7\n")
+        _link(root / "data" / "self", root / "data", folder=True)
+
+        resp = _delete(_client(root, pattern="**/*.csv"), root / "data" / "self" / "a.csv")
+
+        assert resp.status_code == 403
+        assert real.read_text() == "id\n7\n"
+
+    def test_a_link_from_outside_into_the_source_folder_is_refused(self, tmp_path: Path) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "a.csv", "id\n7\n")
+        _link(tmp_path / "elsewhere" / "alias", root / "data", folder=True)
+
+        resp = _delete(_client(root, pattern="*.csv"), tmp_path / "elsewhere" / "alias" / "a.csv")
+
+        assert resp.status_code == 403
+        assert real.read_text() == "id\n7\n"
+
+    def test_a_dot_dot_path_is_refused(self, tmp_path: Path) -> None:
+        root = _project(tmp_path)
+        real = _write(root / "data" / "a.csv", "id\n7\n")
+        (root / "data" / "sub").mkdir()
+
+        resp = _delete(_client(root, pattern="**/*.csv"), Path(f"{root / 'data' / 'sub'}/../a.csv"))
+
+        assert resp.status_code == 403
+        assert real.read_text() == "id\n7\n"
+
+    def test_a_junction_style_folder_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # a Windows junction is not a symlink to os.path.islink; the guard must still see it
+        from dango.utils import link_safe_read
+
+        root = _project(tmp_path)
+        real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
+        junction = os.stat(root / "data" / "sub")
+        plain = link_safe_read.is_link
+        monkeypatch.setattr(
+            link_safe_read,
+            "is_link",
+            lambda info: os.path.samestat(info, junction) or plain(info),
+        )
+
+        resp = _delete(_client(root, pattern="**/*.csv"), real)
+
+        assert resp.status_code == 403
+        assert real.read_text() == "id\n3\n"
+
+    def test_a_link_the_pattern_does_not_match_is_refused(self, tmp_path: Path) -> None:
+        # its target is a source file, but the link itself is not one
+        root = _project(tmp_path)
+        real = _write(root / "data" / "a.csv", "id\n7\n")
+        _link(root / "data" / "zlink.csv", real)
+
+        resp = _delete(_client(root, pattern="a*.csv"), root / "data" / "zlink.csv")
+
+        assert resp.status_code == 403
+        assert (root / "data" / "zlink.csv").is_symlink()
+        assert real.read_text() == "id\n7\n"
+
+    def test_a_listed_folder_that_is_not_the_source_folder_is_ignored(self, tmp_path: Path) -> None:
+        from fastapi import HTTPException
+
+        from dango.web.source_file_guard import check_deletable_source_file
+
+        root = _project(tmp_path)
+        _write(root / "data" / "a.csv", "id\n7\n")
+        other = _write(root / "other" / "a.csv", "id\n8\n")
+
+        with pytest.raises(HTTPException):
+            check_deletable_source_file(
+                other,
+                source_dir=(root / "data").resolve(),
+                file_pattern="*.csv",
+                project_root=root.resolve(),
+                warehouse_path=(root / "data" / "warehouse.duckdb").resolve(),
+                listed_dir=root / "other",
+            )
+        assert other.read_text() == "id\n8\n"
+
+    def test_a_source_folder_that_is_itself_a_link_keeps_its_files_deletable(
+        self, tmp_path: Path
+    ) -> None:
+        root = _project(tmp_path)
+        real = _write(tmp_path / "external" / "e.csv", "id\n5\n")
+        _link(root / "linked_data", tmp_path / "external", folder=True)
+
+        resp = _delete(
+            _client(root, pattern="*.csv", directory="linked_data"), root / "linked_data" / "e.csv"
+        )
+
+        assert resp.status_code == 200
+        assert not real.exists()

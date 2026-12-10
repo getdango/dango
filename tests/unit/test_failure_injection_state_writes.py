@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.factories import failure_injection as fi
-from tests.factories.failure_cases import CHILD_TIMEOUT, QUIET_ENV, REPO_ROOT
+from tests.factories.failure_cases import CHILD_TIMEOUT, QUIET_ENV, REPO_ROOT, child_end
 from tests.factories.state_write_scenarios import SCENARIOS
 from tests.factories.write_injection import injecting
 
@@ -72,8 +72,7 @@ def _kill_in_child(name: str, root: Path, point: fi.Point) -> str:
     )
     if done.returncode == fi.KILL_EXIT_CODE:
         return ""
-    tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
-    return f"child exited {done.returncode} without reaching the point: {tail}"
+    return child_end(done.returncode, done.stdout + done.stderr)
 
 
 @pytest.mark.parametrize(("name", "mode"), CASES)

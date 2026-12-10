@@ -70,14 +70,15 @@ def _plant(root: Path, name: str, filename: str, schema: str = "main", shape: st
 
 CHILD = textwrap.dedent(
     """
-    import os, sys
+    import sys
     from pathlib import Path
     from dango.config.models import CSVSourceConfig, DataSource, SourceType
     from dango.ingestion.csv_loader import CSVLoader
     from dango.ingestion.dlt_runner import DltPipelineRunner
+    from tests.factories.failure_injection import hard_kill
 
     def die(*args, **kwargs):
-        os._exit(137)  # a hard kill: no cleanup runs
+        hard_kill(137)  # a hard kill: no cleanup runs
 
     CSVLoader._build_insert_select = die  # the per-file copy exists at this point
     root = Path(sys.argv[1])
