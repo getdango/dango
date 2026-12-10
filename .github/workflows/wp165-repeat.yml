@@ -3,8 +3,7 @@
 name: WP-165 repeat
 
 on:
-  push:
-    branches: [diag/1015-wp165-windows-crash]
+  workflow_dispatch:
 
 jobs:
   repeat:

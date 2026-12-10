@@ -1,0 +1,67 @@
+# WP-165 PROBE (temporary, not for merge): reproduce the 0xC0000005 exit of the hard-kill children
+# on Windows and record the faulting module.
+name: WP-165 cdb
+
+on:
+  push:
+    branches: [diag/1015-wp165-windows-crash]
+
+jobs:
+  probe:
+    name: probe (${{ matrix.method }} ${{ matrix.names }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {method: cdb, names: dlt-replace-plain-sync, rounds: 40}
+          - {method: cdb, names: dlt-staged-full-refresh, rounds: 40}
+          - {method: cdb, names: native-plain-sync, rounds: 40}
+          - {method: cdb, names: marker, rounds: 40}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -c constraints.txt -e ".[dev]"
+      - name: Keep crash dumps of python.exe
+        shell: pwsh
+        run: |
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\python.exe'
+          New-Item -Path $key -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpFolder -Value "$env:RUNNER_TEMP\dumps" -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $key -Name DumpCount -Value 5 -PropertyType DWord -Force | Out-Null
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\dumps" | Out-Null
+          python -c "import duckdb, dlt, sys; print(sys.version, duckdb.__version__, dlt.__version__)"
+      - name: probe
+        env:
+          DANGO_LOG_LEVEL: ERROR
+          PYTHONUTF8: "1"
+          PYTHONPATH: ${{ github.workspace }}
+        run: python .github/wp165/probe.py ${{ matrix.method }} ${{ matrix.rounds }} probe-out 2400 ${{ matrix.names }}
+      - name: Crash events (faulting module)
+        if: always()
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error'} -MaxEvents 30 -ErrorAction SilentlyContinue | ForEach-Object { $_.TimeCreated; $_.Message; '-----' }
+          Get-ChildItem "$env:RUNNER_TEMP\dumps" -ErrorAction SilentlyContinue
+      - name: Stack of the dumps
+        if: always()
+        shell: pwsh
+        run: |
+          $cdb = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue
+          if (-not $cdb) { 'cdb not found'; Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' -ErrorAction SilentlyContinue; exit 0 }
+          $env:_NT_SYMBOL_PATH = 'srv*C:\symbols*https://msdl.microsoft.com/download/symbols'
+          Get-ChildItem "$env:RUNNER_TEMP\dumps\*.dmp" -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object {
+            "===== $($_.Name)"
+            & $cdb.FullName -z $_.FullName -c '.ecxr; kn 40; ~*kn 15; lmv m duckdb*; q' 2>&1 | Select-Object -Last 220
+          }
+          Copy-Item "$env:RUNNER_TEMP\dumps" probe-out\dumps -Recurse -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.method }}-${{ strategy.job-index }}
+          path: probe-out

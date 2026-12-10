@@ -37,24 +37,27 @@ def child_env(project: Path, method: str) -> dict[str, str]:
 
 
 def run(command: list[str], env: dict[str, str]) -> tuple[int, str, float]:
-    """Run one child; its exit code, full output and duration."""
+    """Run one child; its exit code, full output and duration (a hung child is killed: code -9)."""
     start = time.monotonic()
-    done = subprocess.run(
+    proc = subprocess.Popen(
         command,
         cwd=fc.REPO_ROOT,
         env=env,
-        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=fc.CHILD_TIMEOUT,
-        check=False,
     )
-    return (
-        done.returncode,
-        done.stdout + "\n--- stderr ---\n" + done.stderr,
-        time.monotonic() - start,
-    )
+    try:
+        out, err = proc.communicate(timeout=fc.CHILD_TIMEOUT)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        code = -9
+    return code, out + "\n--- stderr ---\n" + err, time.monotonic() - start
 
 
 def integrity(scenario: fc.Scenario, refs: fc.References, project: Path) -> list[str]:
@@ -74,6 +77,7 @@ def integrity(scenario: fc.Scenario, refs: fc.References, project: Path) -> list
     return problems
 
 
+AV = "code c0000005"  # cdb: "Access violation - code c0000005 (first chance)"
 CDB = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
 
 
@@ -83,16 +87,15 @@ def wrap(command: list[str], method: str, outdir: Path) -> list[str]:
         return command
     script = outdir / "cdb.txt"
     if not script.exists():
-        script.write_text(
-            'sxe -c ".echo WP165-AV;.lastevent;r;kn 60;~*kn 12;lm;q" av\ng\n', encoding="utf-8"
-        )
-    return [CDB, "-G", "-cf", str(script), *command]
+        script.write_text('sxe -c ".lastevent;r;kn 60;~*kn 12;lm;q" av\ng\n', encoding="utf-8")
+    child = str(fc.REPO_ROOT / ".github" / "wp165" / "os_exit_child.py")
+    return [CDB, "-G", "-cf", str(script), command[0], child, *command[2:]]
 
 
 def odd(method: str, code: int, output: str, expected: int) -> bool:
     """True when the child did not end as expected (under cdb: when an access violation broke in)."""
     if method == "cdb":
-        return "WP165-AV" in output
+        return AV in output or code == "hung"
     return code != expected
 
 
@@ -125,7 +128,7 @@ def main(method: str, rounds: int, outdir: Path, budget: float, names: list[str]
                 ]
                 code, output, secs = run(wrap(command, method, outdir), child_env(project, method))
                 if method == "cdb":
-                    code = "av" if "WP165-AV" in output else "no-av"
+                    code = "av" if AV in output else ("hung" if code == -9 else "no-av")
                     if not results:
                         (outdir / "sample_cdb.txt").write_text(output, encoding="utf-8")
                 codes[code] += 1
@@ -169,7 +172,7 @@ def main(method: str, rounds: int, outdir: Path, budget: float, names: list[str]
             ]
             code, output, secs = run(wrap(command, method, outdir), child_env(live, method))
             if method == "cdb":
-                code = "av" if "WP165-AV" in output else "no-av"
+                code = "av" if AV in output else ("hung" if code == -9 else "no-av")
             codes[f"marker:{code}"] += 1
             entry = {"name": "marker", "round": rnd, "code": code, "secs": round(secs, 1)}
             if odd(method, code, output, KILL_EXIT_CODE):
