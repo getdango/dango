@@ -135,7 +135,7 @@ def test_two_files_rows_under_one_name_are_repaired_once_the_old_file_is_gone(
 
     assert result["status"] == "success", result.get("error")
     assert _rows(runner) == [(3, "c", "c.csv"), (4, "d", "c.csv")]
-    assert _records(runner) == {"a/c.csv": "deleted", "b/c.csv": "loaded"}
+    assert _records(runner) == {"a/c.csv": "deleted", "b/c.csv": "updated"}  # loaded again
     run_method(runner, src)
     assert _rows(runner) == [(3, "c", "c.csv"), (4, "d", "c.csv")]
 

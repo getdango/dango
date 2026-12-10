@@ -346,8 +346,9 @@ class CSVLoader:
         # Setup metadata tracking
         self._setup_metadata_table(conn)
 
-        # A previously loaded file that still exists (but no longer matches) and shares
-        # a name with a current file is the same ambiguity; a gone file is a normal delete.
+        # A previously loaded file that still exists (but no longer matches, or is a link that
+        # cannot be followed: its rows stay) and shares a name with a current file is the same
+        # ambiguity; a gone file is a normal delete.
         prev_loaded = conn.execute(
             "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
@@ -363,7 +364,7 @@ class CSVLoader:
             )
             self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
         for (old_path,) in prev_loaded:
-            if old_path not in current_set and os.path.exists(old_path):
+            if old_path not in current_set and os.path.lexists(old_path):
                 clash = by_name.get(os.path.basename(old_path))
                 if clash:
                     conn.close()
@@ -426,6 +427,9 @@ class CSVLoader:
                 )
             finally:
                 conn.close()
+
+        if table_exists:
+            self._reload_shared_names(classified, by_name, loaded_paths)
 
         # PRE-VALIDATE: Check ALL file schemas match before loading ANY data
         # This prevents partial data loading when schema mismatches exist
@@ -684,6 +688,25 @@ class CSVLoader:
             # An interrupt or unexpected failure: release the warehouse file before it propagates
             conn.close()
             raise
+
+    @staticmethod
+    def _reload_shared_names(
+        classified: dict[str, list], by_name: dict[str, list[str]], loaded_paths: set[str]
+    ) -> None:
+        """A gone file still recorded as loaded under the name of an unchanged file on disk (two
+        files' rows under one name, left by an earlier version): the file on disk is loaded again,
+        so its load replaces every row of that name (``replaces``) and marks the gone one deleted.
+        """
+        loading = {os.path.basename(f) for f, _m in classified["new"] + classified["updated"]}
+        shared = {
+            os.path.basename(f)
+            for f in classified["deleted"]
+            if f in loaded_paths and os.path.basename(f) in by_name
+        }
+        again = [e for e in classified["unchanged"] if os.path.basename(e[0]) in shared - loading]
+        if again:
+            classified["unchanged"] = [e for e in classified["unchanged"] if e not in again]
+            classified["updated"] = classified["updated"] + again
 
     def _missing_table_result(
         self,
