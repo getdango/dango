@@ -8,13 +8,19 @@ on:
 
 jobs:
   probe:
-    name: probe (${{ matrix.method }})
+    name: probe (${{ matrix.method }} ${{ matrix.names }})
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        method: [os_exit, terminate, normal]
+        include:
+          - {method: cdb, names: dlt-replace-plain-sync, rounds: 40}
+          - {method: cdb, names: dlt-staged-full-refresh, rounds: 40}
+          - {method: cdb, names: native-plain-sync, rounds: 40}
+          - {method: cdb, names: marker, rounds: 40}
+          - {method: normal, names: "dlt-replace-plain-sync,dlt-staged-full-refresh,native-plain-sync", rounds: 12}
+          - {method: terminate, names: "dlt-replace-plain-sync,dlt-staged-full-refresh,native-plain-sync,marker", rounds: 12}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,7 +43,7 @@ jobs:
           DANGO_LOG_LEVEL: ERROR
           PYTHONUTF8: "1"
           PYTHONPATH: ${{ github.workspace }}
-        run: python .github/wp165/probe.py ${{ matrix.method }} 4 probe-out 2400
+        run: python .github/wp165/probe.py ${{ matrix.method }} ${{ matrix.rounds }} probe-out 2400 ${{ matrix.names }}
       - name: Crash events (faulting module)
         if: always()
         shell: pwsh
@@ -59,5 +65,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-${{ matrix.method }}
+          name: probe-${{ matrix.method }}-${{ strategy.job-index }}
           path: probe-out

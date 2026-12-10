@@ -32,6 +32,7 @@ def child_env(project: Path, method: str) -> dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env["PYTHONFAULTHANDLER"] = "1"
     env["WP165_EXIT"] = "terminate" if method == "terminate" else "os_exit"
+    env["_NT_SYMBOL_PATH"] = "srv*C:\\symbols*https://msdl.microsoft.com/download/symbols"
     return env
 
 
@@ -73,14 +74,36 @@ def integrity(scenario: fc.Scenario, refs: fc.References, project: Path) -> list
     return problems
 
 
-def main(method: str, rounds: int, outdir: Path, budget: float) -> int:
+CDB = r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe"
+
+
+def wrap(command: list[str], method: str, outdir: Path) -> list[str]:
+    """Under cdb: break on the first access violation and print the native stack and modules."""
+    if method != "cdb":
+        return command
+    script = outdir / "cdb.txt"
+    if not script.exists():
+        script.write_text(
+            'sxe -c ".echo WP165-AV;.lastevent;r;kn 60;~*kn 12;lm;q" av\ng\n', encoding="utf-8"
+        )
+    return [CDB, "-G", "-cf", str(script), *command]
+
+
+def odd(method: str, code: int, output: str, expected: int) -> bool:
+    """True when the child did not end as expected (under cdb: when an access violation broke in)."""
+    if method == "cdb":
+        return "WP165-AV" in output
+    return code != expected
+
+
+def main(method: str, rounds: int, outdir: Path, budget: float, names: list[str]) -> int:
     """Repeat every kill point *rounds* times (until *budget* seconds) and count exit codes."""
     outdir.mkdir(parents=True, exist_ok=True)
     work = Path(os.environ.get("RUNNER_TEMP", outdir)) / f"wp165-{method}"
     deadline = time.monotonic() + budget
     results: list[dict] = []
     codes: Counter = Counter()
-    for name in NAMES:
+    for name in [n for n in names if n != "marker"]:
         scenario = scenarios.SCENARIOS[name]
         refs = fc.references(scenario, work / name)
         points = kill_points(refs.points)
@@ -100,22 +123,27 @@ def main(method: str, rounds: int, outdir: Path, budget: float) -> int:
                     point.key,
                     str(point.occurrence),
                 ]
-                code, output, secs = run(command, child_env(project, method))
+                code, output, secs = run(wrap(command, method, outdir), child_env(project, method))
+                if method == "cdb":
+                    code = "av" if "WP165-AV" in output else "no-av"
+                    if not results:
+                        (outdir / "sample_cdb.txt").write_text(output, encoding="utf-8")
                 codes[code] += 1
                 entry = {"name": name, "round": rnd, "point": point.label(), "code": code}
                 entry["secs"] = round(secs, 1)
                 expected = 0 if method == "normal" else KILL_EXIT_CODE
-                if code != expected:
+                if odd(method, code, output, expected):
                     n = len([r for r in results if r.get("log")])
                     log = outdir / f"odd_{n:03d}_{code}.txt"
                     log.write_text(output, encoding="utf-8")
                     entry["log"] = log.name
-                    entry["integrity"] = integrity(scenario, refs, project)
+                    if method != "cdb":
+                        entry["integrity"] = integrity(scenario, refs, project)
                     print(json.dumps(entry), flush=True)
                 results.append(entry)
         print(f"{name}: done, codes so far {dict(codes)}", flush=True)
     # The marker child (test_possible_duplicates_*): the kill comes from a dlt load worker thread
-    if method != "normal":
+    if "marker" in names and method != "normal":
         import shutil
 
         base = work / "marker"
@@ -139,10 +167,12 @@ def main(method: str, rounds: int, outdir: Path, budget: float) -> int:
                 "log",
                 "run",
             ]
-            code, output, secs = run(command, child_env(live, method))
+            code, output, secs = run(wrap(command, method, outdir), child_env(live, method))
+            if method == "cdb":
+                code = "av" if "WP165-AV" in output else "no-av"
             codes[f"marker:{code}"] += 1
             entry = {"name": "marker", "round": rnd, "code": code, "secs": round(secs, 1)}
-            if code != KILL_EXIT_CODE:
+            if odd(method, code, output, KILL_EXIT_CODE):
                 n = len([r for r in results if r.get("log")])
                 log = outdir / f"odd_{n:03d}_{code}.txt"
                 log.write_text(output, encoding="utf-8")
@@ -159,4 +189,5 @@ def main(method: str, rounds: int, outdir: Path, budget: float) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4])))
+    chosen = sys.argv[5].split(",") if len(sys.argv) > 5 else [*NAMES, "marker"]
+    sys.exit(main(sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4]), chosen))
