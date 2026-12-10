@@ -317,3 +317,53 @@ def test_a_check_that_cannot_read_the_file_keeps_the_columns_already_found(
     with failing:
         assert env.sync()["status"] == "success"
     assert env.value(LATE) == dt.datetime(2024, 1, 7, 10, 30)
+
+
+# ---- a declared format covers its own columns only: the other date/time columns are checked ----
+
+DECLARED_CASES = [
+    # (declared, declared column (name, type, value), checked column (name, value), odd value)
+    (
+        {"date_format": "%d/%m/%Y"},
+        ("d", "DATE", "07/01/2024"),
+        ("ts", "2024-01-07 10:00:00"),
+        "2024-01-07 24:00:00",
+    ),
+    (
+        {"date_format": "%d/%m/%Y"},
+        ("d", "DATE", "07/01/2024"),
+        ("ts", "2024-01-07 10:00:00"),
+        "2024-01-07 10:00:00.1234567",
+    ),
+    ({"date_format": "%d/%m/%Y"}, ("d", "DATE", "07/01/2024"), ("t", "10:00:00"), "10:00:00+05"),
+    (
+        {"timestamp_format": "%d/%m/%Y %H:%M"},
+        ("ts", "TIMESTAMP", "07/01/2024 10:00"),
+        ("d", "2024-01-07"),
+        "2024-01-07 25:00:00",
+    ),
+]
+
+
+@pytest.mark.parametrize("rows", [12, ROWS], ids=["in-sample", "late"])
+@pytest.mark.parametrize(
+    ("declared", "own", "other", "odd"),
+    DECLARED_CASES,
+    ids=["ts-24h", "ts-7-digits", "time-zone", "date-invalid-time"],
+)
+def test_a_declared_format_still_checks_the_other_date_and_time_columns(
+    tmp_path: Path, declared: dict, own: tuple, other: tuple, odd: str, rows: int
+) -> None:
+    env = Env(tmp_path, **declared)
+    own_name, own_type, own_value = own
+    other_name, other_value = other
+    written = {i: (odd if i == rows - 2 else other_value) for i in range(rows)}
+    body = "".join(f"{i},{own_value},{v}\n" for i, v in written.items())
+    env.put("a.csv", f"id,{own_name},{other_name}\n{body}")
+
+    assert env.sync()["status"] == "success"
+
+    assert env.type_of(own_name) == own_type  # the declared format still reads its column
+    assert env.type_of(other_name) == "VARCHAR"
+    got = dict(env.query(f"SELECT id, {other_name} FROM raw_x.x"))
+    assert got == written
