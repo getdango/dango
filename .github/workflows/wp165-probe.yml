@@ -35,6 +35,7 @@ jobs:
       - name: probe
         env:
           DANGO_LOG_LEVEL: ERROR
+          PYTHONUTF8: "1"
           PYTHONPATH: ${{ github.workspace }}
         run: python .github/wp165/probe.py ${{ matrix.method }} 4 probe-out 2400
       - name: Crash events (faulting module)
