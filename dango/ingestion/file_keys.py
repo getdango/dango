@@ -137,6 +137,7 @@ class FillResult:
     refusal: dict[str, Any] | None = None
     keyed: int = 0
     reload: list[str] = field(default_factory=list)  # paths whose record now owns a name's rows
+    retired: int = 0  # records of gone files whose rows that load replaces (marked deleted)
 
 
 class _Refused(Exception):
@@ -316,6 +317,7 @@ def _one_record_per_name(
         total = sum(r for r in rows if r is not None)
         for path in paths:
             if path != owner:
+                result.retired += 1
                 conn.execute(
                     "UPDATE _dango_file_metadata SET status = ?, loaded_at = CURRENT_TIMESTAMP "
                     "WHERE source_name = ? AND file_path = ?",

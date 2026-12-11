@@ -110,7 +110,7 @@ class TestReloadWithAnOldRecord:
             # an older version's state: a gone file's record and its 2 rows under the same name
             conn.execute(
                 "INSERT INTO _dango_file_metadata VALUES "
-                "('src', ?, 10, TIMESTAMP '2020-01-01 00:00:00', 2, 'loaded', now(), NULL)",
+                "('src', ?, 10, TIMESTAMP '2020-01-01 00:00:00', 2, 'loaded', now(), NULL, NULL)",
                 [str(data_dir / "gone" / "s.csv")],
             )
             conn.execute(f"INSERT INTO {SCHEMA}.src SELECT * FROM {SCHEMA}.src")
