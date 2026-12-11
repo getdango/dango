@@ -20,6 +20,7 @@ import pytest
 
 from dango.platform.cloud import runner_access_scripts as access
 from dango.platform.cloud import runner_isolation as iso
+from dango.platform.cloud import runner_persistence as rp
 from dango.platform.cloud import runner_scripts as rs
 
 pytestmark = pytest.mark.unit
@@ -138,37 +139,70 @@ def test_quiesce_comes_before_every_permission_step() -> None:
     assert names.index("quiesce") < names.index("notebooks_acl")
 
 
+_PIDS = {"dango-run": "4242", "dango-nb": "4343"}
+
+
 def _quiesce_box(box: Box, survivors: int) -> None:
-    for user in ("dango-run", "dango-nb"):
+    for user, pid in _PIDS.items():
         (box.root / f"n.{user}").write_text(str(survivors))
-    box.tool("getent", "exit 0\n")
+        (box.root / f"u.{pid}").write_text(user)
+    homes = rs._homes("/nonexistent")
+    box.tool(
+        "getent",
+        f'case "$2" in dango-run) h={homes["dango-run"]};; *) h={homes["dango-nb"]};; esac\n'
+        'echo "$2:x:1002:1002::$h:/usr/sbin/nologin"\n',
+    )
     box.tool("sleep", "exit 0\n")
     for name in ("crontab", "loginctl", "atq", "atrm", "id"):
         box.tool(name, "exit 0\n")
+    # each runner has one process (pid in _PIDS) that survives *survivors* kills
     box.tool(
-        "pkill",
-        'echo "pkill $*" >>"$LOG"\nf="$N.$3"; n=$(cat "$f"); echo $((n-1)) >"$f"\n',
+        "kill",
+        'echo "kill $*" >>"$LOG"\nf="$N.$(cat "$U.$2")"; n=$(cat "$f"); echo $((n-1)) >"$f"\n',
     )
-    box.tool("pgrep", 'n=$(cat "$N.$2"); [ "$n" -gt 0 ]\n')
+    box.tool(
+        "pgrep",
+        'n=$(cat "$N.$2"); [ "$n" -gt 0 ] || exit 1\n'
+        + "".join(f'[ "$2" = {u} ] && echo {p}\n' for u, p in _PIDS.items())
+        + "exit 0\n",
+    )
     box.tool(
         "systemctl",
         'echo "systemctl $*" >>"$LOG"\n[ "$1" = is-active ] && exit 3\nexit 0\n',
     )
 
 
+def _in_box(box: Box, script: str) -> str:
+    """The quiesce script reading the box's /proc (it has no namespace links: all processes count)."""
+    return script.replace("/proc/", f"{box.root}/proc/")
+
+
+def _quiesce(box: Box, *, stop_web: bool) -> str:
+    """Quiesce text for the box: both runners in its passwd, as setup created them."""
+    users = box.root / "users"
+    users.mkdir(exist_ok=True)
+    (users / "passwd").write_text("dango-run:x:1:1::/x:/y\ndango-nb:x:1:1::/x:/y\n")
+    paths = rp.PersistencePaths(srv_dir="/nonexistent", etc=str(users))
+    return _in_box(box, access.quiesce_script(stop_web=stop_web, paths=paths))
+
+
+def _quiesce_env(box: Box) -> dict[str, str]:
+    return {"N": str(box.root / "n"), "U": str(box.root / "u")}
+
+
 def test_quiesce_stops_web_then_kills_runner_processes_and_checks_they_are_gone(box: Box) -> None:
     _quiesce_box(box, survivors=2)
-    res = box.run(access.quiesce_script(stop_web=True), N=str(box.root / "n"))
+    res = box.run(_quiesce(box, stop_web=True), **_quiesce_env(box))
     assert res.returncode == 0, res.stderr
     calls = box.calls()
     assert calls[0] == "systemctl stop dango-web"
-    assert any(c == "pkill -KILL -u dango-nb" for c in calls)
-    assert any(c == "pkill -KILL -u dango-run" for c in calls)
+    assert any(c == "kill -KILL 4343" for c in calls)
+    assert any(c == "kill -KILL 4242" for c in calls)
 
 
 def test_quiesce_fails_when_a_runner_process_survives(box: Box) -> None:
     _quiesce_box(box, survivors=10**6)
-    res = box.run(access.quiesce_script(stop_web=False), N=str(box.root / "n"))
+    res = box.run(_quiesce(box, stop_web=False), **_quiesce_env(box))
     assert res.returncode == 8 and "dango-" in res.stderr
     assert not any(c.startswith("systemctl stop dango-web") for c in box.calls())
 
@@ -176,15 +210,15 @@ def test_quiesce_fails_when_a_runner_process_survives(box: Box) -> None:
 def test_quiesce_fails_when_web_is_still_running(box: Box) -> None:
     _quiesce_box(box, survivors=0)
     box.tool("systemctl", 'echo "systemctl $*" >>"$LOG"\nexit 0\n')
-    res = box.run(access.quiesce_script(stop_web=True), N=str(box.root / "n"))
+    res = box.run(_quiesce(box, stop_web=True), **_quiesce_env(box))
     assert res.returncode == 8 and "dango-web" in res.stderr
 
 
 def test_quiesce_skips_users_that_do_not_exist_yet(box: Box) -> None:
     _quiesce_box(box, survivors=5)
     box.tool("getent", "exit 2\n")
-    res = box.run(access.quiesce_script(stop_web=False), N=str(box.root / "n"))
-    assert res.returncode == 0 and not any("pkill" in c for c in box.calls())
+    res = box.run(_quiesce(box, stop_web=False), **_quiesce_env(box))
+    assert res.returncode == 0 and not any(c.startswith("kill") for c in box.calls())
 
 
 # --- H2: code that is pushed -------------------------------------------------------------------

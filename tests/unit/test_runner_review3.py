@@ -24,7 +24,13 @@ from dango.platform.cloud import runner_reapply
 from dango.platform.cloud import runner_scripts as rs
 from tests.unit.test_runner_hardening import Box
 from tests.unit.test_runner_isolation_reapply import settled
-from tests.unit.test_runner_review2 import _check_run, _clean_state, _paths
+from tests.unit.test_runner_review2 import (
+    _check_run,
+    _clean_state,
+    _paths,
+    _runner_home,
+    runner_getent,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -239,7 +245,7 @@ def test_verify_fails_on_a_runner_ssh_directory_or_link(box: Box) -> None:
 
 
 def test_quiesce_removes_the_ssh_directory_and_stops_the_user_manager(box: Box) -> None:
-    home = box.root / "home"
+    home = _runner_home(box)
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "authorized_keys").write_text("key")
     other = box.root / "other"
@@ -259,7 +265,8 @@ def test_quiesce_removes_the_ssh_directory_and_stops_the_user_manager(box: Box) 
 
 
 def _quiesce_tools(box: Box, home: Path) -> None:
-    box.tool("getent", f'echo "$2:x:1001:1001::{home}:/usr/sbin/nologin"\n')
+    assert home == _runner_home(box)
+    box.tool("getent", runner_getent(box))
     for name in ("crontab", "loginctl", "atrm"):
         box.tool(name, f'echo "{name} $*" >>"$LOG"\n')
     box.tool("atq", "exit 0\n")
@@ -294,7 +301,7 @@ def _reapply_cycle(box: Box, home: Path) -> None:
 def test_a_planted_directory_link_is_removed_and_the_next_verify_passes(
     box: Box, link: str
 ) -> None:
-    home = box.root / "home"
+    home = _runner_home(box)
     (home / Path(link).parent).mkdir(parents=True)
     victim = box.root / "victim"
     (victim / "systemd" / "user").mkdir(parents=True)
@@ -308,7 +315,7 @@ def test_a_planted_directory_link_is_removed_and_the_next_verify_passes(
 
 
 def test_a_dangling_config_link_is_removed_and_the_next_verify_passes(box: Box) -> None:
-    home = box.root / "home"
+    home = _runner_home(box)
     home.mkdir()
     (home / ".config").symlink_to(box.root / "does-not-exist")
     _reapply_cycle(box, home)
