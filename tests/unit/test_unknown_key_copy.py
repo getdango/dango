@@ -159,3 +159,55 @@ def test_a_documented_alias_is_not_reported_as_unknown(
     chat = next(s for s in saved["sources"] if s["name"] == "team_chat")["slack"]
     assert chat["access_token_env"] == "MY_SLACK_TOKEN"
     assert chat["selected_channels"] == ["C1"]
+
+
+def test_an_alias_beside_its_field_name_is_copied_and_named(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With both spellings in the file Dango keeps the field name's value; the alias's differing
+    value is dropped, so the file is copied first and the alias named."""
+
+    def change(data: dict) -> None:
+        data["sources"].append(
+            {
+                "name": "team_chat",
+                "type": "slack",
+                "enabled": True,
+                "slack": {
+                    "access_token_env": "KEPT_TOKEN",
+                    "token_env": "OTHER_TOKEN",
+                    "selected_channels": ["C2"],
+                    "channels": ["C1"],
+                },
+            }
+        )
+
+    original = _edit(project, ".dango/sources.yml", change)
+
+    assert set_source_enabled(project, "orders", False)
+
+    assert [p.read_bytes() for p in _copies(project, ".dango/sources.yml")] == [original]
+    err = " ".join(capsys.readouterr().err.split())
+    assert "sources[team_chat].slack.token_env" in err
+    assert "sources[team_chat].slack.channels" in err
+
+
+def test_an_alias_with_the_same_value_as_its_field_name_is_not_copied(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def change(data: dict) -> None:
+        data["sources"].append(
+            {
+                "name": "team_chat",
+                "type": "slack",
+                "enabled": True,
+                "slack": {"access_token_env": "SAME", "token_env": "SAME"},
+            }
+        )
+
+    _edit(project, ".dango/sources.yml", change)
+
+    assert set_source_enabled(project, "orders", False)
+
+    assert _no_copies(project)
+    assert "does not use" not in " ".join(capsys.readouterr().err.split())
