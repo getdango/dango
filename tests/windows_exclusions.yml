@@ -782,6 +782,8 @@ tests:
     tests/unit/test_metabase_connection_lock.py:
     - "TestRestoreRelock::test_restore_clears_markers_and_next_start_relocks"
     - "TestRestoreRelock::test_restore_without_metabase_volume_keeps_markers"
+    tests/unit/test_metabase_yaml_error_no_secret.py:
+    - test_the_server_side_sanitizer_prints_no_config_text
     tests/unit/test_project_files_service_session.py:
     - "TestNonRootPathNeverEmitsRunuser::test_all_remote_env_commands_issue_no_runuser"
     - "TestRemoteEnvCommandsInBothSessions::test_set_get_list_delete"
@@ -800,6 +802,9 @@ tests:
     - "TestUpgradeGuard::test_guard_command_waits_while_upgrade_running"
     tests/unit/test_remote_recovery_review.py:
     - "TestRebuildCoverage::test_guard_waits_in_real_sh_while_spacy_download_runs"
+    tests/unit/test_remote_repair_restore_copy.py:
+    - test_the_busy_check_answers_without_waiting
+    - test_the_left_stopped_note_promises_a_restart_only_with_an_armed_guard
     tests/unit/test_restore_correctness.py:
     - test_a_backup_without_metabase_data_restores_without_a_volume
     - test_a_complete_archive_extracts
@@ -853,6 +858,12 @@ tests:
     - test_restore_file_cmd_runs_before_rename_steps_only_after_a_whole_copy
     - test_restore_file_cmd_writes_through_a_linked_file_and_keeps_the_link
     - test_the_data_merge_never_copies_the_warehouse_again_in_place
+    tests/unit/test_server_restore_copy_safety.py:
+    - test_a_full_disk_on_the_metabase_copy_leaves_the_old_h2_whole
+    - test_a_full_disk_on_the_spaces_metabase_copy_leaves_the_old_h2_whole
+    - test_the_copy_wait_blocks_while_a_copy_holds_staging
+    - test_the_metabase_copy_keeps_the_file_mode_and_refuses_a_directory
+    - test_without_the_sync_lock_holder_a_running_copy_still_keeps_staging
     tests/unit/test_server_restore_interrupted.py:
     - test_a_client_that_gives_up_mid_copy_still_gets_the_state_moved_and_the_warning
     - test_a_failed_warehouse_copy_never_moves_an_inherited_k_into_the_project
@@ -860,6 +871,16 @@ tests:
     - test_an_interrupted_copy_names_the_safety_backup
     - test_put_back_ignores_a_k_the_shell_inherited
     - test_the_state_move_does_not_depend_on_the_staged_warehouse
+    tests/unit/test_server_restore_long_copies.py:
+    - test_a_backup_copy_longer_than_the_read_timeout_completes
+    - test_a_fired_guard_is_still_the_first_line
+    - test_a_wait_cut_short_leaves_the_site_stopped_and_says_how_to_start_it
+    - test_a_warehouse_copy_longer_than_the_read_timeout_completes
+    - test_every_long_server_command_prints_while_it_runs
+    - test_keepalive_ends_with_the_command
+    - test_keepalive_prints_while_the_command_runs_and_keeps_its_exit_status
+    - test_services_start_only_once_a_copy_the_client_gave_up_on_has_ended
+    - test_the_spaces_restore_copies_have_no_time_cap
     tests/unit/test_server_restore_vs_sync.py:
     - test_a_connection_dropped_between_steps_releases_the_locks
     - test_a_connection_dropped_during_the_copy_keeps_the_locks_until_the_copy_ends

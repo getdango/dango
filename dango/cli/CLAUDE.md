@@ -145,7 +145,7 @@ dango (top-level group)
 │   ├── upload                   ← commands/remote_upload.py
 │   ├── upgrade, resize, migrate (off) ← commands/remote_ops.py
 │   ├── metabase-repair-admin    ← commands/remote_metabase_admin.py
-│   ├── repair, reset-metabase   ← commands/remote_repair.py (repair's remote schema scan resolves admin credentials through `dango.security.metabase_config`, with cloud mode explicit because SSH does not inherit the systemd environment; `reset-metabase` deletes `metabase.yml` and the saved credential only after `platform/cloud/metabase_volume.py` proves the old volume is gone)
+│   ├── repair, reset-metabase   ← commands/remote_repair.py (repair first checks, without waiting, that no restore copy holds its staging lock (`service_guard.restore_copy_refusal`) and refuses before it changes anything while one does, or when the check cannot run; repair's remote schema scan resolves admin credentials through `dango.security.metabase_config`, with cloud mode explicit because SSH does not inherit the systemd environment; `reset-metabase` deletes `metabase.yml` and the saved credential only after `platform/cloud/metabase_volume.py` proves the old volume is gone)
 │   ├── env (subgroup)          ← commands/remote_env.py
 │   │   ├── set, get, list, delete
 │   ├── auth (subgroup)         ← commands/remote_auth.py
