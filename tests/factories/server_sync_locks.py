@@ -17,10 +17,26 @@ import dango
 SERVER_PYTHON = "/srv/dango/venv/bin/python -I"
 REPO_ROOT = Path(dango.__file__).resolve().parents[1]
 
-#: ``flock -s FD`` / ``flock FD`` for hosts without util-linux (macOS): the same system call.
+#: ``flock [-s|-x] [-n | -w SECONDS] [-E CODE] FD`` for hosts without util-linux (macOS): the same
+#: system call.  Like util-linux, a lock not taken in time exits 1, or CODE with ``-E``.
 FLOCK_SHIM = f"""#!{sys.executable}
-import fcntl, sys
-fcntl.flock(int(sys.argv[-1]), fcntl.LOCK_SH if "-s" in sys.argv else fcntl.LOCK_EX)
+import fcntl, sys, time
+args = sys.argv[1:]
+op = fcntl.LOCK_SH if "-s" in args else fcntl.LOCK_EX
+wait = 0.0 if "-n" in args else float(args[args.index("-w") + 1]) if "-w" in args else None
+conflict = int(args[args.index("-E") + 1]) if "-E" in args else 1
+if wait is None:
+    fcntl.flock(int(args[-1]), op)
+    sys.exit(0)
+end = time.monotonic() + wait
+while True:
+    try:
+        fcntl.flock(int(args[-1]), op | fcntl.LOCK_NB)
+        sys.exit(0)
+    except BlockingIOError:
+        if time.monotonic() >= end:
+            sys.exit(conflict)
+        time.sleep(0.05)
 """
 
 

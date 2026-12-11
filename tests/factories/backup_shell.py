@@ -66,6 +66,15 @@ shift 3
 exec "$@"
 """
 
+#: ``chmod --reference=REF FILE`` (GNU) for hosts whose ``chmod`` has no ``--reference``.
+_CHMOD_SHIM = """#!/bin/sh
+case "$1" in
+  --reference=*) exec python3 -c 'import os, stat, sys
+os.chmod(sys.argv[2], stat.S_IMODE(os.stat(sys.argv[1]).st_mode))' "${1#--reference=}" "$2" ;;
+esac
+exec /bin/chmod "$@"
+"""
+
 #: ``find`` that fails without output when FAIL_FIND is set (an unreadable staging tree).
 _FIND_SHIM = """#!/bin/sh
 if [ -n "$FAIL_FIND" ]; then echo "find: Permission denied" >&2; exit 1; fi
@@ -103,6 +112,7 @@ def shim_env(
         ("chown", _CHOWN_SHIM),
         ("find", _FIND_SHIM),
         ("stat", STAT_SHIM),
+        ("chmod", _CHMOD_SHIM),
         *flock,
     )
     for name, body in shims:
@@ -278,6 +288,7 @@ def run_spaces_restore(
     stop_error: Exception | None = None,
     returned: list[list[str]] | None = None,
     holder_pythonpath: Path | None = None,
+    timeouts: list[tuple[str, object]] | None = None,
 ) -> tuple[Path, list[str]]:
     """Run ``restore_from_spaces`` for an archive built from ``tmp_path/top``.
 
@@ -287,7 +298,8 @@ def run_spaces_restore(
     Returns the shim dir (for :func:`cp_log`) and the event list: ``stop``/``start``
     for the services, ``run: <cmd>`` for ``_run_local`` and ``sh: <cmd>`` for
     ``subprocess.run``.  Pass *events* to keep them when the restore raises; *returned* collects the warnings it returns;
-    *holder_pythonpath* is what the lock holder can import (default: this checkout).
+    *holder_pythonpath* is what the lock holder can import (default: this checkout); *timeouts*
+    collects ``(command, timeout)`` for each ``_run_local`` call (120 when none is passed).
     """
     import tarfile
     from unittest.mock import patch
@@ -315,6 +327,10 @@ def run_spaces_restore(
         # Builder scripts run as ``sh -c <script>``; record the script text itself.
         is_script = command[:2] == ["sh", "-c"]
         events.append(f"run: {command[2] if is_script else shlex.join(command)}")
+        if timeouts is not None:
+            timeouts.append(
+                (command[2] if is_script else shlex.join(command), _kw.get("timeout", 120))
+            )
         if command[0] == "chown":
             return ""
         proc = real_run(command, capture_output=True, text=True, env=env)

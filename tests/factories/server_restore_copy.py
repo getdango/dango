@@ -58,9 +58,12 @@ def _project(tmp_path: Path) -> Path:
     return project
 
 
-def _archive(tmp_path: Path, *, warehouse: bool = True) -> Path:
+def _archive(tmp_path: Path, *, warehouse: bool = True, metabase: bool = False) -> Path:
     content = tmp_path / "content" / _TOP
     (content / "dbt" / "models").mkdir(parents=True)
+    if metabase:
+        (content / "metabase").mkdir()
+        (content / "metabase" / "metabase.db.mv.db").write_bytes(b"archive h2")
     (content / "dbt" / "models" / "m.sql").write_text("select 1\n", encoding="utf-8")
     (content / "manifest.json").write_text("{}", encoding="utf-8")
     if warehouse:
