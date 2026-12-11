@@ -5,12 +5,13 @@ Which waiting load packages are this run's. dlt's `load()` loads every package t
 does to each table is read by `waiting_packages.read_load_plan()`.
 
 - `run_load_ids()`: the load ids of the packages one extract step made (dlt's
-  `ExtractInfo.loads_ids`). They are the only record of which waiting packages are this run's: a
+  `ExtractInfo.loads_ids`). They are the record of which waiting packages are this run's: a
   refused run deletes exactly those, and an older package an earlier failed run left stays.
 - `RunLoadIds`: collects them over every extract step of one run, the retries' included. A step
   that raised has them too: dlt's `PipelineStepFailed` carries the step's `ExtractInfo`, and dlt
   records each step's `ExtractInfo` in the pipeline's trace, also when the call then raises (an
-  error or Ctrl+C right after dlt committed the package). Without either, the ids are unknown.
+  error or Ctrl+C right after dlt committed the package). Without either, the ids are unknown
+  (not "none"): the runner then falls back to a listing taken before the extract.
 
 Reads the local pipeline only. Local code: Windows, macOS and Linux.
 """
