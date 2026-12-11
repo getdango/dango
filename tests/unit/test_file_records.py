@@ -1,12 +1,10 @@
 """tests/unit/test_file_records.py
 
-The rules of ``dango/ingestion/file_records.py`` on their own: who may delete rows by file name
-(the loader and the upload page share it), and when records and rows disagree.
+The rules of ``dango/ingestion/file_records.py`` on their own: when records and rows disagree.
 """
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import duckdb
@@ -14,66 +12,11 @@ import pytest
 
 from dango.ingestion.file_records import (
     DISAGREE_ERROR_TYPE,
-    may_delete_rows,
     records_disagree,
     refusal_before_sync,
 )
-from dango.web.source_file_guard import DeletableFile, rows_belong_to_file
 
 pytestmark = pytest.mark.unit
-
-
-@pytest.mark.parametrize(
-    ("records", "own", "untracked_ok", "expected"),
-    [
-        ([("/s/a/x.csv", "loaded")], {"/s/a/x.csv"}, False, True),
-        ([("/s/a/x.csv", "loaded"), ("/s/b/x.csv", "updated")], {"/s/a/x.csv"}, False, False),
-        ([("/s/a/x.csv", "loaded"), ("/s/b/x.csv", None)], {"/s/a/x.csv"}, False, False),
-        (
-            [("/s/a/x.csv", "loaded"), ("/s/b/x.csv", "loaded")],
-            {"/s/a/x.csv", "/s/b/x.csv"},
-            False,
-            True,
-        ),
-        ([("/s/a/x.csv", "deleted"), ("/s/b/x.csv", "loaded")], {"/s/a/x.csv"}, False, False),
-        ([("/s/a/x.csv", "deleted")], {"/s/a/x.csv"}, False, False),
-        ([("/s/a/x.csv", "deleted")], {"/s/a/x.csv"}, True, True),
-        ([("/s/a/y.csv", "loaded")], {"/s/a/x.csv"}, False, False),
-        ([], set(), True, True),
-    ],
-)
-def test_rows_go_by_name_only_for_every_live_record_of_the_name(
-    records, own, untracked_ok, expected
-) -> None:
-    assert (
-        may_delete_rows(records, "x.csv", own.__contains__, untracked_ok=untracked_ok) is expected
-    )
-
-
-@pytest.mark.parametrize("name_shared", [False, True])
-@pytest.mark.parametrize(
-    "records",
-    [
-        [],
-        [("{d}/a/x.csv", "loaded")],
-        [("{d}/b/x.csv", "loaded")],
-        [("{d}/a/x.csv", "loaded"), ("{d}/b/x.csv", "loaded")],
-        [("{d}/a/x.csv", "deleted"), ("{d}/b/x.csv", "loaded")],
-        [("{d}/a/x.csv", "loaded"), ("{d}/b/x.csv", "deleted")],
-        [("{d}/b/x.csv", "deleted")],
-    ],
-)
-def test_the_upload_page_keeps_its_rule(tmp_path: Path, records, name_shared) -> None:
-    """The route's rule as #888 wrote it: tracked here, or nobody tracks it and no file shares it."""
-    (tmp_path / "a").mkdir()
-    entry = tmp_path / "a" / "x.csv"
-    entry.write_text("id\n1\n", encoding="utf-8")
-    # native separators, as the loader records them
-    records = [(os.path.normpath(p.format(d=tmp_path)), s) for p, s in records]
-    live = [p for p, s in records if s != "deleted"]
-    expected = all(p == str(entry) for p in live) if live else not name_shared
-    deletable = DeletableFile(path=entry, name_shared=name_shared)
-    assert rows_belong_to_file(records, deletable) is expected
 
 
 def _warehouse(

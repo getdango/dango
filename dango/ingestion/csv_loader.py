@@ -592,17 +592,27 @@ class CSVLoader:
                 loading = {
                     os.path.basename(f) for f, _m in classified["new"] + classified["updated"]
                 }
+                failing = {entry["file"] for entry in self.failed_files}
                 kept = []
                 for f in classified["deleted"]:
                     name = os.path.basename(f)
-                    if name not in by_name:
+                    copy = by_name[name][0] if name in loading else None
+                    # a copy that cannot be read or already failed keeps the old rows until it
+                    # loads; a 0-row copy is a normal delete (the empty-replace block applies);
+                    # a gone file whose name only an unchanged file has goes by its own key
+                    if (
+                        copy is not None
+                        and f in loaded_paths
+                        and (
+                            copy in self._unreadable
+                            or copy in self._date_failures
+                            or name in failing
+                            or self._has_rows(conn, copy)
+                        )
+                    ):
+                        replaces.setdefault(name, []).append(f)
+                    else:
                         kept.append(f)
-                    elif f in loaded_paths and name in loading:
-                        # 0-row/unreadable copy: normal delete (empty-replace block applies)
-                        if self._has_rows(conn, by_name[name][0]):
-                            replaces.setdefault(name, []).append(f)
-                        else:
-                            kept.append(f)
                 classified["deleted"] = kept
 
             ok_paths = {f for f, _m in classified["unchanged"]}
@@ -647,14 +657,6 @@ class CSVLoader:
                 for f in classified["deleted"]
                 if self._record_keys[f] not in keeper_of
                 or keeper_of[self._record_keys[f]] in ok_paths
-            ]
-
-            # Rows are deleted by file name: an older record sharing the name of a file that was
-            # left out, could not be read or failed this run must not delete that file's rows
-            protected = {os.path.basename(p) for p in listing.kept | self._unreadable}
-            protected |= {entry["file"] for entry in self.failed_files}
-            classified["deleted"] = [
-                f for f in classified["deleted"] if os.path.basename(f) not in protected
             ]
 
             # Empty-replace protection: loads are done, deletions are the last write.
@@ -771,15 +773,10 @@ class CSVLoader:
     ) -> dict[str, list]:
         """``_classify_files`` for the listing, less the records of files left out of it."""
         classified = self._classify_files(conn, record, current_files)
-        # A file left out of the listing keeps the rows it already has (it is not a deleted file):
-        # by key; a gone file of the same name as a left-out one also keeps its rows for now
+        # A file left out of the listing keeps the rows it already has (it is not a deleted file)
         left_out_keys = {self._key(p) for p in listing.kept}
-        left_out_names = {os.path.basename(p) for p in listing.kept}
         classified["deleted"] = [
-            f
-            for f in classified["deleted"]
-            if self._record_keys[f] not in left_out_keys
-            and (os.path.basename(f) not in left_out_names or os.path.basename(f) in by_name)
+            f for f in classified["deleted"] if self._record_keys[f] not in left_out_keys
         ]
         console.print(
             f"  New: {len(classified['new'])} | "

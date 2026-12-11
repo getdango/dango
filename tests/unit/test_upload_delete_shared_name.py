@@ -1,8 +1,8 @@
 """tests/unit/test_upload_delete_shared_name.py
 
-DELETE /api/sources/<name>/csv-files deletes rows by file name only for the file the loader
-tracked at that path (WP-166). When another tracked file has the same name, only the file on
-disk goes and the rows stay; the response says so. Real DuckDB and the real loader.
+DELETE /api/sources/<name>/csv-files with two files of one name (WP-166): the delete takes the rows
+of the deleted file's own key only (1.0.15 FI-3), never the rows of another file with the same
+name. Real DuckDB and the real loader.
 """
 
 from __future__ import annotations
@@ -96,8 +96,6 @@ class TestSameNameRowsBelongToTheTrackedFile:
         # and the loaded file syncs clean afterwards, with its rows
         assert _sync(root)["status"] == "success"
         assert _rows(root) == {"c.csv": 2}
-        assert resp.json()["rows_kept"] is True
-        assert "kept" in resp.json()["message"]
 
     def test_deleting_the_loaded_file_removes_its_rows_and_the_new_one_loads_next(
         self, tmp_path: Path
@@ -113,7 +111,6 @@ class TestSameNameRowsBelongToTheTrackedFile:
         assert os.path.join("a", "c.csv") not in _records(root)
         assert _sync(root)["status"] == "success"
         assert _rows(root) == {"c.csv": 3}
-        assert resp.json().get("rows_kept") is False
 
     def test_the_tracked_file_is_found_through_another_spelling_of_the_project_path(
         self, tmp_path: Path
@@ -127,7 +124,6 @@ class TestSameNameRowsBelongToTheTrackedFile:
         assert resp.status_code == 200
         assert _rows(root) == {}
         assert os.path.join("a", "c.csv") not in _records(root)
-        assert resp.json().get("rows_kept") is False
 
     def test_a_moved_files_old_record_does_not_keep_the_rows(self, tmp_path: Path) -> None:
         # a/c.csv moved to b/c.csv: the old record is marked deleted, b/c.csv owns the rows
@@ -143,12 +139,10 @@ class TestSameNameRowsBelongToTheTrackedFile:
 
         assert resp.status_code == 200
         assert _rows(root) == {}
-        assert resp.json().get("rows_kept") is False
 
-    def test_untracked_rows_stay_when_another_file_on_disk_has_the_name(
-        self, tmp_path: Path
-    ) -> None:
-        # only a deleted record for this path: the rows named c.csv are not this file's
+    def test_rows_of_this_files_key_go_even_without_a_live_record(self, tmp_path: Path) -> None:
+        # only a deleted record for this path: the rows still carry this file's key, so they are
+        # this file's (before 1.0.15 they stayed, as rows were known only by name)
         root = _two_files_one_name(tmp_path)
         conn = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
         conn.execute("UPDATE _dango_file_metadata SET status = 'deleted'")
@@ -157,8 +151,7 @@ class TestSameNameRowsBelongToTheTrackedFile:
         resp = _delete(_client_for(root), root / "src" / "a" / "c.csv")
 
         assert resp.status_code == 200
-        assert _rows(root) == {"c.csv": 2}
-        assert resp.json()["rows_kept"] is True
+        assert _rows(root) == {}
 
     def test_a_tracked_file_the_pattern_no_longer_matches_keeps_its_rows(
         self, tmp_path: Path
@@ -176,7 +169,6 @@ class TestSameNameRowsBelongToTheTrackedFile:
         assert resp.status_code == 200
         assert _rows(root) == {"c.csv": 2}
         assert _records(root) == {os.path.join("a", "c.csv"): "loaded"}
-        assert resp.json()["rows_kept"] is True
 
     def test_nothing_is_said_about_rows_when_nothing_was_synced(self, tmp_path: Path) -> None:
         root = _fresh(tmp_path)
@@ -187,10 +179,9 @@ class TestSameNameRowsBelongToTheTrackedFile:
 
         assert resp.status_code == 200
         assert not (root / "src" / "b" / "c.csv").exists()
-        assert resp.json()["rows_kept"] is False
         assert resp.json()["message"] == "File deleted: c.csv"
 
-    def test_the_activity_log_and_audit_say_the_rows_were_kept(self, tmp_path: Path) -> None:
+    def test_the_activity_log_and_audit_name_only_the_file(self, tmp_path: Path) -> None:
         root = _two_files_one_name(tmp_path)
         client = _client_for(root)
 
@@ -202,8 +193,6 @@ class TestSameNameRowsBelongToTheTrackedFile:
             gone = _delete(client, root / "src" / "a" / "c.csv")
 
         assert (kept.status_code, gone.status_code) == (200, 200)
-        kept_line, gone_line = (c.args[0]["message"] for c in log.call_args_list)
-        assert "rows were kept" in kept_line
-        assert "/" not in kept_line and "\\" not in kept_line
-        assert gone_line == "Deleted file: c.csv"
-        assert [c.kwargs["rows_kept"] for c in audit.call_args_list] == [True, False]
+        lines = [c.args[0]["message"] for c in log.call_args_list]
+        assert lines == ["Deleted file: c.csv", "Deleted file: c.csv"]
+        assert all("rows_kept" not in c.kwargs for c in audit.call_args_list)
