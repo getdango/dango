@@ -102,13 +102,20 @@ class TestWebBind:
         assert _NOTICE not in _squash(result)
         assert "http://0.0.0.0:8080" in _squash(result)
 
-    @pytest.mark.parametrize("content", [None, b"", b"enabled: [unclosed\n", b"\xff\xfe\x00"])
-    def test_a_missing_or_broken_auth_file_is_unchanged(
-        self, tmp_path: Path, content: bytes | None
-    ) -> None:
-        result, uvicorn_run = _run_web(_auth(tmp_path, content), [])
+    def test_a_missing_auth_file_is_unchanged(self, tmp_path: Path) -> None:
+        result, uvicorn_run = _run_web(_auth(tmp_path, None), [])
         assert uvicorn_run.call_args.kwargs["host"] == "0.0.0.0"
         assert _NOTICE not in _squash(result)
+
+    @pytest.mark.parametrize("content", [b"", b"enabled: [unclosed\n", b"\xff\xfe\x00"])
+    def test_a_broken_auth_file_without_users_binds_loopback(
+        self, tmp_path: Path, content: bytes
+    ) -> None:
+        # no usable value and no auth.db: the server runs with sign-in off
+        result, uvicorn_run = _run_web(_auth(tmp_path, content), [])
+        assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+        text = _squash(result)
+        assert text.count(_NOTICE) == 1 and "dango auth enable" in text
 
     def test_cloud_mode_is_unchanged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("DANGO_CLOUD_MODE", "true")
@@ -160,14 +167,22 @@ class TestServeBind:
         assert check_port.call_args.args == (8800, "0.0.0.0")
         assert _NOTICE not in _squash(result)
 
-    @pytest.mark.parametrize("content", [None, b"", b"enabled: [unclosed\n", b"\xff\xfe\x00"])
-    def test_a_missing_or_broken_auth_file_is_unchanged(
-        self, tmp_path: Path, content: bytes | None
-    ) -> None:
-        result, uvicorn_run, check_port = _run_serve(_auth(tmp_path, content), [])
+    def test_a_missing_auth_file_is_unchanged(self, tmp_path: Path) -> None:
+        result, uvicorn_run, check_port = _run_serve(_auth(tmp_path, None), [])
         assert uvicorn_run.call_args.kwargs["host"] == "0.0.0.0"
         assert check_port.call_args.args == (8800, "0.0.0.0")
         assert _NOTICE not in _squash(result)
+
+    @pytest.mark.parametrize("content", [b"", b"enabled: [unclosed\n", b"\xff\xfe\x00"])
+    def test_a_broken_auth_file_without_users_binds_loopback(
+        self, tmp_path: Path, content: bytes
+    ) -> None:
+        # no usable value and no auth.db: the server runs with sign-in off
+        result, uvicorn_run, check_port = _run_serve(_auth(tmp_path, content), [])
+        assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+        assert check_port.call_args.args == (8800, "127.0.0.1")
+        text = _squash(result)
+        assert text.count(_NOTICE) == 1 and "dango auth enable" in text
 
     def test_cloud_mode_keeps_its_own_loopback_without_the_notice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

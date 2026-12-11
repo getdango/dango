@@ -361,6 +361,45 @@ def create_session(db_path: Path, session: Session) -> Session:
     return session
 
 
+def create_session_if_password(db_path: Path, session: Session, password_hash: str) -> bool:
+    """Insert *session* only while the user's stored password hash is still *password_hash*.
+
+    One statement, so a password reset that commits between the caller's password check and
+    this insert makes it insert nothing (returns False) instead of a session the reset missed.
+    """
+    conn = _connect(db_path)
+    try:
+        cursor = conn.execute(
+            """
+            INSERT INTO sessions (
+                id, user_id, token_hash, is_active, is_partial,
+                created_at, expires_at, last_activity,
+                ip_address, user_agent
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ?)
+            """,
+            (
+                session.id,
+                session.user_id,
+                session.token_hash,
+                int(session.is_active),
+                int(session.is_partial),
+                session.created_at.isoformat(),
+                session.expires_at.isoformat(),
+                session.last_activity.isoformat(),
+                session.ip_address,
+                session.user_agent,
+                session.user_id,
+                password_hash,
+            ),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
 def get_session_by_token(db_path: Path, token_hash: str) -> Session | None:
     """Look up a session by its token hash. Returns None if not found."""
     conn = _connect(db_path)

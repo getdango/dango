@@ -247,6 +247,7 @@ async def _complete_enrollment_login(
         ip_address=_get_client_ip(request),
         user_agent=_get_user_agent(request),
         session_max_days=session_max_days,
+        password_hash=user.password_hash,
     )
     update_user(db_path, user.id, UserUpdate(last_login=datetime.now(timezone.utc)))
     log_auth_event(
@@ -356,6 +357,7 @@ async def verify_2fa(request: Request) -> JSONResponse:
         ip_address=_get_client_ip(request),
         user_agent=_get_user_agent(request),
         session_max_days=session_max_days,
+        password_hash=current_user.password_hash,
     )
 
     update_user(db_path, current_user.id, UserUpdate(last_login=datetime.now(timezone.utc)))

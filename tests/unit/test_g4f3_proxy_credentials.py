@@ -177,11 +177,19 @@ def test_api_health_is_not_a_metabase_proxy_route(tmp_path: Path, method: str) -
 
 @pytest.mark.unit
 def test_dbt_docs_proxy_forwards_no_credentials() -> None:
+    from dango.auth.models import Role, User
     from dango.web.routes.dbt import router as dbt_router
 
     seen: list[httpx.Request] = []
     app = FastAPI()
     app.include_router(dbt_router)
+
+    @app.middleware("http")
+    async def _signed_in(request: Request, call_next: Any) -> Any:
+        # the docs proxy needs dbt.view: stand in for AuthMiddleware with a signed-in viewer
+        request.state.user = User(email="v@example.com", role=Role.VIEWER, password_hash="x")
+        return await call_next(request)
+
     client = TestClient(app, raise_server_exceptions=False)
     with patch("dango.web.routes.dbt.httpx.AsyncClient", _recording_client(seen)):
         resp = client.get(

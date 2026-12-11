@@ -131,9 +131,16 @@ def _requires_2fa_enrollment(auth_config: AuthConfig | None, user: User) -> bool
 
 
 def _start_enrollment_session(
-    request: Request, db_path: Path, user: User, response: JSONResponse | RedirectResponse
+    request: Request,
+    db_path: Path,
+    user: User,
+    response: JSONResponse | RedirectResponse,
+    password_hash: str | None = None,
 ) -> None:
     """Give *response* an enrollment-only (partial) session cookie for *user*.
+
+    *password_hash*: the hash the password was checked against (see ``create_session``); None
+    for an OAuth sign-in.
 
     The full session, the last-login stamp, the login audit event and the Metabase bridge all
     wait until the user has verified TOTP (``/api/auth/2fa/verify-setup``).
@@ -145,6 +152,7 @@ def _start_enrollment_session(
         user_agent=_get_user_agent(request),
         is_partial=True,
         partial_timeout_minutes=ENROLLMENT_SESSION_TIMEOUT_MINUTES,
+        password_hash=password_hash,
     )
     _set_session_cookie(
         response, raw_token, request, max_age_seconds=ENROLLMENT_SESSION_TIMEOUT_MINUTES * 60
@@ -338,6 +346,7 @@ async def login(request: Request) -> JSONResponse:
             ip_address=ip,
             user_agent=_get_user_agent(request),
             is_partial=True,
+            password_hash=user.password_hash,
         )
         response = JSONResponse(content={"requires_2fa": True})
         _set_session_cookie(
@@ -356,7 +365,7 @@ async def login(request: Request) -> JSONResponse:
                 "must_change_password": user.must_change_password,
             }
         )
-        _start_enrollment_session(request, db_path, user, response)
+        _start_enrollment_session(request, db_path, user, response, user.password_hash)
         return response
 
     raw_token, _session = create_session(
@@ -365,6 +374,7 @@ async def login(request: Request) -> JSONResponse:
         ip_address=ip,
         user_agent=_get_user_agent(request),
         session_max_days=session_max_days,
+        password_hash=user.password_hash,
     )
     update_user(db_path, user.id, UserUpdate(last_login=datetime.now(timezone.utc)))
     log_auth_event(AuditEvent.LOGIN_SUCCESS, user_id=user.id, email=user.email, ip=ip)
@@ -480,9 +490,8 @@ async def change_password(request: Request) -> JSONResponse:
     # end all sessions and API keys (a credential that was captured before the change must not
     # outlive it). Either everything is saved or nothing is.
     try:
-        reset_user_password(
-            db_path, user.id, hash_password(data.new_password), must_change_password=False
-        )
+        new_hash = hash_password(data.new_password)
+        reset_user_password(db_path, user.id, new_hash, must_change_password=False)
     except Exception:
         logger.exception("password_change_failed", user_id=user.id)
         return JSONResponse(
@@ -504,7 +513,7 @@ async def change_password(request: Request) -> JSONResponse:
     response = JSONResponse(content={"success": True})
     if getattr(request.state, "session_partial", False) is True:
         # Changing the password does not finish 2FA enrollment: stay enrollment-only
-        _start_enrollment_session(request, db_path, user, response)
+        _start_enrollment_session(request, db_path, user, response, new_hash)
         return response
     raw_token, _session = create_session(
         db_path,
@@ -512,6 +521,7 @@ async def change_password(request: Request) -> JSONResponse:
         ip_address=_get_client_ip(request),
         user_agent=_get_user_agent(request),
         session_max_days=session_max_days,
+        password_hash=new_hash,
     )
     _set_session_cookie(response, raw_token, request, max_age_seconds=session_max_days * 86400)
     return response

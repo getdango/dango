@@ -78,7 +78,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ): "AuthMiddleware authenticates the connection (login and Origin) before the handler",
     ("POST", "/api/internal/schedules/reload"): "loopback-only guard in the handler (tested)",
     ("GET", "/api/internal/scheduler/status"): "loopback-only guard in the handler (tested)",
-    # --- catch-all proxies: the upstream (Metabase / dbt docs) is reached only after AuthMiddleware ---
+    # --- catch-all proxies: the upstream (Metabase) is reached only after AuthMiddleware ---
     (
         "*",
         "/metabase",
@@ -92,10 +92,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/public/{path:path}"): "Metabase static asset proxy",
     ("GET", "/styles.css"): "Metabase stylesheet proxy",
     ("GET", "/metabase/_dango/recovery.js"): "Static recovery script for the Metabase proxy",
-    ("GET", "/dbt-docs"): "dbt docs static proxy; middleware requires a session",
-    ("GET", "/dbt-docs/{path:path}"): "dbt docs static proxy; middleware requires a session",
-    ("GET", "/manifest.json"): "dbt docs asset proxy; middleware requires a session",
-    ("GET", "/catalog.json"): "dbt docs asset proxy; middleware requires a session",
 }
 
 

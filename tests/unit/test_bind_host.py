@@ -19,6 +19,11 @@ def _no_cloud_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DANGO_CLOUD_MODE", raising=False)
 
 
+# auth.yml contents with no usable ``enabled`` value (unparseable, not UTF-8, a list, empty, no
+# key, null): sign-in is off for them until auth.db exists
+_UNUSABLE = [b"enabled: [unclosed\n", b"\xff\xfe\x00", b"- a\n", b"", b"other: 1\n", b"enabled:\n"]
+
+
 def _write_auth(root: Path, text: str | bytes) -> None:
     (root / ".dango").mkdir(parents=True, exist_ok=True)
     path = root / ".dango" / "auth.yml"
@@ -103,12 +108,54 @@ class TestResolveBindHost:
         assert decision.host == "0.0.0.0"
         assert decision.message is None
 
-    @pytest.mark.parametrize("raw", [b"enabled: [unclosed\n", b"\xff\xfe\x00", b"- a\n", b""])
-    def test_a_broken_auth_file_keeps_the_default(self, tmp_path: Path, raw: bytes) -> None:
+    @pytest.mark.parametrize("raw", _UNUSABLE)
+    def test_an_unusable_auth_file_without_users_binds_loopback(
+        self, tmp_path: Path, raw: bytes
+    ) -> None:
+        # sign-in is off here (no usable value, never set up), as it is for `enabled: false`
         _write_auth(tmp_path, raw)
+        decision = _resolve(tmp_path, None)
+        assert decision.host == "127.0.0.1"
+        assert decision.message is not None
+        assert decision.is_warning is False
+        assert "\n" not in decision.message and decision.message.isascii()
+        assert "dango auth enable" in decision.message
+
+    @pytest.mark.parametrize("raw", _UNUSABLE)
+    def test_an_unusable_auth_file_with_users_keeps_the_default(
+        self, tmp_path: Path, raw: bytes
+    ) -> None:
+        # auth.db exists: sign-in stays on (or fails closed), so the network bind is safe
+        _write_auth(tmp_path, raw)
+        (tmp_path / ".dango" / "auth.db").write_bytes(b"")
         decision = _resolve(tmp_path, None)
         assert decision.host == "0.0.0.0"
         assert decision.message is None
+
+    @pytest.mark.parametrize("raw", _UNUSABLE)
+    def test_a_network_host_with_an_unusable_auth_file_gets_one_warning(
+        self, tmp_path: Path, raw: bytes
+    ) -> None:
+        _write_auth(tmp_path, raw)
+        decision = _resolve(tmp_path, "0.0.0.0")
+        assert decision.host == "0.0.0.0"
+        assert decision.is_warning is True
+        assert decision.message is not None and "0.0.0.0" in decision.message
+
+    @pytest.mark.parametrize("users", [False, True])
+    @pytest.mark.parametrize(
+        "raw", [*_UNUSABLE, b"enabled: true\n", b"enabled: false\n", b"enabled: yes-please\n"]
+    )
+    def test_loopback_whenever_the_server_would_run_with_sign_in_off(
+        self, tmp_path: Path, raw: bytes, users: bool
+    ) -> None:
+        from dango.web.middleware.auth import AuthMiddleware
+
+        _write_auth(tmp_path, raw)
+        if users:
+            (tmp_path / ".dango" / "auth.db").write_bytes(b"")
+        signin_on = AuthMiddleware(None, tmp_path)._is_auth_enabled()
+        assert (_resolve(tmp_path, None).host == "127.0.0.1") is (not signin_on)
 
     def test_cloud_mode_keeps_the_default_and_prints_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
