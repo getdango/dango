@@ -67,10 +67,11 @@ def test_ids_of_a_step_that_returned_and_of_one_that_raised_after_dlt_recorded_i
 
 
 def test_ids_dlt_names_in_its_own_step_failure():
+    class StepFailed(RuntimeError):  # stands in for dlt's PipelineStepFailed
+        step_info = SimpleNamespace(loads_ids=["3.0"])
+
     def failed(_source: Any) -> Any:
-        error = RuntimeError("extract failed")
-        error.step_info = SimpleNamespace(loads_ids=["3.0"])  # type: ignore[attr-defined]
-        raise error
+        raise StepFailed("extract failed")
 
     assert _made(_Pipeline(), failed).ids == {"3.0"}
 
