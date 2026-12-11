@@ -259,8 +259,10 @@ def users_script(srv_dir: str = SRV_DIR, etc: str = "/etc") -> str:
     (``runner_account_check``: an operator's own, a login shell, a home outside Dango's, one only
     in a directory service), when an id is reserved or outside 1000-59999, or when the two users
     share an id. Subordinate uid/gid ranges (``/etc/subuid``, ``/etc/subgid``) would let runner
-    code run under ids that no runner rule covers, so new runners get none and the ranges of
-    existing ones are removed.
+    code run under ids that no runner rule covers, so the range ``useradd`` gives a new runner,
+    and any an existing runner has, is removed in this same step, before any runner code can run.
+    (``useradd -K SUB_UID_COUNT=0`` would avoid the range, but shadow 4.8.1 on Ubuntu 22.04
+    refuses it and creates no user.)
     """
     homes = _homes(srv_dir)
     reserved = "|".join(str(i) for i in RESERVED_IDS)
@@ -283,8 +285,7 @@ def users_script(srv_dir: str = SRV_DIR, etc: str = "/etc") -> str:
     for user, home in homes.items():
         lines.append(
             f"getent passwd {q(user)} >/dev/null 2>&1 || useradd --no-create-home"
-            f" --home-dir {q(home)} --shell {NOLOGIN} --user-group"
-            f" -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 {q(user)}"
+            f" --home-dir {q(home)} --shell {NOLOGIN} --user-group {q(user)}"
         )
         lines.append(
             f"dango_runner {q(user)} || bad "

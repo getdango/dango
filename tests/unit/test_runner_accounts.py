@@ -130,8 +130,8 @@ def test_users_script_creates_missing_users_locked_and_without_groups() -> None:
     text = rs.users_script()
     assert text.count("useradd --no-create-home") == 2
     assert text.count("--shell /usr/sbin/nologin --user-group") == 2
-    # no subordinate uid/gid range for a new runner
-    assert text.count("--user-group -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 dango-") == 2
+    # useradd -K SUB_UID_COUNT=0 fails on Ubuntu 22.04 (shadow 4.8.1): plain useradd, range removed
+    assert "SUB_UID_COUNT" not in text and "SUB_GID_COUNT" not in text
     assert "passwd -l dango-run" in text and "passwd -l dango-nb" in text
     # usermod appears only to remove subordinate ranges, never to add groups
     usermod = [line.split() for line in text.splitlines() if line.lstrip().startswith("usermod")]
@@ -169,3 +169,42 @@ def test_verify_flags_a_runner_with_subordinate_ids(box: Sandbox) -> None:
     (etc / "subgid").write_text("ops:100000:65536\n")
     assert box.run(script).returncode == 0
     assert "subordinate ids" in access.verify_script()
+
+
+def test_new_runners_lose_the_range_useradd_gives_them(box: Sandbox) -> None:
+    # shadow 4.8.1 (Ubuntu 22.04): useradd -K SUB_UID_COUNT=0 exits 16 and creates no user;
+    # a plain useradd creates the user with a 65536-id range in /etc/subuid and /etc/subgid
+    etc = _users_box(box)
+    made = box.root / "made"
+    made.mkdir()
+    box.tool(
+        "getent",
+        '[ -e "$MADE/$2" ] || exit 2\n'
+        'case "$2" in dango-run) h=$RUN_HOME;; *) h=$NB_HOME;; esac\n'
+        "printf '%s\\n' \"$2:x:1:1::$h:$SHELLV\"\n",
+    )
+    box.tool(
+        "useradd",
+        'echo "useradd $*" >>"$LOG"\n'
+        'case " $* " in *" SUB_UID_COUNT=0 "*|*" SUB_GID_COUNT=0 "*)\n'
+        '  echo "useradd: Can\'t get unique subordinate UID range" >&2; exit 16;; esac\n'
+        "for last; do :; done\n"
+        'touch "$MADE/$last"\n'
+        'n=$(wc -l <"$ETC/subuid"); s=$((100000 + n * 65536))\n'
+        'echo "$last:$s:65536" >>"$ETC/subuid"; echo "$last:$s:65536" >>"$ETC/subgid"\n',
+    )
+    (etc / "subuid").write_text("ops:100000:65536\n")
+    (etc / "subgid").write_text("ops:100000:65536\n")
+    res = box.run(
+        rs.users_script(str(box.srv), str(etc)),
+        **_users_env(box, MADE=str(made), ETC=str(etc)),
+    )
+    assert res.returncode == 0, res.stderr
+    calls = box.calls()
+    assert [c.split()[-1] for c in calls if c.startswith("useradd")] == ["dango-run", "dango-nb"]
+    assert [c for c in calls if c.startswith("usermod")] == [
+        "usermod --del-subuids 165536-231071 dango-run",
+        "usermod --del-subgids 165536-231071 dango-run",
+        "usermod --del-subuids 231072-296607 dango-nb",
+        "usermod --del-subgids 231072-296607 dango-nb",
+    ]
