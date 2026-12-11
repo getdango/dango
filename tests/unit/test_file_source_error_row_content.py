@@ -125,7 +125,7 @@ def test_a_failed_json_file_is_named_without_its_records(shape, tmp_path, data, 
 def _target(conn: duckdb.DuckDBPyConnection, columns: str) -> None:
     conn.execute(
         f"CREATE TABLE t ({columns}, _dango_filename VARCHAR, _dango_file_mtime TIMESTAMP, "
-        "_dango_loaded_at TIMESTAMP, _dango_deleted BOOLEAN)"
+        "_dango_loaded_at TIMESTAMP, _dango_deleted BOOLEAN, _dango_file_path VARCHAR)"
     )
 
 
@@ -177,8 +177,10 @@ def test_a_row_the_table_refuses_is_not_quoted(shape, tmp_path, data, out) -> No
 
 def test_a_delete_refused_by_a_constraint_does_not_print_the_key(tmp_path, out) -> None:
     conn = duckdb.connect()
-    conn.execute("CREATE TABLE t (_dango_filename VARCHAR, a VARCHAR PRIMARY KEY)")
-    conn.execute(f"INSERT INTO t VALUES ('b.csv', '{CELL}')")
+    conn.execute(
+        "CREATE TABLE t (_dango_filename VARCHAR, a VARCHAR PRIMARY KEY, _dango_file_path VARCHAR)"
+    )
+    conn.execute(f"INSERT INTO t VALUES ('b.csv', '{CELL}', 'b.csv')")
     conn.execute("CREATE TABLE child (a VARCHAR REFERENCES t(a))")
     conn.execute(f"INSERT INTO child VALUES ('{CELL}')")
     loader = _loader(tmp_path)

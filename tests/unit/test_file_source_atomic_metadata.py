@@ -23,7 +23,7 @@ from dango.ingestion.dlt_runner import DltPipelineRunner
 
 NAME = "orders"
 SCHEMA = f"raw_{NAME}"
-METADATA_SQL = "INSERT OR REPLACE INTO _dango_file_metadata"
+METADATA_SQL = "INSERT INTO _dango_file_metadata"
 
 
 @pytest.fixture(params=["csv", "local_files"])
