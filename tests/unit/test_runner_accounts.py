@@ -208,3 +208,57 @@ def test_new_runners_lose_the_range_useradd_gives_them(box: Sandbox) -> None:
         "usermod --del-subuids 231072-296607 dango-nb",
         "usermod --del-subgids 231072-296607 dango-nb",
     ]
+
+
+def test_users_script_removes_ranges_keyed_by_the_runner_uid(box: Sandbox) -> None:
+    # a subordinate range may name its owner by uid; usermod --del-subuids matches names only
+    etc = _users_box(box)
+    (etc / "subuid").write_text("1001:300000:65536\nops:100000:65536\n1002:400000:65536\n")
+    (etc / "subgid").write_text("10010:500000:65536\n1002:400000:65536\n")
+    res = box.run(rs.users_script(str(box.srv), str(etc)), **_users_env(box))
+    assert res.returncode == 0, res.stderr
+    assert (etc / "subuid").read_text() == "ops:100000:65536\n"
+    assert (etc / "subgid").read_text() == "10010:500000:65536\n"
+    assert sorted(p.name for p in etc.iterdir()) == ["passwd", "subgid", "subuid"]
+
+
+def test_a_refused_account_keeps_its_uid_keyed_range(box: Sandbox) -> None:
+    etc = _users_box(box)
+    (etc / "subuid").write_text("1001:300000:65536\n")
+    res = box.run(
+        rs.users_script(str(box.srv), str(etc)), **_users_env(box, RUN_HOME="/home/dango-run")
+    )
+    assert res.returncode == 5
+    assert (etc / "subuid").read_text() == "1001:300000:65536\n"
+
+
+def test_a_locked_subordinate_file_stops_the_step_unchanged(box: Sandbox) -> None:
+    etc = _users_box(box)
+    (etc / "subuid").write_text("1001:300000:65536\n")
+    (etc / "subuid.lock").write_text("1")
+    res = box.run(rs.users_script(str(box.srv), str(etc)), **_users_env(box))
+    assert res.returncode == 5
+    assert "could not remove the subordinate ids of dango-run" in res.stderr
+    assert (etc / "subuid").read_text() == "1001:300000:65536\n"
+    assert (etc / "subuid.lock").read_text() == "1"
+
+
+def test_verify_flags_a_range_keyed_by_the_runner_uid(box: Sandbox) -> None:
+    etc = box.root / "etc"
+    etc.mkdir()
+    (etc / "subuid").write_text("10010:1:1\n")
+    (etc / "subgid").write_text("1002:231072:65536\n")
+    box.tool("id", 'case "$2" in dango-run) echo 1001;; *) echo 1002;; esac\n')
+    script = "\n".join(
+        [
+            "bad=0",
+            'fail() { echo "FAIL: $*"; bad=1; }',
+            "for u in dango-run dango-nb; do",
+            *access.subordinate_ids_check(str(etc)),
+            "done",
+            'exit "$bad"',
+        ]
+    )
+    res = box.run(script)
+    assert res.returncode == 1
+    assert res.stdout.strip() == f"FAIL: dango-nb has subordinate ids in {etc}/subgid"

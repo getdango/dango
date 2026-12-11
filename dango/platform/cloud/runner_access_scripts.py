@@ -340,13 +340,19 @@ def hardlink_protection_check(sysctl_file: str = "/proc/sys/fs/protected_hardlin
 def subordinate_ids_check(etc: str = "/etc") -> list[str]:
     """Verify loop lines (``$u`` set, ``fail`` defined): the runner has no subordinate id range.
 
+    A range line names its owner by login name or by uid number; both are checked.
+
     ``users_script`` creates the runners without one and removes any they have; a range would
     let runner code (with ``newuidmap``) run under ids no runner rule covers.
     """
     files = " ".join(q(f"{etc}/{name}") for name in ("subuid", "subgid"))
     return [
+        '  i=$(id -u "$u" 2>/dev/null) || i=',
         f"  for f in {files}; do",
-        '    if grep -q "^$u:" "$f" 2>/dev/null; then fail "$u has subordinate ids in $f"; fi',
+        '    if grep -q "^$u:" "$f" 2>/dev/null'
+        ' || { [ -n "$i" ] && grep -q "^$i:" "$f" 2>/dev/null; }; then',
+        '      fail "$u has subordinate ids in $f"',
+        "    fi",
         "  done",
     ]
 
