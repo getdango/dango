@@ -197,6 +197,35 @@ def test_when_the_delete_fails_the_package_and_its_state_stay(tmp_path: Any, met
     assert ids(runner, NAME, "dims") == [1, 2, 3]
 
 
+@pytest.mark.parametrize("method", METHODS)
+def test_a_package_an_attempt_left_before_it_failed_is_this_runs_too(tmp_path: Any, method: str):
+    """Attempt 1 fails right after dlt committed its package; attempt 2 is refused: both go."""
+    runner = DltPipelineRunner(tmp_path)
+    assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
+    real = dlt.Pipeline.extract
+    attempts: list[int] = []
+
+    def first_attempt_cut(self: Any, *args: Any, **kwargs: Any) -> Any:
+        info = real(self, *args, **kwargs)
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("cut after the package was made")
+        return info
+
+    with (
+        patch.object(dlt.Pipeline, "extract", first_attempt_cut),
+        patch("dango.ingestion.dlt_runner.time.sleep"),
+    ):
+        result = sync(runner, method, NAME, shop([], facts=5))  # facts 4 and 5 are new
+
+    refused_as_empty(result)
+    assert len(attempts) == 2
+    assert pending() == []
+    assert sync(runner, method, NAME, shop([1, 2, 3], facts=5))["status"] == "success"
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5]  # once
+    assert ids(runner, NAME, "dims") == [1, 2, 3]
+
+
 # --- the same count under the lock, nested tables, and what is not known --------------------
 
 
