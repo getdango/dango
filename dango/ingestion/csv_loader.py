@@ -352,9 +352,12 @@ class CSVLoader:
         # Setup metadata tracking
         self._setup_metadata_table(conn)
 
-        # A previously loaded file that still exists (but no longer matches, or is a link that
-        # cannot be followed: its rows stay) and shares a name with a current file is the same
-        # ambiguity; a gone file is a normal delete.
+        # A previously loaded file that still exists in the source's folder (but no longer
+        # matches, or is a link that cannot be followed: its rows stay) and shares a name with a
+        # current file is the same ambiguity; a gone file is a normal delete. So is a recorded
+        # file outside the folder (a copied project's records name the original's files, or the
+        # folder setting changed): no listing of this source picks it up again, so the current
+        # file of its name replaces its rows like a moved file (`replaces` below).
         prev_loaded = conn.execute(
             "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
@@ -370,7 +373,11 @@ class CSVLoader:
             )
             self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
         for (old_path,) in prev_loaded:
-            if old_path not in current_set and os.path.lexists(old_path):
+            if (
+                old_path not in current_set
+                and _inside(old_path, directory)
+                and os.path.lexists(old_path)
+            ):
                 clash = by_name.get(os.path.basename(old_path))
                 if clash:
                     conn.close()
@@ -2326,6 +2333,15 @@ class CSVLoader:
             console.print(f"    ❌ Failed to delete {filename}: {self._printable_error(e)}")
             self._delete_problem = self._delete_problem_text(e)
             return False
+
+
+def _inside(path: str, directory: Path) -> bool:
+    """True when *path* is in *directory* or below it (letter case as the OS compares it)."""
+    folder = os.path.normcase(os.path.abspath(directory))
+    try:
+        return os.path.commonpath([os.path.normcase(os.path.abspath(path)), folder]) == folder
+    except ValueError:  # another drive on Windows
+        return False
 
 
 def check_duplicate_filenames(project_root: Path, config: CSVSourceConfig) -> dict[str, Any] | None:

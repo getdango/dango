@@ -101,9 +101,7 @@ def _refused(result: dict, name: str) -> None:
 # ---- F1: a table at raw_<name>.<name> that the file loader did not make ----
 
 
-def test_a_table_without_the_file_name_column_gets_the_schema_message(
-    kind, src_dir, runner
-) -> None:
+def test_a_table_without_the_file_name_column_is_refused_by_name(kind, src_dir, runner) -> None:
     _write_db(
         runner,
         f"CREATE SCHEMA {SCHEMA}",
@@ -115,7 +113,8 @@ def test_a_table_without_the_file_name_column_gets_the_schema_message(
     result = run_method(runner, _source(kind, src_dir))
 
     assert result["status"] == "error", result
-    assert "Schema validation failed" in result["error"]
+    assert "was not made by Dango's file loader" in result["error"]
+    assert TABLE in result["error"]
     assert _query(runner, f"SELECT count(*) FROM {TABLE}") == [(1,)]
 
 
