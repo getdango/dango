@@ -242,10 +242,9 @@ def _extract_archive(
                 for rel in (member_rel_path(m.name) for m in members)
                 if is_backup_member(rel) and is_safe_member_path(rel)
             }
-            if any(member_rel_path(m.name) == WAREHOUSE_FILE for m in members) and is_inside(
-                (project_root / WAREHOUSE_FILE).resolve(), resolved_root
-            ):  # a warehouse linked to outside the project is skipped below: nothing to mark
-                state.begin()
+            warehouse = state.check_names([member_rel_path(m.name) for m in members])
+            if warehouse and is_inside((project_root / WAREHOUSE_FILE).resolve(), resolved_root):
+                state.begin()  # a warehouse linked outside the project is skipped below
             for member in members:
                 rel_path = member_rel_path(member.name)
                 if rel_path == CLOUD_CONFIG_FILE:  # an older archive's copy describes the server
@@ -295,7 +294,7 @@ def _extract_archive(
                     # The database type comes from its logical name; the sidecars sit
                     # next to the file actually written (which may be a symlink target).
                     sides = [Path(str(target) + s[len(rel) :]) for s in wal_sidecar_names(rel)]
-                    if rel == WAREHOUSE_FILE:
+                    if rel in warehouse:
                         state.before_warehouse(sides)
                     for side in sides:
                         if side not in carried:
@@ -305,7 +304,7 @@ def _extract_archive(
                 _write_streamed(src_f, dest, clear_sidecars, rel_path, replaced)
     finally:
         # Newer dlt state beside the restored warehouse would make later syncs skip rows.
-        state_failure = state.finish(WAREHOUSE_FILE in replaced)
+        state_failure = state.finish(any(rel in state.warehouse for rel in replaced))
     if state_failure is not None:
         raise state_failure
     if rejected:
