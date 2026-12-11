@@ -95,3 +95,15 @@ class TestRetryWithoutTheFailingResource:
         assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE
         assert "could not read how many rows" in result["error"].lower()
         assert count(runner, NAME, "t") == 5
+
+    def test_a_refused_retry_drops_its_own_package(self, tmp_path):
+        """The retry's package is this run's by the load ids the retry's extract made."""
+        runner = seeded(tmp_path)
+        result = sync(runner, "dlt", NAME, pair_source([], True))
+
+        assert result["error_type"] == EMPTY_REPLACE_PROTECTION_ERROR_TYPE, result
+        pipeline = dlt.attach(NAME)
+        assert not pipeline.list_extracted_load_packages()
+        assert not pipeline.list_normalized_load_packages()
+        assert sync(runner, "dlt", NAME, pair_source([{"id": 8}], False))["status"] == "success"
+        assert ids(runner, NAME, "t") == [8]
