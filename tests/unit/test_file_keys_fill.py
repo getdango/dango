@@ -134,6 +134,8 @@ def test_a_file_edited_then_moved_by_an_earlier_version_is_loaded_again(project:
     result = sync(project)
 
     assert result["status"] == "success", result
+    # the moved file is reloaded; its older record, made one with it, is no deleted file
+    assert (result["new"], result["updated"], result["deleted"]) == (0, 1, 0)
     assert sorted(query(db, f"SELECT id, _dango_file_path FROM {TABLE}")) == [
         (1, "b/me.csv"),
         (2, "b/me.csv"),
@@ -200,6 +202,60 @@ def test_a_column_of_the_users_with_the_key_name_is_never_overwritten(
     after = _unchanged(project)
     assert (after[0], after[3]) == (before[0], before[3])
     assert all(r[1] is None for r in records(db))
+
+
+def test_an_upper_case_key_column_holding_only_nulls_is_refused_and_its_rename_lets_edits_load(
+    project: Path,
+) -> None:
+    """A user column ``_DANGO_FILE_PATH`` with no values: adopting it would leave a column the
+    loader's schema checks (case-sensitive ``_dango_``) take for the user's, so every later reload
+    would fail on it. It is refused like any user column, and the rename it names is the way out."""
+    paths = _legacy(project, {"a/x.csv": [1, 2]})
+    db = _db(project)
+    query(db, f'ALTER TABLE {TABLE} ADD COLUMN "_DANGO_FILE_PATH" VARCHAR')
+    before = _unchanged(project)
+
+    result = sync(project)
+
+    assert (result["status"], result["error_type"]) == ("error", FILE_KEYS_ERROR_TYPE)
+    assert "Rename it" in result["error"]
+    after = _unchanged(project)
+    assert (after[0], after[3]) == (before[0], before[3])
+
+    query(db, f'ALTER TABLE {TABLE} RENAME COLUMN "_DANGO_FILE_PATH" TO "_dango_file_path_kept"')
+    assert sync(project)["status"] == "success"
+    put(project / "src", "a/x.csv", [1, 2, 3])
+    assert paths["a/x.csv"].exists()
+
+    result = sync(project)
+
+    assert result["status"] == "success", result
+    assert sorted(query(db, f"SELECT id, _dango_file_path FROM {TABLE}")) == [
+        (1, "a/x.csv"),
+        (2, "a/x.csv"),
+        (3, "a/x.csv"),
+    ]
+
+
+def test_the_rename_advice_names_the_warehouse_in_use(project: Path) -> None:
+    """The refusal's ALTER TABLE advice names the warehouse the loader opened, not a default."""
+    from dango.config.models import CSVSourceConfig
+    from dango.ingestion.csv_loader import CSVLoader
+
+    other = project / "elsewhere" / "wh.duckdb"
+    other.parent.mkdir(parents=True)
+    path = put(project / "src", "a/x.csv", [1, 2], OLD)
+    legacy_load(other, path)
+    query(other, f'ALTER TABLE {TABLE} ADD COLUMN "_dango_file_path" VARCHAR')
+    query(other, f"UPDATE {TABLE} SET _dango_file_path = 'mine'")
+
+    loader = CSVLoader(project, other)
+    config = CSVSourceConfig(directory=Path("src"), file_pattern="**/*.csv")
+    result = loader.load(SOURCE, config, target_schema=f"raw_{SOURCE}")
+
+    assert (result["status"], result["error_type"]) == ("error", FILE_KEYS_ERROR_TYPE)
+    assert str(other) in result["error"]
+    assert "data/warehouse.duckdb" not in result["error"]
 
 
 def test_a_view_in_place_of_the_table_is_refused_with_nothing_changed(project: Path) -> None:
