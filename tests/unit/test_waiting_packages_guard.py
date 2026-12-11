@@ -187,6 +187,25 @@ def test_a_job_that_cannot_be_read_is_refused_with_the_ways_on(tmp_path: Any, me
 
 
 @pytest.mark.parametrize("method", METHODS)
+def test_waiting_packages_that_cannot_be_read_refuse_before_anything_loads(
+    tmp_path: Any, method: str
+):
+    runner = seeded(tmp_path, method)
+    with patch.object(dlt.Pipeline, "get_load_package_info", side_effect=OSError("locked")):
+        result = sync(runner, method, NAME, shop([4], facts=5))
+
+    error = refused(result)
+    assert "Could not read the data waiting to load" in error
+    assert f"dango sync {NAME} --full-refresh" in error
+    assert ids(runner, NAME, "dims") == [1, 2, 3]
+    assert ids(runner, NAME, "facts") == [1, 2, 3]
+    # nothing was lost: the next sync loads this run's rows once
+    assert sync(runner, method, NAME, shop([4], facts=5))["status"] == "success"
+    assert ids(runner, NAME, "dims") == [4]
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("method", METHODS)
 def test_a_nested_table_the_waiting_package_empties_is_refused(tmp_path: Any, method: str):
     """The waiting package writes dims rows but no kids: dlt replaces the chain, kids ends empty."""
     runner = seeded(tmp_path, method, kids=[1, 2])

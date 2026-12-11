@@ -148,6 +148,19 @@ def _rows_by_package(norm_info: Any) -> dict[str, dict[str, int]]:
     return counts
 
 
+def _run_counts(norm_info: Any) -> dict[str, int]:
+    """This normalize step's rows per table, all its packages together (empty when unknown)."""
+    try:
+        return {
+            str(name): int(count)
+            for name, count in norm_info.row_counts.items()
+            if not str(name).startswith("_dlt")
+        }
+    except Exception as exc:
+        logger.debug("normalize_counts_unreadable", error_type=type(exc).__name__)
+        return {}
+
+
 def _root(parents: Mapping[str, str], table: str) -> str:
     seen = {table}
     while table in parents and parents[table] not in seen:
@@ -162,10 +175,13 @@ class LoadPlan:
 
     *after* maps a table to the rows it holds once loaded (0: emptied; None: cannot be told); a table
     no package changes is absent. *writer* is the resource of the package that decides a table.
-    *unreadable* is True when the waiting packages could not be listed or read.
+    *run_counts* are this run's normalize counts (`row_counts`), used as before for a selected
+    table no package is known to decide. *unreadable* is True when the waiting packages could not
+    be listed or read.
     """
 
     after: dict[str, int | None] = field(default_factory=dict)
+    run_counts: dict[str, int] = field(default_factory=dict)
     writer: dict[str, str] = field(default_factory=dict)
     rewrites_replace: bool = False
     unreadable: bool = False
@@ -191,7 +207,7 @@ def read_load_plan(pipeline: Any, norm_info: Any = None, tables: Iterable[str] =
     the warehouse's tables, so a nested table of a rewritten chain counts even when no package
     names it. Never raises: a listing or package that cannot be read makes the plan unreadable.
     """
-    plan = LoadPlan()
+    plan = LoadPlan(run_counts=_run_counts(norm_info))
     known = _rows_by_package(norm_info)
     parents: dict[str, str] = {}
     names = set(tables)
@@ -230,12 +246,7 @@ def read_load_plan(pipeline: Any, norm_info: Any = None, tables: Iterable[str] =
                     plan.after[name] = count
     except Exception as exc:
         logger.debug("waiting_packages_unreadable", error_type=type(exc).__name__)
-        # What this run's own normalize step counted still decides the tables it selects
-        fallback: dict[str, int | None] = {}
-        for counts in known.values():
-            for name, count in counts.items():
-                fallback[name] = (fallback.get(name) or 0) + count
-        plan = LoadPlan(after=fallback, unreadable=True)
+        plan = LoadPlan(run_counts=plan.run_counts, unreadable=True)
     return plan
 
 
@@ -292,7 +303,9 @@ def load_refusal(
     selected = [
         (name, rows)
         for name, rows in pre_counts.items()
-        if rows > 0 and name in protected and plan.after.get(name, 0) == 0
+        if rows > 0
+        and name in protected
+        and (plan.after[name] if name in plan.after else plan.run_counts.get(name, 0)) == 0
     ]
     earlier = [
         (name, rows)
@@ -308,7 +321,7 @@ def load_refusal(
     if selected:
         parts.append(truncate_message(source_name, selected))
     if plan.unreadable:
-        # only this run's counts are known: anything waiting may empty any table with rows
+        # only this run's own counts are known: waiting data may empty any table with rows
         if any(pre_counts.values()):
             parts.append(unknown_message(source_name, []))
         return "\n".join(parts) or None

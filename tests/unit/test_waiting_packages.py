@@ -167,10 +167,9 @@ def test_a_listing_that_fails_makes_the_plan_unreadable():
     assert "--allow-empty-replace" in message
 
     # this run's own normalize counts still name a selected table it empties
-    metric = type("M", (), {"items_count": 0})()
-    norm = type("N", (), {"metrics": {"2.0": [{"table_metrics": {"dims": metric}}]}})()
+    norm = type("N", (), {"metrics": {}, "row_counts": {"dims": 0, "_dlt_loads": 1}})()
     plan = read_load_plan(Broken(), norm, ["dims"])
-    assert plan.unreadable and plan.after == {"dims": 0}
+    assert plan.unreadable and plan.after == {} and plan.run_counts == {"dims": 0}
     message = load_refusal(plan, "s", {"dims": 3}, {"dims"})
     assert message is not None
     assert message.startswith("Sync would truncate 1 table(s) with existing data:\n  - dims: 3")
