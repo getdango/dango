@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from dango.cli.commands import mcp_remote
+from dango.platform.sync_deadline import client_wait_seconds
 
 pytestmark = pytest.mark.usefixtures("rsync_available")
 
@@ -250,7 +251,7 @@ def test_remote_sync_builds_cli_command(deployed: Any, known_source: str) -> Non
         " /srv/dango/venv/bin/python3 -I -m dango.platform.scheduling.sync_trigger "
         + shlex.quote(json.dumps(payload))
     )
-    assert deployed.ssh.commands == [(expected, {"timeout": 3600, "check": False})]
+    assert deployed.ssh.commands == [(expected, {"timeout": client_wait_seconds(), "check": False})]
     assert out["status"] == "success"
 
     deployed.ssh = FakeSSH(lambda c: _res(stderr="boom", code=1))

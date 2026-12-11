@@ -221,6 +221,36 @@ def _has_name_column(conn: duckdb.DuckDBPyConnection, schema: str, table: str) -
     )
 
 
+FOREIGN_TABLE_ERROR_TYPE = "table_not_made_by_loader"
+
+
+def foreign_table_error(
+    conn: duckdb.DuckDBPyConnection, source_name: str, target_schema: str, table_name: str
+) -> str | None:
+    """Why *table_name* must not be written or replaced, or None when it is the loader's (or absent).
+
+    Every version's file loader gives its table ``_dango_filename``. A table or view of that name
+    without it is someone else's: the user's own, or one a removed source of another type left.
+    """
+    exists = _count(
+        conn,
+        "SELECT COUNT(*) FROM information_schema.tables WHERE lower(table_schema) = lower(?) "
+        "AND lower(table_name) = lower(?)",
+        [target_schema, table_name],
+    )
+    if not exists or _has_name_column(conn, target_schema, table_name):
+        return None
+    label = f"{target_schema}.{table_name}"
+    qualified = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
+    return (
+        f"{label} already exists but was not made by Dango's file loader (it has no "
+        f"_dango_filename column), so '{source_name}' loaded nothing and the table was not "
+        "changed. It may be your own table, or one a removed source left. To keep it, rename it "
+        f"(ALTER TABLE {qualified} RENAME TO {quote_identifier(table_name + '_kept')} on "
+        "data/warehouse.duckdb), then run the sync again."
+    )
+
+
 def _missing_table_text(
     conn: duckdb.DuckDBPyConnection,
     project_root: Path,
@@ -258,20 +288,33 @@ def refusal_before_sync(
     The result is a refusal (nothing written), or, with no file left and *allow_empty_replace*,
     the table emptied. *conn* is closed when a result is returned or the check raises. With no
     file left and no table, nothing is checked: there is no row anywhere and nothing to load.
-    A table without ``_dango_filename`` is not checked (the schema check names it); *gone* is
-    passed to ``records_disagree()``.
+    A table or view without ``_dango_filename`` is refused (``foreign_table_error()``): it is not
+    the loader's, so nothing is written into it. *gone* is passed to ``records_disagree()``.
     """
     if not files_left and not table_exists:
         return None
     target_table = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
     stats = {"new": 0, "updated": 0, "deleted": 0, "skipped": 0, "total_rows": 0}
     try:
-        if table_exists and not _has_name_column(conn, target_schema, table_name):
-            return None
-        found = records_disagree(conn, source_name, target_table, table_exists, gone)
+        # never written into: not the loader's table (rows of the user's own, or a removed source's)
+        foreign = foreign_table_error(conn, source_name, target_schema, table_name)
+        found = (
+            None
+            if foreign
+            else records_disagree(conn, source_name, target_table, table_exists, gone)
+        )
     except BaseException:
         conn.close()
         raise
+    if foreign is not None:
+        conn.close()
+        console.print(f"  [red]✗ {escape(foreign)}[/red]")
+        return {
+            **stats,
+            "status": "error",
+            "error": foreign,
+            "error_type": FOREIGN_TABLE_ERROR_TYPE,
+        }
     if found is None:
         return None
     label = f"{target_schema}.{table_name}"

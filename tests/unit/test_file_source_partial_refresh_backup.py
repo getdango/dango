@@ -94,6 +94,16 @@ def _assert_previous_data_kept(result: dict[str, Any], runner: DltPipelineRunner
     assert _tables(runner) == [NAME]
 
 
+def _file_names_cannot_be_compared(runner: DltPipelineRunner) -> None:
+    """The live table keeps a _dango_filename column (it is the loader's), but of a type the
+    comparison with the new table's file names fails on."""
+    _sql(
+        runner,
+        f"ALTER TABLE {LIVE} DROP COLUMN _dango_filename",
+        f"ALTER TABLE {LIVE} ADD COLUMN _dango_filename INTEGER[] DEFAULT [1]",
+    )
+
+
 def test_a_loaded_file_that_now_fails_keeps_the_previous_data(kind, uploads, runner, tmp_path):
     src = _seed(kind, uploads, runner)
     before = _metadata(runner)
@@ -129,7 +139,7 @@ def test_a_removed_file_next_to_a_failing_new_one_keeps_the_previous_data(kind, 
 
 def test_a_previous_table_without_file_names_is_not_taken_as_redundant(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
-    _sql(runner, f"ALTER TABLE {LIVE} DROP COLUMN _dango_filename")
+    _file_names_cannot_be_compared(runner)
     write_latin1(uploads / "c.csv")
 
     _assert_previous_data_kept(run_method(runner, src, full_refresh=True), runner)

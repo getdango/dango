@@ -15,7 +15,6 @@ import click
 from rich.markup import escape
 
 from dango.cli import console
-from dango.cli.commands.remote import remote
 from dango.cli.utils import safe_confirm
 
 POWER_ON_HINT = "dango remote power-on"
@@ -87,6 +86,12 @@ def _adopt_live_size(ssh: Any, cloud_cfg: Any, project_root: Any, live_size: str
         region=cloud_cfg.region,
         size=live_size,
     )
+
+
+# Imported after the helpers above: ``remote`` imports ``remote_ops`` (which imports
+# ``refuse_if_powered_off`` from here), so importing this module first must not need ``remote``
+# before those helpers exist.
+from dango.cli.commands.remote import remote  # noqa: E402
 
 
 @remote.command("power-on")

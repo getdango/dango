@@ -182,7 +182,7 @@ def test_every_source_is_locked_for_the_whole_restore_and_released_after(project
     assert result.exit_code == 0, result.output
     assert len(seen) >= 8, seen  # both sources, at the safety backup and at each of 3 files
     for error in seen:
-        assert "`dango backup restore` is running" in error, error
+        assert "a restore of this project is running" in error, error
         assert "Nothing was loaded or changed" in error, error
     for holder in (project / _LOCKS).glob("*.holder.json"):
         assert "restore" not in holder.read_text(encoding="utf-8")
@@ -218,4 +218,6 @@ def test_a_second_restore_is_told_that_a_restore_is_running(project: Path) -> No
         assert _restore(project, project / "older.tar.gz").exit_code == 0
     output = _plain(during[0].output)
     assert during[0].exit_code == 1, output
-    assert "Another `dango backup restore`" in output and "Nothing was restored." in output
+    assert (
+        "Another restore of this project is running" in output and "Nothing was restored." in output
+    )
