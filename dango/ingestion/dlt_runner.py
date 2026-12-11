@@ -60,6 +60,11 @@ from dango.ingestion.pending_refresh import (
     unreloaded_resource_state,
     unreloaded_rows_refusal,
 )
+from dango.ingestion.pipeline_claims import (
+    shared_pipeline_notes,
+    shared_pipeline_refusal,
+    staging_pipeline_refusal,
+)
 from dango.ingestion.possible_duplicates import (
     WarningNotSaved,
     apply_to_result,
@@ -69,7 +74,7 @@ from dango.ingestion.possible_duplicates import (
 )
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
-from dango.ingestion.run_packages import run_load_ids
+from dango.ingestion.run_packages import RunLoadIds
 from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
@@ -595,6 +600,25 @@ class DltPipelineRunner:
             return None
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    def _shared_pipeline_refusal(
+        self, source_name: str, pipeline_name: str
+    ) -> dict[str, Any] | None:
+        """Failed result when a full refresh would drop another source's pipeline state, or None."""
+        refusal = shared_pipeline_refusal(
+            self.project_root, source_name, pipeline_name, self.sources_of_this_sync
+        )
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    def _note_shared_pipeline(self, source_name: str) -> None:
+        """Print the `dango validate` warning when another source shares this pipeline (no refusal)."""
+        for note in shared_pipeline_notes(
+            self.project_root, source_name, self.sources_of_this_sync
+        ):
+            console.print(f"  [yellow]⚠️  {escape(note)}[/yellow]")
 
     def _load_credentials(self):
         """
@@ -1443,9 +1467,15 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
-        # A full refresh discards waiting rows: not those of a resource it does not reload
-        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+        # A full refresh discards waiting rows: not those of a resource it does not reload, nor
+        # any of a pipeline another source shares
+        if full_refresh and (
+            refused := self._shared_pipeline_refusal(source_name, pipeline_name)
+            or self._unreloaded_refusal(pipeline, source, source_name)
+        ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
+        if not full_refresh:
+            self._note_shared_pipeline(source_name)
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
@@ -1522,12 +1552,14 @@ class DltPipelineRunner:
 
         # This run's packages: the load ids its extract made (dlt's ExtractInfo)
         this_run: frozenset[str] | None = None
+        made = RunLoadIds()  # also kept when an extract step raises
         # User code: always restore as before. Also drops an earlier source's RunLoad.
         self._run_load = None
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
-            this_run = run_load_ids(self._run_extract_with_retry(pipeline, source, max_retries=3))
+            self._run_extract_with_retry(pipeline, source, max_retries=3, made=made)
+            this_run = made.ids
 
             # Phase 2: Normalize (in-memory, NO LOCK)
             console.print("  ⏳ Normalizing data...")
@@ -1712,7 +1744,7 @@ class DltPipelineRunner:
             # A package this run extracted is still waiting: keep the state that matches it.
             # Otherwise restore the state as it was before the run.
             if (
-                not self._keep_state_for_new_package(pipeline, state_backup, this_run)
+                not self._keep_state_for_new_package(pipeline, state_backup, made.ids)
                 and state_backup
             ):
                 console.print("  ⚠️  Restoring pipeline state (failed load)")
@@ -2066,9 +2098,15 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
-        # A full refresh discards waiting rows: not those of a resource it does not reload
-        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+        # A full refresh discards waiting rows: not those of a resource it does not reload, nor
+        # any of a pipeline another source shares (the pipeline is named after the source)
+        if full_refresh and (
+            refused := self._shared_pipeline_refusal(source_name, source_name)
+            or self._unreloaded_refusal(pipeline, source, source_name)
+        ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
+        if not full_refresh:
+            self._note_shared_pipeline(source_name)
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)
@@ -2148,6 +2186,7 @@ class DltPipelineRunner:
 
         # This run's packages: the load ids its extract made (dlt's ExtractInfo)
         this_run: frozenset[str] | None = None
+        made = RunLoadIds()  # also kept when an extract step raises
         # rest_api tables are written the way the user's endpoint settings say
         shipped = source_type != SourceType.REST_API
         # RunLoad is told this run's packages by load id (`normalized`), not by a listing
@@ -2155,7 +2194,8 @@ class DltPipelineRunner:
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
-            this_run = run_load_ids(self._run_extract_with_retry(pipeline, source, max_retries=3))
+            self._run_extract_with_retry(pipeline, source, max_retries=3, made=made)
+            this_run = made.ids
 
             # Phase 2: Normalize (in-memory, NO LOCK)
             console.print("  ⏳ Normalizing data...")
@@ -2239,7 +2279,7 @@ class DltPipelineRunner:
             ):
                 # Restore the state so the next sync retries, unless the load is committed:
                 # re-reading committed rows would append them a second time.
-                if not self._keep_state_for_new_package(pipeline, state_backup, this_run):
+                if not self._keep_state_for_new_package(pipeline, state_backup, made.ids):
                     self._restore_dlt_state(state_backup)
                 error_msg = redacted_error_text(
                     self.project_root,
@@ -2280,7 +2320,7 @@ class DltPipelineRunner:
                             if post_count == 0:
                                 truncated_tables.append((table_name, pre_count))
                     if truncated_tables:
-                        if not self._keep_state_for_new_package(pipeline, state_backup, this_run):
+                        if not self._keep_state_for_new_package(pipeline, state_backup, made.ids):
                             self._restore_dlt_state(state_backup)
                         error_msg = redacted_error_text(
                             self.project_root, truncate_message(source_name, truncated_tables)
@@ -2423,13 +2463,11 @@ class DltPipelineRunner:
                         partial_source = source.with_resources(*remaining)
                         # Split phases: extract, normalize, lock+load
                         with interrupts_stay_interrupts():
-                            retry_ids = run_load_ids(pipeline.extract(partial_source))
+                            made.extract(pipeline, partial_source)
                             partial_norm = pipeline.normalize()
-                        self._run_load.normalized(retry_ids)
+                        self._run_load.normalized(made.ids)
                         # this run's packages: the retry's, and the first extract's if it made any
-                        this_run = (
-                            None if retry_ids is None else (this_run or frozenset()) | retry_ids
-                        )
+                        this_run = made.ids
                         # This retry has no check of its own: count under the lock, every time
                         retry_check = (
                             partial(
@@ -2494,7 +2532,7 @@ class DltPipelineRunner:
                     except Exception:
                         console.print("  ❌ Partial sync also failed")
 
-            if not self._keep_state_for_new_package(pipeline, state_backup, this_run):
+            if not self._keep_state_for_new_package(pipeline, state_backup, made.ids):
                 console.print("  🔄 Restoring previous state...")
                 self._restore_dlt_state(state_backup)
             raise
@@ -3459,7 +3497,11 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 start_metabase_after_writes(self.project_root)
 
     def _run_extract_with_retry(
-        self, pipeline: dlt.Pipeline, source: Any, max_retries: int = 3
+        self,
+        pipeline: dlt.Pipeline,
+        source: Any,
+        max_retries: int = 3,
+        made: RunLoadIds | None = None,
     ) -> Any:
         """
         Extract data with exponential backoff retry logic.
@@ -3471,9 +3513,10 @@ Need help? Visit: https://github.com/getdango/dango/issues
             pipeline: dlt pipeline object
             source: dlt source object
             max_retries: Maximum number of retry attempts
+            made: notes the load ids every attempt made (this run's packages), a failed one's too
 
         Returns:
-            dlt's ExtractInfo for the attempt that succeeded (its ``loads_ids`` are this run's)
+            dlt's ExtractInfo for the attempt that succeeded
 
         Raises:
             Exception: If all retries fail
@@ -3494,7 +3537,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         category=UserWarning,
                     )
                     with interrupts_stay_interrupts():
-                        return pipeline.extract(source)  # ExtractInfo: this run's load ids
+                        if made is not None:
+                            return made.extract(pipeline, source)
+                        return pipeline.extract(source)
 
             except Exception as e:
                 last_exception = e
@@ -3719,7 +3764,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
         # Both schemas are dropped below, so first make sure neither holds anyone else's data
         refusal = self._staged_refresh_refusal(
-            source_name, [staging_dataset_name, staging_internal_dataset]
+            source_name,
+            [staging_dataset_name, staging_internal_dataset],
+            staging_pipeline_name,
         )
         if refusal is not None:
             console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
@@ -3952,10 +3999,19 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 "uses_replace_mode": uses_replace_mode,
             }
 
-    def _staged_refresh_refusal(self, source_name: str, schemas: list[str]) -> str | None:
-        """Why the staged full refresh must not use (and drop) *schemas*, or None."""
+    def _staged_refresh_refusal(
+        self, source_name: str, schemas: list[str], staging_pipeline: str
+    ) -> str | None:
+        """Why the staged full refresh must not use (and drop) *schemas* and *staging_pipeline*."""
         refusal = staged_refresh_claim_refusal(
             self.project_root, source_name, schemas, self.sources_of_this_sync
+        ) or staging_pipeline_refusal(
+            self.project_root,
+            source_name,
+            staging_pipeline,
+            schemas[0],
+            _checked_pipeline_dir(staging_pipeline),
+            self.sources_of_this_sync,
         )
         if refusal is not None:
             return refusal
