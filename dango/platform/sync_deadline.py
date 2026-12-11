@@ -56,6 +56,17 @@ def server_limit_prefix(
     return f"timeout --kill-after={int(kill_after)} {int(limit_seconds)}"
 
 
+def client_wait_seconds() -> int:
+    """How long an SSH client waiting for a server-limited sync tolerates silence.
+
+    Longer than the limit plus the kill grace: the server's clock starts after the
+    client's, so an equal wait gives up first and reports an unknown outcome.
+    """
+    from dango.platform.sync_stop import STOP_GRACE_SECONDS
+
+    return SERVER_SYNC_LIMIT_MINUTES * 60 + int(STOP_GRACE_SECONDS) + 120
+
+
 #: Exit status of ``timeout`` when the limit passed and the command ended on the stop signal.
 SERVER_LIMIT_EXIT_CODE = 124
 #: Exit status (128 + 9) of a command killed: by ``timeout`` after the grace, or by anything else

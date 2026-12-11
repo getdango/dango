@@ -207,11 +207,12 @@ def remote_sync(
 
     sudo_cmd = server_sync_command(payload)
     cmd = f"cd / && {sudo_cmd}"
+    from dango.platform.sync_deadline import client_wait_seconds
 
     try:
         if wait:
             with Status(f"Syncing [bold]{source}[/bold]...", console=console):
-                result = ssh.exec_command(cmd, timeout=3600, check=False)
+                result = ssh.exec_command(cmd, timeout=client_wait_seconds(), check=False)
             _report_result(source, result)
         else:
             # Fire-and-forget: only the sync command is backgrounded; the directory check
