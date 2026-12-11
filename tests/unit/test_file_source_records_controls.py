@@ -273,7 +273,8 @@ def test_two_records_of_one_name_left_by_an_older_version(kind, src_dir, runner)
     _write_db(runner, f"INSERT INTO {TABLE} SELECT * FROM {TABLE}")
     _write_db(
         runner,
-        "INSERT INTO _dango_file_metadata SELECT source_name, replace(file_path, '/b/', '/gone/'), "
+        "INSERT INTO _dango_file_metadata SELECT source_name, "
+        f"replace(file_path, '{os.sep}b{os.sep}', '{os.sep}gone{os.sep}'), "
         "file_size, file_mtime, rows_loaded, status, loaded_at, error_message "
         "FROM _dango_file_metadata",
     )
