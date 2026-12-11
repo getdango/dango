@@ -381,7 +381,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `platform/cloud/digitalocean.py` | 655 | — (DO REST API v2 client) |
 | `platform/cloud/server_setup.py` | 847 | — (server setup + install source detection) |
 | `cli/commands/auth.py` | 920 | — (13 auth subcommands) |
-| `auth/database.py` | 531 | — (SQLite CRUD) |
+| `auth/database.py` | 593 | — (SQLite CRUD) |
 | `web/routes/users.py` | 535 | — (admin user CRUD + invite) |
 | `platform/local/watcher.py` | 524 | — |
 | `cli/commands/schedule.py` | 1166 | — (schedule wizard + time customization) |

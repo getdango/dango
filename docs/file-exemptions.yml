@@ -37,9 +37,9 @@ exemptions:
     review_by: "v1.1"
 
   - file: dango/auth/database.py
-    lines: 531
+    lines: 593
     category: exempt
-    reason: "TASK-100 added invite token lookup (+25 lines over TASK-095 base)."
+    reason: "TASK-100 added invite token lookup (+25 lines over TASK-095 base). 1.0.15: session insert tied to the password hash, open without creating auth.db."
     review_by: "v1.1"
 
   - file: dango/auth/metabase_sync.py
