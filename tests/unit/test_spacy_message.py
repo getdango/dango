@@ -19,7 +19,7 @@ import pytest
 
 from tests.factories.duckdb_holder import make_warehouse
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("cli_logging")]
 
 _COMMAND = f"{sys.executable} -m spacy download en_core_web_sm"
 
