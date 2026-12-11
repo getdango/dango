@@ -61,15 +61,7 @@ CONFIG_PATH_WORDS = (
 # (file, function) -> why a call there is not inside a lock block
 ALLOWED: dict[tuple[str, str], str] = {
     # savers whose callers hold the lock from their read (checked at each call site)
-    (
-        "config/loader.py",
-        "ConfigLoader.save_sources_config",
-    ): "the loader's saver; callers hold the lock",
     ("config/loader.py", "ConfigLoader.save_config"): "the loader's saver; callers hold the lock",
-    (
-        "config/loader.py",
-        "ConfigLoader.save_project_context",
-    ): "the loader's saver; callers hold the lock",
     ("config/helpers.py", "save_config"): "thin wrapper; callers hold the lock",
     (
         "config/schedules.py",

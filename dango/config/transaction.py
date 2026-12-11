@@ -59,11 +59,12 @@ def write_config_text(
     private: bool = False,
     comment_copy: bool = True,
     allow_read_only: bool = False,
+    dropped_keys: list[str] | None = None,
 ) -> None:
     """Write *text* to *path* atomically, inside a transaction.
 
     A file whose comments the new text would drop is copied first (``comment_copy``, see
-    ``comment_backup``). ``private`` writes with ``write_private_text`` (owner-only, for
+    ``comment_backup``), as is one whose settings ``dropped_keys`` names. ``private`` writes with ``write_private_text`` (owner-only, for
     credentials); otherwise ``write_text_atomic`` is used, which follows a symlink, keeps the
     file's mode and refuses a read-only file unless ``allow_read_only`` (only ``save_yaml``, which
     has always replaced one). UTF-8, ``\n`` line endings. Raises ``OSError`` or
@@ -72,7 +73,7 @@ def write_config_text(
     with config_transaction(project_root):
         path.parent.mkdir(parents=True, exist_ok=True)
         if comment_copy:
-            keep_comment_copy(path, text)
+            keep_comment_copy(path, text, dropped_keys=dropped_keys)
         if private:
             write_private_text(path, text)
         else:

@@ -4,7 +4,9 @@ Save a copy of a project file before a Dango write that would drop the user's co
 
 Every Dango write that regenerates a config file calls ``keep_comment_copy`` first. A copy is
 made only when a comment in the file is missing from the new content and is not one that
-Dango's own templates write. Copies go to ``.dango/backups/comments/<time>/<same path>``.
+Dango's own templates write, or when the caller says the write drops settings Dango does not know
+(``dropped_keys``, see ``dropped_keys.py``). Copies go to
+``.dango/backups/comments/<time>/<same path>``.
 """
 
 from __future__ import annotations
@@ -198,11 +200,20 @@ def _write_copy(path: Path, root: Path, data: bytes) -> Path:
     return dest
 
 
-def keep_comment_copy(path: Path, new_text: str) -> Path | None:
+def _listed_keys(keys: list[str]) -> str:
+    more = f" and {len(keys) - 10} more" if len(keys) > 10 else ""
+    return ", ".join(keys[:10]) + more
+
+
+def keep_comment_copy(
+    path: Path, new_text: str, *, dropped_keys: list[str] | None = None
+) -> Path | None:
     """Call before replacing *path* with *new_text* ("" before deleting it).
 
-    Returns the copy that was saved and says where it is on stderr (stdout may carry a
-    protocol), or None when no comment of the user's would be lost.
+    *dropped_keys*: settings of the file that *new_text* drops (see ``dropped_keys.py``); any
+    makes a copy too. Returns the copy that was saved and says where it is, and which settings
+    are not kept, on stderr (stdout may carry a protocol), or None when no comment or setting of
+    the user's would be lost.
 
     Raises:
         CommentCopyError: A copy was needed and could not be saved. Do not write the file.
@@ -210,7 +221,8 @@ def keep_comment_copy(path: Path, new_text: str) -> Path | None:
     path = path.absolute()
     try:
         data = path.read_bytes()
-        if not _lost_comments(path, data.decode("utf-8-sig", errors="replace"), new_text):
+        lost = _lost_comments(path, data.decode("utf-8-sig", errors="replace"), new_text)
+        if not lost and not dropped_keys:
             return None
         root = _project_root(path)
         dest = _write_copy(path, root, data)
@@ -223,11 +235,16 @@ def keep_comment_copy(path: Path, new_text: str) -> Path | None:
 
     name = path.relative_to(root).as_posix()
     copy = dest.relative_to(root).as_posix()
-    logger.info("comment_copy_saved", file=name, copy=copy)
+    logger.info("comment_copy_saved", file=name, copy=copy, dropped_keys=len(dropped_keys or ()))
+    parts = [f"Comments in {name} are not kept by this change."] if lost else []
+    if dropped_keys:
+        parts.append(
+            f"Settings in {name} that Dango does not use are not kept by this change: "
+            f"{_listed_keys(dropped_keys)}."
+        )
     try:
         print(
-            f"Comments in {name} are not kept by this change. A copy of the file as it was "
-            f"is in {copy}",
+            f"{' '.join(parts)} A copy of the file as it was is in {copy}",
             file=sys.stderr,
         )
     except (OSError, ValueError):  # no usable stderr; the log has the path
