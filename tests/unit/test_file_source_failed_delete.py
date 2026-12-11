@@ -269,7 +269,7 @@ def test_a_removed_file_of_a_source_whose_table_is_gone_changes_nothing(
 
     assert result["status"] == "error"
     assert (
-        f"1 file(s) are recorded as loaded, but the table {TABLE} does not exist"
+        f"2 file(s) are recorded as loaded, but the table {TABLE} does not exist"
         in (result["error"])
     )
     assert "failed_files" not in result

@@ -151,7 +151,18 @@ class TestZeroLoadedRowsReturnsError:
     """BUG-169: sync returns error when all file loads produce 0 rows."""
 
     def test_empty_file_only_returns_error(self, csv_env: Any) -> None:
-        """CSV with header-only (0 rows) returns status error."""
+        """CSV with header-only (0 rows) and nothing else returns status error."""
+        loader, db_path, data_dir, config = csv_env
+
+        _make_csv(data_dir, "file2.csv", "id,name", [])
+
+        result = loader.load("test_src", config, "raw_test_src")
+        assert result["status"] == "error"
+        assert "No data loaded" in result["error"]
+
+    def test_empty_file_beside_a_loaded_file_is_success(self, csv_env: Any) -> None:
+        """WP-167 Z1: a header-only file beside an unchanged loaded file is not an error (nothing
+        failed and the rows are right); every later sync stays a success."""
         loader, db_path, data_dir, config = csv_env
 
         # First load: establish table with real data
@@ -162,12 +173,10 @@ class TestZeroLoadedRowsReturnsError:
         # Add a header-only file (0 rows) — file1 stays unchanged
         _make_csv(data_dir, "file2.csv", "id,name", [])
 
-        # Second load: file2 has 0 rows (skipped), file1 unchanged → no new loads
-        # But file1 is "unchanged" so files_attempted = 1 (just file2)
-        # and files_loaded = 0 → error
-        result = loader.load("test_src", config, "raw_test_src")
-        assert result["status"] == "error"
-        assert "No data loaded" in result["error"]
+        for _ in range(2):
+            result = loader.load("test_src", config, "raw_test_src")
+            assert result["status"] == "success", result.get("error")
+            assert result["empty_files"] == ["file2.csv"]
 
     def test_deletion_only_is_success(self, csv_env: Any) -> None:
         """File deleted from disk → sync detects deletion → status success."""
