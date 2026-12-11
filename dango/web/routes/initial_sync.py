@@ -296,26 +296,20 @@ async def _run_initial_sync(project_root: Path, sources: list[dict[str, str]]) -
 
 
 async def _sync_single_source(project_root: Path, source_name: str) -> None:
-    """Sync a single source using the existing run_sync pipeline.
+    """Sync one source in a sync subprocess under the web limit (``sync_deadline``).
 
-    DbtLock is handled inside dlt_runner.py around pipeline.load() and dbt
-    transforms only, not across the entire sync.
+    Raises RuntimeError with the reason when the source did not sync (its data or dbt failed, or
+    it ran past the limit and was stopped with everything it started).
     """
     from dango.config.helpers import load_config
-    from dango.ingestion import run_sync
+    from dango.platform.sync_deadline import run_web_sync
 
     config = load_config(project_root)
-    source_config = config.sources.get_source(source_name)
-    if source_config is None:
+    if config.sources.get_source(source_name) is None:
         raise ValueError(f"Source '{source_name}' not found in config")
-    result = run_sync(project_root=project_root, sources=[source_config])
-    # Check if any sources actually failed
-    failed = result.get("failed_sources", [])
-    if failed:
-        raise RuntimeError(failed[0].get("error", "Sync failed"))
-    if result.get("transform_status") == "failed":
-        # transform_error is already redacted and cut by run_sync
-        raise RuntimeError(result.get("transform_error") or "dbt transform failed")
+    error = await run_web_sync(project_root, source_name, "initial_sync")
+    if error is not None:
+        raise RuntimeError(error)
 
 
 def _generate_dbt_docs(project_root: Path) -> None:

@@ -269,10 +269,11 @@ class TestStoppedBeforeTheJobIsRecorded:
         real = sync_process.poll_sync_status_blocking
 
         def capped(*args: Any, **kwargs: Any) -> Any:
-            return real(*args, max_poll_time=0.2, poll_interval=0.2, **kwargs)
+            kwargs.update(max_poll_time=0.2, poll_interval=0.2)
+            return real(*args, **kwargs)
 
         job.run("ignore", poll=capped)
-        assert job.records == [("record_failure", False, False)]
+        assert job.records == [("record_timeout", False, False)]
         # a second signal would interrupt a load that is finishing its running jobs
         assert job.signals() == 1
 

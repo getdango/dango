@@ -65,7 +65,7 @@ class TestBusyRerun:
     def test_a_refused_source_is_waited_for_and_said_so(self, tmp_path: Path, capsys) -> None:
         callback = _file_callback(tmp_path)
         with (
-            patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
+            patch.object(watcher_runner, "_run_with_limit", return_value=_done(1, BUSY_OUTPUT)),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
@@ -82,7 +82,7 @@ class TestBusyRerun:
 
         callback = _file_callback(tmp_path)
         with (
-            patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
+            patch.object(watcher_runner, "_run_with_limit", return_value=_done(1, BUSY_OUTPUT)),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
@@ -90,19 +90,25 @@ class TestBusyRerun:
 
         with source_sync_lock(tmp_path, "orders") as busy:  # orders is still syncing
             assert busy is None
-            with patch("subprocess.run", return_value=_done(0)) as run, patch("threading.Timer"):
+            with (
+                patch.object(watcher_runner, "_run_with_limit", return_value=_done(0)) as run,
+                patch("threading.Timer"),
+            ):
                 check()
             assert run.call_count == 0  # nothing runs while it is locked, and no sync of "users"
 
-        with patch("subprocess.run", return_value=_done(0)) as run, patch("threading.Timer") as t2:
+        with (
+            patch.object(watcher_runner, "_run_with_limit", return_value=_done(0)) as run,
+            patch("threading.Timer") as t2,
+        ):
             check()
-        assert [_sync_target(c.args[0]) for c in run.call_args_list] == ["orders"]
+        assert [_sync_target(c.args[1]) for c in run.call_args_list] == ["orders"]
         assert t2.call_count == 0  # nothing is waiting any more: no further runs
 
     def test_a_source_refused_again_on_its_own_run_waits_again(self, tmp_path: Path) -> None:
         callback = _file_callback(tmp_path)
         with (
-            patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
+            patch.object(watcher_runner, "_run_with_limit", return_value=_done(1, BUSY_OUTPUT)),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
@@ -113,7 +119,11 @@ class TestBusyRerun:
     def test_another_failure_is_not_queued(self, tmp_path: Path) -> None:
         callback = _file_callback(tmp_path)
         with (
-            patch("subprocess.run", return_value=_done(1, "Sync failed: bad credentials")),
+            patch.object(
+                watcher_runner,
+                "_run_with_limit",
+                return_value=_done(1, "Sync failed: bad credentials"),
+            ),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
@@ -122,13 +132,13 @@ class TestBusyRerun:
     def test_a_later_sync_that_was_not_refused_drops_the_wait(self, tmp_path: Path) -> None:
         callback = _file_callback(tmp_path)
         with (
-            patch("subprocess.run", return_value=_done(1, BUSY_OUTPUT)),
+            patch.object(watcher_runner, "_run_with_limit", return_value=_done(1, BUSY_OUTPUT)),
             patch("threading.Timer") as timer,
         ):
             callback({"files": ["a.csv"]})
         waiting = timer.return_value
 
-        with patch("subprocess.run", return_value=_done(0)):
+        with patch.object(watcher_runner, "_run_with_limit", return_value=_done(0)):
             callback({"files": ["c.csv"]})
         waiting.cancel.assert_called()
 

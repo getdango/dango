@@ -20,8 +20,6 @@ from contextlib import contextmanager
 import duckdb
 from dlt.pipeline.exceptions import PipelineStepFailed
 
-from dango.exceptions import SyncTimeoutError
-
 _MAX_DEPTH = 6
 
 
@@ -44,14 +42,6 @@ def _error_chain(error: BaseException) -> Iterator[BaseException]:
 def wraps_interrupt(error: BaseException) -> bool:
     """True when *error* is, or was raised because of, a ``KeyboardInterrupt``."""
     return any(isinstance(current, KeyboardInterrupt) for current in _error_chain(error))
-
-
-def find_sync_timeout(error: BaseException) -> SyncTimeoutError | None:
-    """The ``SyncTimeoutError`` that *error* is, or was raised because of (dlt wraps it), else None."""
-    for current in _error_chain(error):
-        if isinstance(current, SyncTimeoutError):
-            return current
-    return None
 
 
 @contextmanager
