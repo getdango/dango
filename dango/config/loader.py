@@ -10,13 +10,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from pydantic import AliasChoices, BaseModel, ValidationError
+from pydantic import ValidationError
 
 from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import format_structured_error
 
 from .comment_backup import CommentCopyError
-from .dropped_keys import unknown_keys_dropped_from
+from .dropped_keys import known_project_data, known_sources_data, unknown_keys_dropped_from
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
 from .models import (
     CloudConfig,
@@ -29,63 +29,6 @@ from .source_paths import read_directory
 
 if TYPE_CHECKING:
     from .schedules import SchedulesConfig
-
-
-def _known_project_data(data: dict[str, Any]) -> dict[str, Any]:
-    """project.yml as Dango's models read it: the four sections it knows, each as its model keeps it.
-
-    A section the models refuse counts as unknown, so its keys are listed when a save drops them.
-    """
-    from .models import ApiConfig, AuthConfig
-
-    known: dict[str, Any] = {}
-    for section, model in (
-        ("project", ProjectContext),
-        ("platform", PlatformSettings),
-        ("auth", AuthConfig),
-        ("api", ApiConfig),
-    ):
-        value = data.get(section)
-        if value is None:
-            continue
-        try:
-            known[section] = _dump_known(model(**value))
-        except Exception:
-            known[section] = {}
-    return known
-
-
-def _known_sources_data(data: dict[str, Any]) -> dict[str, Any]:
-    """sources.yml as Dango's models read it."""
-    return _dump_known(SourcesConfig(**data))
-
-
-def _dump_known(model: BaseModel) -> dict[str, Any]:
-    """*model* as a dict, with each field's validation aliases (Slack's `token_env`, `channels`)
-    listed beside its name: a file that uses an alias keeps the setting, under the field name."""
-    dumped: dict[str, Any] = model.model_dump(mode="json", exclude_none=False)
-    _add_alias_keys(model, dumped)
-    return dumped
-
-
-def _add_alias_keys(model: Any, dumped: Any) -> None:
-    if isinstance(model, BaseModel) and isinstance(dumped, dict):
-        for name, field in type(model).model_fields.items():
-            if name not in dumped:
-                continue
-            alias = field.validation_alias
-            choices: list[Any] = list(alias.choices) if isinstance(alias, AliasChoices) else [alias]
-            for choice in choices:
-                if isinstance(choice, str) and choice not in dumped:
-                    dumped[choice] = dumped[name]
-            _add_alias_keys(getattr(model, name, None), dumped[name])
-    elif isinstance(model, list) and isinstance(dumped, list):
-        for item, item_dump in zip(model, dumped, strict=False):
-            _add_alias_keys(item, item_dump)
-    elif isinstance(model, dict) and isinstance(dumped, dict):
-        for key, value in model.items():
-            if key in dumped:
-                _add_alias_keys(value, dumped[key])
 
 
 class ConfigLoader:
@@ -398,12 +341,12 @@ class ConfigLoader:
             data["auth"] = existing_auth
         if existing_api:
             data["api"] = existing_api
-        self._save_keeping_unknown(data, self.project_file, _known_project_data)
+        self._save_keeping_unknown(data, self.project_file, known_project_data)
 
     def save_sources_config(self, sources: SourcesConfig) -> None:
         """Save sources config to sources.yml"""
         data = sources.model_dump(mode="json", exclude_none=True)
-        self._save_keeping_unknown(data, self.sources_file, _known_sources_data)
+        self._save_keeping_unknown(data, self.sources_file, known_sources_data)
 
     def _save_keeping_unknown(self, data: dict[str, Any], file_path: Path, read_known: Any) -> None:
         """``save_yaml``, with a copy of the file first when the save drops settings Dango does not
@@ -430,7 +373,7 @@ class ConfigLoader:
         default_api = ApiConfig().model_dump(mode="json", exclude_none=False)
         if api_data != default_api:
             data["api"] = api_data
-        self._save_keeping_unknown(data, self.project_file, _known_project_data)
+        self._save_keeping_unknown(data, self.project_file, known_project_data)
 
         # Save sources separately
         self.save_sources_config(config.sources)

@@ -16,8 +16,15 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import AliasChoices, BaseModel
 
-__all__ = ["dropped_unknown_keys", "key_paths", "unknown_keys_dropped_from"]
+__all__ = [
+    "dropped_unknown_keys",
+    "key_paths",
+    "known_project_data",
+    "known_sources_data",
+    "unknown_keys_dropped_from",
+]
 
 
 def _item_label(item: Any, index: int) -> str:
@@ -73,3 +80,70 @@ def unknown_keys_dropped_from(
     except Exception:
         known = {}
     return dropped_unknown_keys(old, known, new)
+
+
+def known_project_data(data: dict[str, Any]) -> dict[str, Any]:
+    """project.yml as Dango's models read it: the four sections it knows, each as its model keeps it.
+
+    A section the models refuse counts as unknown, so its keys are listed when a save drops them.
+    """
+    from .models import ApiConfig, AuthConfig, PlatformSettings, ProjectContext
+
+    known: dict[str, Any] = {}
+    for section, model in (
+        ("project", ProjectContext),
+        ("platform", PlatformSettings),
+        ("auth", AuthConfig),
+        ("api", ApiConfig),
+    ):
+        value = data.get(section)
+        if value is None:
+            continue
+        try:
+            known[section] = _dump_known(model(**value), value)
+        except Exception:
+            known[section] = {}
+    return known
+
+
+def known_sources_data(data: dict[str, Any]) -> dict[str, Any]:
+    """sources.yml as Dango's models read it."""
+    from .models import SourcesConfig
+
+    return _dump_known(SourcesConfig(**data), data)
+
+
+def _dump_known(model: BaseModel, raw: Any) -> dict[str, Any]:
+    """*model* (read from the file data *raw*) as a dict, with a field's validation alias (Slack's
+    `token_env`, `channels`) listed beside its name when the file's value under the alias is the
+    one the field keeps. With both spellings and different values, the alias's value is dropped,
+    so the alias stays unknown and the save copies the file first."""
+    dumped: dict[str, Any] = model.model_dump(mode="json", exclude_none=False)
+    _add_alias_keys(model, dumped, raw)
+    return dumped
+
+
+def _add_alias_keys(model: Any, dumped: Any, raw: Any) -> None:
+    if isinstance(model, BaseModel) and isinstance(dumped, dict):
+        raw_map = raw if isinstance(raw, dict) else {}
+        for name, field in type(model).model_fields.items():
+            if name not in dumped:
+                continue
+            alias = field.validation_alias
+            choices: list[Any] = list(alias.choices) if isinstance(alias, AliasChoices) else [alias]
+            names = [c for c in choices if isinstance(c, str) and c != name]
+            for choice in names:
+                if choice in raw_map and choice not in dumped and raw_map[choice] == dumped[name]:
+                    dumped[choice] = dumped[name]
+            # the value the model read: the field name, else the first alias the file has
+            source = next((key for key in [name, *names] if key in raw_map), name)
+            _add_alias_keys(getattr(model, name, None), dumped[name], raw_map.get(source))
+    elif isinstance(model, list) and isinstance(dumped, list):
+        raw_list = raw if isinstance(raw, list) else []
+        for index, (item, item_dump) in enumerate(zip(model, dumped, strict=False)):
+            _add_alias_keys(item, item_dump, raw_list[index] if index < len(raw_list) else None)
+    elif isinstance(model, dict) and isinstance(dumped, dict):
+        raw_map = raw if isinstance(raw, dict) else {}
+        for key, value in model.items():
+            if key in dumped:
+                _add_alias_keys(value, dumped[key], raw_map.get(key))
