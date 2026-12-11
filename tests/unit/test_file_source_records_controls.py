@@ -250,7 +250,9 @@ def test_db_clean_restore_and_a_moved_project(kind, tmp_path, runner) -> None:
     _put(src_dir, "a.csv", ["1,a"])
     _sync_ok(runner, src, src_dir, ["a.csv"])
     # what `dango db clean` does for the source once it is removed from sources.yml
-    assert not drop_orphans(runner.duckdb_path, [(SCHEMA, NAME, "0")], set()).failed
+    assert not drop_orphans(
+        runner.duckdb_path, [(SCHEMA, NAME, "0")], set(), project_root=tmp_path
+    ).failed
     _sync_ok(runner, src, src_dir, ["a.csv"])  # added back: loads again
     saved = tmp_path / "saved.duckdb"
     shutil.copy2(runner.duckdb_path, saved)
