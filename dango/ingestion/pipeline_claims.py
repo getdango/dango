@@ -8,7 +8,9 @@ pipeline name with another source. `staging_pipeline_refusal()` refuses a staged
 own staging pipeline (`<pipeline>_fullrefresh_staging`, deleted before and after) is another
 source's pipeline, or whose folder holds another pipeline's state. Both compare names with case
 ignored (one folder on macOS and Windows) and count configured sources (enabled or not) and the
-sources of this sync; an unreadable `sources.yml` refuses. Local code: Windows, macOS and Linux.
+sources of this sync; an unreadable `sources.yml` refuses. `shared_pipeline_notes()` is the
+`dango validate` warning a plain sync of such a source prints (it refuses nothing). Local code:
+Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -19,12 +21,13 @@ from pathlib import Path
 
 from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource
-from dango.config.source_datasets import pipeline_name_of
+from dango.config.source_datasets import dlt_dataset_name, pipeline_name_of
+from dango.ingestion.shared_dataset import shared_pipeline_warnings
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["shared_pipeline_refusal", "staging_pipeline_refusal"]
+__all__ = ["shared_pipeline_notes", "shared_pipeline_refusal", "staging_pipeline_refusal"]
 
 
 def _users_of(
@@ -85,6 +88,28 @@ def shared_pipeline_refusal(
     )
 
 
+def shared_pipeline_notes(
+    project_root: Path, source_name: str, given: Iterable[DataSource]
+) -> list[str]:
+    """The `dango validate` warning for each other source that shares *source_name*'s pipeline.
+
+    For a plain sync, which is not refused: two copies of one connector on one pipeline share one
+    saved position, so the second can silently miss earlier rows. Nothing when sources.yml cannot
+    be read (the sync itself reports that).
+    """
+    try:
+        configured = ConfigLoader(project_root).load_sources_config().sources
+    except Exception as exc:
+        logger.debug("pipeline_claims_config_unreadable", error_type=type(exc).__name__)
+        return []
+    by_name = {s.name: s for s in [*configured, *given]}
+    me = by_name.get(source_name)
+    if me is None:
+        return []
+    others = sorted((s for s in by_name.values() if s.name != source_name), key=lambda s: s.name)
+    return [text for other in others for _, text in shared_pipeline_warnings([me, other])]
+
+
 def _folder_dataset(folder: Path) -> str | None:
     """The dataset a dlt pipeline folder's ``state.json`` loads into (None: no readable state)."""
     try:
@@ -123,7 +148,11 @@ def staging_pipeline_refusal(
             f"{'that source' if len(claimants) == 1 else 'those sources'}."
         )
     held = _folder_dataset(folder)
-    if held is not None and held.casefold() != dataset.casefold():
+    # state.json keeps the configured name; 1.0.14 named its staging dataset from it unrewritten
+    if held is not None and dataset.casefold() not in {
+        held.casefold(),
+        dlt_dataset_name(held).casefold(),
+    }:
         return (
             f"{lead} ({folder}), but that folder holds another pipeline, which loads into {held} "
             "(a removed source's, or another project's). Nothing was changed. If that pipeline is "

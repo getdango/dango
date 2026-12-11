@@ -126,6 +126,25 @@ def test_a_loader_table_whose_file_name_column_was_dropped_is_not_replaced(kind,
         assert _tables(runner) == [NAME]
 
 
+def test_a_full_refresh_is_refused_before_any_file_is_read(kind, uploads, runner, monkeypatch):
+    """The refusal comes before the build: not only at the swap, after every file has loaded."""
+    _own_table(runner)
+    loads: list[str] = []
+    real_load = CSVLoader.load
+
+    def counted_load(self, *args, **kwargs):
+        loads.append("load")
+        return real_load(self, *args, **kwargs)
+
+    monkeypatch.setattr(CSVLoader, "load", counted_load)
+    result = run_method(runner, make_source(kind, uploads), full_refresh=True)
+    _assert_untouched(runner, result, ["id", "note"])
+    assert loads == []
+    assert not (runner.project_root / ".dango" / "state" / "refresh_builds").exists() or not any(
+        (runner.project_root / ".dango" / "state" / "refresh_builds").iterdir()
+    )
+
+
 def test_plain_sync_does_not_write_into_a_table_the_loader_did_not_make(kind, uploads, runner):
     # same columns as the files: the schema check alone let the rows in
     _own_table(runner, "id INTEGER, item VARCHAR")

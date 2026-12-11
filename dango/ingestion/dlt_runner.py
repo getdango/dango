@@ -61,7 +61,11 @@ from dango.ingestion.pending_refresh import (
     unreloaded_resource_state,
     unreloaded_rows_refusal,
 )
-from dango.ingestion.pipeline_claims import shared_pipeline_refusal, staging_pipeline_refusal
+from dango.ingestion.pipeline_claims import (
+    shared_pipeline_notes,
+    shared_pipeline_refusal,
+    staging_pipeline_refusal,
+)
 from dango.ingestion.possible_duplicates import (
     WarningNotSaved,
     apply_to_result,
@@ -609,6 +613,13 @@ class DltPipelineRunner:
             return None
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    def _note_shared_pipeline(self, source_name: str) -> None:
+        """Print the `dango validate` warning when another source shares this pipeline (no refusal)."""
+        for note in shared_pipeline_notes(
+            self.project_root, source_name, self.sources_of_this_sync
+        ):
+            console.print(f"  [yellow]⚠️  {escape(note)}[/yellow]")
 
     def _load_credentials(self):
         """
@@ -1464,6 +1475,8 @@ class DltPipelineRunner:
             or self._unreloaded_refusal(pipeline, source, source_name)
         ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
+        if not full_refresh:
+            self._note_shared_pipeline(source_name)
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
@@ -2076,6 +2089,8 @@ class DltPipelineRunner:
             or self._unreloaded_refusal(pipeline, source, source_name)
         ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
+        if not full_refresh:
+            self._note_shared_pipeline(source_name)
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)

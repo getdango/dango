@@ -15,6 +15,7 @@ from unittest.mock import patch
 import dlt
 import pytest
 
+from dango.config.models import DataSource
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.dlt_state_projects import entry, project
 from tests.factories.empty_guard_runs import ids, sync
@@ -125,3 +126,48 @@ def test_a_plain_sync_is_not_refused(tmp_path: Path) -> None:
     runner = DltPipelineRunner(root)
     assert sync(runner, "native", "first", shop("one", 3), native=SHARED)["status"] == "success"
     assert sync(runner, "native", "second", shop("two", 3), native=SHARED)["status"] == "success"
+
+
+def test_a_source_of_this_sync_counts_like_a_configured_one(tmp_path: Path) -> None:
+    """`run_sync` passes the sources it syncs; one not in sources.yml as read still counts."""
+    root = project(tmp_path, "p", entry("first", **SHARED))
+    runner = DltPipelineRunner(root)
+    assert sync(runner, "native", "first", shop("one", 3), native=SHARED)["status"] == "success"
+    runner.sources_of_this_sync = [DataSource.model_validate(entry("second", **SHARED))]
+
+    refused = sync(runner, "native", "first", shop("one", 5), native=SHARED, full_refresh=True)
+
+    refusal_named(refused)
+    assert ids(runner, "first", "orders") == [1, 2, 3]
+
+
+def printed(capsys: pytest.CaptureFixture[str]) -> str:
+    return " ".join(capsys.readouterr().out.split())
+
+
+def test_a_plain_sync_prints_the_shared_pipeline_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The `dango validate` warning on every plain sync; it refuses nothing."""
+    root = project(tmp_path, "p", entry("first", **SHARED), entry("second", **SHARED))
+    runner = DltPipelineRunner(root)
+    capsys.readouterr()
+
+    result = sync(runner, "native", "first", shop("shop", 3), native=SHARED)
+
+    assert result["status"] == "success"
+    out = printed(capsys)
+    assert "Sources 'first' and 'second' use the same dlt pipeline name 'shared'" in out
+    assert ids(runner, "first", "orders") == [1, 2, 3]
+
+
+def test_control_no_warning_for_a_pipeline_of_its_own(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = project(tmp_path, "p", entry("first", **SHARED), entry("second"))
+    runner = DltPipelineRunner(root)
+    capsys.readouterr()
+
+    assert sync(runner, "native", "first", shop("one", 3), native=SHARED)["status"] == "success"
+
+    assert "same dlt pipeline name" not in printed(capsys)

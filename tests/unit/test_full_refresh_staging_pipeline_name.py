@@ -110,3 +110,33 @@ def test_a_staging_folder_an_earlier_refresh_left_is_still_cleared(
     assert refreshed["status"] == "success", refreshed.get("error")
     assert ids(runner, "a", "events") == [1, 2, 3, 4, 5]
     assert not (pipelines_dir() / STAGING).exists()
+
+
+def test_a_staging_folder_1_0_14_left_under_the_configured_dataset_name_is_cleared(
+    tmp_path: Path,
+) -> None:
+    """1.0.14 named its staging dataset from the configured name, which state.json keeps as is.
+
+    `Raw-Dash_fullrefresh_staging` is the schema dlt writes as `raw_dash_fullrefresh_staging`: the
+    refresh's own staging schema, so the folder is Dango's leftover and is cleared.
+    """
+    dash = {"dataset_name": "Raw-Dash"}
+    root = project(tmp_path, "p", entry("dash", **dash))
+    runner = DltPipelineRunner(root)
+    synced = sync(runner, "native", "dash", named_source("dash", 3), native=dash)
+    assert synced["status"] == "success"
+    leftover = dlt.pipeline(
+        pipeline_name="dash_fullrefresh_staging",
+        destination=dlt.destinations.duckdb(credentials=str(tmp_path / "other.duckdb")),
+        dataset_name="Raw-Dash_fullrefresh_staging",
+    )
+    leftover.extract(named_source("dash", 2))
+    assert dataset_of_folder("dash_fullrefresh_staging") == "Raw-Dash_fullrefresh_staging"
+
+    refreshed = sync(
+        runner, "native", "dash", named_source("dash", 5), native=dash, full_refresh=True
+    )
+
+    assert refreshed["status"] == "success", refreshed.get("error")
+    assert ids(runner, "dash", "events") == [1, 2, 3, 4, 5]
+    assert not (pipelines_dir() / "dash_fullrefresh_staging").exists()
