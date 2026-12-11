@@ -1292,12 +1292,13 @@ def _restore_from_spaces(
                 )
                 kept_paths.append(kept)
             if db_path == WAREHOUSE_FILE:
-                keep.append(set_aside_pipeline_state_cmd(str(staging), str(PROJECT_DIR), stamp))
+                keep.append(set_aside_pipeline_state_cmd(str(PROJECT_DIR), stamp))
                 undo.append(put_back_pipeline_state_cmd(str(PROJECT_DIR)))
             _run_builder_script(
                 restore_file_cmd(
                     str(staging / db_path),
                     str(PROJECT_DIR / db_path),
+                    ["k="],  # the put-back never reads a $k from elsewhere
                     before_rename=keep,
                     undo=undo,
                     remove_source=True,

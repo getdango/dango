@@ -88,22 +88,23 @@ def set_aside_pipeline_state(
     return moved
 
 
-def set_aside_pipeline_state_cmd(staging: str, project_dir: str, stamp: str) -> str:
-    """Server shell step moving the live dlt state aside when the archive carries a warehouse.
+def set_aside_pipeline_state_cmd(project_dir: str, stamp: str) -> str:
+    """Server shell step moving the live dlt state aside, for a warehouse about to be replaced.
 
     Local state newer than the restored warehouse would leave out the rows loaded since the
     backup (see :data:`DUPLICATE_ROWS_WARNING`).  Moved (not deleted) to
     ``.dlt/pipelines.pre-restore-<stamp>`` (numbered if taken) as the service user; the server
     sets ``DLT_DATA_DIR`` to the project's ``.dlt``.  Run it in the warehouse's ``before_rename``
-    (``backup_restore.restore_file_cmd``), right before the rename, with
-    :func:`put_back_pipeline_state_cmd` as its ``undo``: a copy that fails then leaves the state
-    where it was.  It sets ``$k`` to where the state went (empty when nothing moved).
+    (``backup_restore.restore_file_cmd``), right before the rename, with ``k=`` in its ``before``
+    and :func:`put_back_pipeline_state_cmd` as its ``undo``: a copy that fails then leaves the
+    state where it was.  It tests nothing about the staged file: by then its copy is complete,
+    and the staging directory may already be gone (a client that stopped waiting cleans up).
+    It sets ``$k`` to where the state went (empty when nothing moved).
     """
     live = shlex.quote(f"{project_dir}/{PIPELINE_STATE_DIR}")
     kept = shlex.quote(f"{project_dir}/.dlt/pipelines.pre-restore-{stamp}")
     return (
-        f"k= && if [ -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')} ] &&"
-        f" {{ [ -e {live} ] || [ -L {live} ]; }}; then"
+        f"k= && if {{ [ -e {live} ] || [ -L {live} ]; }}; then"
         f' k={kept}; i=0; while [ -e "$k" ] || [ -L "$k" ]; do i=$((i+1)); k={kept}-$i; done;'
         f' {AS_SERVICE_USER} mv -f {live} "$k"; fi'
     )

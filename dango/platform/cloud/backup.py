@@ -479,8 +479,9 @@ class RestoreFailedError(CloudProvisioningError):
     """A restore failed after it began writing project files; the message says how to get back.
 
     The partly written state needs the safety backup's path (plain ``remote rollback`` never
-    picks a safety backup) and, when the archive held a warehouse, the duplicate-rows warning: the
-    dlt state was moved aside before the first file was copied, so it is not where it was either.
+    picks a safety backup) and, once the warehouse was replaced (its dlt state is moved aside just
+    before), or when that cannot be known, the duplicate-rows warning.  *still_running*: the
+    client stopped waiting for a server command that may still be running.
     """
 
     def __init__(
@@ -490,6 +491,7 @@ class RestoreFailedError(CloudProvisioningError):
         *,
         duplicates: bool,
         partly_applied: bool = False,
+        still_running: bool = False,
     ) -> None:
         self.safety_path = safety_path
         lead = str(cause).strip() or type(cause).__name__
@@ -505,9 +507,15 @@ class RestoreFailedError(CloudProvisioningError):
             )
         else:
             notes.append("No safety backup was made before this restore.")
+        if still_running:
+            notes.append(
+                "The connection stopped while the server was copying files, so the server may "
+                "still be finishing that copy."
+            )
         if duplicates:
             notes.append(
-                f"The dlt sync state was moved aside before the copy. {DUPLICATE_ROWS_WARNING}"
+                "The dlt sync state is moved aside when the warehouse is replaced. "
+                f"{DUPLICATE_ROWS_WARNING}"
             )
         super().__init__(" ".join(notes))
 
@@ -1265,12 +1273,13 @@ def restore_from_archive(
                         clear.append(f"if [ -e {q} ]; then {AS_SERVICE_USER} mv -f {q} {kept}; fi")
                         moved_aside.append(f"{side}.pre-restore-{stamp}")
                 if db_path == WAREHOUSE_FILE:
-                    clear.append(set_aside_pipeline_state_cmd(staging, PROJECT_DIR, stamp))
+                    clear.append(set_aside_pipeline_state_cmd(PROJECT_DIR, stamp))
                     undo.append(put_back_pipeline_state_cmd(PROJECT_DIR))
                 restore_cmds.append(
                     restore_file_cmd(
                         f"{staging}/{db_path}",
                         f"{PROJECT_DIR}/{db_path}",
+                        ["k="],  # the put-back never reads a $k from elsewhere
                         before_rename=clear,
                         undo=undo,
                         remove_source=True,
@@ -1349,18 +1358,30 @@ def restore_from_archive(
                 raise _restore_stopped(exc, safety_path, partly_applied=files_copied) from None
             if copies_started:
                 # Files may have changed: say how to get back, and what the moved dlt state means.
+                # Only a step that answered (an exit status) is over on the server; after a
+                # timeout, a lost connection or Ctrl-C its command may still be running there,
+                # so how far it got cannot be read yet: warn whenever a warehouse is restored.
+                answered = isinstance(exc, CloudProvisioningError)
                 failure = RestoreFailedError(
                     exc,
                     safety_path,
-                    duplicates=has_warehouse and _state_moved(ssh, staging, stamp),
+                    duplicates=has_warehouse
+                    and (not answered or _state_moved(ssh, staging, stamp)),
                     partly_applied=files_copied,
+                    still_running=not answered,
                 )
                 if isinstance(exc, Exception):
                     raise failure from exc
                 print(f"\n{failure}", file=sys.stderr)  # Ctrl-C goes on; the way back is shown
             raise
         finally:
-            _remove_leftovers(ssh, [p for p in (staging, private_dir, kept_dir) if p])
+            # A copy the client stopped waiting for may still use staging (and kept_dir, to put
+            # the old notebooks back): its shared lock on staging keeps all three in place.
+            _remove_leftovers(
+                ssh,
+                [p for p in (staging, private_dir, kept_dir) if p],
+                busy=staging if locks.copy_prefix else None,
+            )
     finally:
         try:
             locks.release()  # the project is written: syncs may run once services start
@@ -1414,10 +1435,12 @@ def make_private_dir(
     return path
 
 
-def _remove_leftovers(ssh: SSHManager, paths: list[str]) -> None:
+def _remove_leftovers(ssh: SSHManager, paths: list[str], *, busy: str | None = None) -> None:
     """Best-effort ``rm -rf`` of temporary directories; a failure is logged, never raised.
 
     A path with something mounted at or below it, or that cannot be checked, is left in place.
+    So is everything while a command still holds its shared ``flock`` on directory *busy* (a
+    restore copy the client stopped waiting for); the stale-leftover sweep removes it later.
     The directories may hold copies of project data (and secrets), so a leftover is named.
     """
     removable: list[str] = []
@@ -1435,6 +1458,9 @@ def _remove_leftovers(ssh: SSHManager, paths: list[str]) -> None:
     if removable:
         try:
             command = "rm -rf " + " ".join(shlex.quote(p) for p in removable)
+            if busy:
+                q_busy = shlex.quote(busy)
+                command = f"{{ [ ! -d {q_busy} ] || {{ exec 9<{q_busy} && flock -x -n 9; }}; }} && {command}"
             failed = not ssh.exec_command(command).success
         except Exception:  # as above
             failed = True
