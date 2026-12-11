@@ -237,10 +237,11 @@ def quiesce_script(
     crontab, ``at`` jobs and lingering are cleared first and again after the kill; user units and
     autostart entries in the runner homes are removed once nothing runs.  Then the processes of
     both runner users are killed until none is left; exits 8 when one survives or ``dango-web``
-    is still active after its stop.  Only processes in this PID namespace or in a user namespace
-    of their own count (``runner_procs``): another container's process that runs under the same
-    uid number is neither killed nor waited for.  Users that do not exist yet, and an account of
-    that name with a login shell (which setup refuses, so it is not a runner), are skipped.
+    is still active after its stop.  Another container's process that runs under the same uid
+    number (host user namespace, its own PID namespace or root) is neither killed nor waited
+    for; anything that cannot be told apart counts (``runner_procs``).  Users that do not exist yet, and an account of
+    that name setup did not create (``runner_scripts.runner_account_check``; setup refuses it, so
+    no code runs as it), are skipped: their processes, jobs and home are left alone.
     """
     lines = ["set -u"]
     if stop_web:
@@ -336,6 +337,20 @@ def hardlink_protection_check(sysctl_file: str = "/proc/sys/fs/protected_hardlin
     )
 
 
+def subordinate_ids_check(etc: str = "/etc") -> list[str]:
+    """Verify loop lines (``$u`` set, ``fail`` defined): the runner has no subordinate id range.
+
+    ``users_script`` creates the runners without one and removes any they have; a range would
+    let runner code (with ``newuidmap``) run under ids no runner rule covers.
+    """
+    files = " ".join(q(f"{etc}/{name}") for name in ("subuid", "subgid"))
+    return [
+        f"  for f in {files}; do",
+        '    if grep -q "^$u:" "$f" 2>/dev/null; then fail "$u has subordinate ids in $f"; fi',
+        "  done",
+    ]
+
+
 def verify_script(project: str | None = None, srv_dir: str = SRV_DIR) -> str:
     """Root-side checks that isolation works; prints each failure and exits 1 if any.
 
@@ -346,6 +361,7 @@ def verify_script(project: str | None = None, srv_dir: str = SRV_DIR) -> str:
     5. the container uids can still read ``data`` (other bits ``r-x``);
     6. ``setfacl`` works on the project filesystem;
     7. a runner cannot persist code: ``crontab``/``at`` refused, no lingering, no user units;
+       and it has no subordinate uid/gid range (``/etc/subuid``, ``/etc/subgid``);
     8. ``fs.protected_hardlinks`` is 1 (root chowns trees the service users can write).
     """
     proj = project if project is not None else project_dir(srv_dir)
@@ -381,6 +397,7 @@ def verify_script(project: str | None = None, srv_dir: str = SRV_DIR) -> str:
                 f'    [ "$v" -ge {UID_MIN} ] && [ "$v" -lt {UID_MAX} ] || fail "$u id $v out of range"',
                 "  done",
                 '  [ "$(getent group "$(id -g "$u")" | cut -d: -f1)" = "$u" ] || fail "$u group id is shared"',
+                *subordinate_ids_check(),
                 "done",
                 "for i in 61000 61001; do",
                 '  [ -z "$(getent group "$i")" ] || fail "group id $i is in use on the host"',

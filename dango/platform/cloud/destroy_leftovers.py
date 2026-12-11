@@ -60,23 +60,18 @@ DIRECTORIES = (compose_helper.LOCK_DIR,)
 USERS = runner_scripts.RUNNER_USERS
 
 
-#: Home setup gives each runner user (``runner_scripts.users_script``).
-HOMES = runner_scripts._homes(runner_scripts.SRV_DIR)
 #: Where ``systemctl mask user@<uid>.service`` puts its link (``runner_persistence``).
 USER_UNIT_DIR = "/etc/systemd/system"
 
 
-def _remove_user(user: str, home: str) -> str:
-    """Shell block: delete *user* if setup created it, else keep it and say so."""
+def _remove_user(user: str) -> str:
+    """Shell block: delete *user* if setup created it (``dango_runner``), else keep it and say so."""
     u = runner_scripts.q(user)
-    entry = f"getent passwd {u} 2>/dev/null"
     mask = f'"{USER_UNIT_DIR}/user@$uid.service"'
     return "\n".join(
         [
             f"if id -u {u} >/dev/null 2>&1; then",
-            f"  if grep -q '^{user}:' /etc/passwd"
-            f' && [ "$({entry} | cut -d: -f6)" = {runner_scripts.q(home)} ]'
-            f' && [ "$({entry} | cut -d: -f7)" = {runner_scripts.NOLOGIN} ]; then',
+            f"  if dango_runner {u}; then",
             f"    uid=$(id -u {u}) || exit 1",
             f'    if [ -L {mask} ] && [ "$(readlink {mask})" = /dev/null ]; then',
             f"      rm -f {mask} || exit 1",
@@ -97,9 +92,10 @@ def remove_leftovers_cmd() -> str:
     q = runner_scripts.q
     lines = [
         runner_procs.functions(),
+        runner_scripts.runner_account_check(),
         "systemctl disable --now dango-backup.timer >/dev/null 2>&1 || true",
         "systemctl stop --no-block dango-backup.service >/dev/null 2>&1 || true",
-        *(_remove_user(user, HOMES[user]) for user in USERS),
+        *(_remove_user(user) for user in USERS),
         f"systemctl disable --now {runner_scripts.UNIT_NAME} >/dev/null 2>&1 || true",
         f"{runner_scripts.NFT_BIN} delete table inet {runner_scripts.NFT_TABLE}"
         " >/dev/null 2>&1 || true",

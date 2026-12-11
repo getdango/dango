@@ -250,49 +250,6 @@ def test_notebooks_acl_does_not_follow_planted_links(box: Sandbox) -> None:
     assert str(nb) not in file_calls[0]
 
 
-@pytest.mark.parametrize(
-    "env, ok",
-    [
-        ({}, True),
-        ({"RUN_UID": "999"}, False),
-        ({"NB_GID": "61000"}, False),
-        ({"RUN_UID": "61001"}, False),
-        ({"RUN_UID": "999999"}, False),
-        ({"RUN_UID": "500"}, False),
-        ({"NB_UID": "1001"}, False),
-        ({"SHELLV": "/bin/bash"}, False),
-    ],
-)
-def test_users_script_enforces_the_id_rules(box: Sandbox, env: dict[str, str], ok: bool) -> None:
-    box.tool(
-        "id",
-        'case "$2" in dango-run) n=RUN;; *) n=NB;; esac\n'
-        'if [ "$1" = -u ]; then eval "echo \\$${n}_UID"; else eval "echo \\$${n}_GID"; fi\n',
-    )
-    box.tool("getent", 'echo "$2:x:1:1::/h:$SHELLV"\n')
-    for tool in ("useradd", "passwd"):
-        box.tool(tool, f'echo "{tool} $*" >>"$LOG"\n')
-    base = {
-        "RUN_UID": "1001",
-        "RUN_GID": "1001",
-        "NB_UID": "1002",
-        "NB_GID": "1002",
-        "SHELLV": rs.NOLOGIN,
-    }
-    res = box.run(rs.users_script(str(box.srv)), **{**base, **env})
-    assert (res.returncode == 0) is ok, res.stderr
-    if not ok:
-        assert res.returncode == 5
-
-
-def test_users_script_creates_missing_users_locked_and_without_groups() -> None:
-    text = rs.users_script()
-    assert text.count("useradd --no-create-home") == 2
-    assert text.count("--shell /usr/sbin/nologin --user-group") == 2
-    assert "passwd -l dango-run" in text and "passwd -l dango-nb" in text
-    assert not re.search(r"usermod|gpasswd|adduser|\s-G\b|docker", text)
-
-
 def test_sudoers_text_is_exact() -> None:
     assert rs.SUDOERS_TEXT == (
         "# Installed by Dango. The service account may run code as the restricted runner users,\n"

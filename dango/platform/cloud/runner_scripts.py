@@ -226,11 +226,41 @@ def runner_base_dir_script(srv_dir: str = SRV_DIR) -> str:
     )
 
 
-def users_script(srv_dir: str = SRV_DIR) -> str:
-    """Create both runner users (no login, locked password) and assert the id rules.
+def runner_account_check(srv_dir: str = SRV_DIR, etc: str = "/etc") -> str:
+    """Shell function ``dango_runner <user>``: true only for a runner account setup created.
 
-    Exits 5 when an id is reserved or outside 1000-59999, when the two users share an id,
-    or when an existing user has a login shell.
+    That is: listed in ``<etc>/passwd`` (not only in a directory service), with Dango's home for
+    that runner and the ``nologin`` shell, exactly as ``users_script`` creates it (the same since
+    1.0.14). Setup refuses an existing account that fails it; quiesce and destroy leave such an
+    account alone. The entry is matched by its last two fields as one suffix, so an odd line
+    (trailing space, CR, extra field) fails the check.
+    """
+    homes = _homes(srv_dir)
+    return "\n".join(
+        [
+            "dango_runner() {",
+            '  case "$1" in',
+            *(f"    {user}) h={q(home)} ;;" for user, home in homes.items()),
+            "    *) return 1 ;;",
+            "  esac",
+            f'  grep -q "^$1:" {q(etc + "/passwd")} 2>/dev/null || return 1',
+            '  e=$(getent passwd "$1" 2>/dev/null) || return 1',
+            f'  case "$e" in *":$h:{NOLOGIN}") return 0 ;; esac',
+            "  return 1",
+            "}",
+        ]
+    )
+
+
+def users_script(srv_dir: str = SRV_DIR, etc: str = "/etc") -> str:
+    """Create both runner users (no login, locked password, no subordinate ids); assert the rules.
+
+    Exits 5 when an existing account of a runner name is not one setup created
+    (``runner_account_check``: an operator's own, a login shell, a home outside Dango's, one only
+    in a directory service), when an id is reserved or outside 1000-59999, or when the two users
+    share an id. Subordinate uid/gid ranges (``/etc/subuid``, ``/etc/subgid``) would let runner
+    code run under ids that no runner rule covers, so new runners get none and the ranges of
+    existing ones are removed.
     """
     homes = _homes(srv_dir)
     reserved = "|".join(str(i) for i in RESERVED_IDS)
@@ -242,13 +272,31 @@ def users_script(srv_dir: str = SRV_DIR) -> str:
         f'    [ "$v" -ge {UID_MIN} ] && [ "$v" -lt {UID_MAX} ] || bad "$1 id $v out of range"\n'
         "  done; }"
     )
+    lines.append(runner_account_check(srv_dir, etc))
+    lines.append(
+        "# remove every range <file> gives user $1 (usermod <flag> first-last)\n"
+        'subs() { [ -f "$2" ] || return 0\n'
+        '  grep "^$1:" "$2" | while IFS=: read -r _n s c; do\n'
+        '    usermod "$3" "$s-$((s + c - 1))" "$1" || exit 1\n'
+        "  done; }"
+    )
     for user, home in homes.items():
         lines.append(
             f"getent passwd {q(user)} >/dev/null 2>&1 || useradd --no-create-home"
-            f" --home-dir {q(home)} --shell {NOLOGIN} --user-group {q(user)}"
+            f" --home-dir {q(home)} --shell {NOLOGIN} --user-group"
+            f" -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 {q(user)}"
         )
         lines.append(
-            f'[ "$(getent passwd {q(user)} | cut -d: -f7)" = {NOLOGIN} ] || bad {q(user + " has a login shell")}'
+            f"dango_runner {q(user)} || bad "
+            + q(
+                f"{user} exists and was not created by Dango (expected: in {etc}/passwd,"
+                f" home {home}, shell {NOLOGIN})"
+            )
+        )
+        lines.append(
+            f"subs {q(user)} {q(etc + '/subuid')} --del-subuids"
+            f" && subs {q(user)} {q(etc + '/subgid')} --del-subgids"
+            f" || bad {q('could not remove the subordinate ids of ' + user)}"
         )
         lines.append(f"passwd -l {q(user)} >/dev/null")
         lines.append(f"chk {q(user)}")

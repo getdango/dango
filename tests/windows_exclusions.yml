@@ -853,8 +853,12 @@ tests:
     - test_server_restore_stages_inside_private_root
     tests/unit/test_runner_procs.py:
     - test_a_container_under_the_runner_uid_is_neither_killed_nor_waited_for
+    - test_a_host_pid_container_under_the_runner_uid_is_spared
     - test_a_namespace_the_runner_made_is_still_killed
+    - test_a_process_whose_namespace_links_cannot_be_read_is_killed
+    - test_a_root_that_cannot_be_read_counts_as_a_runner_process
     - test_a_runner_made_namespace_that_survives_still_fails_quiesce
+    - test_an_account_dango_did_not_create_is_left_alone
     - test_an_account_with_a_login_shell_is_left_alone
     - test_without_namespace_links_every_process_of_the_runner_is_killed
     tests/unit/test_safety_backup_junctions_and_tmp.py:

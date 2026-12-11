@@ -20,7 +20,7 @@ import pytest
 
 from dango.platform.cloud import runner_access_scripts as access
 from dango.platform.cloud import runner_persistence as rp
-from dango.platform.cloud import runner_procs
+from dango.platform.cloud import runner_procs, runner_scripts
 
 pytestmark = pytest.mark.unit
 
@@ -46,9 +46,21 @@ _TOOLS = {
 
 
 class Server:
-    """A temp tree with a fake user database, process table and ``/proc`` namespace links."""
+    """A temp tree with a fake user database, process table and ``/proc`` namespace links.
 
-    def __init__(self, root: Path, accounts: dict[str, str]) -> None:
+    *accounts* maps a user to its shell; *homes* overrides the home (default: Dango's home for
+    that runner under ``<root>/srv``); a user in *unlisted* is in the user database (``getent``)
+    but not in ``<root>/etc/passwd`` (a directory-service account).
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        accounts: dict[str, str],
+        *,
+        homes: dict[str, Path] | None = None,
+        unlisted: tuple[str, ...] = (),
+    ) -> None:
         self.root = root
         self.bin = root / "bin"
         self.bin.mkdir()
@@ -56,12 +68,21 @@ class Server:
             tool = self.bin / name
             tool.write_text("#!/bin/sh\n" + body, encoding="utf-8")
             tool.chmod(0o755)
+        self.srv = root / "srv"
+        dango_homes = runner_scripts._homes(str(self.srv))
+        self.homes: dict[str, Path] = {}
         rows = []
         for i, (user, shell) in enumerate(accounts.items()):
-            home = root / "homes" / user
+            home = (homes or {}).get(user) or Path(dango_homes[user])
             (home / ".config" / "systemd" / "user").mkdir(parents=True)
+            (home / ".ssh").mkdir()
+            (home / ".ssh" / "authorized_keys").write_text("key\n", encoding="utf-8")
+            self.homes[user] = home
             rows.append(f"{user}:x:{1002 + i}:{1002 + i}::{home}:{shell}")
         (root / "db").write_text("".join(r + "\n" for r in rows), encoding="utf-8")
+        (root / "etc").mkdir()
+        listed = [r for r in rows if r.split(":")[0] not in unlisted]
+        (root / "etc" / "passwd").write_text("".join(r + "\n" for r in listed), encoding="utf-8")
         (root / "procs").write_text("", encoding="utf-8")
         (root / "calls.log").write_text("", encoding="utf-8")
         self.ns("self", _HOST_PID, _HOST_USER)
@@ -73,9 +94,20 @@ class Server:
         os.symlink(user_ns, ns / "user")
 
     def process(
-        self, pid: int, user: str, *, pid_ns: str, user_ns: str, sticky: bool = False
+        self,
+        pid: int,
+        user: str,
+        *,
+        pid_ns: str | None = None,
+        user_ns: str | None = None,
+        root_dir: Path | None = None,
+        sticky: bool = False,
     ) -> None:
-        self.ns(str(pid), pid_ns, user_ns)
+        """A process; without *pid_ns*/*user_ns* its namespace links cannot be read."""
+        if pid_ns is not None and user_ns is not None:
+            self.ns(str(pid), pid_ns, user_ns)
+        if root_dir is not None:
+            os.symlink(root_dir, self.root / "proc" / str(pid) / "root")
         with (self.root / "procs").open("a", encoding="utf-8") as f:
             f.write(f"{pid} {user} {'sticky' if sticky else 'normal'}\n")
 
@@ -84,6 +116,8 @@ class Server:
             linger_dir=str(self.root / "linger"),
             cron_spool=str(self.root / "crontabs"),
             at_spool=str(self.root / "atjobs"),
+            srv_dir=str(self.srv),
+            etc=str(self.root / "etc"),
         )
         script = access.quiesce_script(stop_web=False, paths=paths)
         script = script.replace(f"{runner_procs.PROC}/", f"{self.root}/proc/")
@@ -158,7 +192,7 @@ def test_an_account_with_a_login_shell_is_left_alone(tmp_path: Path) -> None:
     server = Server(tmp_path, {"dango-run": "/bin/bash", "dango-nb": _NOLOGIN})
     server.process(201, "dango-run", pid_ns=_HOST_PID, user_ns=_HOST_USER)
     server.process(202, "dango-nb", pid_ns=_HOST_PID, user_ns=_HOST_USER)
-    operator_units = tmp_path / "homes" / "dango-run" / ".config" / "systemd"
+    operator_units = server.homes["dango-run"] / ".config" / "systemd"
 
     done = server.quiesce()
     assert done.returncode == 0, done.stderr
@@ -167,4 +201,67 @@ def test_an_account_with_a_login_shell_is_left_alone(tmp_path: Path) -> None:
     assert not [c for c in calls if "dango-run" in c]
     assert "crontab -r -u dango-nb" in calls
     assert operator_units.is_dir()
-    assert not (tmp_path / "homes" / "dango-nb" / ".config" / "systemd").exists()
+    assert not (server.homes["dango-nb"] / ".config" / "systemd").exists()
+
+
+def test_a_process_whose_namespace_links_cannot_be_read_is_killed(tmp_path: Path) -> None:
+    # fail-closed: this shell reads its own links, the process's cannot be read (ptrace rules)
+    server = Server(tmp_path, {"dango-run": _NOLOGIN, "dango-nb": _NOLOGIN})
+    server.process(107, "dango-run")
+
+    done = server.quiesce()
+    assert done.returncode == 0, done.stderr
+    assert "kill -KILL 107" in server.calls()
+    assert server.pids() == []
+
+
+def test_a_host_pid_container_under_the_runner_uid_is_spared(tmp_path: Path) -> None:
+    # --pid=host: host PID and user namespaces, but its own root directory
+    server = Server(tmp_path, {"dango-run": _NOLOGIN, "dango-nb": _NOLOGIN})
+    image_root = tmp_path / "image-root"
+    image_root.mkdir()
+    server.process(
+        108, "dango-run", pid_ns=_HOST_PID, user_ns=_HOST_USER, root_dir=image_root, sticky=True
+    )
+    server.process(109, "dango-run", pid_ns=_HOST_PID, user_ns=_HOST_USER, root_dir=Path("/"))
+
+    done = server.quiesce()
+    assert done.returncode == 0, done.stderr
+    assert [c for c in server.calls() if c.startswith("kill")] == ["kill -KILL 109"]
+    assert server.pids() == ["108"]
+
+
+def test_a_root_that_cannot_be_read_counts_as_a_runner_process(tmp_path: Path) -> None:
+    server = Server(tmp_path, {"dango-run": _NOLOGIN, "dango-nb": _NOLOGIN})
+    server.process(110, "dango-run", pid_ns=_HOST_PID, user_ns=_HOST_USER)
+    os.symlink(tmp_path / "missing", tmp_path / "proc" / "110" / "root")
+
+    done = server.quiesce()
+    assert done.returncode == 0, done.stderr
+    assert "kill -KILL 110" in server.calls()
+
+
+@pytest.mark.parametrize(
+    ("label", "home", "unlisted"),
+    [
+        ("adopted nologin account with its own home", "operator", ()),
+        ("directory-service account with Dango's home", None, ("dango-run",)),
+    ],
+)
+def test_an_account_dango_did_not_create_is_left_alone(
+    tmp_path: Path, label: str, home: str | None, unlisted: tuple[str, ...]
+) -> None:
+    homes = {"dango-run": tmp_path / "home" / "dango-run"} if home else None
+    server = Server(
+        tmp_path, {"dango-run": _NOLOGIN, "dango-nb": _NOLOGIN}, homes=homes, unlisted=unlisted
+    )
+    server.process(301, "dango-run", pid_ns=_HOST_PID, user_ns=_HOST_USER)
+    keep = server.homes["dango-run"]
+
+    done = server.quiesce()
+    assert done.returncode == 0, (label, done.stderr)
+    assert server.pids() == ["301"], label
+    assert not [c for c in server.calls() if "dango-run" in c], label
+    assert (keep / ".ssh" / "authorized_keys").is_file(), label
+    assert (keep / ".config" / "systemd" / "user").is_dir(), label
+    assert not (server.homes["dango-nb"] / ".ssh").exists()

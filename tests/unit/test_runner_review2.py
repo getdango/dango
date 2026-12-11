@@ -135,8 +135,25 @@ def test_deny_lists_refuse_a_symlink_and_leave_its_target_alone(box: Box) -> Non
     assert victim.read_text() == "keep\n"
 
 
+def _runner_home(box: Box, user: str = "dango-run") -> Path:
+    """The home setup gives *user* when the server root is ``<box>/srv`` (see ``_paths``)."""
+    home = Path(rs._homes(str(box.root / "srv"))[user])
+    home.parent.mkdir(parents=True, exist_ok=True)
+    return home
+
+
+def runner_getent(box: Box) -> str:
+    """Fake ``getent passwd``: both runners as setup creates them (Dango's homes, nologin)."""
+    run, nb = _runner_home(box), _runner_home(box, "dango-nb")
+    return (
+        f"case \"$2\" in dango-run) h='{run}';; *) h='{nb}';; esac\n"
+        'echo "$2:x:1001:1001::$h:/usr/sbin/nologin"\n'
+    )
+
+
 def _persist_tools(box: Box, home: Path, jobs: str = "") -> None:
-    box.tool("getent", f'echo "$2:x:1001:1001::{home}:/usr/sbin/nologin"\n')
+    assert home == _runner_home(box)
+    box.tool("getent", runner_getent(box))
     box.tool("crontab", 'echo "crontab $*" >>"$LOG"\n')
     box.tool("loginctl", 'echo "loginctl $*" >>"$LOG"\n')
     box.tool("atrm", 'echo "atrm $*" >>"$LOG"\n')
@@ -149,10 +166,16 @@ def _persist_tools(box: Box, home: Path, jobs: str = "") -> None:
 
 
 def _paths(box: Box) -> rp.PersistencePaths:
+    """Spools under the box; the runners listed in ``<box>/users/passwd`` with homes under ``srv``."""
+    users = box.root / "users"
+    users.mkdir(exist_ok=True)
+    (users / "passwd").write_text("dango-run:x:1001:1001::/x:/y\ndango-nb:x:1001:1001::/x:/y\n")
     return rp.PersistencePaths(
         linger_dir=str(box.root / "linger"),
         cron_spool=str(box.root / "crontabs"),
         at_spool=str(box.root / "atjobs"),
+        srv_dir=str(box.root / "srv"),
+        etc=str(users),
     )
 
 
@@ -180,7 +203,7 @@ def test_quiesce_text_clears_cron_at_linger_and_user_units() -> None:
 
 
 def test_quiesce_removes_crontabs_at_jobs_and_linger_for_both_runners(box: Box) -> None:
-    home = box.root / "home"
+    home = _runner_home(box)
     home.mkdir()
     paths = _paths(box)
     (box.root / "linger").mkdir()
@@ -200,7 +223,7 @@ def test_quiesce_removes_crontabs_at_jobs_and_linger_for_both_runners(box: Box) 
 
 
 def test_quiesce_removes_user_units_and_autostart_without_following_links(box: Box) -> None:
-    home = box.root / "home"
+    home = _runner_home(box)
     outside = box.root / "outside"
     for d in (
         home / ".config" / "autostart",
@@ -223,7 +246,7 @@ def test_quiesce_removes_user_units_and_autostart_without_following_links(box: B
 
 
 def test_quiesce_does_not_follow_a_planted_config_link(box: Box) -> None:
-    home = box.root / "home"
+    home = _runner_home(box)
     home.mkdir()
     victim = box.root / "victim"
     (victim / "systemd" / "user").mkdir(parents=True)
@@ -238,7 +261,7 @@ def test_quiesce_does_not_follow_a_planted_config_link(box: Box) -> None:
 
 
 def test_quiesce_removes_a_planted_link_inside_config_without_touching_its_target(box: Box) -> None:
-    home = box.root / "home"
+    home = _runner_home(box)
     (home / ".config").mkdir(parents=True)
     victim = box.root / "victim"
     victim.mkdir()
@@ -274,9 +297,9 @@ def _clean_state(
     etc = _etc(box)
     for name in ("cron.deny", "at.deny"):
         (etc / name).write_text("dango-run\ndango-nb\n")
-    home = box.root / "home"
+    home = _runner_home(box)
     home.mkdir()
-    box.tool("getent", f'echo "$2:x:1001:1001::{home}:/usr/sbin/nologin"\n')
+    box.tool("getent", runner_getent(box))
     box.tool("runuser", 'shift 3\n"$@"\n')
     box.tool("crontab", f'echo "{crontab_out}" >&2\nexit 1\n')
     box.tool("at", "cat >/dev/null\necho 'You do not have permission to use at.' >&2\nexit 1\n")
