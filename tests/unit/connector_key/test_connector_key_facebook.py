@@ -191,3 +191,51 @@ def test_breakdown_rows_are_not_collapsed(tmp_path, function: str, preset: str) 
             + client.make_qualified_table_name("facebook_insights")
         )[0][0]
     assert state.rows == loaded_days * len(values)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("function", ["facebook_ads_combined", "facebook_insights_source"])
+@pytest.mark.parametrize("preset", sorted(BREAKDOWN_PRESETS))
+@pytest.mark.parametrize("how", ["missing", "null"])
+def test_a_missing_breakdown_value_is_kept_as_its_own_row(
+    tmp_path, function: str, preset: str, how: str
+) -> None:
+    """A breakdown value Facebook leaves out or returns null is loaded as `no_<column>` (as the
+    connector already does for the base key), so the sync does not fail and the row is kept."""
+    from tests.factories.connector_contract import loaded_tables, make_pipeline
+
+    first = BREAKDOWN_PRESETS[preset][0]
+    column = next(iter(first))
+    odd = {k: v for k, v in first.items() if k != column}
+    if how == "null":
+        odd[column] = None
+    values = [first, odd]
+    days = 2
+    account = _FakeAccount(0, ("31",))
+
+    def job(params):
+        return SimpleNamespace(get_result=lambda: _breakdown_rows(params, values))
+
+    pipeline = make_pipeline(tmp_path)
+    with _fb_sdk():
+        fb_module = importlib.import_module(FB_PKG)
+        fb_module.get_ads_account = lambda *a, **k: account
+        fb_module.execute_job = job
+        source = getattr(fb_module, function)(
+            account_id="act_1",
+            access_token="tok",
+            initial_load_past_days=days - 1,
+            attribution_window_days_lag=days - 1,
+            breakdowns=preset,
+        )
+        pipeline.run(source.with_resources("facebook_insights"))
+        pipeline.run(source.with_resources("facebook_insights"))
+
+    state = loaded_tables(pipeline)["facebook_insights"]
+    assert state.rows == days * 2
+    with pipeline.sql_client() as client:
+        stored = client.execute_sql(
+            f"select count(*) from {client.make_qualified_table_name('facebook_insights')} "
+            f"where {column} = 'no_{column}'"
+        )[0][0]
+    assert stored == days
