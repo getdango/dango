@@ -270,6 +270,30 @@ def test_the_retry_without_a_failing_resource_reads_the_waiting_packages(tmp_pat
     assert ids(runner, NAME, "dims") == [1, 2, 3]
 
 
+def test_the_retry_reads_the_waiting_packages_when_the_source_has_no_replace_left(tmp_path: Any):
+    """The source no longer has `dims` at all (a changed source): its waiting empty job still loads."""
+    runner = seeded(tmp_path, "dlt")
+    interrupted(runner, "dlt", shop([], facts=5))
+
+    @dlt.resource(name="broken", write_disposition="append")
+    def _broken() -> Any:
+        raise RuntimeError("Error in broken: upstream API error")
+        yield  # pragma: no cover
+
+    @dlt.resource(name="facts", write_disposition="append")
+    def _facts(id: Any = dlt.sources.incremental("id", initial_value=0)) -> Any:
+        yield from ({"id": i} for i in range(1, 7))
+
+    @dlt.source(name=NAME)
+    def _src() -> Any:
+        return [_broken, _facts]
+
+    result = sync(runner, "dlt", NAME, _src())
+
+    refused(result, "dims")
+    assert ids(runner, NAME, "dims") == [1, 2, 3]
+
+
 # --- the ways on ------------------------------------------------------------------------------
 
 

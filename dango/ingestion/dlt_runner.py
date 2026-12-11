@@ -37,7 +37,6 @@ from dango.ingestion.empty_guard import (
     disposition_name,
     mixes_replace_with_append_or_merge,
     replace_protected_tables,
-    tables_emptied,
     tables_run_can_write,
     truncate_message,
     unknown_count_message,
@@ -70,7 +69,7 @@ from dango.ingestion.possible_duplicates import (
 )
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
-from dango.ingestion.run_packages import older_than_run, rows_after_load, run_load_ids
+from dango.ingestion.run_packages import older_than_run, run_load_ids
 from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
@@ -86,6 +85,7 @@ from dango.ingestion.staging_cleanup import (
 )
 from dango.ingestion.status_codes import has_status_code
 from dango.ingestion.table_indexes import replace_table
+from dango.ingestion.waiting_packages import load_refusal, read_load_plan
 from dango.utils.dlt_data_error_text import error_text
 from dango.utils.dlt_error_text import rewrite_dlt_advice
 from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR, note_metabase_skipped
@@ -1573,16 +1573,18 @@ class DltPipelineRunner:
             # merge/append table with no new rows this run is normal and must not fail the
             # sync. The whole run is blocked (nothing is loaded, state is restored) when a
             # protected table would be emptied, so the load is never half-applied.
+            #
+            # dlt loads every waiting package, an earlier interrupted run's included, whatever
+            # this run selects: the plan reads them all from disk (`waiting_packages.py`), so a
+            # table this run does not select is protected too when waiting data would empty it.
+            plan = read_load_plan(pipeline, norm_info, pre_table_counts or ())
+            guarded = (uses_replace_mode or plan.needs_guard) and not allow_empty_replace
             protected_tables = replace_protected_tables(source, pipeline, pre_table_counts or {})
-            if pre_table_counts is not None and uses_replace_mode and not allow_empty_replace:
-                # The package dlt loads last decides a replace table, not the run's total
-                staged_counts = rows_after_load(pipeline, norm_info)
-                would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
-                if would_truncate:
+            if pre_table_counts is not None and guarded:
+                refusal = load_refusal(plan, source_name, pre_table_counts, protected_tables)
+                if refusal:
                     self._undo_this_run(pipeline, state_backup, packages_before, this_run)
-                    error_msg = redacted_error_text(
-                        self.project_root, truncate_message(source_name, would_truncate)
-                    )
+                    error_msg = redacted_error_text(self.project_root, refusal)
                     console.print(f"  [red]❌ {self._rich_err(error_msg)}[/red]")
                     return {
                         "status": "failed",
@@ -1599,7 +1601,7 @@ class DltPipelineRunner:
                 partial(
                     self._recount_under_lock, source, pipeline, source_name, norm_info, recounted
                 )
-                if pre_table_counts is None and uses_replace_mode and not allow_empty_replace
+                if pre_table_counts is None and guarded
                 else None
             )
 
@@ -1772,11 +1774,11 @@ class DltPipelineRunner:
         )
         if counts is None:
             raise EmptyReplaceRefused(unknown_count_message(source_name))
-        staged = rows_after_load(pipeline, norm_info)
+        plan = read_load_plan(pipeline, norm_info, counts)
         protected = replace_protected_tables(source, pipeline, counts)
-        emptied = tables_emptied(counts, protected, staged)
-        if emptied:
-            raise EmptyReplaceRefused(truncate_message(source_name, emptied))
+        refusal = load_refusal(plan, source_name, counts, protected)
+        if refusal:
+            raise EmptyReplaceRefused(refusal)
         recounted.append(counts)
 
     def _empty_replace_refused(
@@ -2219,16 +2221,18 @@ class DltPipelineRunner:
             # merge/append table with no new rows this run is normal and must not fail the
             # sync. The whole run is blocked (nothing is loaded, state is restored) when a
             # protected table would be emptied, so the load is never half-applied.
+            #
+            # dlt loads every waiting package, an earlier interrupted run's included, whatever
+            # this run selects: the plan reads them all from disk (`waiting_packages.py`), so a
+            # table this run does not select is protected too when waiting data would empty it.
+            plan = read_load_plan(pipeline, norm_info, pre_table_counts or ())
+            guarded = (uses_replace_mode or plan.needs_guard) and not allow_empty_replace
             protected_tables = replace_protected_tables(source, pipeline, pre_table_counts or {})
-            if pre_table_counts is not None and uses_replace_mode and not allow_empty_replace:
-                # The package dlt loads last decides a replace table, not the run's total
-                staged_counts = rows_after_load(pipeline, norm_info)
-                would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
-                if would_truncate:
+            if pre_table_counts is not None and guarded:
+                refusal = load_refusal(plan, source_name, pre_table_counts, protected_tables)
+                if refusal:
                     self._undo_this_run(pipeline, state_backup, packages_before, this_run)
-                    error_msg = redacted_error_text(
-                        self.project_root, truncate_message(source_name, would_truncate)
-                    )
+                    error_msg = redacted_error_text(self.project_root, refusal)
                     console.print(f"  [red]❌ {self._rich_err(error_msg)}[/red]")
                     return {
                         "status": "failed",
@@ -2245,7 +2249,7 @@ class DltPipelineRunner:
                 partial(
                     self._recount_under_lock, source, pipeline, source_name, norm_info, recounted
                 )
-                if pre_table_counts is None and uses_replace_mode and not allow_empty_replace
+                if pre_table_counts is None and guarded
                 else None
             )
 
@@ -2495,7 +2499,8 @@ class DltPipelineRunner:
                                 partial_norm,
                                 [],
                             )
-                            if uses_replace_mode and not allow_empty_replace
+                            if (uses_replace_mode or read_load_plan(pipeline).needs_guard)
+                            and not allow_empty_replace
                             else None
                         )
                         load_info = self._load_with_lock(
