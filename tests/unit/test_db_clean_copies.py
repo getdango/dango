@@ -16,6 +16,7 @@ import duckdb
 import pytest
 
 from dango.ingestion.dlt_runner import DltPipelineRunner
+from dango.ingestion.orphan_drop import drop_orphans
 from tests.factories.custom_dataset_projects import ids_in, warehouse
 from tests.factories.dlt_state_projects import (
     db_clean,
@@ -124,37 +125,33 @@ def test_the_printed_statement_loads_a_copy_back(
     assert ids_in(root, "raw_b") == [1, 2, 3, 4]
 
 
-def test_every_column_type_is_kept_exactly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A user's table in a removed source's schema, of types Parquet changes, comes back the same."""
-    root = project(tmp_path, "p1")
-    removed_source(root)
-    con = duckdb.connect(str(warehouse(root)))
+def test_every_column_type_is_kept_exactly(tmp_path: Path) -> None:
+    """Tables of types Parquet changes are dropped only with a copy that loads back the same."""
+    db = tmp_path / "warehouse.duckdb"
+    con = duckdb.connect(str(db))
     try:
+        con.execute("CREATE SCHEMA raw_b")
         for table, (kind, value) in LOSSY_IN_PARQUET.items():
             con.execute(f'CREATE TABLE raw_b."{table}" (c {kind})')
             con.execute(f'INSERT INTO raw_b."{table}" VALUES ({value})')
         before = {table: values(con, "raw_b", table) for table in LOSSY_IN_PARQUET}
     finally:
         con.close()
+    rows = [("raw_b", table, "0") for table in LOSSY_IN_PARQUET]
 
-    result = db_clean(root, monkeypatch)
+    result = drop_orphans(db, rows, set(), project_root=tmp_path)
 
-    assert result.exit_code == 0, result.output
-    con = duckdb.connect(str(warehouse(root)))
+    assert not result.failed
+    assert sorted(result.dropped) == sorted(("raw_b", t) for t in LOSSY_IN_PARQUET)
+    (path,) = set(result.copies.values())
+    con = duckdb.connect(str(db))
     try:
-        kept = {
-            t
-            for (t,) in con.execute(
-                "SELECT table_name FROM duckdb_tables() WHERE schema_name = 'raw_b'"
-            ).fetchall()
-        }
-        (path,) = copy_files(root)
+        assert not con.execute(
+            "SELECT * FROM duckdb_tables() WHERE schema_name = 'raw_b'"
+        ).fetchall()
         literal = str(path).replace("'", "''")
         con.execute(f"ATTACH '{literal}' AS saved (READ_ONLY)")
         for table in LOSSY_IN_PARQUET:
-            if table in kept:  # not dropped: unchanged in place
-                assert values(con, "raw_b", table) == before[table], table
-                continue
             con.execute(f'CREATE TABLE raw_b."{table}" AS SELECT * FROM saved.raw_b."{table}"')
             assert values(con, "raw_b", table) == before[table], table
     finally:

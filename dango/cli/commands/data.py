@@ -256,6 +256,7 @@ def _clear_local_pipeline_states(
 
 def _report_copies(project_root: Path, copies: dict[tuple[str, str], Path]) -> None:
     """Where the copies of the dropped tables are, and how to load one back."""
+    from dango.ingestion.orphan_drop import COPIES_ALIAS
     from dango.validation import quote_identifier
 
     if not copies:
@@ -267,12 +268,19 @@ def _report_copies(project_root: Path, copies: dict[tuple[str, str], Path]) -> N
         shown = str(folder)
     (schema, table), path = next(iter(copies.items()))
     literal = str(path).replace("'", "''")
+    alias = quote_identifier(COPIES_ALIAS)
+    name = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    statement = (
+        f"ATTACH '{literal}' AS {alias} (READ_ONLY); "
+        f"CREATE SCHEMA IF NOT EXISTS {quote_identifier(schema)}; "
+        f"CREATE TABLE {name} AS SELECT * FROM {alias}.{name}; "
+        f"DETACH {alias};"
+    )
     console.print()
     console.print(
-        f"A copy of each dropped table was saved in {escape(shown)} (Parquet, one file per "
-        "table). To load one back, run on data/warehouse.duckdb, for example: CREATE TABLE "
-        f"{escape(quote_identifier(schema))}.{escape(quote_identifier(table))} AS SELECT * FROM "
-        f"read_parquet('{escape(literal)}'); Delete the folder when you no longer need it.",
+        f"A copy of each dropped table was saved in {escape(shown)} (one DuckDB file, "
+        f"{escape(path.name)}, with the same schema and table names). To load one back, run on "
+        f"data/warehouse.duckdb: {escape(statement)} Delete the folder when you no longer need it.",
         highlight=False,
     )
 
