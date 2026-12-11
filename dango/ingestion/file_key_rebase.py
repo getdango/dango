@@ -50,9 +50,9 @@ def rebase_keys(
     changed) the key their path has now, with their rows, in one transaction.
 
     A copied or moved project's records name the old project, and their key stays (it is what the
-    copy's files are matched by): a record outside *project_root* whose path ends in the relative
-    *setting* and then its key (``_names_a_copy``). Every other record is rebased, also one under
-    an absolute folder outside the project. A file now outside the folder gets its path as key, so
+    copy's files are matched by): a record outside *project_root* that ``_names_a_copy`` finds is
+    one. Every other record is rebased, also one under an absolute folder outside the project
+    whose setting was changed to a subfolder or a parent. A file now outside the folder gets its path as key, so
     it is a gone file like any other, and a file still below it keeps one key whatever folder its
     key was made in. Two live records of one key afterwards refuse (nothing changed). Returns
     ``FillResult.keyed`` = the records changed.
@@ -66,7 +66,7 @@ def rebase_keys(
     final = {
         path: (
             key
-            if _below(path, project_root) is None and _names_a_copy(path, key, setting)
+            if _below(path, project_root) is None and _names_a_copy(path, key, folder, setting)
             else file_key(path, folder)
         )
         for path, key, _status in recorded
@@ -144,20 +144,37 @@ def rebase_keys(
     return result
 
 
-def _names_a_copy(path: str, key: str, setting: Path) -> bool:
-    """True when *path* is the relative folder *setting*, then *key*, below some other folder: the
-    record of a project copied or moved since (its key is still the file's place in the folder).
-    An absolute setting never moves with the project, so its records are rebased like any other."""
-    if setting.is_absolute():
+def _names_a_copy(path: str, key: str, folder: str, setting: Path) -> bool:
+    """True when the record of *path* (outside the project) is a copied or moved project's: its
+    key is still the file's place in the folder, so it stays.
+
+    A relative *setting*: the path is that setting, then the key, below some other folder. An
+    absolute setting: the folder the key was made in (the path less the key) and the current
+    *folder* are apart, neither inside the other. When one is inside the other the setting was
+    changed to a subfolder or a parent of the old folder (review F5), and the record is rebased.
+    """
+    if not setting.is_absolute():
+        wanted = [p for p in setting.parts if p not in ("", ".")]
+        if ".." in wanted:  # a folder beside the project: what follows the last ".." names it
+            wanted = wanted[len(wanted) - wanted[::-1].index("..") :]
+        return bool(wanted) and _ends_with(path, [*wanted, *key.split("/")])
+    if _below(path, folder) is not None or not _ends_with(path, key.split("/")):
         return False
-    wanted = [p for p in setting.parts if p not in ("", ".")]
-    if ".." in wanted:  # a folder beside the project: what follows the last ".." names it
-        wanted = wanted[len(wanted) - wanted[::-1].index("..") :]
-    if not wanted:
-        return False
+    old = path[: len(path) - len(key)].rstrip("".join(_separators())) or path[:1]
+    return _below(folder, old) is None and _below(old, folder) is None and not _same(old, folder)
+
+
+def _parts(path: str) -> list[str]:
     text = path
     for sep in _separators()[1:]:
         text = text.replace(sep, "/")
-    got = [os.path.normcase(p) for p in text.split("/") if p]
-    want = [os.path.normcase(p) for p in [*wanted, *key.split("/")] if p]
-    return len(got) > len(want) and got[-len(want) :] == want
+    return [os.path.normcase(p) for p in text.split("/") if p]
+
+
+def _ends_with(path: str, tail: list[str]) -> bool:
+    got, want = _parts(path), [os.path.normcase(p) for p in tail if p]
+    return bool(want) and len(got) > len(want) and got[-len(want) :] == want
+
+
+def _same(one: str, other: str) -> bool:
+    return _parts(one) == _parts(other)
