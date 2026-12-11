@@ -83,6 +83,9 @@ INIT_WRITTEN = frozenset(
         ".dlt/secrets.toml",
         "dbt/dbt_project.yml",
         "dbt/profiles.yml",
+        # dbt's tracking cookie: `dbt docs generate --profiles-dir dbt` writes it there when
+        # anonymous usage stats are on (dbt's default)
+        "dbt/.user.yml",
         "dbt/macros/get_custom_schema.sql",
         "metabase-plugins/duckdb.metabase-driver.jar",
         *_DATABASES,
@@ -165,7 +168,8 @@ def rollback_to_snapshot(
     existing_project: bool = False,
     created: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Remove what this init run wrote since `snapshot`; return one line per action or failure.
+    """Remove what this init run wrote since `snapshot`; return one line per action or failure
+    (a folder removed whole is one line, without the paths inside it).
 
     A new path is removed only when `made_by_init` says init wrote it (*created*: the paths of
     CREATED_IF_MISSING this run created); a new folder init makes is removed once it is empty. Any
@@ -174,6 +178,7 @@ def rollback_to_snapshot(
     is removed and nothing inside one is deleted: only new top-level files init writes.
     """
     lines: list[str] = []
+    removed_dirs: set[str] = set()
     new_trees = frozenset(
         tree
         for tree in GENERATED_TREES
@@ -207,6 +212,7 @@ def rollback_to_snapshot(
             try:
                 path.rmdir()
                 lines.append(f"Removed {rel}")
+                removed_dirs.add(rel)
             except OSError:
                 pass  # not empty: it holds something init did not write
 
@@ -253,4 +259,13 @@ def rollback_to_snapshot(
                 lines.append(f"Restored {name}")
         except OSError as exc:
             lines.append(f"Could not restore {name}: {exc}")
-    return lines
+    return [line for line in lines if not _inside_removed(line, removed_dirs)]
+
+
+def _inside_removed(line: str, removed_dirs: set[str]) -> bool:
+    """A "Removed" line for a path inside a folder that was removed whole: that folder's own line
+    says it (dbt's output alone is dozens of files)."""
+    if not line.startswith("Removed "):
+        return False
+    rel = line[len("Removed ") :]
+    return any(rel.startswith(f"{folder}/") for folder in removed_dirs)
