@@ -48,7 +48,9 @@ def copies(root: Path) -> list[Path]:
 def parquet_ids(path: Path) -> list[int]:
     con = duckdb.connect()
     try:
-        return sorted(r[0] for r in con.execute("SELECT id FROM read_parquet(?)", [str(path)]))
+        return sorted(
+            r[0] for r in con.execute("SELECT id FROM read_parquet(?)", [str(path)]).fetchall()
+        )
     finally:
         con.close()
 

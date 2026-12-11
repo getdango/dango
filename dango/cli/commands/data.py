@@ -254,6 +254,29 @@ def _clear_local_pipeline_states(
         return
 
 
+def _report_copies(project_root: Path, copies: dict[tuple[str, str], Path]) -> None:
+    """Where the copies of the dropped tables are, and how to load one back."""
+    from dango.validation import quote_identifier
+
+    if not copies:
+        return
+    folder = next(iter(copies.values())).parent
+    try:
+        shown = folder.relative_to(project_root).as_posix()
+    except ValueError:
+        shown = str(folder)
+    (schema, table), path = next(iter(copies.items()))
+    literal = str(path).replace("'", "''")
+    console.print()
+    console.print(
+        f"A copy of each dropped table was saved in {escape(shown)} (Parquet, one file per "
+        "table). To load one back, run on data/warehouse.duckdb, for example: CREATE TABLE "
+        f"{escape(quote_identifier(schema))}.{escape(quote_identifier(table))} AS SELECT * FROM "
+        f"read_parquet('{escape(literal)}'); Delete the folder when you no longer need it.",
+        highlight=False,
+    )
+
+
 @db.command("clean")
 @click.option("--yes", "-y", is_flag=True, help="Skip confirmation prompt")
 @click.pass_context
@@ -262,7 +285,8 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
     Remove orphaned tables from DuckDB.
 
     Orphaned tables are tables that exist in DuckDB but have no corresponding
-    source configuration in .dango/sources.yml
+    source configuration in .dango/sources.yml. A copy of each table is saved
+    to .dango/db-clean-copies/ before it is dropped.
 
     Examples:
       dango db clean          Remove orphaned tables (with confirmation)
@@ -329,6 +353,12 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
                 console.print(f"  - {escape(name)}", highlight=False)
             console.print()
 
+        console.print(
+            "[dim]A copy of each table is saved to .dango/db-clean-copies/ before it is "
+            "dropped.[/dim]"
+        )
+        console.print()
+
         # Confirm deletion
         if not yes:
             if not Confirm.ask("Remove these orphaned tables?"):
@@ -339,7 +369,7 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
         from dango.ingestion.orphan_drop import drop_orphans
 
         names = [source.name for source in config.sources.sources]
-        result = drop_orphans(duckdb_path, orphaned_tables, names)
+        result = drop_orphans(duckdb_path, orphaned_tables, names, project_root=project_root)
 
         for schema, table, error in result.failed:
             console.print(f"[red]✗[/red] Failed to drop {schema}.{table}: {escape(str(error))}")
@@ -357,6 +387,8 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
             console.print("[dim]Cleaning metadata...[/dim]")
             for name, count in result.history.items():
                 console.print(f"[green]✓[/green] Cleaned metadata for '{name}' ({count} entries)")
+
+        _report_copies(project_root, result.copies)
 
         dropped_count = len(result.dropped)
         state_dropped = {
