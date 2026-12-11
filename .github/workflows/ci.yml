@@ -63,14 +63,20 @@ jobs:
       - name: mypy
         run: mypy dango/
 
-  test:
-    name: Test (Python ${{ matrix.python-version }})
+  # The suite is split over three runners per Python by whole test files (tests/sharding.py),
+  # balanced by tests/shard_timings.linux.json. Three, not more: one PR is then 9 Linux and 3
+  # Windows test jobs, so two PRs run nearly side by side within the 20-job limit of the plan.
+  # To change the count, edit `shard`, `/3` and `--shards 3` (tests/unit/test_ci_sharding.py).
+  # To refresh the timings, download a run's `timings-*` artifact over the file.
+  test-shard:
+    name: Test shard (Python ${{ matrix.python-version }}, ${{ matrix.shard }}/3)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -81,6 +87,7 @@ jobs:
       - name: pytest
         env:
           DANGO_LOG_LEVEL: ERROR
+          COVERAGE_FILE: shard-reports/coverage.${{ matrix.shard }}
         # -m "not egress": the egress-marked test needs the spaCy PII model
         # pre-installed to stay hermetic (see the egress job's dedicated
         # pre-install step below) — this matrix doesn't have that step, so
@@ -90,7 +97,66 @@ jobs:
         # -n 4: one pytest-xdist worker per runner vCPU. Not "auto", which counts
         # physical cores (2 here). --dist loadfile keeps each test file on one
         # worker, in order, so module fixtures behave as in a serial run.
-        run: pytest --tb=short -q -m "not egress" -n 4 --dist loadfile${{ matrix.python-version == '3.12' && ' --cov=dango --cov-report=term --cov-fail-under=72' || '' }}
+        run: >-
+          python -m pytest -p tests.sharding --tb=short -q -m "not egress" -n 4 --dist loadfile
+          --shard=${{ matrix.shard }}/3 --shard-timings=tests/shard_timings.linux.json
+          --shard-report=shard-reports/ran-${{ matrix.shard }}.json
+          ${{ matrix.python-version == '3.12' && '--cov=dango --cov-report=' || '' }}
+      # The unsharded list the aggregator compares the shards against.
+      - name: List every test
+        if: matrix.shard == 1
+        run: >-
+          python -m pytest -p tests.sharding --collect-only -qq -m "not egress"
+          --shard-report=shard-reports/all.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests-linux-py${{ matrix.python-version }}-shard${{ matrix.shard }}
+          path: shard-reports/
+          if-no-files-found: error
+          overwrite: true
+
+  # The required checks. Each fails unless every shard passed (a failed, cancelled or skipped
+  # shard leaves the result other than "success") and its own Python's shards together ran
+  # every test exactly once. always(): a skipped required check would count as passed.
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    needs: test-shard
+    if: always() && github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Every shard passed
+        if: needs.test-shard.result != 'success'
+        run: |
+          echo "Test shards ended as '${{ needs.test-shard.result }}'; see the 'Test shard' jobs."
+          exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tests-linux-py${{ matrix.python-version }}-shard*
+          path: shard-reports
+          merge-multiple: true
+      - name: Every test ran exactly once
+        run: >-
+          python scripts/check_test_shards.py --shards 3 --all shard-reports/all.json
+          --write-timings shard-timings.json shard-reports/ran-*.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timings-linux-py${{ matrix.python-version }}
+          path: shard-timings.json
+          overwrite: true
+      - name: Coverage of all shards
+        if: matrix.python-version == '3.12'
+        run: |
+          pip install -c constraints.txt coverage
+          coverage combine shard-reports/coverage.*
+          coverage report --fail-under=72
       # Non-blocking on purpose (the one allowed continue-on-error). Trigger to make it
       # blocking (drop continue-on-error, add --fail-on-hits): the count is 0 after this PR.
       - name: Assertion-less tests
@@ -116,18 +182,23 @@ jobs:
           if [ "$EVENT" != "pull_request" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           if [ "$HAS_LABEL" = "true" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[].filename')
-          if echo "$files" | grep -Eq '^(dango/utils/atomic_files\.py|dango/cli/utils\.py|dango/utils/project_env\.py|dango/platform/|tests/windows_exclusions\.yml|tests/conftest\.py|scripts/install\.ps1|\.github/workflows/)'; then
+          if echo "$files" | grep -Eq '^(dango/utils/atomic_files\.py|dango/cli/utils\.py|dango/utils/project_env\.py|dango/platform/|tests/windows_exclusions\.yml|tests/conftest\.py|tests/sharding\.py|tests/shard_timings\.windows\.json|scripts/install\.ps1|\.github/workflows/)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
-  test-windows:
-    name: Test (Windows, Python 3.12)
+  # Sharded like the Linux matrix, with its own timings (tests/shard_timings.windows.json).
+  test-windows-shard:
+    name: Windows shard (${{ matrix.shard }}/3)
     needs: windows-gate
     if: needs.windows-gate.outputs.run == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -140,7 +211,56 @@ jobs:
           DANGO_LOG_LEVEL: ERROR
         # Same marker filter and xdist settings as the Linux matrix above. faulthandler_timeout
         # prints the stack of any test still running after 10 minutes, so a hang is traceable.
-        run: pytest tests/unit --tb=short -q -m "not egress" -n 4 --dist loadfile -o faulthandler_timeout=600
+        run: >-
+          python -m pytest tests/unit -p tests.sharding --tb=short -q -m "not egress"
+          -n 4 --dist loadfile -o faulthandler_timeout=600
+          --shard=${{ matrix.shard }}/3 --shard-timings=tests/shard_timings.windows.json
+          --shard-report=shard-reports/ran-${{ matrix.shard }}.json
+      - name: List every test
+        if: matrix.shard == 1
+        run: >-
+          python -m pytest tests/unit -p tests.sharding --collect-only -qq -m "not egress"
+          --shard-report=shard-reports/all.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests-windows-shard${{ matrix.shard }}
+          path: shard-reports/
+          if-no-files-found: error
+          overwrite: true
+
+  # One result for the Windows run, under the name the single job had. Skipped only when the
+  # gate decided Windows is not needed.
+  test-windows:
+    name: Test (Windows, Python 3.12)
+    needs: [windows-gate, test-windows-shard]
+    if: >-
+      always() &&
+      (needs.windows-gate.result != 'success' || needs.windows-gate.outputs.run == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        if: needs.test-windows-shard.result != 'success'
+        run: |
+          echo "Windows shards ended as '${{ needs.test-windows-shard.result }}'."
+          exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: tests-windows-shard*
+          path: shard-reports
+          merge-multiple: true
+      - name: Every test ran exactly once
+        run: >-
+          python scripts/check_test_shards.py --shards 3 --all shard-reports/all.json
+          --write-timings shard-timings.json shard-reports/ran-*.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timings-windows
+          path: shard-timings.json
+          overwrite: true
 
   security:
     name: Security (pip-audit)
