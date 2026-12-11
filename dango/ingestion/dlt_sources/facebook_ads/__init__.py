@@ -43,7 +43,7 @@ from .settings import (
     ALL_ACTION_ATTRIBUTION_WINDOWS,
     DEFAULT_INSIGHT_FIELDS,
     INSIGHT_FIELDS_TYPES,
-    INSIGHTS_PRIMARY_KEY,
+    insights_primary_key,
     INSIGHTS_BREAKDOWNS_OPTIONS,
     INVALID_INSIGHTS_FIELDS,
     TInsightsLevels,
@@ -170,7 +170,7 @@ def facebook_insights_source(
     initial_load_start_date_str = initial_load_start_date.isoformat()
 
     @dlt.resource(
-        primary_key=INSIGHTS_PRIMARY_KEY,
+        primary_key=insights_primary_key(breakdowns),
         write_disposition="merge",
         columns=INSIGHT_FIELDS_TYPES,
     )
@@ -293,7 +293,7 @@ def facebook_ads_combined(
     initial_load_start_date_str = initial_load_start_date.isoformat()
 
     @dlt.resource(
-        primary_key=INSIGHTS_PRIMARY_KEY,
+        primary_key=insights_primary_key(breakdowns),
         write_disposition="merge",
         columns=INSIGHT_FIELDS_TYPES,
     )
