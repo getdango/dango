@@ -1,3 +1,15 @@
+# CI cost rule (checked by tests/unit/test_ci_sharding.py):
+#   pull_request   Test shards run for Python 3.12 only. `Test (Python 3.11)` and `Test (Python 3.13)`
+#                  still report, as a job that runs and passes with the note "runs in the merge queue".
+#                  `Test (Windows, Python 3.12)` follows the windows-gate rules (paths or `windows` label).
+#   merge_group    FULL matrix: Python 3.11, 3.12 and 3.13 sharded, plus Windows always. Nothing here
+#                  depends on pull_request and no required check is skipped.
+#   workflow_dispatch  Same full matrix as merge_group. To run it on a branch on demand:
+#                  `gh workflow run ci.yml --ref <branch>` (or Actions > CI > Run workflow).
+#   schedule       Nightly, Windows only (unchanged).
+#   push           Tests do not rerun (the merge queue tested that exact commit); the other jobs run.
+# Every other job (css, lint, type-check, security, sast, egress, llm-checks) runs on every event but schedule.
+
 name: CI
 
 on:
@@ -74,12 +86,13 @@ jobs:
   # To refresh the timings, download a run's `timings-*` artifact over the file.
   test-shard:
     name: Test shard (Python ${{ matrix.python-version }}, ${{ matrix.shard }}/3)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.event_name != 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        # Pull requests: 3.12 only. Merge queue, dispatch: all three.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.11","3.12","3.13"]') }}
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
@@ -128,27 +141,38 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     needs: test-shard
-    if: always() && github.event_name != 'schedule'
+    if: always() && github.event_name != 'schedule' && github.event_name != 'push'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
+      # Pull requests test 3.12 only: for the other Pythons this job passes with a note, and
+      # the merge queue runs the real thing. The `if` below is the "this Python has shards" test.
+      - name: Runs in the merge queue
+        if: github.event_name == 'pull_request' && matrix.python-version != '3.12'
+        run: |
+          echo "Python ${{ matrix.python-version }} runs in the merge queue, not on pull requests."
+          echo "### Python ${{ matrix.python-version }}: runs in the merge queue" >> "$GITHUB_STEP_SUMMARY"
+          echo "To run it on this branch now: gh workflow run ci.yml --ref <branch>" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - uses: actions/download-artifact@v4
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.12'
         with:
           pattern: tests-linux-py${{ matrix.python-version }}-shard*
           path: shard-reports
           merge-multiple: true
       - name: Every test ran exactly once
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.12'
         run: >-
           python scripts/check_test_shards.py --shards 3 --all shard-reports/all.json
           --write-timings shard-timings.json shard-reports/ran-*.json
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.12'
         with:
           name: timings-linux-py${{ matrix.python-version }}
           path: shard-timings.json
@@ -166,7 +190,7 @@ jobs:
         continue-on-error: true
         run: python scripts/find_assertionless_tests.py --fail-on-hits tests
       - name: Every shard passed
-        if: always() && needs.test-shard.result != 'success'
+        if: always() && needs.test-shard.result != 'success' && (github.event_name != 'pull_request' || matrix.python-version == '3.12')
         run: |
           echo "Test shards ended as '${{ needs.test-shard.result }}'; see the 'Test shard' jobs."
           exit 1
@@ -186,6 +210,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'windows') }}
         run: |
+          if [ "$EVENT" = "push" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           if [ "$EVENT" != "pull_request" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           if [ "$HAS_LABEL" = "true" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[].filename')
