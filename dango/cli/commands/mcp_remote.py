@@ -324,6 +324,7 @@ def remote_sync(
             stopped_at_server_limit,
         )
         from dango.exceptions import CloudSSHError
+        from dango.platform.sync_deadline import client_wait_seconds
 
         payload: dict[str, object] = {
             "sources": [source_name],
@@ -344,7 +345,7 @@ def remote_sync(
             return {"status": "started", "source": source_name}
         unknown = {"status": "unknown", "message": f"Sync {OUTCOME_UNKNOWN}"}
         try:
-            res = ssh.exec_command(cmd, timeout=3600, check=False)
+            res = ssh.exec_command(cmd, timeout=client_wait_seconds(), check=False)
         except CloudSSHError as e:
             return {**unknown, "error": f"SSH command failed: {_safe(str(e))}"}
         stdout = (res.stdout or "").strip()
