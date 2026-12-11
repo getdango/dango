@@ -8,6 +8,7 @@ correctly today keep loading. Real dlt + DuckDB, both sync methods.
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -16,6 +17,7 @@ import dlt
 import duckdb
 import pytest
 
+from dango.ingestion import dlt_runner
 from dango.ingestion.dlt_runner import (
     EMPTY_REPLACE_PROTECTION_ERROR_TYPE,
     DltPipelineRunner,
@@ -440,3 +442,46 @@ def test_control_an_append_source_whose_count_fails_is_not_refused(
 
     assert result["status"] == "success", result.get("error")
     assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6]
+
+
+# --- #899's kept-package outcome: unknown run ids and no listing keep package and state ------
+
+
+def _extract_setup_fails_once() -> Any:
+    """dlt's `Extract()` set-up (before dlt's try: no PipelineStepFailed, no ids) raises once."""
+    module = importlib.import_module("dlt.pipeline.pipeline")
+    real = module.Extract
+    calls: list[int] = []
+
+    def factory(*args: Any, **kwargs: Any) -> Any:
+        if not calls:
+            calls.append(1)
+            raise PermissionError("sharing violation")
+        return real(*args, **kwargs)
+
+    return patch.object(module, "Extract", factory)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_kept_package_of_unknown_ids_is_checked_by_a_narrowed_run(
+    tmp_path: Any, method: str
+) -> None:
+    """A refused run whose ids dlt cannot say, and whose pre-extract listing fails, keeps its
+    package (dims empty, facts 4-5) and its state. A later narrowed run must not load that
+    package and empty dims; a full run then loads every row once."""
+    runner = seeded(tmp_path, method)
+    with _extract_setup_fails_once(), patch.object(dlt_runner, "_listed", return_value=None):
+        refused(sync(runner, method, NAME, shop([], facts=5)), "dims")
+    kept = pending()
+    assert len(kept) == 1
+
+    names_the_ways_on(refused(sync(runner, method, NAME, facts_only()), "dims"))
+    assert ids(runner, NAME, "dims") == [1, 2, 3]
+    assert ids(runner, NAME, "facts") == [1, 2, 3]
+    assert pending() == kept
+
+    full = sync(runner, method, NAME, shop([7, 8], facts=6))
+    assert full["status"] == "success", full.get("error")
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6]
+    assert ids(runner, NAME, "dims") == [7, 8]
+    assert not pending()
