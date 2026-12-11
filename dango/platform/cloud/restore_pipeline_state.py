@@ -1,12 +1,16 @@
 """dango/platform/cloud/restore_pipeline_state.py
 
-What a restore does about dlt's local pipeline state: reset it (local restore) and warn (all restores).
+What a restore does about dlt's local pipeline state: reset it (local restore, and the server's
+shell steps) and warn (all restores).
 """
 
 from __future__ import annotations
 
+import shlex
 import time
 from pathlib import Path
+
+from dango.platform.cloud.backup_restore import AS_SERVICE_USER, PIPELINE_STATE_DIR, WAREHOUSE_FILE
 
 #: Shown by every restore that brings back a warehouse (ASCII, one line). The state is moved aside
 #: and Dango does not rebuild it from the warehouse, so incremental loads start over.
@@ -82,3 +86,52 @@ def set_aside_pipeline_state(
             live.replace(kept)
             moved.append(kept)
     return moved
+
+
+def set_aside_pipeline_state_cmd(project_dir: str, stamp: str) -> str:
+    """Server shell step moving the live dlt state aside, for a warehouse about to be replaced.
+
+    Local state newer than the restored warehouse would leave out the rows loaded since the
+    backup (see :data:`DUPLICATE_ROWS_WARNING`).  Moved (not deleted) to
+    ``.dlt/pipelines.pre-restore-<stamp>`` (numbered if taken) as the service user; the server
+    sets ``DLT_DATA_DIR`` to the project's ``.dlt``.  Run it in the warehouse's ``before_rename``
+    (``backup_restore.restore_file_cmd``), right before the rename, with ``k=`` in its ``before``
+    and :func:`put_back_pipeline_state_cmd` as its ``undo``: a copy that fails then leaves the
+    state where it was.  It tests nothing about the staged file: by then its copy is complete,
+    and the staging directory may already be gone (a client that stopped waiting cleans up).
+    It sets ``$k`` to where the state went (empty when nothing moved).
+    """
+    live = shlex.quote(f"{project_dir}/{PIPELINE_STATE_DIR}")
+    kept = shlex.quote(f"{project_dir}/.dlt/pipelines.pre-restore-{stamp}")
+    return (
+        f"k= && if {{ [ -e {live} ] || [ -L {live} ]; }}; then"
+        f' k={kept}; i=0; while [ -e "$k" ] || [ -L "$k" ]; do i=$((i+1)); k={kept}-$i; done;'
+        f' {AS_SERVICE_USER} mv -f {live} "$k"; fi'
+    )
+
+
+def put_back_pipeline_state_cmd(project_dir: str) -> str:
+    """Server shell step undoing :func:`set_aside_pipeline_state_cmd` in the same shell (``$k``).
+
+    Only when the state was moved and nothing has taken its place since.
+    """
+    live = shlex.quote(f"{project_dir}/{PIPELINE_STATE_DIR}")
+    return (
+        f'if [ -n "${{k:-}}" ] && {{ [ -e "$k" ] || [ -L "$k" ]; }} &&'
+        f' ! {{ [ -e {live} ] || [ -L {live} ]; }}; then {AS_SERVICE_USER} mv "$k" {live}; fi'
+    )
+
+
+def pipeline_state_moved_cmd(staging: str, project_dir: str, stamp: str) -> str:
+    """Server shell test: true once the warehouse step went past the state move (or cannot tell).
+
+    The staged warehouse is removed only after its rename, and the state is moved just before
+    it: either sign means the restored warehouse and the moved state need the duplicates note.
+    """
+    staged = shlex.quote(f"{staging}/{WAREHOUSE_FILE}")
+    kept = shlex.quote(f"{project_dir}/.dlt/pipelines.pre-restore-{stamp}")
+    return (
+        f"if [ ! -e {staged} ]; then exit 0; fi;"
+        f' for k in {kept} {kept}-*; do if [ -e "$k" ] || [ -L "$k" ]; then exit 0; fi; done;'
+        " exit 1"
+    )

@@ -9,8 +9,11 @@ import contextlib
 import os
 import stat
 import tarfile
+import tempfile
+import unicodedata
 from pathlib import Path, PurePath
 
+import click
 from rich.markup import escape
 
 from dango.cli import console
@@ -21,7 +24,8 @@ from dango.platform.cloud.backup import (
     METABASE_CONFIG_FILE,
     wal_sidecar_names,
 )
-from dango.platform.cloud.backup_restore import is_backup_excluded
+from dango.platform.cloud.backup_destination import CLOUD_CONFIG_FILE
+from dango.platform.cloud.backup_restore import WAREHOUSE_FILE, is_backup_excluded
 from dango.platform.cloud.restore_pipeline_state import (
     DUPLICATE_ROWS_WARNING,
     pipeline_names,
@@ -42,12 +46,36 @@ _WINDOWS_DEVICES = frozenset(
 _WINDOWS_FORBIDDEN = frozenset('\\:<>"|?*') | frozenset(map(chr, range(32)))
 
 
+#: ``IO_REPARSE_TAG_MOUNT_POINT``: a Windows folder junction (or a volume mounted on a folder).
+_JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def is_link_or_junction(info: os.stat_result) -> bool:
+    """True if *info* (from ``os.lstat``) is a symlink or a Windows folder junction.
+
+    ``Path.is_symlink()`` is False for a junction, and ``os.walk`` goes into one, but it points
+    elsewhere on the disk just like a symlink.  Other reparse points (cloud-sync placeholders such
+    as OneDrive's) are ordinary folders and are not matched.  POSIX has no reparse tag.
+    """
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return getattr(info, "st_reparse_tag", 0) == _JUNCTION_TAG
+
+
+def _is_link(path: Path) -> bool:
+    """True if *path* is a symlink or a junction (a path that cannot be read counts as one)."""
+    try:
+        return is_link_or_junction(os.lstat(path))
+    except OSError:
+        return True
+
+
 def add_tree(tf: tarfile.TarFile, root: Path, arcname: str) -> None:
     """Add regular files and directories below *root* as *arcname*/…, never following links.
 
-    ``BACKUP_EXCLUDES`` names are left out; links and special files are left out with a
-    warning (a restore refuses archives that contain them).  Open *tf* with
-    ``dereference=True``, or the other names of a hard linked file become link members.
+    ``BACKUP_EXCLUDES`` names are left out; links (Windows folder junctions included) and special
+    files are left out with a warning (a restore refuses archives that contain them).  Open *tf*
+    with ``dereference=True``, or the other names of a hard linked file become link members.
     """
     tf.add(str(root), arcname=arcname, recursive=False)
     for dirpath, dirnames, filenames in os.walk(root):
@@ -58,7 +86,7 @@ def add_tree(tf: tarfile.TarFile, root: Path, arcname: str) -> None:
             path = Path(dirpath) / name
             if is_backup_excluded(name):
                 continue
-            if path.is_symlink():
+            if _is_link(path):
                 console.print(
                     f"[yellow]Warning:[/yellow] Not in safety backup (link): {escape(f'{prefix}/{name}')}"
                 )
@@ -195,6 +223,31 @@ class RestoreState:
         self.pipelines = sorted(set((pipeline_names(project_root) or []) + known))
         self._moves: list[tuple[Path, Path]] = []
         self._wals: list[Path] = []
+        #: Archive names that write the warehouse on this disk (set by :meth:`check_names`).
+        self.warehouse: set[str] = set()
+
+    def check_names(self, rel_paths: list[str]) -> set[str]:
+        """Before the first file: refuse names that clash here, and find the warehouse's names.
+
+        The warehouse is recognised by where a name lands, not by its spelling: on a disk that
+        ignores letter case ``data/Warehouse.duckdb`` is the warehouse, so its dlt state has to
+        be moved aside too.  Two archive names that are one file on this disk are refused (only
+        one of them could be kept): an error is printed and the restore aborts, nothing changed.
+        """
+        written = [
+            rel
+            for rel in rel_paths
+            if rel != CLOUD_CONFIG_FILE and is_backup_member(rel) and is_safe_member_path(rel)
+        ]
+        try:
+            refuse_name_clashes(self.project_root, written)
+            self.warehouse = warehouse_names(self.project_root, written, WAREHOUSE_FILE)
+            if len(self.warehouse) > 1:  # e.g. the name and its short name
+                raise name_clash_error([sorted(self.warehouse)])
+        except NameClashError as exc:
+            console.print(f"[red]Error:[/red] {escape(str(exc))}")
+            raise click.Abort() from exc
+        return self.warehouse
 
     def begin(self) -> None:
         """Before the first file of a restore that brings back the warehouse (raises OSError)."""
@@ -288,11 +341,13 @@ def is_safe_member_path(rel_path: str, *, windows: bool = os.name == "nt") -> bo
     """True if every part of *rel_path* is an ordinary file name on this system.
 
     ``..`` is refused everywhere: it passes the prefix check of :func:`is_backup_member`
-    and then points somewhere else.  On Windows, names the system would reject, rewrite
-    or open as something other than that file are refused too.
+    and then points somewhere else.  So are empty and ``.`` parts (``data/./warehouse.duckdb``
+    is the warehouse under a name no check would recognise; Dango never writes them).  On
+    Windows, names the system would reject, rewrite or open as something other than that file
+    are refused too.
     """
     parts = rel_path.split("/")
-    if ".." in parts:
+    if ".." in parts or "." in parts or "" in parts:
         return False
     return not windows or not any(
         _WINDOWS_FORBIDDEN.intersection(part)
@@ -305,3 +360,129 @@ def is_safe_member_path(rel_path: str, *, windows: bool = os.name == "nt") -> bo
 def is_inside(dest: PurePath, root: PurePath) -> bool:
     """True if resolved path *dest* is below resolved path *root* (case as the system treats it)."""
     return root in dest.parents
+
+
+# --- names that are one file on this disk -----------------------------------------------------
+
+
+class NameClashError(Exception):
+    """Archive members that this disk would write to one file; raised before anything changes."""
+
+
+def _name_key(rel_path: str) -> str:
+    """Loose form of *rel_path*: two names a disk may treat as one file have the same key.
+
+    It only picks candidates (a superset: case and Unicode form folded); :func:`same_destination`
+    asks the disk itself.
+    """
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", rel_path).casefold())
+
+
+def _names_collide(directory: Path, x: str, y: str) -> bool:
+    """True if this disk treats file names *x* and *y* in *directory* as the same name.
+
+    Asks the disk: a probe file named after *x* is created in the nearest existing folder and
+    looked up under *y*, then removed.  Case and Unicode-form rules differ between disks (and on
+    Windows between folders), so no rule is assumed.  When the probe cannot be made (read-only
+    folder, name too long) the answer is True: the caller then treats both names as one file,
+    which is the safe side.
+    """
+    folder = directory
+    while not folder.is_dir():
+        if folder.parent == folder:
+            return True
+        folder = folder.parent
+    try:
+        fd, made = tempfile.mkstemp(prefix=".dango-name-probe-", suffix=f"-{x}", dir=folder)
+    except (OSError, ValueError):
+        return True
+    os.close(fd)
+    try:
+        stem = made[: len(made) - len(x)]
+        return os.path.lexists(stem + y)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(made)
+
+
+def same_destination(project_root: Path, a: str, b: str) -> bool:
+    """True if project-relative paths *a* and *b* (``/``-separated) name one file on this disk.
+
+    Equal names always do.  Names that differ only in letter case or Unicode form do where the
+    disk ignores that difference (macOS and Windows by default), whether or not the file exists.
+    """
+    if a == b:
+        return True
+    parts_a, parts_b = a.split("/"), b.split("/")
+    if len(parts_a) != len(parts_b) or _name_key(a) != _name_key(b):
+        return False
+    folder = project_root
+    for x, y in zip(parts_a, parts_b, strict=True):
+        if x != y and not _names_collide(folder, x, y):
+            return False
+        folder = folder / x
+    return True
+
+
+def _short_name_of(project_root: Path, rel: str, target: str) -> bool:
+    """True if *rel* is a Windows 8.3 short name (``WAREHO~1.DUC``) of existing file *target*.
+
+    Such a name has a ``~`` and is the same file (same file id), though it has no name in common.
+    """
+    if "~" not in rel.rsplit("/", 1)[-1]:
+        return False
+    try:
+        a, b = os.lstat(project_root / rel), os.lstat(project_root / target)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def warehouse_names(project_root: Path, rel_paths: list[str], warehouse: str) -> set[str]:
+    """The names among *rel_paths* that write the warehouse *warehouse* on this disk."""
+    key = _name_key(warehouse)
+    return {
+        rel
+        for rel in set(rel_paths)
+        if rel == warehouse
+        or (_name_key(rel) == key and same_destination(project_root, rel, warehouse))
+        or _short_name_of(project_root, rel, warehouse)
+    }
+
+
+def refuse_name_clashes(project_root: Path, rel_paths: list[str]) -> None:
+    """Raise :class:`NameClashError` if two different names in *rel_paths* are one file here.
+
+    A restore would write both, one after the other, and keep only the last: a silent loss of
+    the other.  Exact repeats of one name are not a clash (the archive simply holds it twice).
+    """
+    groups: dict[str, set[str]] = {}
+    for rel in rel_paths:
+        groups.setdefault(_name_key(rel), set()).add(rel)
+    clashes: list[list[str]] = []
+    for names in groups.values():
+        ordered = sorted(names)
+        clash = {
+            n
+            for i, x in enumerate(ordered)
+            for y in ordered[i + 1 :]
+            if same_destination(project_root, x, y)
+            for n in (x, y)
+        }
+        if clash:
+            clashes.append(sorted(clash))
+    if clashes:
+        raise name_clash_error(clashes)
+
+
+def name_clash_error(clashes: list[list[str]]) -> NameClashError:
+    """The refusal for archive names that are one file on this disk, with what to do instead."""
+    listed = "; ".join(", ".join(group) for group in clashes)
+    return NameClashError(
+        "The archive holds names that this disk treats as one file (they differ only in letter "
+        f"case or accents, or one is the other's short name): {listed}. Only one of them could "
+        "be kept. A backup made on a Linux server can hold such names. Nothing was restored. "
+        "To restore it here, unpack the archive, rename or remove one of each group, and pack "
+        "and restore it again; or restore it to the server with `dango remote backup restore "
+        "<archive> --from-local`."
+    )
