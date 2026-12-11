@@ -257,3 +257,21 @@ def test_the_loader_and_the_route_agree_on_a_files_key(tmp_path: Path) -> None:
     assert resp.status_code == 200
     assert _keyed_rows(root) == {}
     assert _live(root) == {}
+
+
+def test_a_broken_link_says_its_rows_were_kept_only_when_it_has_rows(tmp_path: Path) -> None:
+    # b/c.csv is a link that cannot be followed and was never loaded; a/c.csv (same name) was
+    root = _fresh(tmp_path)
+    _write(root / "src" / "a" / "c.csv", "id,name\n1,x\n")
+    _write(root / "src" / "b" / "d.csv", "id,name\n2,y\n")
+    assert _sync(root)["status"] == "success"
+    _link(root / "src" / "b" / "c.csv", root / "nowhere.csv")
+    os.unlink(root / "src" / "b" / "d.csv")
+    _link(root / "src" / "b" / "d.csv", root / "nowhere.csv")  # loaded, now a broken link
+
+    result = _sync(root)
+
+    reasons = {f["file"]: f["reason"] for f in result["failed_files"]}
+    assert "kept" not in reasons["c.csv"]
+    assert "its earlier rows were kept" in reasons["d.csv"]
+    assert _keyed_rows(root) == {"a/c.csv": 1, "b/d.csv": 1}

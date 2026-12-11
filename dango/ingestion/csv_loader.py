@@ -370,21 +370,20 @@ class CSVLoader:
         # folder setting changed): no listing of this source picks it up again, so the current
         # file of its name replaces its rows like a moved file (`replaces` below).
         prev_loaded = conn.execute(
-            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
+            "SELECT file_path, file_key FROM _dango_file_metadata "
+            "WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
         ).fetchall()
         current_set = set(current_files)
         current_keys = {self._key(f) for f in current_files}
         loaded_paths = {r[0] for r in prev_loaded}
         # A link that cannot be followed is named in the result (a full refresh must not swap
-        # it away); a lock file is only noted
-        loaded_names = {os.path.basename(p) for p in loaded_paths}
+        # it away); a lock file is only noted. Its own rows (by its key) stay.
+        loaded_keys = {key or self._key(path) for path, key in prev_loaded}
         for left_out, why in listing.failed.items():
-            kept_rows = (
-                "; its earlier rows were kept" if os.path.basename(left_out) in loaded_names else ""
-            )
+            kept_rows = "; its earlier rows were kept" if self._key(left_out) in loaded_keys else ""
             self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
-        for (old_path,) in prev_loaded:
+        for old_path, _key in prev_loaded:
             if (
                 old_path not in current_set
                 and self._key(old_path) not in current_keys
