@@ -141,7 +141,8 @@ def test_a_folder_name_is_compared_the_way_the_file_system_does(
 ) -> None:
     from dango.ingestion.file_listing import matches_pattern
 
-    assert not matches_pattern(("sub", "c.csv"), "Sub/*.csv")  # case-sensitive file systems
+    monkeypatch.setattr(os.path, "normcase", str)  # case-sensitive file systems
+    assert not matches_pattern(("sub", "c.csv"), "Sub/*.csv")
     monkeypatch.setattr(os.path, "normcase", str.lower)  # what Windows does
     assert matches_pattern(("sub", "c.csv"), "Sub/*.csv")
 
