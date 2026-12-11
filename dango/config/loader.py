@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from pydantic import ValidationError
+from pydantic import AliasChoices, BaseModel, ValidationError
 
 from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import format_structured_error
@@ -49,7 +49,7 @@ def _known_project_data(data: dict[str, Any]) -> dict[str, Any]:
         if value is None:
             continue
         try:
-            known[section] = model(**value).model_dump(mode="json", exclude_none=False)
+            known[section] = _dump_known(model(**value))
         except Exception:
             known[section] = {}
     return known
@@ -57,7 +57,35 @@ def _known_project_data(data: dict[str, Any]) -> dict[str, Any]:
 
 def _known_sources_data(data: dict[str, Any]) -> dict[str, Any]:
     """sources.yml as Dango's models read it."""
-    return SourcesConfig(**data).model_dump(mode="json", exclude_none=False)
+    return _dump_known(SourcesConfig(**data))
+
+
+def _dump_known(model: BaseModel) -> dict[str, Any]:
+    """*model* as a dict, with each field's validation aliases (Slack's `token_env`, `channels`)
+    listed beside its name: a file that uses an alias keeps the setting, under the field name."""
+    dumped: dict[str, Any] = model.model_dump(mode="json", exclude_none=False)
+    _add_alias_keys(model, dumped)
+    return dumped
+
+
+def _add_alias_keys(model: Any, dumped: Any) -> None:
+    if isinstance(model, BaseModel) and isinstance(dumped, dict):
+        for name, field in type(model).model_fields.items():
+            if name not in dumped:
+                continue
+            alias = field.validation_alias
+            choices: list[Any] = list(alias.choices) if isinstance(alias, AliasChoices) else [alias]
+            for choice in choices:
+                if isinstance(choice, str) and choice not in dumped:
+                    dumped[choice] = dumped[name]
+            _add_alias_keys(getattr(model, name, None), dumped[name])
+    elif isinstance(model, list) and isinstance(dumped, list):
+        for item, item_dump in zip(model, dumped, strict=False):
+            _add_alias_keys(item, item_dump)
+    elif isinstance(model, dict) and isinstance(dumped, dict):
+        for key, value in model.items():
+            if key in dumped:
+                _add_alias_keys(value, dumped[key])
 
 
 class ConfigLoader:
