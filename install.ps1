@@ -565,6 +565,17 @@ function Update-Dango {
     Write-Host ""
 }
 
+# After a global install that another dango on PATH shadows: say how to run the new one
+function Write-ShadowedDangoNote {
+    if ($script:ShadowedDango) {
+        Write-Warning-Message "Other PowerShell windows may still run the older 'dango':"
+        Write-Host "  $($script:ShadowedDango)"
+        Write-Host "Remove that install, or run the new one by its full path:"
+        Write-Host "  & `"$($script:DangoExe)`"" -ForegroundColor Yellow
+        Write-Host ""
+    }
+}
+
 # Function to install Dango globally
 function Install-DangoGlobal {
     param([string]$PythonCmd)
@@ -610,8 +621,21 @@ function Install-DangoGlobal {
 
     # Check if dango command is accessible BEFORE we modify PATH
     $dangoWasInPath = $false
-    if (Get-Command dango -ErrorAction SilentlyContinue) {
+    $found = Get-Command dango -ErrorAction SilentlyContinue
+    if ($found) {
         $dangoWasInPath = $true
+        # An older dango earlier on PATH (another Python, pipx) would answer instead of the one
+        # just installed. If pip found Dango already installed elsewhere, DangoExe does not exist.
+        if ((Test-Path $script:DangoExe) -and $found.Source -and
+            ([IO.Path]::GetFullPath($found.Source) -ne [IO.Path]::GetFullPath($script:DangoExe))) {
+            $script:ShadowedDango = $found.Source
+            Write-Warning-Message "A different 'dango' is earlier on your PATH"
+            Write-Host "  Just installed: $($script:DangoExe)"
+            Write-Host "  On your PATH:   $($script:ShadowedDango)"
+            Write-Host ""
+            # This window (and 'dango init' below) uses the new install
+            $env:Path = "$userScriptsDir;$env:Path"
+        }
     }
 
     # If dango already in PATH, we're done
@@ -825,8 +849,10 @@ function Write-GlobalSuccess {
     Write-Host "            # Start platform (opens http://localhost:8800)"
     Write-Host ""
 
+    Write-ShadowedDangoNote
+
     # Only show "no activation needed" if PATH didn't need to be added
-    if ($script:PathWasAdded -ne $true) {
+    if ($script:PathWasAdded -ne $true -and -not $script:ShadowedDango) {
         Write-Host "No activation needed - 'dango' command works from anywhere!" -ForegroundColor Green
         Write-Host ""
     }
@@ -910,6 +936,7 @@ function Main {
                     Write-Host ""
                     Write-Host "[OK] Dango is installed!" -ForegroundColor Green
                     Write-Host ""
+                    Write-ShadowedDangoNote
 
                     # Show restart warning if PATH was added
                     if ($script:PathWasAdded -eq $true) {

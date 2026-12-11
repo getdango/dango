@@ -385,6 +385,12 @@ class SourceWizard:
                         console.print(
                             f"[green]✅ Added {added} analysis monitor(s) to monitors.yml[/green]"
                         )
+            except KeyboardInterrupt:
+                # The source is already saved: only this extra step is skipped
+                console.print(
+                    f"\n[yellow]Skipped automatic analysis. '{source_name}' is already saved "
+                    "in sources.yml.[/yellow]"
+                )
             except Exception:
                 pass  # Never block source add
 
@@ -440,6 +446,7 @@ class SourceWizard:
             return True
 
         except KeyboardInterrupt:
+            # Every question raises this (inquirer is told not to swallow it)
             console.print("\n\n[yellow]Wizard cancelled[/yellow]")
             return False
         except click.Abort:
@@ -501,7 +508,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or answers["source"] == "← Cancel":
             return None
 
@@ -553,7 +562,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or answers["category"] == "← Back":
             return None
 
@@ -594,7 +605,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or answers["source"] == "← Back":
             return None
 
@@ -638,9 +651,11 @@ class SourceWizard:
                 default=defaults,
             ),
         ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
-            return defaults  # Ctrl+C during selection — use defaults
+            return defaults
         return answers.get("resources", defaults) or defaults
 
     def _show_source_info(self, metadata: dict[str, Any]) -> None:
@@ -715,7 +730,9 @@ class SourceWizard:
                         carousel=True,
                     )
                 ]
-                answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+                answers = inquirer.prompt(
+                    questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not answers:
                     return "cancel"
 
@@ -762,7 +779,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return "cancel"
 
@@ -833,7 +852,9 @@ class SourceWizard:
                     carousel=True,
                 )
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return "cancel"
 
@@ -883,7 +904,9 @@ class SourceWizard:
                 )
             ]
 
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
 
@@ -978,7 +1001,9 @@ class SourceWizard:
                 message="Source name (e.g., my_api, shopify_orders)",
             )
         ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return False
         source_name = answers["source_name"].strip().lower()
@@ -1111,7 +1136,9 @@ def {module_name}_resource(api_key: str):
             )
         ]
         while True:  # re-ask until the base URL is usable
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             if answers["base_url"].strip().lower() == "back":
@@ -1140,7 +1167,9 @@ def {module_name}_resource(api_key: str):
                 choices=auth_choices,
             )
         ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return None
         auth_type = answers["auth_type"]
@@ -1161,7 +1190,9 @@ def {module_name}_resource(api_key: str):
                     default=default_env,
                 )
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["auth_token_env"] = answers["auth_token_env"].strip()
@@ -1189,7 +1220,9 @@ def {module_name}_resource(api_key: str):
                     choices=[("Header", "header"), ("Query parameter", "query")],
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["auth_token_env"] = answers["auth_token_env"].strip()
@@ -1215,7 +1248,9 @@ def {module_name}_resource(api_key: str):
                     default=default_pass_env,
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["basic_username_env"] = answers["basic_username_env"].strip()
@@ -1256,7 +1291,9 @@ def {module_name}_resource(api_key: str):
                     default=default_secret_env,
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["access_token_url"] = answers["access_token_url"].strip()
@@ -1299,7 +1336,9 @@ def {module_name}_resource(api_key: str):
                     default=default_env,
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["auth_header_name"] = answers["auth_header_name"].strip()
@@ -1323,7 +1362,9 @@ def {module_name}_resource(api_key: str):
                     inquirer.Text("header_name", message="Header name"),
                     inquirer.Text("header_value", message="Header value"),
                 ]
-                hdr_answers = inquirer.prompt(hdr_questions, theme=themes.GreenPassion())
+                hdr_answers = inquirer.prompt(
+                    hdr_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not hdr_answers:  # Ctrl+C → stop collecting headers
                     break
                 h_name = hdr_answers["header_name"].strip()
@@ -1391,7 +1432,9 @@ def {module_name}_resource(api_key: str):
                     message="Resource name (table name in DuckDB)",
                 ),
             ]
-            answers = inquirer.prompt(ep_questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                ep_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             path = answers["path"].strip()
@@ -1406,7 +1449,9 @@ def {module_name}_resource(api_key: str):
                         inquirer.Text("param_name", message="Parameter name"),
                         inquirer.Text("param_value", message="Parameter value"),
                     ]
-                    qp_answers = inquirer.prompt(qp_questions, theme=themes.GreenPassion())
+                    qp_answers = inquirer.prompt(
+                        qp_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                    )
                     if not qp_answers:  # Ctrl+C → stop collecting params
                         break
                     p_name = qp_answers["param_name"].strip()
@@ -1435,7 +1480,9 @@ def {module_name}_resource(api_key: str):
                     choices=paginator_choices,
                 )
             ]
-            pag_answers = inquirer.prompt(pag_questions, theme=themes.GreenPassion())
+            pag_answers = inquirer.prompt(
+                pag_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not pag_answers:
                 return None
             pag_type = pag_answers["paginator_type"]
@@ -1573,7 +1620,9 @@ def {module_name}_resource(api_key: str):
                     message=f"{description} (saved to .env as {env_var_name})",
                 )
             ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or not answers["value"]:
             return None
 
@@ -1962,7 +2011,9 @@ def {module_name}_resource(api_key: str):
                         default="Sheet1",
                     )
                 ]
-                answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+                answers = inquirer.prompt(
+                    questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not answers:
                     return None
                 # Parse comma-separated input into list
@@ -1990,7 +2041,9 @@ def {module_name}_resource(api_key: str):
                         default=[sheets[0]] if sheets else [],  # Default to first sheet
                     )
                 ]
-                answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+                answers = inquirer.prompt(
+                    questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not answers:
                     return None
 
@@ -2014,7 +2067,9 @@ def {module_name}_resource(api_key: str):
                         ],
                     )
                 ]
-                confirm_answers = inquirer.prompt(confirm_questions, theme=themes.GreenPassion())
+                confirm_answers = inquirer.prompt(
+                    confirm_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not confirm_answers:
                     return None
 
@@ -2070,7 +2125,9 @@ def {module_name}_resource(api_key: str):
                 )
             ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return None  # User cancelled (Ctrl+C) - always abort
 
@@ -2112,6 +2169,7 @@ def {module_name}_resource(api_key: str):
                     retry = inquirer.prompt(
                         [inquirer.Text(param_name, message=prompt)],
                         theme=themes.GreenPassion(),
+                        raise_keyboard_interrupt=True,
                     )
                     if not retry:
                         return None
@@ -2131,6 +2189,7 @@ def {module_name}_resource(api_key: str):
                     retry = inquirer.prompt(
                         [inquirer.Text(param_name, message=prompt)],
                         theme=themes.GreenPassion(),
+                        raise_keyboard_interrupt=True,
                     )
                     if not retry:
                         return None
@@ -2430,7 +2489,9 @@ def {module_name}_resource(api_key: str):
                     default="Keep the existing data, fail the sync, and alert you (recommended)",
                 )
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if answers and answers["empty_sync_choice"].startswith("Replace"):
                 source_config["empty_sync_policy"] = "allow"
             else:

@@ -8,13 +8,17 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-# What Dango itself writes to .dango/backups (1.0.14 and later; both keep the Metabase config
-# without its administrator password): a folder made by `dango upgrade`, an archive made by
-# `dango backup restore` (named with a random part, so two restores never share a name) and
-# that archive while it is still being written.
+# What Dango itself writes to .dango/backups, none of which holds an unprotected Metabase
+# administrator password: a folder made by `dango upgrade`, an archive made by `dango backup
+# restore` (named with a random part, so two restores never share a name), that archive while
+# it is still being written, the files `dango init --force` replaced and the replaced SSH
+# keys. These can be the only copy of what they hold. The comment copies count as Dango's
+# too (see `_unknown_entries`).
 _OWN_COPIES = (
     re.compile(r"pre-upgrade-\d{8}T\d{6}Z(-[0-9a-f]{6})?"),
     re.compile(r"pre-restore-\d{8}-\d{6}-[a-z0-9_]{8}\.tar\.gz(\.\d+\.part|\.part)?"),
+    re.compile(r"init-force-\d{8}T\d{6}Z(-[0-9a-f]{6})?"),
+    re.compile(r"ssh-keys"),
 )
 
 
@@ -40,8 +44,8 @@ def _is_own_copy(name: str) -> bool:
 def _unknown_entries(backup_dir: Path) -> list[Path]:
     """What to report for ``.dango/backups``: nothing when Dango made everything in it (the
     comment copies count as Dango's), the folder when it is empty or holds none of Dango's
-    upgrade and restore copies, else only the entries that are not Dango's own, so a warning
-    never names a copy Dango made."""
+    other copies, else only the entries that are not Dango's own, so a warning never names
+    one of those copies."""
     try:
         entries = sorted(backup_dir.iterdir())
     except OSError:

@@ -48,7 +48,9 @@ def _get_dbt_executable() -> str:
     Get the path to the dbt executable.
 
     Prefers the dbt installed beside the running Python interpreter (the
-    project's own environment), then a dbt found on PATH, then bare 'dbt'.
+    project's own environment), then the script the installed dbt-core package
+    wrote (outside a virtual environment it is in a scripts folder that may not
+    be on PATH), then a dbt found on PATH, then bare 'dbt'.
 
     Returns:
         Path to dbt executable
@@ -58,11 +60,32 @@ def _get_dbt_executable() -> str:
     if dbt_path.is_file():
         return str(dbt_path)
 
+    installed = _installed_dbt_script(name)
+    if installed:
+        return installed
+
     found = shutil.which("dbt")
     if found:
         return found
 
     return "dbt"
+
+
+def _installed_dbt_script(name: str) -> str | None:
+    """The *name* script listed in the installed dbt-core package's own files, if it exists."""
+    from importlib import metadata
+
+    try:
+        dist = metadata.distribution("dbt-core")
+    except metadata.PackageNotFoundError:
+        return None
+    for file in dist.files or []:
+        # Outside the package folder only: dbt-core has modules of its own named like this.
+        if file.name == name and file.parts[0] == "..":
+            script = Path(os.path.normpath(str(dist.locate_file(file))))
+            if script.is_file():
+                return str(script)
+    return None
 
 
 def _is_corruption_text(output_lower: str) -> bool:

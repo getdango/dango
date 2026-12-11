@@ -187,9 +187,12 @@ def start_docker_services(project_root: Path) -> None:
 
         if ports_still_in_use:
             port_list = ", ".join(f"{p} ({s})" for p, s in ports_still_in_use)
+            from dango.cli.helpers.start_guard import port_cleanup_lines
+
+            advice = port_cleanup_lines([p for p, _ in ports_still_in_use])
             raise RuntimeError(
-                f"Required ports are still in use after cleanup: {port_list}. "
-                "Run: lsof -ti:<port> | xargs kill -9"
+                f"Required ports are still in use after cleanup: {port_list}.\n"
+                "To free them:\n  " + "\n  ".join(advice)
             )
 
     # Regenerate docker-compose.yml from current config before starting --

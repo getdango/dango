@@ -161,7 +161,9 @@ def ask_date_formats(
             choices=choices,
             default="keep",
         )
-        answers = inquirer.prompt([question], theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            [question], theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         fmt = columns.formats.get((answers or {}).get("order", "keep"))
         if fmt:
             chosen[_SETTINGS[kind]] = fmt

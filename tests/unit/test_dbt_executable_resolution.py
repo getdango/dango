@@ -37,6 +37,11 @@ def _ok(*_a: object, **_k: object) -> SimpleNamespace:
 
 @pytest.mark.unit
 class TestGetDbtExecutable:
+    @pytest.fixture(autouse=True)
+    def _no_installed_script(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """No dbt-core script outside the interpreter's folder (its own tests cover that)."""
+        monkeypatch.setattr("dango.transformation._installed_dbt_script", lambda _name: None)
+
     def test_prefers_sibling_of_interpreter(self, venv_bin: Path) -> None:
         assert _get_dbt_executable() == str(venv_bin / DBT_NAME)
 

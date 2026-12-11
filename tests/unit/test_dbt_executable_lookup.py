@@ -43,6 +43,8 @@ def _setup(monkeypatch, bin_dir: Path, os_name: str, which: str | None) -> None:
     monkeypatch.setattr("sys.executable", str(bin_dir / "python"))
     monkeypatch.setattr("dango.transformation.os", _FakeOs(os_name))
     monkeypatch.setattr(shutil, "which", lambda _name: which)
+    # no dbt-core script outside the interpreter's folder (see test_dbt_executable_installed.py)
+    monkeypatch.setattr("dango.transformation._installed_dbt_script", lambda _name: None)
 
 
 def _init_argv0(tmp_path: Path) -> str:
