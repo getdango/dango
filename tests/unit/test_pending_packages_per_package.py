@@ -9,6 +9,9 @@ Real dlt + DuckDB, both sync methods.
 
 from __future__ import annotations
 
+import time
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -132,14 +135,23 @@ def first_listing_fails() -> Any:
     return patch.object(dlt_runner, "_pending_package_ids", side_effect=listing)
 
 
+def ids_unknown() -> Any:
+    """dlt does not say which load ids this run's extract made."""
+    return patch.object(dlt_runner, "run_load_ids", return_value=None)
+
+
 @pytest.mark.parametrize("method", METHODS)
-def test_a_failed_first_listing_does_not_drop_an_older_package(tmp_path: Any, method: str):
+@pytest.mark.parametrize("told_by", ["load ids", "clock"])
+def test_a_failed_first_listing_does_not_drop_an_older_package(
+    tmp_path: Any, method: str, told_by: str
+):
+    """This run's packages are told apart by the load ids its extract made; by time only without."""
     runner = DltPipelineRunner(tmp_path)
     assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
     failed_at("load", runner, method, shop([1, 2, 3], facts=5))  # facts 4 and 5 wait
     older = pending()
 
-    with first_listing_fails():
+    with first_listing_fails(), ids_unknown() if told_by == "clock" else nullcontext():
         result = sync(runner, method, NAME, shop([], facts=5))
 
     refused_as_empty(result)
@@ -150,21 +162,58 @@ def test_a_failed_first_listing_does_not_drop_an_older_package(tmp_path: Any, me
 
 
 @pytest.mark.parametrize("method", METHODS)
-def test_when_no_listing_works_nothing_is_dropped(tmp_path: Any, method: str):
-    """This run's packages cannot be told apart: all stay, with the state that matches them."""
+def test_a_clock_step_does_not_mix_up_this_runs_package(tmp_path: Any, method: str):
+    """The clock 2 minutes ahead at the run's start: this run's package is still known as its own."""
+    runner = DltPipelineRunner(tmp_path)
+    assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
+    ahead = SimpleNamespace(time=lambda: time.time() + 120, sleep=time.sleep)
+
+    with first_listing_fails(), patch.object(dlt_runner, "time", ahead):
+        result = sync(runner, method, NAME, shop([], facts=5))  # facts 4 and 5 are new
+
+    refused_as_empty(result)
+    assert pending() == []
+    assert sync(runner, method, NAME, shop([1, 2, 3], facts=5))["status"] == "success"
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5]  # once
+    assert ids(runner, NAME, "dims") == [1, 2, 3]
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_when_no_listing_works_this_runs_package_is_still_dropped(tmp_path: Any, method: str):
+    """Deleted by its load ids (no listing needed) and the state put back; the older one stays."""
     runner = DltPipelineRunner(tmp_path)
     assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
     failed_at("load", runner, method, shop([1, 2, 3], facts=5))
     older = pending()
 
     with patch.object(dlt_runner, "_pending_package_ids", return_value=None):
-        result = sync(runner, method, NAME, shop([], facts=5))
+        result = sync(runner, method, NAME, shop([], facts=6))  # facts 6 is new
+
+    refused_as_empty(result)
+    assert pending() == older
+    # a later run that leaves dims out must not load an emptying package of the refused run
+    narrowed = sync(runner, method, NAME, shop([], facts=6).with_resources("facts"))
+    assert narrowed["status"] == "success", narrowed.get("error")
+    assert ids(runner, NAME, "dims") == [1, 2, 3]
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6]  # each once
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_when_nothing_can_be_dropped_the_package_and_its_state_stay(tmp_path: Any, method: str):
+    """No listing and no load ids: nothing is dropped and the new state stays (they match)."""
+    runner = DltPipelineRunner(tmp_path)
+    assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
+    failed_at("load", runner, method, shop([1, 2, 3], facts=5))
+    older = pending()
+
+    with patch.object(dlt_runner, "_pending_package_ids", return_value=None), ids_unknown():
+        result = sync(runner, method, NAME, shop([], facts=6))  # facts 6 is new
 
     refused_as_empty(result)
     assert set(older) < set(pending())
     assert ids(runner, NAME, "dims") == [1, 2, 3]
-    assert sync(runner, method, NAME, shop([1, 2, 3], facts=5))["status"] == "success"
-    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5]  # loaded once
+    assert sync(runner, method, NAME, shop([1, 2, 3], facts=6))["status"] == "success"
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6]  # each once: the state matched
     assert ids(runner, NAME, "dims") == [1, 2, 3]
 
 
