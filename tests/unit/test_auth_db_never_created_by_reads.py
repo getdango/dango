@@ -8,6 +8,7 @@ leave an empty database behind (seen once as a flaky ``test_ws_revocation`` run 
 from __future__ import annotations
 
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -39,7 +40,21 @@ def test_a_lookup_on_a_missing_database_creates_nothing(tmp_path: Path) -> None:
     assert not db_path.exists()
 
 
-@pytest.mark.parametrize("folder", ["plain", "with space", "hash#and?query", "pct%20sign"])
+@pytest.mark.parametrize(
+    "folder",
+    [
+        "plain",
+        "with space",
+        "hash#and&amp",
+        "pct%20sign",
+        pytest.param(
+            "question?mark",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="'?' is not allowed in Windows file names"
+            ),
+        ),
+    ],
+)
 def test_an_existing_database_still_opens(tmp_path: Path, folder: str) -> None:
     db_path = tmp_path / folder / "auth.db"
     db_path.parent.mkdir()
