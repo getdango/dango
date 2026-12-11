@@ -275,3 +275,25 @@ def test_a_broken_link_says_its_rows_were_kept_only_when_it_has_rows(tmp_path: P
     assert "kept" not in reasons["c.csv"]
     assert "its earlier rows were kept" in reasons["d.csv"]
     assert _keyed_rows(root) == {"a/c.csv": 1, "b/d.csv": 1}
+
+
+def test_a_delete_spelled_in_another_letter_case_never_succeeds_with_the_rows_left(
+    tmp_path: Path,
+) -> None:
+    """``Sub/C.csv`` for ``sub/c.csv``: where the request reaches the file (Windows, whose paths
+    compare without case), the delete takes the rows of the key the loader gave the file;
+    elsewhere it is refused or not found, with the file and its rows kept."""
+    root = _fresh_in(tmp_path / "p")
+    _write(root / "src" / "sub" / "c.csv", "id,name\n1,x\n")
+    assert _sync(root)["status"] == "success"
+
+    resp = _delete(_client_for(root), root / "src" / "Sub" / "C.csv")
+
+    if resp.status_code == 200:
+        assert not (root / "src" / "sub" / "c.csv").exists()
+        assert _keyed_rows(root) == {}
+        assert _live(root) == {}
+    else:
+        assert resp.status_code in (403, 404), resp.text
+        assert (root / "src" / "sub" / "c.csv").exists()
+        assert _keyed_rows(root) == {"sub/c.csv": 1}

@@ -142,8 +142,10 @@ def check_deletable_source_file(
     # The entry itself must be listed (a link by its own path), not only the file it points to
     if source_dir / relative not in matched:
         raise _refuse("This file is not one the source loads (directory and file pattern)")
-
-    return DeletableFile(path=entry, key="/".join(relative.parts))
+    # The key as the loader made it: the listing's spelling (a request in another letter case
+    # reaches the file where paths compare without case, as on Windows)
+    listed = next(match for match in matched if match == source_dir / relative)
+    return DeletableFile(path=entry, key="/".join(listed.relative_to(source_dir).parts))
 
 
 def _location(path: str | Path) -> str:
