@@ -81,6 +81,20 @@ def assert_refused(summary: dict[str, Any], schema: str = "raw_a_staging", name:
     return error
 
 
+def last_values(name: str = "a") -> list[Any]:
+    """Every incremental `last_value` in the pipeline's local dlt state."""
+    found: list[Any] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            found.extend(v for k, v in node.items() if k == "last_value")
+            for value in node.values():
+                walk(value)
+
+    walk(dlt.attach(name).state)
+    return found
+
+
 def pending(name: str = "a") -> list[str]:
     pipeline = dlt.attach(name)
     return [*pipeline.list_extracted_load_packages(), *pipeline.list_normalized_load_packages()]
@@ -172,6 +186,23 @@ class TestAMergeSyncIsRefused:
         assert merge(root, method)["success_sources"] == ["a"]
 
         assert ids_in(root, "raw_a") == ONE_TO_FIVE
+
+    def test_when_the_package_cannot_be_deleted_it_and_its_state_stay(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        """Putting the old state back while the package stays would load rows 4-6 twice."""
+        root = project(tmp_path, "p", entry_of(method, "a"))
+        assert merge(root, method, rows={"a": 3})["success_sources"] == ["a"]
+        plant(root, "raw_a_staging", ["mine"])
+        with patch("dango.ingestion.dlt_runner._waiting_storages", side_effect=OSError("locked")):
+            assert_refused(merge(root, method, rows={"a": 6}))
+        assert len(pending()) == 1
+        assert last_values() == [6]  # the state that matches the kept package
+        drop(root)
+
+        assert merge(root, method, rows={"a": 6})["success_sources"] == ["a"]
+
+        assert ids_in(root, "raw_a") == [1, 2, 3, 4, 5, 6]  # each once
 
     def test_the_other_sources_still_run(self, tmp_path: Path, method: str) -> None:
         root = project(tmp_path, "p", entry_of(method, "a"), entry_of(method, "b"))

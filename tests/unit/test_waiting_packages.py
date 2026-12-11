@@ -166,6 +166,16 @@ def test_a_listing_that_fails_makes_the_plan_unreadable():
     assert "dango sync s --full-refresh" in message
     assert "--allow-empty-replace" in message
 
+    # this run's own normalize counts still name a selected table it empties
+    metric = type("M", (), {"items_count": 0})()
+    norm = type("N", (), {"metrics": {"2.0": [{"table_metrics": {"dims": metric}}]}})()
+    plan = read_load_plan(Broken(), norm, ["dims"])
+    assert plan.unreadable and plan.after == {"dims": 0}
+    message = load_refusal(plan, "s", {"dims": 3}, {"dims"})
+    assert message is not None
+    assert message.startswith("Sync would truncate 1 table(s) with existing data:\n  - dims: 3")
+    assert "Could not read the data waiting to load" in message
+
 
 def test_refusal_text_keeps_the_old_text_for_selected_tables():
     plan = LoadPlan(after={"dims": 0, "other": 0, "odd": None}, writer={"other": "others"})

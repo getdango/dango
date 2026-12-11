@@ -230,7 +230,12 @@ def read_load_plan(pipeline: Any, norm_info: Any = None, tables: Iterable[str] =
                     plan.after[name] = count
     except Exception as exc:
         logger.debug("waiting_packages_unreadable", error_type=type(exc).__name__)
-        plan.unreadable = True
+        # What this run's own normalize step counted still decides the tables it selects
+        fallback: dict[str, int | None] = {}
+        for counts in known.values():
+            for name, count in counts.items():
+                fallback[name] = (fallback.get(name) or 0) + count
+        plan = LoadPlan(after=fallback, unreadable=True)
     return plan
 
 
@@ -284,8 +289,6 @@ def load_refusal(
     (`replace_protected_tables()`), which are refused as before when they would get no rows. Any
     other table with rows that a waiting package would empty is refused too.
     """
-    if plan.unreadable:
-        return unknown_message(source_name, []) if any(pre_counts.values()) else None
     selected = [
         (name, rows)
         for name, rows in pre_counts.items()
@@ -304,6 +307,11 @@ def load_refusal(
     parts = []
     if selected:
         parts.append(truncate_message(source_name, selected))
+    if plan.unreadable:
+        # only this run's counts are known: anything waiting may empty any table with rows
+        if any(pre_counts.values()):
+            parts.append(unknown_message(source_name, []))
+        return "\n".join(parts) or None
     if earlier:
         resources = sorted({plan.writer.get(name, name) for name, _rows in earlier})
         parts.append(waiting_message(source_name, earlier, resources))
