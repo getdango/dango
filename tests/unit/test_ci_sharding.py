@@ -128,3 +128,24 @@ def test_ci_shard_counts_and_result_job_agree(shard_job, result_job, check_name)
     assert last["if"] == f"always() && needs.{shard_job}.result != 'success'"
     assert "exit 1" in last["run"]
     assert f"--shards {total} " in _commands(result)
+
+
+def test_every_required_check_reports_on_a_merge_queue_entry() -> None:
+    """A required check that is skipped or never starts on `merge_group` breaks the queue."""
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    triggers = yaml.safe_load(text)[True]  # YAML 1.1 reads the key `on` as true
+    assert triggers["merge_group"] == {"types": ["checks_requested"]}
+
+    jobs = _jobs()
+    runs_on_merge_group = {
+        None,
+        "github.event_name != 'schedule'",
+        "always() && github.event_name != 'schedule'",
+    }
+    required = ("css", "lint", "type-check", "test", "security", "sast", "egress")
+    for job in (*required, "test-shard"):
+        assert jobs[job].get("if") in runs_on_merge_group, job
+    # Windows: the gate says yes to every event that is not a pull request.
+    assert 'if [ "$EVENT" != "pull_request" ]; then echo "run=true"' in _commands(
+        jobs["windows-gate"]
+    )

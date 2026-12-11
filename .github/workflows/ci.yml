@@ -7,12 +7,16 @@ on:
     # `labeled` lets adding the `windows` label start the Windows job (see windows-gate).
     types: [opened, synchronize, reopened, labeled]
     branches: [v1, main, 'v1.0.*']
+  # GitHub's merge queue, when a branch has it on: every required check must report here, or
+  # the queue waits for it until it times out. windows-gate runs the Windows job too.
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '17 3 * * *'  # nightly: Windows job only; every other job is skipped on schedule
   workflow_dispatch:
 
-# Superseded PR runs are cancelled. Pushes to integration branches, schedules, dispatches and
-# tag/release runs are never cancelled.
+# Superseded PR runs are cancelled. Pushes to integration branches, merge queue entries,
+# schedules, dispatches and tag/release runs are never cancelled.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
