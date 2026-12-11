@@ -90,6 +90,9 @@ SERVICE_PYTHON = f"cd / && runuser -u dango -- {VENV_PYTHON} -I"
 MAX_LOCAL_BACKUPS = 1
 #: Root-only parent of the generated per-restore upload, staging and scratch directories.
 RESTORE_STAGING_ROOT = RESTORE_PRIVATE_ROOT
+#: Name prefix of a restore's staging directory under RESTORE_STAGING_ROOT; the restart guard and
+#: ``dango remote repair`` look for copies holding it (``service_guard.STAGING_PATTERN``).
+RESTORE_STAGING_PREFIX = "dango-restore-staging"
 #: Parent of the private (``mktemp -d``, 0700) per-backup staging directories.
 BACKUP_STAGING_ROOT = "/tmp"
 #: Seconds one wait for a copy the client stopped waiting for may take before the restart guard
@@ -488,7 +491,8 @@ class RestoreFailedError(CloudProvisioningError):
     picks a safety backup) and, once the warehouse was replaced (its dlt state is moved aside just
     before), or when that cannot be known, the duplicate-rows warning.  *still_running*: the
     client stopped waiting for a server command that may still be running, so the site was left
-    stopped; *waited*: it waited for such a command to end before it started the site.
+    stopped (*guard_armed*: the restart guard will start it); *waited*: it waited for such a
+    command to end before it started the site.
     """
 
     def __init__(
@@ -500,6 +504,7 @@ class RestoreFailedError(CloudProvisioningError):
         partly_applied: bool = False,
         still_running: bool = False,
         waited: bool = False,
+        guard_armed: bool = True,
     ) -> None:
         self.safety_path = safety_path
         lead = str(cause).strip() or type(cause).__name__
@@ -516,11 +521,17 @@ class RestoreFailedError(CloudProvisioningError):
         else:
             notes.append("No safety backup was made before this restore.")
         if still_running:
+            repair = "`dango remote repair`, which refuses while that copy is still running"
             notes.append(
                 "The connection stopped while the server was copying files, so the server may "
                 "still be finishing that copy. The site was left stopped so that nothing writes "
-                "beside it: the server starts it again once the copy has ended (at least 10 "
-                "minutes from now), or run `dango remote repair` after that."
+                "beside it: "
+                + (
+                    "the server starts it again once the copy has ended (at least 10 minutes "
+                    f"from now), or run {repair}."
+                    if guard_armed
+                    else f"run {repair}, once the copy has ended."
+                )
             )
         elif waited:
             notes.append(
@@ -1155,7 +1166,7 @@ def restore_from_archive(
     # leaves the server untouched (no safety backup, services still running).
     # Generated, unique staging dir: independent of the archive's file name
     # and of the top-level directory name inside the archive.
-    staging = make_private_dir(ssh, "dango-restore-staging", service_access=True)
+    staging = make_private_dir(ssh, RESTORE_STAGING_PREFIX, service_access=True)
     _notify(on_progress, "extract_archive", "running")
     extract_checked_archive(
         ssh,
@@ -1399,6 +1410,7 @@ def restore_from_archive(
                     partly_applied=files_copied,
                     still_running=leave_stopped,
                     waited=waited and not leave_stopped,
+                    guard_armed=guard.armed,
                 )
                 if isinstance(exc, Exception):
                     raise failure from exc

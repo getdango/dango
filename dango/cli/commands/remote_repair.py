@@ -150,6 +150,12 @@ def remote_repair(ctx: click.Context) -> None:
     try:
         ssh.connect(cloud_cfg.droplet_ip)
         console.print(f"Connected to [bold]{cloud_cfg.droplet_ip}[/bold]\n")
+        from dango.platform.cloud.service_guard import restore_copy_refusal
+
+        refusal = restore_copy_refusal(ssh)  # never start the site beside a restore copy
+        if refusal:
+            console.print(f"[red]Refused:[/red] {escape(refusal)}")
+            raise SystemExit(1)
 
         issues_found = 0
 

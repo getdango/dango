@@ -800,6 +800,9 @@ tests:
     - "TestUpgradeGuard::test_guard_command_waits_while_upgrade_running"
     tests/unit/test_remote_recovery_review.py:
     - "TestRebuildCoverage::test_guard_waits_in_real_sh_while_spacy_download_runs"
+    tests/unit/test_remote_repair_restore_copy.py:
+    - test_the_busy_check_answers_without_waiting
+    - test_the_left_stopped_note_promises_a_restart_only_with_an_armed_guard
     tests/unit/test_restore_correctness.py:
     - test_a_backup_without_metabase_data_restores_without_a_volume
     - test_a_complete_archive_extracts

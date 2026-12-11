@@ -601,7 +601,9 @@ def backup_restore(ctx: click.Context, source: str, yes: bool, from_local: bool)
             # Run restore on the server
             # 900 s of silence at most: the server prints a blank line every 30 s while it works.
             result = ssh.exec_command(
-                keepalive(f"{ROOT_PYTHON} -c {shlex.quote(spaces_restore_script(key))}"),
+                # From /: root's Python never imports from the working directory.
+                "cd / && "
+                + keepalive(f"{ROOT_PYTHON} -c {shlex.quote(spaces_restore_script(key))}"),
                 timeout=900,
             )
 

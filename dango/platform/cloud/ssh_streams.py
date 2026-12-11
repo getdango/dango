@@ -24,7 +24,8 @@ def keepalive(command: str) -> str:
 
     The printer starts first, holds only stdout (and none of the command's own descriptors, such as
     a lock), and ends with the command, or within one interval of its shell being killed.  The
-    command's exit status is kept; anything it prints comes after nothing but blank lines.
+    command's exit status is kept, and its own lines are never split; blank lines may come before,
+    between or after them, so callers match output lines by content, not by position.
     """
     seconds = KEEPALIVE_SECONDS
     return (

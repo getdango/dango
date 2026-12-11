@@ -125,6 +125,42 @@ def fired_path(run_id: str) -> str:
     return f"{FIRED_DIR}/{GUARD_PREFIX}-fired-{run_id}"
 
 
+#: Exit status of :func:`copy_busy_cmd` while a restore copy holds its staging directory.
+COPY_BUSY_EXIT = 75
+
+
+def copy_busy_cmd(pattern: str) -> str:
+    """Shell command: exit :data:`COPY_BUSY_EXIT` at once if a copy holds a directory matching
+    *pattern*, 0 if none does (without waiting).  For a command that would start the site
+    (``dango remote repair``) and must not do so beside a restore copy still running."""
+    return (
+        f'for d in {pattern}; do [ -d "$d" ] || continue; '
+        f'flock -x -n 8 8<"$d" || exit {COPY_BUSY_EXIT}; done; exit 0'
+    )
+
+
+def restore_copy_refusal(ssh: SSHManager) -> str | None:
+    """Why the site must not be started now (a restore copy holds staging), else ``None``.
+
+    For ``dango remote repair``: a restore whose client stopped waiting leaves the site stopped
+    until its copy ends, since writes made earlier go to files about to be replaced.  The check does
+    not wait; a check that cannot run refuses too.
+    """
+    result = ssh.exec_command(copy_busy_cmd(STAGING_PATTERN), timeout=30)
+    if result.exit_code == 0:
+        return None
+    if result.exit_code == COPY_BUSY_EXIT:
+        return (
+            "A restore is still copying files on the server. Nothing was changed: starting the "
+            "site now could lose writes. Run this again once the copy has ended (if the restore "
+            "left its restart guard armed, the server starts the site by itself then)."
+        )
+    return (
+        "Could not check for a restore still copying files on the server "
+        f"(exit {result.exit_code}: {result.stderr.strip()}). Nothing was changed."
+    )
+
+
 def copy_wait_cmd(pattern: str) -> str:
     """Shell text that waits until no copy holds its lock on a directory matching *pattern*.
 
@@ -251,6 +287,11 @@ class ServiceGuard:
             self._run(f"systemctl stop '{previous}.timer' '{previous}.service' 2>/dev/null; true")
         if not armed:
             self._active = False
+
+    @property
+    def armed(self) -> bool:
+        """True while a guard unit of this run is armed (it will start the site if left)."""
+        return self._active and self._unit is not None
 
     def disarm(self) -> None:
         """Stop every guard unit and drop this run's marker (once the client started the site)."""
