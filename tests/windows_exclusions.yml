@@ -782,6 +782,8 @@ tests:
     tests/unit/test_metabase_connection_lock.py:
     - "TestRestoreRelock::test_restore_clears_markers_and_next_start_relocks"
     - "TestRestoreRelock::test_restore_without_metabase_volume_keeps_markers"
+    tests/unit/test_metabase_yaml_error_no_secret.py:
+    - test_the_server_side_sanitizer_prints_no_config_text
     tests/unit/test_project_files_service_session.py:
     - "TestNonRootPathNeverEmitsRunuser::test_all_remote_env_commands_issue_no_runuser"
     - "TestRemoteEnvCommandsInBothSessions::test_set_get_list_delete"

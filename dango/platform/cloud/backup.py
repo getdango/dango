@@ -278,6 +278,15 @@ SECRET_FILES = [
 ]
 
 
+def _yaml_error_place(exc: yaml.YAMLError) -> str:
+    """Where a YAML error is, never its text: PyYAML quotes the offending line, which can hold a
+    password."""
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    if mark is None:
+        return "not valid YAML"
+    return f"not valid YAML at line {mark.line + 1}, column {mark.column + 1}"
+
+
 def _sanitized_metabase_yaml_text(raw_config: str) -> str:
     """Return password-free Metabase metadata from YAML text.
 
@@ -289,7 +298,7 @@ def _sanitized_metabase_yaml_text(raw_config: str) -> str:
     try:
         config = yaml.safe_load(raw_config)
     except yaml.YAMLError as exc:
-        raise ValueError(f"invalid Metabase config: {exc}") from exc
+        raise ValueError(f"invalid Metabase config: {_yaml_error_place(exc)}") from None
     if not isinstance(config, dict):
         raise ValueError("invalid Metabase config: expected a YAML mapping")
 
@@ -394,7 +403,13 @@ try:
         sanitized["admin"] = sanitized_admin
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(yaml.safe_dump(sanitized, sort_keys=False))
-except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+except yaml.YAMLError as exc:
+    # never the error's text: PyYAML quotes the offending line, which can hold a password
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+    print(f"{type(exc).__name__}: not valid YAML{where}", file=sys.stderr)
+    raise SystemExit(1)
+except (OSError, UnicodeDecodeError, ValueError) as exc:
     print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
     raise SystemExit(1)
 """
