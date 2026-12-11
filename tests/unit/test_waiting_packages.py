@@ -112,10 +112,13 @@ def test_parquet_and_csv_files(tmp_path: Path):
     con.close()
     assert job_has_rows(str(tmp_path / "one.parquet"), "parquet") is True
     assert job_has_rows(str(tmp_path / "none.parquet"), "parquet") is False
-    (tmp_path / "h.csv").write_text("id\n")
+    (tmp_path / "none.csv").write_text("\n")
+    (tmp_path / "one.csv").write_text("id\n")
     (tmp_path / "r.csv").write_text("id\n1\n")
-    assert job_has_rows(str(tmp_path / "h.csv"), "csv") is False
+    assert job_has_rows(str(tmp_path / "none.csv"), "csv") is False
     assert job_has_rows(str(tmp_path / "r.csv"), "csv") is True
+    # one line is a header alone, or one row when dlt's `include_header` is off: unknown
+    assert job_has_rows(str(tmp_path / "one.csv"), "csv") is None
 
 
 def test_a_format_or_file_that_cannot_be_read_is_unknown(tmp_path: Path):
