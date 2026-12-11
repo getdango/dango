@@ -1,7 +1,9 @@
 """dango/cli/init_rollback.py
 
 Snapshot of a project directory taken before `dango init`, and a rollback that removes only
-what the init run created.
+what the init run wrote. A path that is new since the snapshot is removed only when it is one init
+writes (`made_by_init`): another program may save files into `data/`, `dbt/` or a folder init just
+made while init runs, and those stay.
 """
 
 import os
@@ -29,6 +31,68 @@ INIT_FILES = (
     "entrypoint.sh",
 )
 INIT_TOP_LEVEL = frozenset((*WRITE_DIRS, *INIT_FILES))
+
+# Written by init only when missing (exclusive create, see `ProjectInitializer._create_new`): one
+# is removed only when this run created it, so a file another program saved under the name
+# meanwhile stays.
+CREATED_IF_MISSING = frozenset(
+    {
+        ".gitignore",
+        "README.md",
+        "CLAUDE.md",
+        "AGENTS.md",
+        "COMPATIBILITY.md",
+        "SCALABILITY.md",
+        "dbt/models/marts/README.md",
+        "custom_sources/__init__.py",
+        "custom_sources/README.md",
+    }
+)
+
+# Folders init makes inside WRITE_DIRS. A new one is removed once it is empty again.
+INIT_DIRS = frozenset(
+    {
+        *WRITE_DIRS,
+        ".dango/state",
+        ".dango/logs",
+        "data/uploads",
+        "data/warehouse",
+        "dbt/models",
+        "dbt/models/staging",
+        "dbt/models/intermediate",
+        "dbt/models/marts",
+        "dbt/analyses",
+        "dbt/tests",
+        "dbt/macros",
+        "dbt/seeds",
+        "dbt/target",
+        "dbt/logs",
+    }
+)
+
+# Files inside WRITE_DIRS that init writes every time (or databases and locks it opens).
+_DATABASES = (".dango/auth.db", ".dango/scheduler.db", "data/warehouse.duckdb")
+INIT_WRITTEN = frozenset(
+    {
+        ".dango/project.yml",
+        ".dango/sources.yml",
+        ".dango/monitors.yml",
+        ".dango/auth.yml",
+        ".dango/state/config.lock",
+        ".dlt/config.toml",
+        ".dlt/secrets.toml",
+        "dbt/dbt_project.yml",
+        "dbt/profiles.yml",
+        "dbt/macros/get_custom_schema.sql",
+        "metabase-plugins/duckdb.metabase-driver.jar",
+        *_DATABASES,
+        *(db + suffix for db in _DATABASES for suffix in ("-wal", "-shm", "-journal", ".wal")),
+    }
+)
+
+# Output folders of what init runs (dbt, the logger, the config lock): when this run made the
+# folder, everything in it is that output.
+GENERATED_TREES = (".dango/logs", ".dango/state", "dbt/target", "dbt/logs")
 
 # Pre-existing files from INIT_FILES up to this size (inclusive) are copied, with their mode,
 # so a file init appended to or rewrote (for example `.gitignore`) can be put back exactly.
@@ -74,6 +138,19 @@ def take_snapshot(project_dir: Path) -> InitSnapshot:
     return InitSnapshot(frozenset(top_level), frozenset(tree), contents)
 
 
+def made_by_init(rel: str, created: frozenset[str], new_trees: frozenset[str]) -> bool:
+    """Is the new path *rel* (posix, relative to the project) one this init run wrote?
+
+    *created*: paths of CREATED_IF_MISSING this run created. *new_trees*: GENERATED_TREES that did
+    not exist before the run.
+    """
+    if rel in created or rel in INIT_WRITTEN:
+        return True
+    if rel.startswith("metabase-plugins/.driver-") and rel.endswith(".tmp"):
+        return True  # a download interrupted before it was moved into place
+    return any(rel.startswith(f"{tree}/") for tree in new_trees)
+
+
 def _remove(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         shutil.rmtree(path)
@@ -82,14 +159,26 @@ def _remove(path: Path) -> None:
 
 
 def rollback_to_snapshot(
-    project_dir: Path, snapshot: InitSnapshot, *, existing_project: bool = False
+    project_dir: Path,
+    snapshot: InitSnapshot,
+    *,
+    existing_project: bool = False,
+    created: frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Remove everything created since `snapshot`; return one line per action or failure.
+    """Remove what this init run wrote since `snapshot`; return one line per action or failure.
 
+    A new path is removed only when `made_by_init` says init wrote it (*created*: the paths of
+    CREATED_IF_MISSING this run created); a new folder init makes is removed once it is empty. Any
+    other new path stays, with a "Kept" line. A link is removed, never followed.
     In an `existing_project` (`init --force`) others may be writing during the run, so no folder
     is removed and nothing inside one is deleted: only new top-level files init writes.
     """
     lines: list[str] = []
+    new_trees = frozenset(
+        tree
+        for tree in GENERATED_TREES
+        if tree.split("/")[0] not in snapshot.top_level or tree not in snapshot.tree
+    )
 
     def drop(path: Path, rel: str) -> None:
         """Delete one created path, noting the result."""
@@ -99,22 +188,59 @@ def rollback_to_snapshot(
         except OSError as exc:
             lines.append(f"Could not remove {rel}: {exc}")
 
+    def keep(rel: str) -> None:
+        """Note a new path left in place because init did not write it."""
+        lines.append(f"Kept {rel}: this init run did not write it")
+
+    def clean_new(path: Path, rel: str) -> None:
+        """Remove what init wrote at or below the new path *path*; keep everything else."""
+        if path.is_symlink() or not path.is_dir():
+            if path.is_symlink() and rel in INIT_DIRS:
+                drop(path, rel)  # a link where init makes a folder: removing it loses nothing
+            elif made_by_init(rel, created, new_trees):
+                drop(path, rel)
+            else:
+                keep(rel)
+            return
+        clean_inside(path, rel)
+        if rel in INIT_DIRS or made_by_init(rel, created, new_trees):
+            try:
+                path.rmdir()
+                lines.append(f"Removed {rel}")
+            except OSError:
+                pass  # not empty: it holds something init did not write
+
+    def clean_inside(base: Path, rel_base: str) -> None:
+        """Clean every path below *base* that is new since the snapshot."""
+        try:
+            children = sorted(base.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            lines.append(f"Could not read {rel_base}: {exc}")
+            return
+        for child in children:
+            rel = f"{rel_base}/{child.name}"
+            if rel not in snapshot.tree:
+                clean_new(child, rel)
+            elif child.is_dir() and not child.is_symlink():
+                clean_inside(child, rel)
+
     for entry in sorted(project_dir.iterdir(), key=lambda p: p.name):
-        removable = INIT_FILES if existing_project else INIT_TOP_LEVEL
-        if entry.name in removable and entry.name not in snapshot.top_level:
-            drop(entry, entry.name)
+        name = entry.name
+        if name in snapshot.top_level:
+            continue
+        if name in WRITE_DIRS and not existing_project:
+            clean_new(entry, name)
+        elif name in INIT_FILES:
+            if name not in CREATED_IF_MISSING or name in created:
+                drop(entry, name)
+            else:
+                keep(name)
 
     for name in () if existing_project else WRITE_DIRS:
         base = project_dir / name
         if name not in snapshot.top_level or not base.is_dir() or base.is_symlink():
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            here = Path(dirpath)
-            for child in sorted((*dirnames, *filenames)):
-                rel = (here / child).relative_to(project_dir).as_posix()
-                if rel not in snapshot.tree:
-                    drop(here / child, rel)
-            dirnames[:] = [d for d in dirnames if (here / d).exists()]
+        clean_inside(base, name)
 
     for name, (data, mode) in snapshot.contents.items():
         path = project_dir / name

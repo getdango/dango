@@ -146,7 +146,7 @@ def test_gitignore_created_meanwhile_is_kept_and_put_back(
     def other_program(root: Path) -> None:
         (root / ".gitignore").write_bytes(b"node_modules/\n")
 
-    _around(monkeypatch, "_create_gitignore", before=other_program)
+    _around(monkeypatch, "_create_directory_structure", before=other_program)
 
     with pytest.raises(RuntimeError):
         ProjectInitializer(project).initialize(skip_wizard=True)
@@ -194,3 +194,15 @@ def test_everything_a_failed_init_wrote_is_recognised(
         ProjectInitializer(project).initialize(skip_wizard=True)
 
     assert _tree(project) == set()
+
+
+def test_gitignore_rules_are_not_written_through_a_dangling_link(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    target = tmp_path / "elsewhere"
+    (project / ".gitignore").symlink_to(target)
+
+    ProjectInitializer(project)._create_gitignore()
+
+    assert not target.exists()
+    assert (project / ".gitignore").is_symlink()
