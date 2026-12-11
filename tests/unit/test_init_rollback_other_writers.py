@@ -214,3 +214,21 @@ def test_gitignore_rules_are_not_written_through_a_dangling_link(tmp_path: Path)
 
     assert not target.exists()
     assert (project / ".gitignore").is_symlink()
+
+
+def test_a_folder_removed_whole_is_reported_on_one_line(tmp_path: Path) -> None:
+    """dbt's output (dozens of files) is reported as the one folder init made, as before."""
+    from dango.cli.init_rollback import rollback_to_snapshot, take_snapshot
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    snapshot = take_snapshot(project)
+    for rel in ("dbt/target/compiled/a.sql", "dbt/target/manifest.json", "dbt/logs/dbt.log"):
+        (project / rel).parent.mkdir(parents=True, exist_ok=True)
+        (project / rel).write_text("x", encoding="utf-8")
+    (project / "dbt" / "dbt_project.yml").write_text("name: p\n", encoding="utf-8")
+
+    lines = rollback_to_snapshot(project, snapshot)
+
+    assert lines == ["Removed dbt"]
+    assert not (project / "dbt").exists()
