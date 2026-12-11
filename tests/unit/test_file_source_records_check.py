@@ -92,7 +92,7 @@ def _rows(runner: DltPipelineRunner) -> list[tuple]:
 
 def _records(runner: DltPipelineRunner, root: Path) -> dict[str, tuple[str, int]]:
     rows = _query(runner, "SELECT file_path, status, rows_loaded FROM _dango_file_metadata")
-    return {os.path.relpath(p, root): (s, n) for p, s, n in rows}
+    return {Path(os.path.relpath(p, root)).as_posix(): (s, n) for p, s, n in rows}
 
 
 def _assert_refused(result: dict, names: list[str], root: Path) -> None:

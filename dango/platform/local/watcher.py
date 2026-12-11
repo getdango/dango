@@ -13,6 +13,8 @@ from typing import Any
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from dango.ingestion.file_listing import is_name_pattern, matches_pattern
+
 
 class DebouncedFileHandler(FileSystemEventHandler):
     """
@@ -88,8 +90,16 @@ class DebouncedFileHandler(FileSystemEventHandler):
             return False
 
         # Check if file matches any pattern
+        # (a pattern with no folder part is a file name, matched at any depth; one with a folder part
+        # or ``**`` is read as the loader reads a file_pattern, from the watched folder or any folder below)
+        parts = self._parts_below_root(file_path)
         for pattern in self.watch_patterns:
-            if path.match(pattern):
+            if is_name_pattern(pattern):
+                if matches_pattern((path.name,), pattern):
+                    return True
+            elif any(matches_pattern(parts[i:], pattern) for i in range(len(parts))):
+                # read from the watched folder, or from any folder below it (a source's own
+                # folder is usually one level down, e.g. data/uploads/<source>)
                 return True
 
         return False
