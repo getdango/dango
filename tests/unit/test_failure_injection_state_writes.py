@@ -48,6 +48,9 @@ def _fail_in_process(name: str, root: Path, mode: str, point: fi.Point) -> str:
 
 def _kill_in_child(name: str, root: Path, point: fi.Point) -> str:
     env = {**os.environ, **QUIET_ENV}
+    env["PYTHONUTF8"] = (
+        "1"  # a child that prints emoji would fail on a Windows pipe (ANSI code page)
+    )
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
     command = [
         sys.executable,

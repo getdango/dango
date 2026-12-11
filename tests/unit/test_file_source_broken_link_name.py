@@ -69,7 +69,9 @@ def _rows(runner: DltPipelineRunner) -> list[tuple]:
 
 def _records(runner: DltPipelineRunner) -> dict[str, str]:
     rows = _query(runner, "SELECT file_path, status FROM _dango_file_metadata ORDER BY file_path")
-    return {str(Path(path).relative_to(Path(path).parents[1])): status for path, status in rows}
+    return {
+        Path(path).relative_to(Path(path).parents[1]).as_posix(): status for path, status in rows
+    }
 
 
 def _break_link(uploads: Path, tmp_path: Path, relative: str) -> Path:
@@ -93,7 +95,8 @@ def test_a_file_named_like_a_broken_link_is_refused_until_the_link_is_gone(
 
     assert refused["status"] not in ("success", "partial")
     assert "Multiple files share the same file name: c.csv" in refused["error"]
-    assert "a/c.csv" in refused["error"] and "b/c.csv" in refused["error"]
+    shown = refused["error"].replace("\\", "/")  # Windows lists native separators
+    assert "a/c.csv" in shown and "b/c.csv" in shown
     assert _rows(runner) == [(1, "a", "c.csv"), (2, "b", "c.csv")]  # nothing changed
     assert _records(runner) == {"a/c.csv": "loaded"}
 

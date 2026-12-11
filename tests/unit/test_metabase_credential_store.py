@@ -5,6 +5,7 @@ Focused unit tests for the isolated Metabase administrator credential store.
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 from unittest.mock import Mock
@@ -260,7 +261,8 @@ class TestMetabaseCredentialStore:
         pending_path = local_fallback_dir / f"{PROJECT_ID}.pending.json"
 
         assert pending_path.exists()
-        assert stat.S_IMODE(pending_path.stat().st_mode) == 0o600
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            assert stat.S_IMODE(pending_path.stat().st_mode) == 0o600
         assert project_root not in pending_path.parents
         assert not list(project_root.rglob("*.json"))
 

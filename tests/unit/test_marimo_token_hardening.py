@@ -5,6 +5,7 @@ Local Marimo token hardening: private log without the token, token only for exec
 
 from __future__ import annotations
 
+import os
 import stat
 import threading
 import time
@@ -82,7 +83,8 @@ def test_log_never_contains_token_and_is_private(tmp_path: Path) -> None:
     assert cmd.index("--quiet") < cmd.index("edit"), "--quiet is a global marimo option"
     log = tmp_path / ".dango" / "marimo.log"
     assert _token(tmp_path) not in log.read_text()
-    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows has no POSIX mode bits
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
 
 
 @pytest.mark.unit
@@ -92,7 +94,8 @@ def test_existing_world_readable_log_is_tightened(tmp_path: Path) -> None:
     log.write_text("old contents\n")
     log.chmod(0o644)
     _run_start(tmp_path, _marimo_stub({}))
-    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows has no POSIX mode bits
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
     assert "old contents" not in log.read_text()
 
 

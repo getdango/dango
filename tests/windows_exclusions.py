@@ -19,10 +19,26 @@ import yaml
 LIST_FILE = Path(__file__).with_name("windows_exclusions.yml")
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Refuses a repeated key: plain YAML keeps the last one and silently drops the earlier group."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
+        repeated = sorted({str(key) for key in keys if keys.count(key) > 1})
+        if repeated:
+            raise ValueError(f"duplicate key in the exclusion list: {repeated}")
+        return super().construct_mapping(node, deep=deep)
+
+
+def load(text: str) -> dict[str, Any]:
+    """Parse the exclusion list's YAML."""
+    data: dict[str, Any] = yaml.load(text, Loader=_UniqueKeyLoader)  # a SafeLoader subclass
+    return data
+
+
 @lru_cache(maxsize=1)
 def _data() -> dict[str, Any]:
-    data: dict[str, Any] = yaml.safe_load(LIST_FILE.read_text(encoding="utf-8"))
-    return data
+    return load(LIST_FILE.read_text(encoding="utf-8"))
 
 
 def whole_files() -> dict[str, str]:

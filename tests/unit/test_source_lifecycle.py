@@ -78,7 +78,7 @@ class TestUpdate:
         result = update_source(project, "orders", {"file_pattern": "*.json"})
         src = _source(project, "orders")
         assert src.local_files.file_pattern == "*.json"
-        assert str(src.local_files.directory) == "data/uploads/orders"
+        assert src.local_files.directory.as_posix() == "data/uploads/orders"
         assert result.validation_errors == []
         assert (project / ".dango" / "project.yml").read_bytes() == before
 
@@ -195,7 +195,7 @@ class TestRemove:
         snapshot = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
         result = remove_source(project, "orders", dry_run=True)
         assert result.status == "dry_run"
-        assert sorted(result.files_removed) == sorted(files)
+        assert sorted(Path(f).as_posix() for f in result.files_removed) == sorted(files)
         assert result.monitors_removed == ["orders_rows"]
         assert result.env_vars_matching == ["ORDERS_KEY"]
         assert {p: p.read_bytes() for p in project.rglob("*") if p.is_file()} == snapshot
