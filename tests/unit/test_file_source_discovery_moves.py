@@ -107,11 +107,13 @@ class TestReloadWithAnOldRecord:
         assert _sync(tmp_path, data_dir)["status"] == "success"
         conn = duckdb.connect(str(tmp_path / "data" / "warehouse.duckdb"))
         try:
+            # an older version's state: a gone file's record and its 2 rows under the same name
             conn.execute(
                 "INSERT INTO _dango_file_metadata VALUES "
                 "('src', ?, 10, TIMESTAMP '2020-01-01 00:00:00', 2, 'loaded', now(), NULL)",
                 [str(data_dir / "gone" / "s.csv")],
             )
+            conn.execute(f"INSERT INTO {SCHEMA}.src SELECT * FROM {SCHEMA}.src")
         finally:
             conn.close()
         _csv(data_dir / "b" / "s.csv", ["1,x", "2,y", "3,z"], later=True)

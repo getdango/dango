@@ -6,9 +6,9 @@ refresh an older version stopped) while its files are still recorded as loaded:
 - a plain sync never rebuilds the table from only this run's files and calls that a success: the
   recorded files' rows would be missing with nothing saying so. It fails, names the missing table
   and suggests ``--full-refresh``, which loads every file again;
-- a file that left the source never deletes, by its name, the rows this same sync just loaded
-  from a file of the same name in another folder (a table made in this run holds no row of a
-  file that is gone).
+- this holds whatever else changed (a moved, new, changed or failing file): with a file recorded
+  as loaded and no table, a plain sync is refused before any write (WP-168), and the full refresh
+  it names gives the complete table.
 """
 
 from __future__ import annotations
@@ -151,7 +151,8 @@ def test_a_moved_file_does_not_rebuild_the_table_without_the_recorded_files(
 
     result = _sync(runner, src)
 
-    _assert_names_the_missing_table(result, recorded=1)
+    # both a.csv's old record and b.csv's are recorded as loaded with no row anywhere
+    _assert_names_the_missing_table(result, recorded=2)
     assert not _has_table(runner)
     assert _sync(runner, src, full_refresh=True)["status"] == "success"
     assert _rows(runner) == [(1, "a", "a.csv"), (2, "b", "b.csv")]
@@ -177,7 +178,10 @@ def test_a_recorded_file_behind_a_broken_link_also_counts_as_missing(
     assert not _has_table(runner)
 
 
-# ---- the table is gone and no recorded file is unchanged: the run's table is complete ----
+# ---- the table is gone and no recorded file is unchanged: still refused (WP-168) ----
+# A table made from this run's files would trust every record that stays, and the ways a record can
+# stay without rows keep growing (WP-162 H-a, WP-167 T1): refused before any write; the full refresh
+# the message names gives the complete table.
 
 
 def test_a_moved_file_is_not_deleted_by_its_own_old_record(kind, uploads, runner) -> None:
@@ -191,11 +195,13 @@ def test_a_moved_file_is_not_deleted_by_its_own_old_record(kind, uploads, runner
 
     result = _sync(runner, src)
 
-    assert result["status"] == "success", result.get("error")
-    assert result["new"] == 1 and result["deleted"] == 0
+    _assert_names_the_missing_table(result, recorded=1)
+    assert not _has_table(runner)
+    assert _records(runner) == {"one/a.csv": "loaded"}
+    assert _sync(runner, src, full_refresh=True)["status"] == "success"
     assert _rows(runner) == [(1, "a", "a.csv")]
-    assert _records(runner) == {"one/a.csv": "deleted", "two/a.csv": "loaded"}
-    _sync(runner, src)  # nothing changed: the rows stay
+    assert _records(runner) == {"two/a.csv": "loaded"}
+    assert _sync(runner, src)["status"] == "success"  # nothing changed: the rows stay
     assert _rows(runner) == [(1, "a", "a.csv")]
 
 
@@ -215,14 +221,19 @@ def test_a_returning_name_is_not_deleted_by_an_old_deleted_record(kind, uploads,
 
     result = _sync(runner, src)
 
-    assert result["status"] == "success", result.get("error")
+    _assert_names_the_missing_table(result, recorded=1)  # k.csv's record
+    assert not _has_table(runner)
+    assert _sync(runner, src, full_refresh=True)["status"] == "success"
     assert _rows(runner) == [(3, "c", "a.csv")]
-    _sync(runner, src)
+    assert _sync(runner, src)["status"] == "success"
     assert _rows(runner) == [(3, "c", "a.csv")]
 
 
-def test_every_recorded_file_changed_rebuilds_a_complete_table(kind, uploads, runner) -> None:
-    """Control: each recorded file is loaded again in this run, so no row is missing."""
+def test_every_recorded_file_changed_is_refused_and_the_full_refresh_is_complete(
+    kind, uploads, runner
+) -> None:
+    """Each recorded file would be loaded again in this run, but a plain sync no longer rebuilds a
+    missing table (one failed reload was enough to lose a file's rows, WP-162 H-a)."""
     src = _source(kind, uploads)
     a = _put(uploads, "one/a.csv", ["1,a"])
     b = _put(uploads, "one/b.csv", ["2,b"])
@@ -235,7 +246,9 @@ def test_every_recorded_file_changed_rebuilds_a_complete_table(kind, uploads, ru
 
     result = _sync(runner, src)
 
-    assert result["status"] == "success", result.get("error")
+    _assert_names_the_missing_table(result, recorded=2)
+    assert not _has_table(runner)
+    assert _sync(runner, src, full_refresh=True)["status"] == "success"
     assert _rows(runner) == [
         (1, "a", "a.csv"),
         (2, "b", "b.csv"),
@@ -252,9 +265,10 @@ def test_every_recorded_file_changed_rebuilds_a_complete_table(kind, uploads, ru
 def test_a_recorded_file_that_fails_to_reload_loads_again_once_restored(
     kind, uploads, runner, tmp_path, broken
 ) -> None:
-    """Every recorded file changed, so the table is rebuilt, but b.csv fails: it has no rows
-    anywhere, so its record must not stay `loaded`. Restored from a backup that keeps its size
-    and mtime (cp -p, rsync -a, unzip), it loads again instead of being skipped as unchanged."""
+    """Every recorded file changed and b.csv fails: no table is rebuilt without b.csv's rows
+    (refused, records unchanged). Restored from a backup that keeps its size and mtime (cp -p,
+    rsync -a, unzip), the sync is still refused while the table is missing, never a success
+    without b.csv; the full refresh it names loads every file."""
     src = _source(kind, uploads)
     a = _put(uploads, "one/a.csv", ["1,a"])
     b = _put(uploads, "one/b.csv", ["2,b"])
@@ -269,16 +283,19 @@ def test_a_recorded_file_that_fails_to_reload_loads_again_once_restored(
 
     failed = _sync(runner, src)
 
-    assert failed["status"] in ("partial", "error")
-    assert "b.csv" in [f["file"] for f in failed.get("failed_files", [])]
-    assert _rows(runner) == [(1, "a", "a.csv"), (11, "k", "a.csv")]
+    _assert_names_the_missing_table(failed, recorded=2)
+    assert not _has_table(runner)
+    assert _records(runner) == {"one/a.csv": "loaded", "one/b.csv": "loaded"}
 
     shutil.copy2(backup, b)  # the user's restore keeps the original size and mtime
     result = _sync(runner, src)
 
-    assert result["status"] == "success", result.get("error")
+    _assert_names_the_missing_table(result, recorded=2)
+    assert _sync(runner, src, full_refresh=True)["status"] == "success"
     assert _rows(runner) == [(1, "a", "a.csv"), (2, "b", "b.csv"), (11, "k", "a.csv")]
     assert _records(runner)["one/b.csv"] in ("loaded", "updated")
+    assert _sync(runner, src)["status"] == "success"
+    assert _rows(runner) == [(1, "a", "a.csv"), (2, "b", "b.csv"), (11, "k", "a.csv")]
 
 
 def test_a_failed_reload_into_an_existing_table_keeps_its_rows_and_record(

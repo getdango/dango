@@ -1,6 +1,6 @@
 """tests/unit/test_possible_duplicates_stops.py
 
-A sync timeout or an interrupt during the checks goes through; the check after a load needs success.
+An interrupt during the checks goes through; the check after a load needs success.
 """
 
 from __future__ import annotations
@@ -11,14 +11,13 @@ from typing import Any
 import duckdb
 import pytest
 
-from dango.exceptions import SyncTimeoutError
 from tests.unit.test_possible_duplicates_verify import DS, NAME, STAGING, saved
 
 pytestmark = pytest.mark.unit
 
 
 class _Stopping:
-    """A connection whose queries are stopped by *error* (a sync timeout or an interrupt)."""
+    """A connection whose queries are stopped by *error* (an interrupt)."""
 
     def __init__(self, error: BaseException) -> None:
         self.error = error
@@ -34,7 +33,6 @@ class _Stopping:
 
 
 STOPS = [
-    (SyncTimeoutError("Sync exceeded 1 minute timeout"), SyncTimeoutError),
     (KeyboardInterrupt(), KeyboardInterrupt),
     (duckdb.InterruptException("INTERRUPT Error"), KeyboardInterrupt),
 ]
@@ -101,10 +99,10 @@ def test_stop_while_dlt_lists_its_packages_goes_through(tmp_path: Path) -> None:
     from dango.ingestion.possible_duplicates import check_before_load
 
     def stopped() -> Any:
-        raise SyncTimeoutError("Sync exceeded 1 minute timeout")
+        raise KeyboardInterrupt
 
     pipeline = SimpleNamespace(_get_load_storage=stopped)
-    with pytest.raises(SyncTimeoutError):
+    with pytest.raises(KeyboardInterrupt):
         check_before_load(tmp_path, NAME, pipeline, DS, lambda: None)
 
 
@@ -114,13 +112,13 @@ def test_stop_while_the_warning_is_saved_goes_through(
     import dango.ingestion.possible_duplicates as pd
 
     def stopped(*args: Any, **kwargs: Any) -> Any:
-        raise SyncTimeoutError("Sync exceeded 1 minute timeout")
+        raise KeyboardInterrupt
 
     resumed = pd.ResumedJobs({"log": {"1"}}, {}, {}, set())
     monkeypatch.setattr(pd, "resumed_jobs", lambda pipeline: resumed)
     monkeypatch.setattr(pd, "_committed", lambda *args: True)
     monkeypatch.setattr(pd, "save_warning", stopped)
-    with pytest.raises(SyncTimeoutError):
+    with pytest.raises(KeyboardInterrupt):
         pd.check_before_load(tmp_path, NAME, None, DS, lambda: _Stopping(KeyboardInterrupt()))
 
 
@@ -130,7 +128,7 @@ def test_stop_while_the_strategies_are_read_goes_through() -> None:
     class Stopped:
         @property
         def default_schema(self) -> Any:
-            raise SyncTimeoutError("Sync exceeded 1 minute timeout")
+            raise KeyboardInterrupt
 
-    with pytest.raises(SyncTimeoutError):
+    with pytest.raises(KeyboardInterrupt):
         upsert_tables(Stopped())

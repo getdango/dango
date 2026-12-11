@@ -136,10 +136,17 @@ def test_file_watcher_commands_write_utf8(
     from dango.platform.local import watcher_runner
 
     done = MagicMock(returncode=0, stdout="", stderr="")
-    with patch.object(watcher_runner.subprocess, "run", return_value=done) as run:
+    proc = MagicMock(returncode=0)
+    proc.communicate.return_value = ("", "")
+    with (
+        patch.object(watcher_runner.subprocess, "run", return_value=done) as run,
+        patch.object(watcher_runner.subprocess, "Popen", return_value=proc) as popen,
+    ):
         getattr(watcher_runner, command)(tmp_path)
 
-    _assert_utf8_child(run.call_args.kwargs.get("env"))
+    # the sync command runs under the watcher's time limit (Popen), validate through run()
+    started = popen if command == "run_sync_command" else run
+    _assert_utf8_child(started.call_args.kwargs.get("env"))
 
 
 def test_marimo_launch_writes_utf8(tmp_path: Path, cp1252_parent: None) -> None:

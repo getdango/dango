@@ -48,7 +48,7 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from dango.ingestion.interrupts import find_sync_timeout, reraise_if_interrupt
+from dango.ingestion.interrupts import reraise_if_interrupt
 from dango.utils.possible_duplicates import (
     qualified_tables,
     read_warning,
@@ -88,11 +88,8 @@ class ResumedJobs(NamedTuple):
 
 
 def _raise_if_stopped(error: Exception) -> None:
-    """Raise again a sync timeout or an interrupt that *error* is or wraps; else do nothing."""
+    """Raise again an interrupt that *error* is or wraps; else do nothing."""
     reraise_if_interrupt(error)
-    timeout = find_sync_timeout(error)
-    if timeout is not None:
-        raise timeout
 
 
 def _lineage(tables: dict[str, Any], table: str) -> list[str]:

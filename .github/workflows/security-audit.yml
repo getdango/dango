@@ -21,3 +21,7 @@ jobs:
       - run: pip install -c constraints.txt -e ".[dev]"
       - name: pip-audit
         run: scripts/run_pip_audit.sh
+      # Fails when an ignored advisory is no longer reported, which is how we learn a fix is out.
+      - name: Stale ignore check
+        if: ${{ !cancelled() }}
+        run: python scripts/check_stale_ignores.py

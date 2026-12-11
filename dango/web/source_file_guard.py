@@ -167,18 +167,18 @@ def rows_belong_to_file(records: list[tuple[str, str | None]], deletable: Deleta
     ``records`` are the source's ``(file_path, status)`` rows of ``_dango_file_metadata``.
     Rows are deleted by file name, so they go only when the loader tracked this name at this
     path, or nothing tracks the name and no other file on disk has it. When another tracked
-    file has the name, the rows are that file's and stay.
+    file has the name, the rows are that file's and stay. The loader's rule
+    (``file_records.may_delete_rows``), with a record matched by the entry it names.
     """
-    name = deletable.path.name
+    from dango.ingestion.file_records import may_delete_rows
+
     here = _location(deletable.path)
-    tracked_here = False
-    for file_path, status in records:
-        if os.path.basename(file_path) != name or status == "deleted":
-            continue
-        if _location(file_path) != here:
-            return False
-        tracked_here = True
-    return tracked_here or not deletable.name_shared
+    return may_delete_rows(
+        records,
+        deletable.path.name,
+        lambda file_path: _location(file_path) == here,
+        untracked_ok=not deletable.name_shared,
+    )
 
 
 def records_of_file(records: list[tuple[str, str | None]], deletable: DeletableFile) -> list[str]:

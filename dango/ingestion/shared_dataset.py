@@ -23,7 +23,12 @@ from dango.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["shared_dataset_refusal", "shared_dataset_warnings", "shared_pipeline_warnings"]
+__all__ = [
+    "shared_dataset_note",
+    "shared_dataset_refusal",
+    "shared_dataset_warnings",
+    "shared_pipeline_warnings",
+]
 
 _RENAME = (
     "Only a dlt_native source can set a dataset_name: give these sources names that lead to "
@@ -137,6 +142,32 @@ def shared_dataset_refusal(
         f"{start}the table(s) {_listed(wanted[key] for key in present)} already exist there. A "
         f"full refresh drops or empties them and reloads the rows of '{source_name}' only. No data "
         f"was dropped or loaded. {_advice(source_name, own, others)}"
+    )
+
+
+def shared_dataset_note(project_root: Path, source_name: str, dataset: str) -> str | None:
+    """For a plain sync's refusal: that a full refresh of *source_name* is refused in a shared dataset.
+
+    None when no other configured source loads into *dataset*, or sources.yml cannot be read (the
+    full refresh then says so itself).
+    """
+    try:
+        configured = ConfigLoader(project_root).load_sources_config().sources
+    except Exception as exc:
+        logger.debug("shared_dataset_config_unreadable", error_type=type(exc).__name__)
+        return None
+    others = {
+        other.name: other
+        for other in configured
+        if other.name != source_name and dataset.casefold() in schemas_of(other)
+    }
+    if not others:
+        return None
+    theirs = " and with ".join(f"source '{name}'" for name in sorted(others))
+    own = next((source for source in configured if source.name == source_name), None)
+    return (
+        f"'{source_name}' shares the dataset {dataset} with {theirs}, so its full refresh is "
+        f"refused until they are separated: {_advice(source_name, own, others)}"
     )
 
 
