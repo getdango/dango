@@ -313,13 +313,17 @@ def settle_full_refresh(
 
     Returns (swapped, the result to return instead of *result* or None to keep it). When not
     swapped, nothing changed and the caller drops the build table. ``guard(conn=...)`` is asked
-    again inside the transaction (no table another source shares is dropped).
+    again inside the transaction (no table another source shares is dropped), then
+    ``file_refresh.foreign_table_refusal()`` (no table the file loader did not make is dropped).
     """
     conn = file_refresh._connect(duckdb_path, refresh.source_name, f"{label}-full-refresh-swap")
     try:
         conn.execute("BEGIN TRANSACTION")
         try:
             blocked = guard(conn=conn) if guard is not None else None
+            if blocked is None:
+                # the live table may have been made while the files loaded
+                blocked = file_refresh.foreign_table_refusal(conn, refresh)
             if blocked is not None:
                 conn.execute("ROLLBACK")
                 return False, blocked
