@@ -132,3 +132,30 @@ def test_unknown_key_dango_keeps_makes_no_copy(project: Path) -> None:
         yaml.safe_load((project / ".dango/project.yml").read_text())["platform"]["my_port_note"]
         == "x"
     )
+
+
+def test_a_documented_alias_is_not_reported_as_unknown(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Slack's `token_env` / `channels` are aliases Dango reads: kept under the field names."""
+
+    def change(data: dict) -> None:
+        data["sources"].append(
+            {
+                "name": "team_chat",
+                "type": "slack",
+                "enabled": True,
+                "slack": {"token_env": "MY_SLACK_TOKEN", "channels": ["C1"]},
+            }
+        )
+
+    _edit(project, ".dango/sources.yml", change)
+
+    assert set_source_enabled(project, "orders", False)
+
+    assert _no_copies(project)
+    assert "does not use" not in " ".join(capsys.readouterr().err.split())
+    saved = yaml.safe_load((project / ".dango/sources.yml").read_text())
+    chat = next(s for s in saved["sources"] if s["name"] == "team_chat")["slack"]
+    assert chat["access_token_env"] == "MY_SLACK_TOKEN"
+    assert chat["selected_channels"] == ["C1"]

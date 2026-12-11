@@ -181,7 +181,15 @@ def test_everything_a_failed_init_wrote_is_recognised(
     project.mkdir()
 
     def fake_docs(self: ProjectInitializer) -> bool:
-        for rel in ("dbt/target/index.html", "dbt/target/manifest.json", "dbt/logs/dbt.log"):
+        # as `dbt docs generate --profiles-dir dbt` writes; `.user.yml` is dbt's tracking cookie,
+        # written into the profiles folder when anonymous usage stats are on (the default)
+        written = (
+            "dbt/target/index.html",
+            "dbt/target/manifest.json",
+            "dbt/logs/dbt.log",
+            "dbt/.user.yml",
+        )
+        for rel in written:
             path = self.project_dir / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("{}", encoding="utf-8")
