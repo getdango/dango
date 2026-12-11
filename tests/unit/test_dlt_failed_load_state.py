@@ -229,9 +229,10 @@ class TestControlsUnchanged:
 
 
 class TestKeepDecision:
-    """Which failures keep the state: only those that left one of this run's packages waiting.
+    """Which failures keep the state: those that left one of this run's packages waiting, or
+    whose packages are unknown (one of them may wait).
 
-    This run's packages are the load ids its extract made, checked on disk (no listing).
+    This run's packages are the load ids its extract made, checked on disk.
     """
 
     @staticmethod
@@ -251,7 +252,7 @@ class TestKeepDecision:
             (frozenset({"p1"}), {"p1"}, True),
             (frozenset({"p2"}), {"p1"}, False),  # only an older package waits
             (frozenset({"p1", "p2"}), {"p2"}, True),
-            (None, {"p1"}, False),  # the extract made no package
+            (None, {"p1"}, True),  # this run's packages unknown: kept with the state
         ],
     )
     def test_decision(

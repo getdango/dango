@@ -9,12 +9,13 @@ what the table holds: dlt copies the whole chain from staging at the end of each
   guard. A run's combined count (`norm_info.row_counts`) adds an older package's rows to this
   run's and can hide that this run's package empties a table.
 - `run_load_ids()`: the load ids of the packages one extract step made (dlt's
-  `ExtractInfo.loads_ids`). They are the only record of which waiting packages are this run's: a
+  `ExtractInfo.loads_ids`). They are the record of which waiting packages are this run's: a
   refused run deletes exactly those, and an older package an earlier failed run left stays.
 - `RunLoadIds`: collects them over every extract step of one run, the retries' included. A step
   that raised has them too: dlt's `PipelineStepFailed` carries the step's `ExtractInfo`, and dlt
   records each step's `ExtractInfo` in the pipeline's trace, also when the call then raises (an
-  error or Ctrl+C right after dlt committed the package). Without either, the ids are unknown.
+  error or Ctrl+C right after dlt committed the package). Without either, the ids are unknown
+  (not "none"): the runner then falls back to a listing taken before the extract.
 
 Reads the local pipeline only. Local code: Windows, macOS and Linux.
 """

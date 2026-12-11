@@ -409,6 +409,30 @@ def _still_waiting(pipeline: Any, this_run: frozenset[str] | None) -> bool:
     return bool(_waiting_of(pipeline, this_run))
 
 
+def _listed(pipeline: Any) -> frozenset[str] | None:
+    """Ids of every waiting package, extracted or normalized (None when dlt cannot list them)."""
+    try:
+        return frozenset(pipeline.list_extracted_load_packages()) | frozenset(
+            pipeline.list_normalized_load_packages()
+        )
+    except Exception as exc:
+        _logging.getLogger(__name__).debug("run_packages_unlisted: %s", type(exc).__name__)
+        return None
+
+
+def _ids_or_listing(
+    made: RunLoadIds, pipeline: Any, waiting_before: frozenset[str] | None
+) -> frozenset[str] | None:
+    """This run's load ids; when dlt could not say them, the packages that appeared since
+    *waiting_before* (listed before the extract). None, "unknown", when that listing fails too."""
+    if made.ids is not None:
+        return made.ids
+    after = _listed(pipeline)
+    if waiting_before is None or after is None:
+        return None
+    return after - waiting_before
+
+
 def _checked_pipeline_dir(pipeline_name: str) -> Path:
     """Working dir of *pipeline_name*; ``ValueError`` if it is not a single path component."""
     from dango.utils.safe_names import contained_child, reject_backup_shaped_name
@@ -1563,13 +1587,14 @@ class DltPipelineRunner:
         # This run's packages: the load ids its extract made (dlt's ExtractInfo)
         this_run: frozenset[str] | None = None
         made = RunLoadIds()  # also kept when an extract step raises
+        waiting_before = _listed(pipeline)  # only for when dlt cannot say this run's ids
         # User code: always restore as before. Also drops an earlier source's RunLoad.
         self._run_load = None
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
             self._run_extract_with_retry(pipeline, source, max_retries=3, made=made)
-            this_run = made.ids
+            this_run = _ids_or_listing(made, pipeline, waiting_before)
 
             # Phase 2: Normalize (in-memory, NO LOCK)
             console.print("  ⏳ Normalizing data...")
@@ -1752,7 +1777,9 @@ class DltPipelineRunner:
             # A package this run extracted is still waiting: keep the state that matches it.
             # Otherwise restore the state as it was before the run.
             if (
-                not self._keep_state_for_new_package(pipeline, state_backup, made.ids)
+                not self._keep_state_for_new_package(
+                    pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
+                )
                 and state_backup
             ):
                 console.print("  ⚠️  Restoring pipeline state (failed load)")
@@ -1817,10 +1844,11 @@ class DltPipelineRunner:
         """Drop this run's packages and put the pipeline state back, before anything loaded.
 
         The packages are this run's by the load ids its extract made (*this_run*), deleted by id;
-        an older waiting package (and the state matching it) stays. None: the extract made none.
-        When a delete fails, nothing more is dropped and the new state is kept: they match.
+        an older waiting package (and the state matching it) stays. An empty set: the extract made
+        none. None (unknown: dlt could not say, and listing failed too), or a failed delete: nothing
+        more is dropped and the new state is kept, since they match.
         """
-        if this_run and not _drop_packages_of_this_run(pipeline, this_run):
+        if this_run is None or (this_run and not _drop_packages_of_this_run(pipeline, this_run)):
             self._cleanup_state_backup(state_backup)
             return
         self._restore_dlt_state(state_backup)
@@ -1837,11 +1865,13 @@ class DltPipelineRunner:
         """Failed result of a load that was refused before dlt wrote anything.
 
         What this run extracted (its load ids, *this_run*) is dropped and the state put back.
-        Without a state backup, or when a delete fails, both are kept: they match, and a later run
-        loads them.
+        Without a state backup, when this run's ids are unknown (None), or when a delete fails,
+        both are kept: they match, and a later run loads them.
         """
-        if state_backup is not None and (
-            not this_run or _drop_packages_of_this_run(pipeline, this_run)
+        if (
+            state_backup is not None
+            and this_run is not None
+            and (not this_run or _drop_packages_of_this_run(pipeline, this_run))
         ):
             self._restore_dlt_state(state_backup)
         else:
@@ -2195,6 +2225,7 @@ class DltPipelineRunner:
         # This run's packages: the load ids its extract made (dlt's ExtractInfo)
         this_run: frozenset[str] | None = None
         made = RunLoadIds()  # also kept when an extract step raises
+        waiting_before = _listed(pipeline)  # only for when dlt cannot say this run's ids
         # rest_api tables are written the way the user's endpoint settings say
         shipped = source_type != SourceType.REST_API
         # RunLoad is told this run's packages by load id (`normalized`), not by a listing
@@ -2203,7 +2234,7 @@ class DltPipelineRunner:
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
             self._run_extract_with_retry(pipeline, source, max_retries=3, made=made)
-            this_run = made.ids
+            this_run = _ids_or_listing(made, pipeline, waiting_before)
 
             # Phase 2: Normalize (in-memory, NO LOCK)
             console.print("  ⏳ Normalizing data...")
@@ -2285,7 +2316,9 @@ class DltPipelineRunner:
             ):
                 # Restore the state so the next sync retries, unless the load is committed:
                 # re-reading committed rows would append them a second time.
-                if not self._keep_state_for_new_package(pipeline, state_backup, made.ids):
+                if not self._keep_state_for_new_package(
+                    pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
+                ):
                     self._restore_dlt_state(state_backup)
                 error_msg = redacted_error_text(
                     self.project_root,
@@ -2326,7 +2359,9 @@ class DltPipelineRunner:
                             if post_count == 0:
                                 truncated_tables.append((table_name, pre_count))
                     if truncated_tables:
-                        if not self._keep_state_for_new_package(pipeline, state_backup, made.ids):
+                        if not self._keep_state_for_new_package(
+                            pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
+                        ):
                             self._restore_dlt_state(state_backup)
                         error_msg = redacted_error_text(
                             self.project_root, truncate_message(source_name, truncated_tables)
@@ -2473,7 +2508,7 @@ class DltPipelineRunner:
                             partial_norm = pipeline.normalize()
                         self._run_load.normalized(_waiting_of(pipeline, made.ids))
                         # this run's packages: the retry's, and the first extract's if it made any
-                        this_run = made.ids
+                        this_run = _ids_or_listing(made, pipeline, waiting_before)
                         # This retry has no check of its own: count under the lock, every time
                         retry_check = (
                             partial(
@@ -2537,7 +2572,9 @@ class DltPipelineRunner:
                     except Exception:
                         console.print("  ❌ Partial sync also failed")
 
-            if not self._keep_state_for_new_package(pipeline, state_backup, made.ids):
+            if not self._keep_state_for_new_package(
+                pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
+            ):
                 console.print("  🔄 Restoring previous state...")
                 self._restore_dlt_state(state_backup)
             raise
@@ -4164,14 +4201,18 @@ Need help? Visit: https://github.com/getdango/dango/issues
         dlt advances the state (an incremental cursor) while it extracts and stores the same state in
         the package. Restoring the old state is wrong in two cases, because the next run would extract
         the same rows again: a package this run's extract made (*this_run*, its load ids; checked
-        on disk, no listing) still waits, which the next run loads, or everything it
+        on disk) still waits, which the next run loads, or everything it
         normalized is already committed (``RunLoad.committed``, built-in connectors only) and the
-        failure came afterwards. The backup is not needed then and is removed. Returns False, with
-        nothing changed, otherwise (the failure came before extraction finished, a load job failed
-        terminally, or dlt cannot tell): the caller then restores the backup.
+        failure came afterwards. The state is kept too when this run's packages are unknown
+        (*this_run* None: dlt could not say them and listing failed too), since a package of this
+        run may wait. The backup is not needed then and is removed. Returns False, with nothing
+        changed, otherwise (no package of this run waits and nothing is known committed): the caller
+        then restores the backup.
         """
         run_load = getattr(self, "_run_load", None)
-        if _still_waiting(pipeline, this_run):
+        if this_run is None:
+            reason = "dlt cannot say which waiting data is this run's, so it is kept with it"
+        elif _still_waiting(pipeline, this_run):
             reason = "it matches the extracted data, which is kept for the next run"
         elif run_load is not None and run_load.committed(pipeline):
             reason = "the data was already loaded into the warehouse"
