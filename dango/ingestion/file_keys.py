@@ -94,7 +94,7 @@ def file_key(path: str, folder: str) -> str:
     return _below(path, folder) or path
 
 
-def _below_setting(path: str, setting: Path) -> str | None:
+def below_setting(path: str, setting: Path) -> str | None:
     """*path* below the relative folder *setting* when its parts appear exactly once in *path*.
 
     For a record an earlier version wrote in a project that was copied or moved since: it names the
@@ -240,7 +240,7 @@ def _key_records(
             computed[path] = place.listed[path]
         elif (below := _below(path, place.folder)) is not None:
             computed[path] = below
-        elif (layout := _below_setting(path, place.setting)) is not None:
+        elif (layout := below_setting(path, place.setting)) is not None:
             guessed[path] = layout
         else:
             computed[path] = path

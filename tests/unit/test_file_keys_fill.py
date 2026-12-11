@@ -163,6 +163,25 @@ def test_two_same_named_files_both_still_there_are_refused(project: Path) -> Non
     assert all(r[1] is None for r in records(db))
 
 
+def test_two_same_named_files_still_there_in_a_copied_project_are_refused(
+    project: Path, tmp_path: Path
+) -> None:
+    """The copy's records name the original's files; the copy's own files are what is there."""
+    db = _db(project)
+    for rel in ("a/x.csv", "b/x.csv"):
+        legacy_load(db, put(project / "src", rel, [1], OLD))
+    copy = tmp_path / "copy"
+    shutil.copytree(project, copy, symlinks=True)
+    before = _unchanged(copy)
+
+    result = sync(copy, pattern="a/*.csv")  # a/x.csv is picked up, b/x.csv is still there
+
+    assert (result["status"], result["error_type"]) == ("error", FILE_KEYS_ERROR_TYPE)
+    assert "x.csv (a/x.csv, b/x.csv)" in result["error"]
+    after = _unchanged(copy)
+    assert (after[0], after[3]) == (before[0], before[3])
+
+
 @pytest.mark.parametrize("name", ["_dango_file_path", "_DANGO_FILE_PATH"])
 def test_a_column_of_the_users_with_the_key_name_is_never_overwritten(
     project: Path, name: str

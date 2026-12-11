@@ -51,7 +51,13 @@ from dango.ingestion.csv_type_fit import (
     value_shapes,
 )
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
-from dango.ingestion.file_keys import FillPlace, file_key, fill_file_keys, fill_needed
+from dango.ingestion.file_keys import (
+    FillPlace,
+    below_setting,
+    file_key,
+    fill_file_keys,
+    fill_needed,
+)
 from dango.ingestion.file_listing import FileListing, list_source_files
 from dango.ingestion.file_records import (
     RowsNotOwned,
@@ -435,7 +441,9 @@ class CSVLoader:
                     folder=self._folder,
                     setting=config.directory,
                     listed={f: self._key(f) for f in current_files},
-                    present=partial(_still_there, set(current_files), listing, directory),
+                    present=partial(
+                        _still_there, set(current_files), listing, directory, config.directory
+                    ),
                     gone=gone,
                 )
                 try:
@@ -2390,11 +2398,20 @@ class CSVLoader:
             return False
 
 
-def _still_there(listed: set[str], listing: FileListing, directory: Path, path: str) -> bool:
-    """True when the file of a recorded *path* is still in the source folder (listed or not)."""
+def _still_there(
+    listed: set[str], listing: FileListing, directory: Path, setting: Path, path: str
+) -> bool:
+    """True when the file of a recorded *path* is still in the source folder (listed or not).
+
+    A record of a project copied or moved before 1.0.15 names the old project's file: its place
+    in this folder is its path below the relative ``directory`` setting (``file_keys``).
+    """
     if path in listed or path in listing.kept or path in listing.duplicates:
         return True
-    return _inside(path, directory) and os.path.lexists(path)
+    if _inside(path, directory):
+        return os.path.lexists(path)
+    guessed = below_setting(path, setting)
+    return guessed is not None and os.path.lexists(os.path.join(directory, *guessed.split("/")))
 
 
 def _inside(path: str, directory: Path) -> bool:

@@ -21,7 +21,7 @@ import pytest
 from dango.config.models import CSVSourceConfig, DataSource, SourceType
 from dango.ingestion import csv_loader
 from dango.ingestion.dlt_runner import DltPipelineRunner
-from dango.ingestion.file_keys import FILE_KEYS_ERROR_TYPE, _below_setting, file_key
+from dango.ingestion.file_keys import FILE_KEYS_ERROR_TYPE, below_setting, file_key
 from tests.factories.file_keys import (
     SOURCE,
     TABLE,
@@ -261,7 +261,7 @@ def test_a_files_key_is_its_path_below_the_folder(path: str, folder: str, key) -
     ],
 )
 def test_a_moved_projects_record_is_placed_by_its_folder_setting(path, setting, key) -> None:
-    assert _below_setting(path, Path(setting)) == key
+    assert below_setting(path, Path(setting)) == key
 
 
 def test_a_full_refresh_of_an_unfilled_source_installs_keys(project: Path) -> None:
