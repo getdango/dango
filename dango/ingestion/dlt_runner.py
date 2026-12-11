@@ -70,6 +70,7 @@ from dango.ingestion.possible_duplicates import (
 )
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
+from dango.ingestion.run_packages import made_before, rows_after_load
 from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
@@ -367,12 +368,13 @@ def _pending_package_ids(pipeline: Any) -> frozenset[str] | None:
         return None
 
 
-def _drop_packages_of_this_run(pipeline: Any, packages_before: frozenset[str] | None) -> None:
+def _drop_packages_of_this_run(pipeline: Any, packages_before: frozenset[str]) -> None:
     """Drop the packages this run created; an older kept package (and the state matching it) stays.
 
     ``drop_pending_packages()`` would also delete a package an earlier failed load left behind, whose
     rows the kept pipeline state already counts as extracted: they would never load. Without an older
-    package, or when dlt's storages cannot be reached, it is used as before.
+    package, or when dlt's storages cannot be reached, it is used as before. *packages_before* must
+    be known: when it is not, the caller drops nothing (`_undo_this_run`).
     """
     if not packages_before:
         pipeline.drop_pending_packages()
@@ -1523,6 +1525,7 @@ class DltPipelineRunner:
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
+        run_started = time.time()  # dlt's load ids are times: this run's are not older
         # User code: always restore as before. Also drops an earlier source's RunLoad.
         self._run_load = None
 
@@ -1534,6 +1537,8 @@ class DltPipelineRunner:
             console.print("  ⏳ Normalizing data...")
             with interrupts_stay_interrupts():
                 norm_info = pipeline.normalize()
+            if packages_before is None:  # the listing failed: tell older packages by load id
+                packages_before = made_before(_pending_package_ids(pipeline), run_started)
 
             # Pre-load empty-replace protection (1.0.10-S13): abort BEFORE any DuckDB
             # write if a replace-mode table with existing data is about to be emptied.
@@ -1550,13 +1555,11 @@ class DltPipelineRunner:
             # protected table would be emptied, so the load is never half-applied.
             protected_tables = replace_protected_tables(source, pipeline, pre_table_counts or {})
             if pre_table_counts is not None and uses_replace_mode and not allow_empty_replace:
-                staged_counts = {
-                    k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")
-                }
+                # The package dlt loads last decides a replace table, not the run's total
+                staged_counts = rows_after_load(pipeline, norm_info)
                 would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
-                    _drop_packages_of_this_run(pipeline, packages_before)
-                    self._restore_dlt_state(state_backup)
+                    self._undo_this_run(pipeline, state_backup, packages_before)
                     error_msg = redacted_error_text(
                         self.project_root, truncate_message(source_name, would_truncate)
                     )
@@ -1743,7 +1746,7 @@ class DltPipelineRunner:
         )
         if counts is None:
             raise EmptyReplaceRefused(unknown_count_message(source_name))
-        staged = {k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")}
+        staged = rows_after_load(pipeline, norm_info)
         protected = replace_protected_tables(source, pipeline, counts)
         emptied = tables_emptied(counts, protected, staged)
         if emptied:
@@ -1760,8 +1763,7 @@ class DltPipelineRunner:
         uses_replace_mode: bool,
     ) -> dict[str, Any]:
         """Failed result of a replace load refused under the lock: the same as the pre-load guard."""
-        _drop_packages_of_this_run(pipeline, packages_before)
-        self._restore_dlt_state(state_backup)
+        self._undo_this_run(pipeline, state_backup, packages_before)
         error_msg = redacted_error_text(self.project_root, str(refusal))
         console.print(f"  [red]❌ {self._rich_err(error_msg)}[/red]")
         return {
@@ -1772,6 +1774,21 @@ class DltPipelineRunner:
             "rows_loaded": 0,
             "uses_replace_mode": uses_replace_mode,
         }
+
+    def _undo_this_run(
+        self, pipeline: Any, state_backup: Path | None, packages_before: frozenset[str] | None
+    ) -> None:
+        """Drop this run's packages and put the pipeline state back, before anything loaded.
+
+        When dlt could not say which packages waited before the run (*packages_before* is None),
+        nothing is dropped and the new state stays: they match, and an older package's rows are
+        never thrown away with this run's. The next sync loads them (and is checked again).
+        """
+        if packages_before is None:
+            self._cleanup_state_backup(state_backup)
+            return
+        _drop_packages_of_this_run(pipeline, packages_before)
+        self._restore_dlt_state(state_backup)
 
     def _merge_staging_refused(
         self,
@@ -2134,6 +2151,7 @@ class DltPipelineRunner:
 
         # Packages already waiting (an earlier failed run's) before this run extracts anything.
         packages_before = _pending_package_ids(pipeline)
+        run_started = time.time()  # dlt's load ids are times: this run's are not older
         # rest_api tables are written the way the user's endpoint settings say
         shipped = source_type != SourceType.REST_API
         self._run_load = RunLoad(source, packages_before, pipeline, shipped=shipped)
@@ -2147,6 +2165,8 @@ class DltPipelineRunner:
             with interrupts_stay_interrupts():
                 norm_info = pipeline.normalize()
             self._run_load.normalized(_pending_package_ids(pipeline))
+            if packages_before is None:  # the listing failed: tell older packages by load id
+                packages_before = made_before(_pending_package_ids(pipeline), run_started)
 
             # Pre-load empty-replace protection (1.0.10-S13): abort BEFORE any DuckDB
             # write if a replace-mode table with existing data is about to be emptied.
@@ -2163,13 +2183,11 @@ class DltPipelineRunner:
             # protected table would be emptied, so the load is never half-applied.
             protected_tables = replace_protected_tables(source, pipeline, pre_table_counts or {})
             if pre_table_counts is not None and uses_replace_mode and not allow_empty_replace:
-                staged_counts = {
-                    k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")
-                }
+                # The package dlt loads last decides a replace table, not the run's total
+                staged_counts = rows_after_load(pipeline, norm_info)
                 would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
-                    _drop_packages_of_this_run(pipeline, packages_before)
-                    self._restore_dlt_state(state_backup)
+                    self._undo_this_run(pipeline, state_backup, packages_before)
                     error_msg = redacted_error_text(
                         self.project_root, truncate_message(source_name, would_truncate)
                     )
