@@ -51,7 +51,8 @@ from dango.ingestion.csv_type_fit import (
     value_shapes,
 )
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
-from dango.ingestion.file_listing import list_source_files
+from dango.ingestion.file_keys import FillPlace, file_key, fill_file_keys, fill_needed
+from dango.ingestion.file_listing import FileListing, list_source_files
 from dango.ingestion.file_records import (
     RowsNotOwned,
     may_delete_rows,
@@ -172,6 +173,7 @@ class CSVLoader:
         self._unreadable: set[str] = set()  # files pre-validation could not read (left out)
         self._undeleted: set[str] = set()  # names of removed files whose rows could not be removed
         self._delete_problem = ""  # why the last delete failed (fixed wording, no table content)
+        self._folder = ""  # the source folder as listed: a file's key is its path below it
 
     def _record_failed_file(
         self, filepath: str, error: BaseException | None, reason: str | None = None
@@ -266,6 +268,10 @@ class CSVLoader:
         if failure is not None:
             raise failure
 
+    def _key(self, filepath: str) -> str:
+        """The key of a listed file (``file_keys.file_key``): its path below the source folder."""
+        return file_key(filepath, self._folder)
+
     @staticmethod
     def _sql_quote(value: str) -> str:
         """Escape a string for safe interpolation inside a single-quoted SQL literal.
@@ -324,6 +330,7 @@ class CSVLoader:
 
         if not directory.exists():
             raise FileNotFoundError(f"CSV directory not found: {directory}")
+        self._folder = str(directory)
 
         # Get current files matching pattern
         pattern = str(directory / config.file_pattern)
@@ -391,24 +398,7 @@ class CSVLoader:
         else:
             console.print(f"  Found {len(current_files)} file(s)")
 
-        # Classify files
-        classified = self._classify_files(conn, record, current_files)
-        # A file left out of the listing keeps the rows it already has (it is not a deleted file)
-        left_out_names = {os.path.basename(p) for p in listing.kept}
-        # (by path; by name only for a name no loading file has, since rows are keyed by name)
-        classified["deleted"] = [
-            f
-            for f in classified["deleted"]
-            if f not in listing.kept
-            and (os.path.basename(f) not in left_out_names or os.path.basename(f) in by_name)
-        ]
-
-        console.print(
-            f"  New: {len(classified['new'])} | "
-            f"Updated: {len(classified['updated'])} | "
-            f"Unchanged: {len(classified['unchanged'])} | "
-            f"Deleted: {len(classified['deleted'])}"
-        )
+        classified = self._classify_listed(conn, record, current_files, listing, by_name)
 
         # Target table name
         # Use source_name as the table name within raw_{source_name} schema
@@ -438,6 +428,34 @@ class CSVLoader:
             )
             if refused is not None:
                 return refused
+            # rows and records written before 1.0.15 (or by 1.0.14) get their file's key, proven
+            if fill_needed(conn, source_name, target_schema, table_name, table_exists):
+                place = FillPlace(
+                    folder=self._folder,
+                    setting=config.directory,
+                    listed={f: self._key(f) for f in current_files},
+                    present=partial(_still_there, set(current_files), listing, directory),
+                    gone=gone,
+                )
+                try:
+                    filled = fill_file_keys(
+                        conn,
+                        source_name=source_name,
+                        schema=target_schema,
+                        table=table_name,
+                        table_exists=table_exists,
+                        place=place,
+                    )
+                except BaseException:
+                    conn.close()
+                    raise
+                if filled.refusal is not None:
+                    return filled.refusal
+                if filled.reload:
+                    # records made one: the file of a name's rows loads again (a newer time)
+                    classified = self._classify_listed(
+                        conn, record, current_files, listing, by_name
+                    )
 
         # Empty-replace protection, before any write: every source file is gone.
         if not allow_empty_replace and not current_files and table_exists:
@@ -709,6 +727,33 @@ class CSVLoader:
             # An interrupt or unexpected failure: release the warehouse file before it propagates
             conn.close()
             raise
+
+    def _classify_listed(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        record: str,
+        current_files: list[str],
+        listing: FileListing,
+        by_name: dict[str, list[str]],
+    ) -> dict[str, list]:
+        """``_classify_files`` for the listing, less the records of files left out of it."""
+        classified = self._classify_files(conn, record, current_files)
+        # A file left out of the listing keeps the rows it already has (it is not a deleted file)
+        left_out_names = {os.path.basename(p) for p in listing.kept}
+        # (by path; by name only for a name no loading file has, since rows are keyed by name)
+        classified["deleted"] = [
+            f
+            for f in classified["deleted"]
+            if f not in listing.kept
+            and (os.path.basename(f) not in left_out_names or os.path.basename(f) in by_name)
+        ]
+        console.print(
+            f"  New: {len(classified['new'])} | "
+            f"Updated: {len(classified['updated'])} | "
+            f"Unchanged: {len(classified['unchanged'])} | "
+            f"Deleted: {len(classified['deleted'])}"
+        )
+        return classified
 
     @staticmethod
     def _reload_shared_names(
@@ -1229,9 +1274,12 @@ class CSVLoader:
                 status VARCHAR,
                 loaded_at TIMESTAMP,
                 error_message VARCHAR,
+                file_key VARCHAR,
                 PRIMARY KEY (source_name, file_path)
             )
         """)
+        # records made before 1.0.15: the key is filled by ``file_keys.fill_file_keys()``
+        conn.execute("ALTER TABLE _dango_file_metadata ADD COLUMN IF NOT EXISTS file_key VARCHAR")
 
     def _get_file_metadata(self, filepath: str) -> dict[str, Any]:
         """Get file size and modification time"""
@@ -1929,7 +1977,8 @@ class CSVLoader:
                 '{filename_escaped}' AS _dango_filename,
                 TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
                 CURRENT_TIMESTAMP AS _dango_loaded_at,
-                false AS _dango_deleted
+                false AS _dango_deleted,
+                '{self._sql_quote(self._key(filepath))}' AS _dango_file_path
             FROM """
         # only this connection's temp copy: a same-named warehouse table is temp_leftovers' to judge
         conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
@@ -2057,8 +2106,9 @@ class CSVLoader:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO _dango_file_metadata
-                    (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at)
-                    VALUES (?, ?, ?, ?, ?, 'loaded', CURRENT_TIMESTAMP)
+                    (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at,
+                     file_key)
+                    VALUES (?, ?, ?, ?, ?, 'loaded', CURRENT_TIMESTAMP, ?)
                 """,
                     [
                         record_as or source_name,
@@ -2066,6 +2116,7 @@ class CSVLoader:
                         metadata["size"],
                         metadata["mtime"],
                         row_count,
+                        self._key(filepath),
                     ],
                 )
                 conn.execute("COMMIT")
@@ -2187,8 +2238,9 @@ class CSVLoader:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO _dango_file_metadata
-                    (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at)
-                    VALUES (?, ?, ?, ?, ?, 'updated', CURRENT_TIMESTAMP)
+                    (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at,
+                     file_key)
+                    VALUES (?, ?, ?, ?, ?, 'updated', CURRENT_TIMESTAMP, ?)
                 """,
                     [
                         record_as or source_name,
@@ -2196,6 +2248,7 @@ class CSVLoader:
                         metadata["size"],
                         metadata["mtime"],
                         row_count,
+                        self._key(filepath),
                     ],
                 )
 
@@ -2333,6 +2386,13 @@ class CSVLoader:
             console.print(f"    ❌ Failed to delete {filename}: {self._printable_error(e)}")
             self._delete_problem = self._delete_problem_text(e)
             return False
+
+
+def _still_there(listed: set[str], listing: FileListing, directory: Path, path: str) -> bool:
+    """True when the file of a recorded *path* is still in the source folder (listed or not)."""
+    if path in listed or path in listing.kept or path in listing.duplicates:
+        return True
+    return _inside(path, directory) and os.path.lexists(path)
 
 
 def _inside(path: str, directory: Path) -> bool:
