@@ -10,7 +10,8 @@ Real dlt + DuckDB, both sync methods.
 from __future__ import annotations
 
 import time
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -121,54 +122,54 @@ def test_control_an_asked_for_empty_result_still_loads(tmp_path: Any, method: st
     assert ids(runner, NAME, "dims") == []
 
 
-# --- A06: only this run's packages are dropped ----------------------------------------------
+# --- A06: only this run's packages are dropped, by the load ids its extract made -------------
 
 
-def first_listing_fails() -> Any:
-    real = dlt_runner._pending_package_ids
-    calls = {"n": 0}
-
-    def listing(pipeline: Any) -> Any:
-        calls["n"] += 1
-        return None if calls["n"] == 1 else real(pipeline)
-
-    return patch.object(dlt_runner, "_pending_package_ids", side_effect=listing)
+def listing_fails() -> Any:
+    """Listing the waiting packages fails at every call (a disk or sharing error)."""
+    broken = patch.object(dlt.Pipeline, "list_extracted_load_packages", side_effect=OSError("io"))
+    also = patch.object(dlt.Pipeline, "list_normalized_load_packages", side_effect=OSError("io"))
+    return _both(broken, also)
 
 
-def ids_unknown() -> Any:
-    """dlt does not say which load ids this run's extract made."""
-    return patch.object(dlt_runner, "run_load_ids", return_value=None)
+@contextmanager
+def _both(first: Any, second: Any) -> Iterator[None]:
+    with first, second:
+        yield
+
+
+def older_facts_wait(runner: DltPipelineRunner, method: str) -> list[str]:
+    """A failed load leaves facts 4 and 5 waiting (no dims: it was a facts-only run)."""
+    failed_at("load", runner, method, shop([1, 2, 3], facts=5).with_resources("facts"))
+    return pending()
 
 
 @pytest.mark.parametrize("method", METHODS)
-@pytest.mark.parametrize("told_by", ["load ids", "clock"])
-def test_a_failed_first_listing_does_not_drop_an_older_package(
-    tmp_path: Any, method: str, told_by: str
-):
-    """This run's packages are told apart by the load ids its extract made; by time only without."""
+def test_when_listing_fails_only_this_runs_package_is_dropped(tmp_path: Any, method: str):
     runner = DltPipelineRunner(tmp_path)
     assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
-    failed_at("load", runner, method, shop([1, 2, 3], facts=5))  # facts 4 and 5 wait
-    older = pending()
+    older = older_facts_wait(runner, method)
 
-    with first_listing_fails(), ids_unknown() if told_by == "clock" else nullcontext():
-        result = sync(runner, method, NAME, shop([], facts=5))
+    with listing_fails():
+        result = sync(runner, method, NAME, shop([], facts=6))  # facts 6 is new
 
     refused_as_empty(result)
     assert pending() == older  # this run's package is gone, the older one stays
-    assert sync(runner, method, NAME, shop([1, 2, 3], facts=5))["status"] == "success"
-    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5]  # loaded once
+    # a later run that leaves dims out must not load an emptying package of the refused run (F1)
+    narrowed = sync(runner, method, NAME, shop([], facts=6).with_resources("facts"))
+    assert narrowed["status"] == "success", narrowed.get("error")
     assert ids(runner, NAME, "dims") == [1, 2, 3]
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6]  # each once
 
 
 @pytest.mark.parametrize("method", METHODS)
 def test_a_clock_step_does_not_mix_up_this_runs_package(tmp_path: Any, method: str):
-    """The clock 2 minutes ahead at the run's start: this run's package is still known as its own."""
+    """No clock decides which packages are this run's (review F2: two minutes ahead)."""
     runner = DltPipelineRunner(tmp_path)
     assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
     ahead = SimpleNamespace(time=lambda: time.time() + 120, sleep=time.sleep)
 
-    with first_listing_fails(), patch.object(dlt_runner, "time", ahead):
+    with listing_fails(), patch.object(dlt_runner, "time", ahead):
         result = sync(runner, method, NAME, shop([], facts=5))  # facts 4 and 5 are new
 
     refused_as_empty(result)
@@ -179,34 +180,13 @@ def test_a_clock_step_does_not_mix_up_this_runs_package(tmp_path: Any, method: s
 
 
 @pytest.mark.parametrize("method", METHODS)
-def test_when_no_listing_works_this_runs_package_is_still_dropped(tmp_path: Any, method: str):
-    """Deleted by its load ids (no listing needed) and the state put back; the older one stays."""
+def test_when_the_delete_fails_the_package_and_its_state_stay(tmp_path: Any, method: str):
+    """Nothing is dropped and the new state stays (they match): new append rows load once (F3)."""
     runner = DltPipelineRunner(tmp_path)
     assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
-    failed_at("load", runner, method, shop([1, 2, 3], facts=5))
-    older = pending()
+    older = older_facts_wait(runner, method)
 
-    with patch.object(dlt_runner, "_pending_package_ids", return_value=None):
-        result = sync(runner, method, NAME, shop([], facts=6))  # facts 6 is new
-
-    refused_as_empty(result)
-    assert pending() == older
-    # a later run that leaves dims out must not load an emptying package of the refused run
-    narrowed = sync(runner, method, NAME, shop([], facts=6).with_resources("facts"))
-    assert narrowed["status"] == "success", narrowed.get("error")
-    assert ids(runner, NAME, "dims") == [1, 2, 3]
-    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6]  # each once
-
-
-@pytest.mark.parametrize("method", METHODS)
-def test_when_nothing_can_be_dropped_the_package_and_its_state_stay(tmp_path: Any, method: str):
-    """No listing and no load ids: nothing is dropped and the new state stays (they match)."""
-    runner = DltPipelineRunner(tmp_path)
-    assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
-    failed_at("load", runner, method, shop([1, 2, 3], facts=5))
-    older = pending()
-
-    with patch.object(dlt_runner, "_pending_package_ids", return_value=None), ids_unknown():
+    with patch.object(dlt_runner, "_waiting_storages", side_effect=OSError("locked")):
         result = sync(runner, method, NAME, shop([], facts=6))  # facts 6 is new
 
     refused_as_empty(result)

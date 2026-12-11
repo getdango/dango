@@ -70,7 +70,7 @@ from dango.ingestion.possible_duplicates import (
 )
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
-from dango.ingestion.run_packages import older_than_run, rows_after_load, run_load_ids
+from dango.ingestion.run_packages import rows_after_load, run_load_ids
 from dango.ingestion.shared_dataset import shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
@@ -355,63 +355,43 @@ def _dlt_pipelines_dir() -> Path:
     return Path(get_dlt_pipelines_dir())
 
 
-def _pending_package_ids(pipeline: Any) -> frozenset[str] | None:
-    """Ids of the packages the pipeline has extracted or normalized but not loaded.
+def _waiting_storages(pipeline: Any) -> tuple[Any, Any]:
+    """dlt's storages of normalized and of extracted packages."""
+    return (
+        pipeline._get_load_storage().normalized_packages,
+        pipeline._get_normalize_storage().extracted_packages,
+    )
 
-    None when dlt cannot say (the caller then keeps its older behaviour).
+
+def _drop_packages_of_this_run(pipeline: Any, this_run: frozenset[str]) -> bool:
+    """Delete the packages this run's extract made (*this_run*: dlt's load ids), by id.
+
+    No listing: an older package an earlier failed load left behind (and the state matching it)
+    stays, also when listing the waiting packages fails. False when dlt's storages cannot be reached
+    or a delete fails.
     """
     try:
-        return frozenset(pipeline.list_extracted_load_packages()) | frozenset(
-            pipeline.list_normalized_load_packages()
-        )
-    except Exception:
-        return None
-
-
-def _drop_packages_of_this_run(pipeline: Any, packages_before: frozenset[str]) -> None:
-    """Drop the packages this run created; an older kept package (and the state matching it) stays.
-
-    ``drop_pending_packages()`` would also delete a package an earlier failed load left behind, whose
-    rows the kept pipeline state already counts as extracted: they would never load. Without an older
-    package, or when dlt's storages cannot be reached, it is used as before. *packages_before* must
-    be known: when it is not, the caller drops nothing (`_undo_this_run`).
-    """
-    if not packages_before:
-        pipeline.drop_pending_packages()
-        return
-    try:
-        load_storage = pipeline._get_load_storage()
-        normalize_storage = pipeline._get_normalize_storage()
-        normalized = load_storage.normalized_packages if load_storage.is_storage_ready() else None
-        extracted = (
-            normalize_storage.extracted_packages if normalize_storage.is_storage_ready() else None
-        )
-    except AttributeError:
-        pipeline.drop_pending_packages()
-        return
-    new_ids = (_pending_package_ids(pipeline) or frozenset()) - packages_before
-    for load_id in new_ids:
-        if normalized is not None and load_id in normalized.list_packages():
-            normalized.delete_package(load_id)
-        if extracted is not None and load_id in extracted.list_packages():
-            extracted.delete_package(load_id)
-
-
-def _delete_packages(pipeline: Any, load_ids: frozenset[str]) -> bool:
-    """Delete the waiting packages *load_ids* (extracted or normalized), no listing needed.
-
-    False when dlt's storages cannot be reached or a delete fails.
-    """
-    try:
-        normalized = pipeline._get_load_storage().normalized_packages
-        extracted = pipeline._get_normalize_storage().extracted_packages
-        for load_id in load_ids:
-            normalized.delete_package(load_id, not_exists_ok=True)
-            extracted.delete_package(load_id, not_exists_ok=True)
+        for storage in _waiting_storages(pipeline):
+            for load_id in this_run:
+                storage.delete_package(load_id, not_exists_ok=True)
     except Exception as exc:
         _logging.getLogger(__name__).debug("run_packages_not_deleted: %s", type(exc).__name__)
         return False
     return True
+
+
+def _still_waiting(pipeline: Any, this_run: frozenset[str] | None) -> bool:
+    """True when a package this run's extract made is still waiting (False when dlt cannot say)."""
+    try:
+        storages = _waiting_storages(pipeline)
+        return any(
+            storage.storage.has_folder(storage.get_package_path(load_id))
+            for load_id in this_run or ()
+            for storage in storages
+        )
+    except Exception as exc:
+        _logging.getLogger(__name__).debug("run_packages_unreadable: %s", type(exc).__name__)
+        return False
 
 
 def _checked_pipeline_dir(pipeline_name: str) -> Path:
@@ -1540,10 +1520,8 @@ class DltPipelineRunner:
                     self._restore_dlt_state(state_backup)
                     raise
 
-        # Packages already waiting (an earlier failed run's) before this run extracts anything.
-        packages_before = _pending_package_ids(pipeline)
-        run_started = time.time()  # dlt's load ids are times: this run's are not older
-        this_run: frozenset[str] | None = None  # the load ids this run's extract made
+        # This run's packages: the load ids its extract made (dlt's ExtractInfo)
+        this_run: frozenset[str] | None = None
         # User code: always restore as before. Also drops an earlier source's RunLoad.
         self._run_load = None
 
@@ -1555,10 +1533,6 @@ class DltPipelineRunner:
             console.print("  ⏳ Normalizing data...")
             with interrupts_stay_interrupts():
                 norm_info = pipeline.normalize()
-            if packages_before is None:  # the listing failed: every package but this run's
-                packages_before = older_than_run(
-                    _pending_package_ids(pipeline), this_run, run_started
-                )
 
             # Pre-load empty-replace protection (1.0.10-S13): abort BEFORE any DuckDB
             # write if a replace-mode table with existing data is about to be emptied.
@@ -1579,7 +1553,7 @@ class DltPipelineRunner:
                 staged_counts = rows_after_load(pipeline, norm_info)
                 would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
-                    self._undo_this_run(pipeline, state_backup, packages_before, this_run)
+                    self._undo_this_run(pipeline, state_backup, this_run)
                     error_msg = redacted_error_text(
                         self.project_root, truncate_message(source_name, would_truncate)
                     )
@@ -1724,25 +1698,19 @@ class DltPipelineRunner:
 
         except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
-                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+                refusal, pipeline, source_name, state_backup, this_run, uses_replace_mode
             )
 
         except EmptyReplaceRefused as refusal:
             return self._empty_replace_refused(
-                refusal,
-                pipeline,
-                source_name,
-                state_backup,
-                packages_before,
-                uses_replace_mode,
-                this_run,
+                refusal, pipeline, source_name, state_backup, this_run, uses_replace_mode
             )
 
         except Exception:
             # A package this run extracted is still waiting: keep the state that matches it.
             # Otherwise restore the state as it was before the run.
             if (
-                not self._keep_state_for_new_package(pipeline, state_backup, packages_before)
+                not self._keep_state_for_new_package(pipeline, state_backup, this_run)
                 and state_backup
             ):
                 console.print("  ⚠️  Restoring pipeline state (failed load)")
@@ -1785,12 +1753,11 @@ class DltPipelineRunner:
         pipeline: Any,
         source_name: str,
         state_backup: Path | None,
-        packages_before: frozenset[str] | None,
+        this_run: frozenset[str] | None,
         uses_replace_mode: bool,
-        this_run: frozenset[str] | None = None,
     ) -> dict[str, Any]:
         """Failed result of a replace load refused under the lock: the same as the pre-load guard."""
-        self._undo_this_run(pipeline, state_backup, packages_before, this_run)
+        self._undo_this_run(pipeline, state_backup, this_run)
         error_msg = redacted_error_text(self.project_root, str(refusal))
         console.print(f"  [red]❌ {self._rich_err(error_msg)}[/red]")
         return {
@@ -1803,22 +1770,15 @@ class DltPipelineRunner:
         }
 
     def _undo_this_run(
-        self,
-        pipeline: Any,
-        state_backup: Path | None,
-        packages_before: frozenset[str] | None,
-        this_run: frozenset[str] | None = None,
+        self, pipeline: Any, state_backup: Path | None, this_run: frozenset[str] | None
     ) -> None:
         """Drop this run's packages and put the pipeline state back, before anything loaded.
 
-        When dlt could not list the waiting packages (*packages_before* is None), this run's own
-        packages are deleted by the load ids its extract made (*this_run*), without a listing. Only
-        when those are unknown or cannot be deleted is nothing dropped and the new state kept: they
-        match, and an older package's rows are never thrown away with this run's.
+        The packages are this run's by the load ids its extract made (*this_run*), deleted by id;
+        an older waiting package (and the state matching it) stays. None: the extract made none.
+        When a delete fails, nothing more is dropped and the new state is kept: they match.
         """
-        if packages_before is not None:
-            _drop_packages_of_this_run(pipeline, packages_before)
-        elif this_run is None or not _delete_packages(pipeline, this_run):
+        if this_run and not _drop_packages_of_this_run(pipeline, this_run):
             self._cleanup_state_backup(state_backup)
             return
         self._restore_dlt_state(state_backup)
@@ -1829,16 +1789,18 @@ class DltPipelineRunner:
         pipeline: Any,
         source_name: str,
         state_backup: Path | None,
-        packages_before: frozenset[str] | None,
+        this_run: frozenset[str] | None,
         uses_replace_mode: bool,
     ) -> dict[str, Any]:
         """Failed result of a load that was refused before dlt wrote anything.
 
-        What this run extracted is dropped and the state put back. Without a state backup, or when
-        dlt cannot say which packages are new, both are kept: they match, and a later run loads them.
+        What this run extracted (its load ids, *this_run*) is dropped and the state put back.
+        Without a state backup, or when a delete fails, both are kept: they match, and a later run
+        loads them.
         """
-        if state_backup is not None and packages_before is not None:
-            _drop_packages_of_this_run(pipeline, packages_before)
+        if state_backup is not None and (
+            not this_run or _drop_packages_of_this_run(pipeline, this_run)
+        ):
             self._restore_dlt_state(state_backup)
         else:
             self._cleanup_state_backup(state_backup)
@@ -2182,29 +2144,22 @@ class DltPipelineRunner:
                     self._restore_dlt_state(state_backup)
                     raise
 
-        # Packages already waiting (an earlier failed run's) before this run extracts anything.
-        packages_before = _pending_package_ids(pipeline)
-        run_started = time.time()  # dlt's load ids are times: this run's are not older
-        this_run: frozenset[str] | None = None  # the load ids this run's extract made
-        extracted = False
+        # This run's packages: the load ids its extract made (dlt's ExtractInfo)
+        this_run: frozenset[str] | None = None
         # rest_api tables are written the way the user's endpoint settings say
         shipped = source_type != SourceType.REST_API
-        self._run_load = RunLoad(source, packages_before, pipeline, shipped=shipped)
+        # RunLoad is told this run's packages by load id (`normalized`), not by a listing
+        self._run_load = RunLoad(source, frozenset(), pipeline, shipped=shipped)
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
             this_run = run_load_ids(self._run_extract_with_retry(pipeline, source, max_retries=3))
-            extracted = True
 
             # Phase 2: Normalize (in-memory, NO LOCK)
             console.print("  ⏳ Normalizing data...")
             with interrupts_stay_interrupts():
                 norm_info = pipeline.normalize()
-            self._run_load.normalized(_pending_package_ids(pipeline))
-            if packages_before is None:  # the listing failed: every package but this run's
-                packages_before = older_than_run(
-                    _pending_package_ids(pipeline), this_run, run_started
-                )
+            self._run_load.normalized(this_run)
 
             # Pre-load empty-replace protection (1.0.10-S13): abort BEFORE any DuckDB
             # write if a replace-mode table with existing data is about to be emptied.
@@ -2225,7 +2180,7 @@ class DltPipelineRunner:
                 staged_counts = rows_after_load(pipeline, norm_info)
                 would_truncate = tables_emptied(pre_table_counts, protected_tables, staged_counts)
                 if would_truncate:
-                    self._undo_this_run(pipeline, state_backup, packages_before, this_run)
+                    self._undo_this_run(pipeline, state_backup, this_run)
                     error_msg = redacted_error_text(
                         self.project_root, truncate_message(source_name, would_truncate)
                     )
@@ -2280,7 +2235,7 @@ class DltPipelineRunner:
             ):
                 # Restore the state so the next sync retries, unless the load is committed:
                 # re-reading committed rows would append them a second time.
-                if not self._keep_state_for_new_package(pipeline, state_backup, packages_before):
+                if not self._keep_state_for_new_package(pipeline, state_backup, this_run):
                     self._restore_dlt_state(state_backup)
                 error_msg = redacted_error_text(
                     self.project_root,
@@ -2321,9 +2276,7 @@ class DltPipelineRunner:
                             if post_count == 0:
                                 truncated_tables.append((table_name, pre_count))
                     if truncated_tables:
-                        if not self._keep_state_for_new_package(
-                            pipeline, state_backup, packages_before
-                        ):
+                        if not self._keep_state_for_new_package(pipeline, state_backup, this_run):
                             self._restore_dlt_state(state_backup)
                         error_msg = redacted_error_text(
                             self.project_root, truncate_message(source_name, truncated_tables)
@@ -2388,18 +2341,12 @@ class DltPipelineRunner:
 
         except (MergeStagingRefused, WarningNotSaved) as refusal:
             return self._merge_staging_refused(
-                refusal, pipeline, source_name, state_backup, packages_before, uses_replace_mode
+                refusal, pipeline, source_name, state_backup, this_run, uses_replace_mode
             )
 
         except EmptyReplaceRefused as refusal:
             return self._empty_replace_refused(
-                refusal,
-                pipeline,
-                source_name,
-                state_backup,
-                packages_before,
-                uses_replace_mode,
-                this_run,
+                refusal, pipeline, source_name, state_backup, this_run, uses_replace_mode
             )
 
         except Exception as e:
@@ -2474,17 +2421,11 @@ class DltPipelineRunner:
                         with interrupts_stay_interrupts():
                             retry_ids = run_load_ids(pipeline.extract(partial_source))
                             partial_norm = pipeline.normalize()
-                        self._run_load.normalized(_pending_package_ids(pipeline))
+                        self._run_load.normalized(retry_ids)
                         # this run's packages: the retry's, and the first extract's if it made any
                         this_run = (
-                            None
-                            if retry_ids is None or (extracted and this_run is None)
-                            else (this_run or frozenset()) | retry_ids
+                            None if retry_ids is None else (this_run or frozenset()) | retry_ids
                         )
-                        if packages_before is None:
-                            packages_before = older_than_run(
-                                _pending_package_ids(pipeline), this_run, run_started
-                            )
                         # This retry has no check of its own: count under the lock, every time
                         retry_check = (
                             partial(
@@ -2533,7 +2474,7 @@ class DltPipelineRunner:
                             pipeline,
                             source_name,
                             state_backup,
-                            packages_before,
+                            this_run,
                             uses_replace_mode,
                         )
                     except EmptyReplaceRefused as refusal:
@@ -2542,14 +2483,13 @@ class DltPipelineRunner:
                             pipeline,
                             source_name,
                             state_backup,
-                            packages_before,
-                            uses_replace_mode,
                             this_run,
+                            uses_replace_mode,
                         )
                     except Exception:
                         console.print("  ❌ Partial sync also failed")
 
-            if not self._keep_state_for_new_package(pipeline, state_backup, packages_before):
+            if not self._keep_state_for_new_package(pipeline, state_backup, this_run):
                 console.print("  🔄 Restoring previous state...")
                 self._restore_dlt_state(state_backup)
             raise
@@ -4151,21 +4091,21 @@ Need help? Visit: https://github.com/getdango/dango/issues
             console.print(f"  ⚠️  Could not clear local pipeline cache: {self._rich_err(e)}")
 
     def _keep_state_for_new_package(
-        self, pipeline: Any, backup_dir: Path | None, packages_before: frozenset[str] | None
+        self, pipeline: Any, backup_dir: Path | None, this_run: frozenset[str] | None
     ) -> bool:
         """After a failed run: keep the pipeline state when it matches data that is kept or loaded.
 
         dlt advances the state (an incremental cursor) while it extracts and stores the same state in
         the package. Restoring the old state is wrong in two cases, because the next run would extract
-        the same rows again: the run left a package behind, which the next run loads, or everything it
+        the same rows again: a package this run's extract made (*this_run*, its load ids; checked
+        on disk, no listing) still waits, which the next run loads, or everything it
         normalized is already committed (``RunLoad.committed``, built-in connectors only) and the
         failure came afterwards. The backup is not needed then and is removed. Returns False, with
         nothing changed, otherwise (the failure came before extraction finished, a load job failed
         terminally, or dlt cannot tell): the caller then restores the backup.
         """
-        after = _pending_package_ids(pipeline)
         run_load = getattr(self, "_run_load", None)
-        if packages_before is not None and after is not None and after - packages_before:
+        if _still_waiting(pipeline, this_run):
             reason = "it matches the extracted data, which is kept for the next run"
         elif run_load is not None and run_load.committed(pipeline):
             reason = "the data was already loaded into the warehouse"

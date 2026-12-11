@@ -229,51 +229,54 @@ class TestControlsUnchanged:
 
 
 class TestKeepDecision:
-    """Which failures keep the state: only those that left a package this run did not start with."""
+    """Which failures keep the state: only those that left one of this run's packages waiting.
+
+    This run's packages are the load ids its extract made, checked on disk (no listing).
+    """
 
     @staticmethod
-    def pipeline(extracted: list[str], normalized: list[str]) -> Any:
+    def pipeline(on_disk: set[str]) -> Any:
+        storage = MagicMock()
+        storage.get_package_path.side_effect = lambda load_id: load_id
+        storage.storage.has_folder.side_effect = lambda path: path in on_disk
         fake = MagicMock()
-        fake.list_extracted_load_packages.return_value = extracted
-        fake.list_normalized_load_packages.return_value = normalized
+        fake._get_load_storage.return_value.normalized_packages = storage
+        fake._get_normalize_storage.return_value.extracted_packages = storage
         return fake
 
     @pytest.mark.parametrize(
-        ("before", "extracted", "normalized", "keeps"),
+        ("this_run", "on_disk", "keeps"),
         [
-            (frozenset(), [], [], False),
-            (frozenset(), ["p1"], [], True),
-            (frozenset(), [], ["p1"], True),
-            (frozenset({"p1"}), [], ["p1"], False),
-            (frozenset({"p1"}), ["p2"], ["p1"], True),
-            (frozenset({"p1"}), [], ["p2"], True),
-            (None, [], ["p1"], False),
+            (frozenset(), set(), False),
+            (frozenset({"p1"}), {"p1"}, True),
+            (frozenset({"p2"}), {"p1"}, False),  # only an older package waits
+            (frozenset({"p1", "p2"}), {"p2"}, True),
+            (None, {"p1"}, False),  # the extract made no package
         ],
     )
     def test_decision(
         self,
         tmp_path: Any,
-        before: frozenset[str] | None,
-        extracted: list[str],
-        normalized: list[str],
+        this_run: frozenset[str] | None,
+        on_disk: set[str],
         keeps: bool,
     ) -> None:
         backup = tmp_path / "x_backup_20260101_000000"
         backup.mkdir()
         runner = DltPipelineRunner(tmp_path)
-        fake = self.pipeline(extracted, normalized)
+        fake = self.pipeline(on_disk)
 
-        assert runner._keep_state_for_new_package(fake, backup, before) is keeps
+        assert runner._keep_state_for_new_package(fake, backup, this_run) is keeps
         assert backup.exists() is not keeps
 
-    def test_unreadable_package_list_keeps_nothing(self, tmp_path: Any) -> None:
+    def test_unreadable_package_storage_keeps_nothing(self, tmp_path: Any) -> None:
         fake = MagicMock()
-        fake.list_extracted_load_packages.side_effect = OSError("gone")
+        fake._get_load_storage.side_effect = OSError("gone")
         backup = tmp_path / "x_backup_20260101_000000"
         backup.mkdir()
 
         assert (
-            DltPipelineRunner(tmp_path)._keep_state_for_new_package(fake, backup, frozenset())
+            DltPipelineRunner(tmp_path)._keep_state_for_new_package(fake, backup, frozenset({"p1"}))
             is False
         )
         assert backup.exists()

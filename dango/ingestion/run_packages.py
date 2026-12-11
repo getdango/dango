@@ -8,11 +8,9 @@ what the table holds: dlt copies the whole chain from staging at the end of each
 - `rows_after_load()`: the rows each table gets from that last package, for the empty-replace
   guard. A run's combined count (`norm_info.row_counts`) adds an older package's rows to this
   run's and can hide that this run's package empties a table.
-- `run_load_ids()` / `older_than_run()`: which waiting packages are older than this run, when
-  listing them at the start of the run failed: every waiting package except the ones this run's
-  extract made (dlt's `ExtractInfo.loads_ids`); only when dlt does not say, by load id against the
-  time the run started (`made_before()`: dlt's load id is the time the package was made). So only
-  this run's packages are ever dropped.
+- `run_load_ids()`: the load ids of the packages one extract step made (dlt's
+  `ExtractInfo.loads_ids`). They are the only record of which waiting packages are this run's: a
+  refused run deletes exactly those, and an older package an earlier failed run left stays.
 
 Reads the local pipeline only. Local code: Windows, macOS and Linux.
 """
@@ -26,7 +24,7 @@ from dango.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["made_before", "older_than_run", "rows_after_load", "run_load_ids"]
+__all__ = ["rows_after_load", "run_load_ids"]
 
 
 def _rows_by_package(norm_info: Any) -> dict[str, dict[str, int]]:
@@ -87,25 +85,6 @@ def rows_after_load(pipeline: Any, norm_info: Any) -> dict[str, int]:
     return rows
 
 
-def _made_at(load_id: str) -> float | None:
-    try:
-        return float(load_id)
-    except ValueError:
-        return None
-
-
-def made_before(waiting: frozenset[str] | None, started: float) -> frozenset[str] | None:
-    """Of the *waiting* package ids, those made before *started* (None when *waiting* is None).
-
-    A load id that is not a time counts as older, so it is never taken for this run's.
-    """
-    if waiting is None:
-        return None
-    return frozenset(
-        load_id for load_id in waiting if (made := _made_at(load_id)) is None or made < started
-    )
-
-
 def run_load_ids(extract_info: Any) -> frozenset[str] | None:
     """The load ids of the packages one extract step made (None when dlt does not say)."""
     ids = getattr(extract_info, "loads_ids", None)
@@ -114,17 +93,3 @@ def run_load_ids(extract_info: Any) -> frozenset[str] | None:
     ):
         return None
     return frozenset(ids)
-
-
-def older_than_run(
-    waiting: frozenset[str] | None, this_run: frozenset[str] | None, started: float
-) -> frozenset[str] | None:
-    """The *waiting* packages that are not this run's (None when *waiting* is None).
-
-    By this run's own load ids when known; otherwise by load id against the time the run started.
-    """
-    if waiting is None:
-        return None
-    if this_run is not None:
-        return waiting - this_run
-    return made_before(waiting, started)
