@@ -137,18 +137,15 @@ def test_every_required_check_reports_on_a_merge_queue_entry() -> None:
     assert triggers["merge_group"] == {"types": ["checks_requested"]}
 
     jobs = _jobs()
-    runs_on_merge_group = {
-        None,
-        "github.event_name != 'schedule'",
-        "always() && github.event_name != 'schedule'",
-    }
+    runs_on_merge_group = {"github.event_name != 'schedule' && " + DRAFT}
     required = ("css", "lint", "type-check", "security", "sast", "egress")
     for job in required:
         assert jobs[job].get("if") in runs_on_merge_group, job
     for job in ("test", "test-shard"):  # these also skip on push (the queue tested that commit)
         assert jobs[job].get("if") in {
-            "github.event_name != 'schedule' && github.event_name != 'push'",
-            "always() && github.event_name != 'schedule' && github.event_name != 'push'",
+            "github.event_name != 'schedule' && github.event_name != 'push' && " + DRAFT,
+            "always() && github.event_name != 'schedule' && github.event_name != 'push' && "
+            + DRAFT,
         }, job
     # Windows: the gate says yes to every event that is not a pull request.
     assert 'if [ "$EVENT" != "pull_request" ]; then echo "run=true"' in _commands(
@@ -162,7 +159,12 @@ REQUIRED_PYTHONS = ("3.11", "3.12", "3.13")
 PRIMARY = "3.12"
 
 
-def _evaluate(expression: str, *, event: str, python: str = "", result: str = "success"):
+DRAFT = "(github.event_name != 'pull_request' || github.event.pull_request.draft == false)"
+
+
+def _evaluate(
+    expression: str, *, event: str, python: str = "", result: str = "success", draft: bool = False
+):
     """Evaluate the small subset of GitHub expression syntax that ci.yml uses."""
     text = str(expression).strip()
     if text.startswith("${{"):
@@ -170,6 +172,7 @@ def _evaluate(expression: str, *, event: str, python: str = "", result: str = "s
     text = text.replace("fromJSON(", "(").replace("always()", "True")
     text = text.replace("!=", "\0NE").replace("!", " not ").replace("\0NE", "!=")
     text = text.replace("&&", " and ").replace("||", " or ")
+    text = text.replace("github.event.pull_request.draft", repr(draft)).replace("false", "False")
     text = text.replace("github.event_name", repr(event))
     text = text.replace("matrix.python-version", repr(python))
     text = text.replace("needs.test-shard.result", repr(result))
@@ -184,8 +187,10 @@ def _python_versions(event: str) -> list[str]:
     return json.loads(_evaluate(raw, event=event)) if isinstance(raw, str) else raw
 
 
-def _job_runs(job: dict, event: str, python: str = "") -> bool:
-    return bool(_evaluate(job["if"], event=event, python=python)) if "if" in job else True
+def _job_runs(job: dict, event: str, python: str = "", draft: bool = False) -> bool:
+    if "if" not in job:
+        return True
+    return bool(_evaluate(job["if"], event=event, python=python, draft=draft))
 
 
 def _step_runs(step: dict, event: str, python: str, result: str = "success") -> bool:
@@ -302,3 +307,36 @@ def test_ci_documents_the_tier_rule_and_the_on_demand_full_run() -> None:
         text = (ROOT / doc).read_text(encoding="utf-8")
         assert "gh workflow run ci.yml --ref" in text, doc
         assert "runs in the merge queue" in text, doc
+
+
+def test_draft_pull_requests_skip_every_job_and_ready_for_review_runs_them() -> None:
+    text = _raw_workflow()
+    triggers = yaml.safe_load(text)[True]
+    assert "ready_for_review" in triggers["pull_request"]["types"]
+    jobs = _jobs()
+    for name, job in jobs.items():
+        if name == "test-windows-shard":
+            continue  # runs only on the gate's output, which a skipped gate leaves empty
+        assert "draft == false" in job["if"], name  # every job, including the gate and Windows
+        assert not _job_runs(job, "pull_request", "3.12", draft=True), name
+        assert _job_runs(job, "pull_request", "3.12", draft=False) or name.startswith(
+            "test-windows"
+        ), name
+    # The gate output of a draft is empty, so the Windows shards cannot start either.
+    assert jobs["test-windows-shard"]["if"] == "needs.windows-gate.outputs.run == 'true'"
+
+
+@pytest.mark.parametrize("event", ["merge_group", "workflow_dispatch"])
+def test_draft_rule_does_not_affect_merge_group_or_dispatch(event: str) -> None:
+    for name, job in _jobs().items():
+        if name == "test-windows-shard":
+            continue
+        for draft in (False, True):  # no pull request, so the flag is empty in real runs
+            assert _job_runs(job, event, "3.12", draft=draft), (name, event)
+
+
+def test_schedule_is_unaffected_by_the_draft_rule() -> None:
+    jobs = _jobs()
+    assert _job_runs(jobs["windows-gate"], "schedule")
+    assert _job_runs(jobs["test-windows"], "schedule")
+    assert not _job_runs(jobs["test"], "schedule")

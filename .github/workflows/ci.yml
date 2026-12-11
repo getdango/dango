@@ -8,6 +8,7 @@
 #                  `gh workflow run ci.yml --ref <branch>` (or Actions > CI > Run workflow).
 #   schedule       Nightly, Windows only (unchanged).
 #   push           Tests do not rerun (the merge queue tested that exact commit); the other jobs run.
+# A draft pull request skips every job (they run on `ready_for_review`); merge_group, dispatch, schedule are unaffected.
 # Every other job (css, lint, type-check, security, sast, egress, llm-checks) runs on every event but schedule.
 
 name: CI
@@ -16,8 +17,9 @@ on:
   push:
     branches: [v1, main, v1.0.15]
   pull_request:
-    # `labeled` lets adding the `windows` label start the Windows job (see windows-gate).
-    types: [opened, synchronize, reopened, labeled]
+    # `labeled` lets adding the `windows` label start the Windows job (see windows-gate);
+    # `ready_for_review` starts every job when a draft is marked ready (jobs skip while it is a draft).
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
     branches: [v1, main, 'v1.0.*']
   # GitHub's merge queue, when a branch has it on: every required check must report here, or
   # the queue waits for it until it times out. windows-gate runs the Windows job too.
@@ -36,7 +38,7 @@ concurrency:
 jobs:
   css:
     name: CSS build (tailwind)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +53,7 @@ jobs:
 
   lint:
     name: Lint (ruff)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +69,7 @@ jobs:
 
   type-check:
     name: Type check (mypy)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +88,7 @@ jobs:
   # To refresh the timings, download a run's `timings-*` artifact over the file.
   test-shard:
     name: Test shard (Python ${{ matrix.python-version }}, ${{ matrix.shard }}/3)
-    if: github.event_name != 'schedule' && github.event_name != 'push'
+    if: github.event_name != 'schedule' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -141,7 +143,7 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     needs: test-shard
-    if: always() && github.event_name != 'schedule' && github.event_name != 'push'
+    if: always() && github.event_name != 'schedule' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -199,6 +201,7 @@ jobs:
   # are visible on every PR. A red job is the intended signal; do not hide it.
   windows-gate:
     name: Windows gate
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.decide.outputs.run }}
@@ -267,7 +270,7 @@ jobs:
     name: Test (Windows, Python 3.12)
     needs: [windows-gate, test-windows-shard]
     if: >-
-      always() &&
+      always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
       (needs.windows-gate.result != 'success' || needs.windows-gate.outputs.run == 'true')
     runs-on: ubuntu-latest
     steps:
@@ -297,7 +300,7 @@ jobs:
 
   security:
     name: Security (pip-audit)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     # Blocks merges. Accepted advisories live, with expiry dates, in
     # .github/pip-audit-ignores.txt (checked by scripts/check_audit_ignores.py).
     runs-on: ubuntu-latest
@@ -314,7 +317,7 @@ jobs:
 
   sast:
     name: SAST (bandit)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     # The checker counts occurrences; Bandit's built-in baseline can hide a new
     # instance of the same finding in an already-listed file.
     runs-on: ubuntu-latest
@@ -329,7 +332,7 @@ jobs:
 
   egress:
     name: Egress allowlist
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -351,7 +354,7 @@ jobs:
 
   llm-checks:
     name: LLM checks
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
