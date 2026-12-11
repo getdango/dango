@@ -137,7 +137,6 @@ class FillResult:
     refusal: dict[str, Any] | None = None
     keyed: int = 0
     reload: list[str] = field(default_factory=list)  # paths whose record now owns a name's rows
-    retired: int = 0  # records of gone files whose rows that load replaces (marked deleted)
 
 
 class _Refused(Exception):
@@ -153,13 +152,29 @@ def _one(conn: duckdb.DuckDBPyConnection, sql: str, params: list[Any] | None = N
 
 def _row_key_column(conn: duckdb.DuckDBPyConnection, schema: str, table: str) -> str | None:
     """The data type of the table's ``_dango_file_path`` column (any letter case), or None."""
-    kind = _one(
-        conn,
-        "SELECT data_type FROM information_schema.columns WHERE lower(table_schema) = lower(?) "
-        "AND lower(table_name) = lower(?) AND lower(column_name) = lower(?)",
+    found = _row_key_spelling(conn, schema, table)
+    return None if found is None else found[1]
+
+
+def _row_key_spelling(
+    conn: duckdb.DuckDBPyConnection, schema: str, table: str
+) -> tuple[str, str] | None:
+    """The name as spelled and the data type of the ``_dango_file_path`` column, or None."""
+    row = conn.execute(
+        "SELECT column_name, data_type FROM information_schema.columns "
+        "WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?) "
+        "AND lower(column_name) = lower(?)",
         [schema, table, ROW_KEY],
+    ).fetchone()
+    return None if row is None else (str(row[0]), str(row[1]))
+
+
+def _warehouse_file(conn: duckdb.DuckDBPyConnection) -> str:
+    """The file of the connection's database, for advice the user runs on it."""
+    path = _one(
+        conn, "SELECT path FROM duckdb_databases() WHERE database_name = current_database()"
     )
-    return None if kind is None else str(kind)
+    return str(path) if path else "the warehouse"
 
 
 def _has_record_key(conn: duckdb.DuckDBPyConnection) -> bool:
@@ -317,7 +332,6 @@ def _one_record_per_name(
         total = sum(r for r in rows if r is not None)
         for path in paths:
             if path != owner:
-                result.retired += 1
                 conn.execute(
                     "UPDATE _dango_file_metadata SET status = ?, loaded_at = CURRENT_TIMESTAMP "
                     "WHERE source_name = ? AND file_path = ?",
@@ -388,15 +402,18 @@ def fill_file_keys(
         try:
             # step 3 checks first: whether a column of this name is the user's, before any change
             if table_exists:
-                kind = _row_key_column(conn, schema, table)
+                found = _row_key_spelling(conn, schema, table)
                 keyed_before = _has_record_key(conn) and _one(
                     conn,
                     "SELECT COUNT(*) FROM _dango_file_metadata "
                     "WHERE source_name = ? AND file_key IS NOT NULL",
                     [source_name],
                 )
-                if kind is not None and (
-                    kind.upper() != "VARCHAR"
+                # Dango spells it in lower case: any other spelling is the user's (the loader's
+                # schema checks would take it for a data column and every reload would fail)
+                if found is not None and (
+                    found[0] != ROW_KEY
+                    or found[1].upper() != "VARCHAR"
                     or (
                         not keyed_before
                         and _one(conn, f"SELECT COUNT(*) FROM {target} WHERE {ROW_KEY} IS NOT NULL")
@@ -407,7 +424,7 @@ def fill_file_keys(
                         "Dango did not fill. Dango records the file of each row in that column, "
                         "so nothing was changed and your column was kept as it is. Rename it "
                         f"(ALTER TABLE {target} RENAME COLUMN {ROW_KEY} TO "
-                        f"{quote_identifier(ROW_KEY + '_kept')} on data/warehouse.duckdb), then "
+                        f"{quote_identifier(ROW_KEY + '_kept')} on {_warehouse_file(conn)}), then "
                         "run the sync again."
                     )
             # steps 1-2

@@ -13,6 +13,8 @@ Local code: Windows, macOS, Linux.
 from __future__ import annotations
 
 import contextlib
+import os
+from pathlib import Path
 
 import duckdb
 
@@ -25,6 +27,7 @@ from dango.ingestion.file_keys import (
     _refresh,
     _refusal,
     _Refused,
+    _separators,
     console,
     file_key,
 )
@@ -41,15 +44,18 @@ def rebase_keys(
     table_exists: bool,
     folder: str,
     project_root: str,
+    setting: Path,
 ) -> FillResult:
-    """Give this project's records whose key was made below another source folder (the
-    ``directory`` setting changed) the key their path has now, with their rows, in one transaction.
+    """Give the records whose key was made below another source folder (the ``directory`` setting
+    changed) the key their path has now, with their rows, in one transaction.
 
-    Only records whose path is in *project_root* are looked at: a copied or moved project's records
-    name the old project, and their key stays (it is what the copy's files are matched by). A file
-    now outside the folder gets its path as key, so it is a gone file like any other, and a file
-    still below it keeps one key whatever folder its key was made in. Two live records of one key
-    afterwards refuse (nothing changed). Returns ``FillResult.keyed`` = the records changed.
+    A copied or moved project's records name the old project, and their key stays (it is what the
+    copy's files are matched by): a record outside *project_root* whose path ends in the relative
+    *setting* and then its key (``_names_a_copy``). Every other record is rebased, also one under
+    an absolute folder outside the project. A file now outside the folder gets its path as key, so
+    it is a gone file like any other, and a file still below it keeps one key whatever folder its
+    key was made in. Two live records of one key afterwards refuse (nothing changed). Returns
+    ``FillResult.keyed`` = the records changed.
     """
     result = FillResult()
     recorded = conn.execute(
@@ -58,7 +64,11 @@ def rebase_keys(
         [source_name],
     ).fetchall()
     final = {
-        path: (file_key(path, folder) if _below(path, project_root) is not None else key)
+        path: (
+            key
+            if _below(path, project_root) is None and _names_a_copy(path, key, setting)
+            else file_key(path, folder)
+        )
         for path, key, _status in recorded
     }
     changed = {path: final[path] for path, key, _s in recorded if final[path] != key}
@@ -132,3 +142,22 @@ def rebase_keys(
         f"  The source folder changed: recorded the new file path of {len(changed)} file(s)"
     )
     return result
+
+
+def _names_a_copy(path: str, key: str, setting: Path) -> bool:
+    """True when *path* is the relative folder *setting*, then *key*, below some other folder: the
+    record of a project copied or moved since (its key is still the file's place in the folder).
+    An absolute setting never moves with the project, so its records are rebased like any other."""
+    if setting.is_absolute():
+        return False
+    wanted = [p for p in setting.parts if p not in ("", ".")]
+    if ".." in wanted:  # a folder beside the project: what follows the last ".." names it
+        wanted = wanted[len(wanted) - wanted[::-1].index("..") :]
+    if not wanted:
+        return False
+    text = path
+    for sep in _separators()[1:]:
+        text = text.replace(sep, "/")
+    got = [os.path.normcase(p) for p in text.split("/") if p]
+    want = [os.path.normcase(p) for p in [*wanted, *key.split("/")] if p]
+    return len(got) > len(want) and got[-len(want) :] == want

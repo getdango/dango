@@ -81,6 +81,7 @@ def keys_ready_for_delete(
         table_exists=True,
         folder=str(folder),
         project_root=str(project_root),
+        setting=setting,
     )
     if rebased.refusal is not None:
         return str(rebased.refusal.get("error"))

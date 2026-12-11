@@ -178,6 +178,7 @@ class CSVLoader:
         self._folder = ""  # the source folder as listed: a file's key is its path below it
         self._record_keys: dict[str, str] = {}  # recorded path -> key, of the current load()
         self._moved_records: list[tuple[str, str]] = []  # (listed path, key) of a record elsewhere
+        self._records_seen = 0  # records the last classification read
 
     def _record_failed_file(
         self, filepath: str, error: BaseException | None, reason: str | None = None
@@ -414,7 +415,6 @@ class CSVLoader:
         target_table = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
         table_exists = self._check_table_exists(conn, target_schema, table_name)
 
-        retired = 0  # records of gone files the fill retired (their rows go with a reload)
         # A plain sync trusts the records (an unchanged file is skipped): refused before any write
         # when the live table's rows do not match them (a full refresh builds a new table)
         if record == source_name and table_name == source_name:
@@ -463,7 +463,6 @@ class CSVLoader:
                     raise
                 if filled.refusal is not None:
                     return filled.refusal
-                retired = filled.retired
                 # keys given, records made one (the file of a name's rows loads again)
                 classified = self._classify_listed(conn, record, current_files, listing, by_name)
             # the source folder changed: this project's files get the key their path has now
@@ -476,6 +475,7 @@ class CSVLoader:
                     table_exists=table_exists,
                     folder=self._folder,
                     project_root=str(self.project_root),
+                    setting=config.directory,
                 )
             except BaseException:
                 conn.close()
@@ -488,6 +488,7 @@ class CSVLoader:
             if refused is not None:
                 return refused
 
+        self._print_classification(current_files, classified)
         self._follow_moved_records(conn, record)
 
         # Empty-replace protection, before any write: every source file is gone.
@@ -577,7 +578,9 @@ class CSVLoader:
         stats = {
             "new": 0,
             "updated": 0,
-            "deleted": retired,
+            # records the fill made one with a name's live record are not deleted files: their
+            # rows are that file's to reload (design amendment 1)
+            "deleted": 0,
             "skipped": len(classified["unchanged"]),
             "total_rows": 0,
         }
@@ -777,13 +780,23 @@ class CSVLoader:
         classified["deleted"] = [
             f for f in classified["deleted"] if self._record_keys[f] not in left_out_keys
         ]
+        return classified
+
+    def _print_classification(self, current_files: list[str], classified: dict[str, list]) -> None:
+        """The file counts, once per sync (the fill and the rebase may classify again)."""
+        console.print("[dim]  📊 File classification:[/dim]")
+        console.print(f"[dim]     Current files on disk: {len(current_files)}[/dim]")
+        console.print(f"[dim]     Files in metadata: {self._records_seen}[/dim]")
+        if classified["deleted"]:
+            console.print("[yellow]  🗑️  Deleted files detected:[/yellow]")
+            for f in classified["deleted"]:
+                console.print(f"[yellow]     - {f}[/yellow]")
         console.print(
             f"  New: {len(classified['new'])} | "
             f"Updated: {len(classified['updated'])} | "
             f"Unchanged: {len(classified['unchanged'])} | "
             f"Deleted: {len(classified['deleted'])}"
         )
-        return classified
 
     def _prepare_dates(
         self,
@@ -1349,18 +1362,7 @@ class CSVLoader:
             if key not in current_keys and status != "deleted"
         ]
 
-        # Debug logging
-        console.print("[dim]  📊 File classification:[/dim]")
-        console.print(f"[dim]     Current files on disk: {len(current_files)}[/dim]")
-        console.print(f"[dim]     Files in metadata: {len(result)}[/dim]")
-        console.print(
-            f"[dim]     New: {len(new_files)}, Updated: {len(updated_files)}, Unchanged: {len(unchanged_files)}, Deleted: {len(deleted_files)}[/dim]"
-        )
-        if deleted_files:
-            console.print("[yellow]  🗑️  Deleted files detected:[/yellow]")
-            for f in deleted_files:
-                console.print(f"[yellow]     - {f}[/yellow]")
-
+        self._records_seen = len(result)  # printed once by _print_classification
         return {
             "new": new_files,
             "updated": updated_files,
