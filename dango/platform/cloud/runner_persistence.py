@@ -34,8 +34,9 @@ _USERS = " ".join(RUNNER_USERS)
 #: Loop line (``$u`` set): skip a runner name with no account, or whose account has a login
 #: shell. Setup refuses such an account (``users_script`` exits 5) and never runs code as it, so
 #: it is someone else's: its processes, jobs and home are left alone.
+#: The shell is read as the entry's last field.
 RUNNER_ACCOUNT_OR_SKIP = (
-    f'  [ "$(getent passwd "$u" 2>/dev/null | cut -d: -f7)" = {NOLOGIN} ] || continue'
+    f'  e=$(getent passwd "$u" 2>/dev/null) && [ "${{e##*:}}" = {NOLOGIN} ] || continue'
 )
 _DENY_FILES = ("cron.deny", "at.deny")
 #: Relative to a runner home: what a nologin user could use to start code on its own.
