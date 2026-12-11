@@ -7,8 +7,6 @@ watcher or containers that were already there are left alone. Runs on Windows, m
 and Linux.
 """
 
-import shutil
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,8 +15,18 @@ from rich.markup import escape
 
 from dango.cli import console
 from dango.logging import get_logger
+from dango.utils.port_advice import port_cleanup_lines
 
 logger = get_logger(__name__)
+
+__all__ = [
+    "StartedServices",
+    "abort_if_server_running",
+    "abort_if_warehouse_locked",
+    "port_cleanup_lines",
+    "print_server_already_running",
+    "roll_back_started",
+]
 
 
 @dataclass
@@ -104,29 +112,3 @@ def roll_back_started(project_root: Path, started: StartedServices) -> None:
 
     console.print()
     console.print("[bold]The services this command started have been stopped.[/bold]")
-
-
-_NOT_DOCKER = (
-    "If the program is Docker (com.docker.backend, wslrelay or vpnkit), do not stop it: "
-    "run dango stop in the other Dango project, or stop that container, instead."
-)
-
-
-def port_cleanup_lines(ports: list[int]) -> list[str]:
-    """Advice for freeing *ports* by hand, using commands this computer has."""
-    if sys.platform == "win32":
-        return [
-            *(f'netstat -ano | findstr /C:":{port} "' for port in ports),
-            'tasklist /FI "PID eq <PID>"   (<PID> is the last column above; shows the program)',
-            "taskkill /PID <PID> /F",
-            _NOT_DOCKER,
-        ]
-    if shutil.which("lsof"):
-        return [*(f"lsof -ti :{port} | xargs kill -9" for port in ports), _NOT_DOCKER]
-    if shutil.which("ss"):
-        return [
-            *(f"ss -ltnp 'sport = :{port}'" for port in ports),
-            "kill <PID>   (<PID> is the pid= value above)",
-            _NOT_DOCKER,
-        ]
-    return [f"Close the program using port {port}" for port in ports]
