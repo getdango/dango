@@ -243,3 +243,19 @@ def test_same_destination_asks_the_real_disk(tmp_path: Path) -> None:
     assert not same_destination(root, "data/a.csv", "data/b.csv")
     assert not same_destination(root, "data/a.csv", "data/x/a.csv")
     assert not list(root.rglob("*probe*")), "the probe file was left behind"
+
+
+def test_a_probe_that_cannot_be_made_counts_as_one_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only folder (no probe) leans to the safe side: the names are treated as one file."""
+    from dango.cli.commands import local_backup_files
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError("read-only folder")
+
+    monkeypatch.setattr(local_backup_files.tempfile, "mkstemp", refuse)
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    assert local_backup_files.same_destination(root, "data/a.csv", "data/A.csv")
+    assert not local_backup_files.same_destination(root, "data/a.csv", "data/b.csv")
