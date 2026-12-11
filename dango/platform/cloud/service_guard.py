@@ -46,6 +46,10 @@ BUSY_PATTERN = "/srv/dang[o]|dango-backu[p]|dango-restor[e]|dango-compos[e]"
 QUIET_POLLS = 5
 #: At most 2 hours of waiting for a step that never seems to end; then the site is started.
 MAX_POLLS = 480
+#: A restore's staging directories (``backup.restore_from_archive``), as a shell glob: its copy
+#: commands hold a shared ``flock`` on theirs while they run.  The brackets keep the guard's own
+#: command line from matching BUSY_PATTERN.
+STAGING_PATTERN = "/srv/dang[o]/.restor[e]/dango-restor[e]-staging-*"
 
 #: The guard writes ``<FIRED_DIR>/<GUARD_PREFIX>-fired-<run id>`` just before it starts the site
 #: (tmpfs: a reboot clears it).
@@ -121,12 +125,23 @@ def fired_path(run_id: str) -> str:
     return f"{FIRED_DIR}/{GUARD_PREFIX}-fired-{run_id}"
 
 
+def copy_wait_cmd(pattern: str) -> str:
+    """Shell text that waits until no copy holds its lock on a directory matching *pattern*.
+
+    No time limit: a restore copy still running past the busy-loop's cap would otherwise have the
+    site started beside files it is still replacing.  A directory nobody holds (a leftover) passes
+    at once; the lock is let go as soon as it is taken.
+    """
+    return f'for d in {pattern}; do [ -d "$d" ] && flock -x 8 8<"$d"; done;'
+
+
 def guard_script(marker: str) -> str:
     """The script the timer runs (no single quotes: it is passed single-quoted to systemd-run).
 
     A restore's sync-lock holder (``restore_source_locks``, every process of it has DANGO-LOCKS in
     its command line) does not count: it only waits, and lives as long as a paused client's
-    connection. A copy it waits for still counts.
+    connection. A copy it waits for still counts.  Before the start, it also waits for any restore
+    copy that still holds its lock on staging, past the cap (``copy_wait_cmd``).
     """
     return (
         f"n=0; q=0; while [ $n -lt {MAX_POLLS} ]; do "
@@ -135,6 +150,7 @@ def guard_script(marker: str) -> str:
         "if [ $b = 1 ]; then q=0; "
         f"else q=$((q+1)); [ $q -ge {QUIET_POLLS} ] && break; fi; "
         "n=$((n+1)); sleep 15; done; "
+        f"{copy_wait_cmd(STAGING_PATTERN)} "
         f": > {marker}; systemctl start dango-web"
     )
 

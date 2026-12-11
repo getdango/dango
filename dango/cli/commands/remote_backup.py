@@ -41,6 +41,7 @@ from dango.platform.cloud.backup_restore_checks import (
     spaces_restore_script,
 )
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
+from dango.platform.cloud.ssh_streams import keepalive
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -598,8 +599,10 @@ def backup_restore(ctx: click.Context, source: str, yes: bool, from_local: bool)
 
         with Status("[bold blue]Restoring from Spaces backup...", console=console):
             # Run restore on the server
+            # 900 s of silence at most: the server prints a blank line every 30 s while it works.
             result = ssh.exec_command(
-                f"{ROOT_PYTHON} -c {shlex.quote(spaces_restore_script(key))}", timeout=900
+                keepalive(f"{ROOT_PYTHON} -c {shlex.quote(spaces_restore_script(key))}"),
+                timeout=900,
             )
 
         if result.success:

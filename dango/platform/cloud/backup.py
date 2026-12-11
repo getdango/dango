@@ -72,6 +72,7 @@ from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
 from dango.platform.cloud.restore_source_locks import hold_over_ssh
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
 from dango.platform.cloud.service_guard import ServiceGuard, ServiceGuardFiredError, fired_in
+from dango.platform.cloud.ssh_streams import keepalive
 from dango.platform.compose_exec import EXIT_BUSY
 from dango.platform.docker import _legacy_path_hash
 from dango.utils.link_safe_read import read_text_refusing_links
@@ -91,6 +92,11 @@ MAX_LOCAL_BACKUPS = 1
 RESTORE_STAGING_ROOT = RESTORE_PRIVATE_ROOT
 #: Parent of the private (``mktemp -d``, 0700) per-backup staging directories.
 BACKUP_STAGING_ROOT = "/tmp"
+#: Seconds one wait for a copy the client stopped waiting for may take before the restart guard
+#: is re-armed and the wait starts again (the wait itself has no limit).
+COPY_WAIT_SECONDS = 30
+#: Exit status of ``flock -w`` when the copy still holds staging.
+_STILL_COPYING = 75
 #: Shown when the compose helper reports that another Docker operation holds its lock.
 DOCKER_BUSY_MESSAGE = (
     "Another Docker operation is in progress on the server; wait a few minutes and retry."
@@ -481,7 +487,8 @@ class RestoreFailedError(CloudProvisioningError):
     The partly written state needs the safety backup's path (plain ``remote rollback`` never
     picks a safety backup) and, once the warehouse was replaced (its dlt state is moved aside just
     before), or when that cannot be known, the duplicate-rows warning.  *still_running*: the
-    client stopped waiting for a server command that may still be running.
+    client stopped waiting for a server command that may still be running, so the site was left
+    stopped; *waited*: it waited for such a command to end before it started the site.
     """
 
     def __init__(
@@ -492,6 +499,7 @@ class RestoreFailedError(CloudProvisioningError):
         duplicates: bool,
         partly_applied: bool = False,
         still_running: bool = False,
+        waited: bool = False,
     ) -> None:
         self.safety_path = safety_path
         lead = str(cause).strip() or type(cause).__name__
@@ -510,7 +518,14 @@ class RestoreFailedError(CloudProvisioningError):
         if still_running:
             notes.append(
                 "The connection stopped while the server was copying files, so the server may "
-                "still be finishing that copy."
+                "still be finishing that copy. The site was left stopped so that nothing writes "
+                "beside it: the server starts it again once the copy has ended (at least 10 "
+                "minutes from now), or run `dango remote repair` after that."
+            )
+        elif waited:
+            notes.append(
+                "The connection stopped while the server was copying files; Dango waited for "
+                "that copy to end before it started the site again."
             )
         if duplicates:
             notes.append(
@@ -800,7 +815,9 @@ def _create_archive(
         if metabase_vol_path:
             for h2 in ("metabase.db.mv.db", "metabase.db.trace.db"):
                 copy_cmds.append(copy_file_cmd(f"{metabase_vol_path}/{h2}", f"{staging}/metabase"))
-        copied = _run_checked(ssh, " && ".join(copy_cmds), step="copy_files", timeout=300)
+        copied = _run_checked(
+            ssh, keepalive(" && ".join(copy_cmds)), step="copy_files", timeout=300
+        )
         pruned = _run_checked(ssh, prune_backup_staging_cmd(staging), step="copy_files")
         for rel in skipped_from_output(copied) + skipped_from_output(pruned):
             _logger.warning("backup_entry_skipped", path=rel)
@@ -850,8 +867,10 @@ def _create_archive(
         # tar never leaves a truncated ``*.tar.gz`` that retention or rollback would pick.
         _run_checked(
             ssh,
-            f"(set -C; umask 077; tar -czf - -C {shlex.quote(private)} {archive_name}"
-            f" > {shlex.quote(partial_path)})",
+            keepalive(
+                f"(set -C; umask 077; tar -czf - -C {shlex.quote(private)} {archive_name}"
+                f" > {shlex.quote(partial_path)})"
+            ),
             step="create_archive",
             timeout=600,
         )
@@ -1214,7 +1233,12 @@ def restore_from_archive(
             raise _restore_stopped(exc, safety_path, partly_applied=False) from None
         raise
 
+    # Every copy command holds a shared lock on staging while it runs, so a copy the client stopped
+    # waiting for is seen: the cleanup leaves staging in place, the client waits for it before it
+    # starts the services, and so do the sync-lock holder and the restart guard.
+    copy_lock = f"exec 9<{shlex.quote(staging)} && flock -s 9 && "
     services_restarted = False
+    leave_stopped = False  # a copy may still be running: the restart guard starts the site later
     copies_started = False
     files_copied = False  # the project files were copied: a stop now leaves a partial restore
     has_warehouse = False  # the archive brings back the warehouse (the dlt state is moved aside)
@@ -1307,7 +1331,7 @@ def restore_from_archive(
             guard.checkpoint()
             # The last check runs in the copy's own command: a sleep just before it changes nothing.
             # The guard's check comes first: the lock prefix ends in `&&`, so a failed flock stops it.
-            copy_cmd = locks.copy_prefix + " && ".join(restore_cmds)
+            copy_cmd = keepalive(copy_lock + " && ".join(restore_cmds))
             _run_guarded(ssh, guard, copy_cmd, step="restore_files", timeout=300)
             files_copied = True
             if has_warehouse:
@@ -1324,7 +1348,7 @@ def restore_from_archive(
                     for h2 in ("metabase.db.mv.db", "metabase.db.trace.db")
                 ]
                 h2_cmds.append(clear_metabase_lock_state_cmd(PROJECT_DIR))
-                h2_cmd = locks.copy_prefix + " && ".join(h2_cmds)
+                h2_cmd = keepalive(copy_lock + " && ".join(h2_cmds))
                 _run_guarded(ssh, guard, h2_cmd, step="restore_metabase", timeout=300)
             elif has_h2:
                 warnings.append("Metabase Docker volume not found — H2 restore skipped")
@@ -1338,7 +1362,14 @@ def restore_from_archive(
             runner_reapply.reapply(ssh, warnings)
             _notify(on_progress, "fix_ownership", "done")
         except BaseException as exc:
-            if copies_started:
+            # Only a step that answered (an exit status) is over on the server; after a timeout,
+            # a lost connection or Ctrl-C its command may still be running there.
+            answered = isinstance(exc, CloudProvisioningError)
+            waited = copies_started and not answered
+            if waited:
+                # Nothing may start, or change permissions, beside files still being replaced.
+                leave_stopped = not _wait_for_copy(ssh, guard, staging)
+            if copies_started and not leave_stopped:
                 # A failed copy leaves a partial, root-owned restore; give it back
                 # to the service user before services restart on it.
                 with contextlib.suppress(Exception):  # best effort; keep the original error
@@ -1358,17 +1389,16 @@ def restore_from_archive(
                 raise _restore_stopped(exc, safety_path, partly_applied=files_copied) from None
             if copies_started:
                 # Files may have changed: say how to get back, and what the moved dlt state means.
-                # Only a step that answered (an exit status) is over on the server; after a
-                # timeout, a lost connection or Ctrl-C its command may still be running there,
-                # so how far it got cannot be read yet: warn whenever a warehouse is restored.
-                answered = isinstance(exc, CloudProvisioningError)
+                # A step that did not answer may have got further than the client saw: warn
+                # whenever a warehouse is restored.
                 failure = RestoreFailedError(
                     exc,
                     safety_path,
                     duplicates=has_warehouse
                     and (not answered or _state_moved(ssh, staging, stamp)),
                     partly_applied=files_copied,
-                    still_running=not answered,
+                    still_running=leave_stopped,
+                    waited=waited and not leave_stopped,
                 )
                 if isinstance(exc, Exception):
                     raise failure from exc
@@ -1380,24 +1410,19 @@ def restore_from_archive(
             _remove_leftovers(
                 ssh,
                 [p for p in (staging, private_dir, kept_dir) if p],
-                busy=staging if locks.copy_prefix else None,
+                busy=staging,
             )
     finally:
         try:
             locks.release()  # the project is written: syncs may run once services start
-            _notify(on_progress, "start_services", "running")
+            if not leave_stopped:
+                _notify(on_progress, "start_services", "running")
         finally:
-            try:
-                # A server set up fresh (migrate) has the helper but no pinned project yet.
-                from dango.platform.cloud.compose_migrate import ensure_pinned
-
-                ensure_pinned(ssh, warnings)
-            except Exception as exc:
-                warnings.append(f"The compose helper could not be prepared: {exc}")
-            start_services(ssh)
-            guard.disarm()
-            services_restarted = True
-        _notify(on_progress, "start_services", "done")
+            if not leave_stopped:
+                _start_after_restore(ssh, guard, warnings)
+                services_restarted = True
+        if not leave_stopped:
+            _notify(on_progress, "start_services", "done")
 
     _notify(on_progress, "verify_health", "running")
     health_ok = verify_health(ssh, require_metabase=True)
@@ -1412,6 +1437,53 @@ def restore_from_archive(
         duration_seconds=round(time.monotonic() - _start_time, 1),
         warnings=warnings,
     )
+
+
+def _start_after_restore(ssh: SSHManager, guard: ServiceGuard, warnings: list[str]) -> None:
+    """Start the services a restore stopped, then disarm its restart guard."""
+    try:
+        # A server set up fresh (migrate) has the helper but no pinned project yet.
+        from dango.platform.cloud.compose_migrate import ensure_pinned
+
+        ensure_pinned(ssh, warnings)
+    except Exception as exc:
+        warnings.append(f"The compose helper could not be prepared: {exc}")
+    start_services(ssh)
+    guard.disarm()
+
+
+def _wait_for_copy(ssh: SSHManager, guard: ServiceGuard, staging: str) -> bool:
+    """Wait until no copy command holds its shared lock on *staging*; False if cut short.
+
+    For a copy the client stopped waiting for (timeout, lost connection, Ctrl-C).  Each attempt
+    waits up to :data:`COPY_WAIT_SECONDS`; the restart guard is re-armed between them, so it does
+    not fire during a long wait.  Ctrl-C, a lost connection or an unexpected answer end the wait:
+    the caller then starts nothing.
+    """
+    q = shlex.quote(staging)
+    command = (
+        f"[ ! -d {q} ] || {{ exec 9<{q} && "
+        f"flock -x -w {COPY_WAIT_SECONDS} -E {_STILL_COPYING} 9; }}"
+    )
+    print(
+        "\nThe server may still be copying the restore's files: waiting for that copy to end "
+        "before the site is started again (Ctrl-C leaves the site stopped).",
+        file=sys.stderr,
+    )
+    try:
+        while True:
+            guard.rearm()
+            result = ssh.exec_command(command, timeout=COPY_WAIT_SECONDS + 60)
+            if result.success:
+                return True
+            if result.exit_code != _STILL_COPYING:
+                _logger.warning("restore_copy_wait_failed", exit_code=result.exit_code)
+                return False
+    except KeyboardInterrupt:
+        return False
+    except Exception as exc:
+        _logger.warning("restore_copy_wait_failed", error_type=type(exc).__name__)
+        return False
 
 
 def make_private_dir(
