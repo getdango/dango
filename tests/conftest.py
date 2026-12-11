@@ -14,7 +14,7 @@ import pytest
 import structlog
 import yaml
 
-from tests import windows_exclusions
+from tests import local_limits, windows_exclusions
 from tests.factories.config_factories import (
     make_dango_config,
     make_project_context,
@@ -219,6 +219,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = [i for i in items if i not in set(dropped)]
+
+
+@pytest.hookimpl(tryfirst=True)  # before xdist's own hook
+def pytest_cmdline_main(config: pytest.Config) -> None:
+    local_limits.cap_workers(config)
+
+
+@pytest.hookimpl(trylast=True)  # after pytest's tmpdir plugin has made its factory
+def pytest_configure(config: pytest.Config) -> None:
+    local_limits.register(config)
 
 
 def pytest_sessionstart(session):
