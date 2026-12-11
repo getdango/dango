@@ -23,8 +23,17 @@ from dango.exceptions import UserExistsError, UserNotFoundError
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    """Open a SQLite connection with WAL mode and foreign keys enabled."""
-    conn = sqlite3.connect(str(db_path))
+    """Open the existing database with WAL mode and foreign keys enabled.
+
+    Never creates ``auth.db`` (``mode=rw``); only the migrations do. Callers check for the
+    file first, and a removal between that check and the open must not leave an empty
+    database behind. A missing file raises ``sqlite3.OperationalError``.
+    """
+    resolved = Path(db_path).resolve()
+    if resolved.drive.startswith("\\\\"):  # UNC share: SQLite rejects a URI authority
+        conn = sqlite3.connect(str(resolved))
+    else:
+        conn = sqlite3.connect(f"{resolved.as_uri()}?mode=rw", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
