@@ -7,7 +7,6 @@ default, so the question never blocks.
 
 from __future__ import annotations
 
-import glob
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,9 +50,12 @@ def find_date_columns(directory: Path, pattern: str) -> dict[str, DateColumns]:
     in all the sampled files: one setting fits only when there is exactly one.
     A file that cannot be read is skipped; the sync reports it.
     """
-    paths = sorted(
-        p for p in glob.glob(str(directory / pattern)) if Path(p).suffix.lower() == ".csv"
-    )
+    # the loader's own listing: ``**``, hidden folders, lock files and links behave the same
+    from dango.ingestion.csv_loader import SUPPORTED_READ_FUNCTIONS
+    from dango.ingestion.file_listing import list_source_files
+
+    listing = list_source_files(directory, pattern, SUPPORTED_READ_FUNCTIONS)
+    paths = sorted(p for p in listing.files if Path(p).suffix.lower() == ".csv")
     found = {"date": DateColumns(), "timestamp": DateColumns()}
     if not paths:
         return found
