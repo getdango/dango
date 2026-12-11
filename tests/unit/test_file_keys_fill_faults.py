@@ -191,7 +191,9 @@ os._exit(0)
 def test_a_hard_kill_at_each_statement_leaves_all_or_nothing(project: Path, monkeypatch):
     saved = _saved(project)
     total = _count_statements(project, saved, monkeypatch)
-    env = {**os.environ, "PYTHONPATH": str(REPO)}
+    # UTF-8 stdio: on Windows the child's console is cp1252 and the loader's output would end it
+    # before its first kill point
+    env = {**os.environ, "PYTHONPATH": str(REPO), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     for at in range(1, total + 2):
         _restore(project, saved)
         done = subprocess.run(

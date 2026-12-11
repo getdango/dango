@@ -415,7 +415,6 @@ class CSVLoader:
         target_table = f"{quote_identifier(target_schema)}.{quote_identifier(table_name)}"
         table_exists = self._check_table_exists(conn, target_schema, table_name)
 
-        retired = 0  # records of gone files the fill retired (their rows go with a reload)
         # A plain sync trusts the records (an unchanged file is skipped): refused before any write
         # when the live table's rows do not match them (a full refresh builds a new table)
         if record == source_name and table_name == source_name:
@@ -464,7 +463,6 @@ class CSVLoader:
                     raise
                 if filled.refusal is not None:
                     return filled.refusal
-                retired = filled.retired
                 # keys given, records made one (the file of a name's rows loads again)
                 classified = self._classify_listed(conn, record, current_files, listing, by_name)
             # the source folder changed: this project's files get the key their path has now
@@ -578,7 +576,9 @@ class CSVLoader:
         stats = {
             "new": 0,
             "updated": 0,
-            "deleted": retired,
+            # records the fill made one with a name's live record are not deleted files: their
+            # rows are that file's to reload (design amendment 1)
+            "deleted": 0,
             "skipped": len(classified["unchanged"]),
             "total_rows": 0,
         }
