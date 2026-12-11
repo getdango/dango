@@ -18,6 +18,8 @@ from dango.cli.commands.deploy_wizard import (
     run_non_interactive,
 )
 
+pytestmark = pytest.mark.usefixtures("rsync_available")
+
 
 @pytest.fixture(autouse=True)
 def _mock_do_api_validation():

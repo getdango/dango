@@ -67,7 +67,7 @@ def test_create_local_files_with_file_path_copies_and_syncable(
     assert r["status"] == "created", r
     copied = project / "data/uploads/orders/orders.csv"
     assert copied.read_text() == CSV
-    assert "data/uploads/orders/orders.csv" in r["files_changed"]
+    assert "data/uploads/orders/orders.csv" in [Path(f).as_posix() for f in r["files_changed"]]
     src = load_config(project).sources.get_source("orders")
     assert src is not None and src.local_files is not None
 

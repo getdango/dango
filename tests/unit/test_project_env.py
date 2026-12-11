@@ -383,7 +383,8 @@ def test_unreadable_file_is_never_rewritten(name: str, action: str, tmp_path: Pa
             unset_env_value(path, "WP37_A")
     assert "Cannot read" in str(info.value) and "UTF-8" in str(info.value)
     assert path.read_bytes() == before
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":  # Windows has no POSIX mode bits
+        assert path.stat().st_mode & 0o777 == 0o600
     _no_leftovers(path)
 
 

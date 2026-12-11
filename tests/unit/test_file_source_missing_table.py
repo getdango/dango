@@ -91,7 +91,9 @@ def _rows(runner: DltPipelineRunner) -> list[tuple]:
 
 def _records(runner: DltPipelineRunner) -> dict[str, str]:
     rows = _query(runner, "SELECT file_path, status FROM _dango_file_metadata ORDER BY file_path")
-    return {str(Path(path).relative_to(Path(path).parents[1])): status for path, status in rows}
+    return {
+        Path(path).relative_to(Path(path).parents[1]).as_posix(): status for path, status in rows
+    }
 
 
 def _sync(runner: DltPipelineRunner, src: DataSource, **kwargs) -> dict:

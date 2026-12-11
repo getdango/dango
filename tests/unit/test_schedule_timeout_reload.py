@@ -34,7 +34,7 @@ def _stored(timeout: int | None, *, with_key: bool = True) -> dict:
     kwargs = {
         "schedule_name": "my_sync",
         "sources": ["csv"],
-        "project_root": "/tmp/project",
+        "project_root": str(Path("/tmp/project")),
         "skip_dbt": False,
     }
     if with_key:

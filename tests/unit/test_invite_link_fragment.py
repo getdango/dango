@@ -29,7 +29,9 @@ from tests.unit.test_web_auth_invite import (
 pytestmark = pytest.mark.unit
 
 PASSWORD = "Correct-Horse-Battery-9"
-_TOKEN_IN_LINK = re.compile(r"/invite/#([A-Za-z0-9_-]+)")
+# 43 characters = 32 random bytes; the length stops the match where the console writes no colour
+# codes (Windows) and the text after the link is joined onto it
+_TOKEN_IN_LINK = re.compile(r"/invite/#([A-Za-z0-9_-]{43})")
 
 
 def _token_of(link: str) -> str:
@@ -68,7 +70,8 @@ def test_cli_add_user_prints_a_link_with_the_token_after_the_hash(tmp_path: Path
     found = _TOKEN_IN_LINK.search("".join(result.output.split()))
     assert found, result.output
     user = db.get_user_by_email(db_path, "cli@example.com")
-    assert user is not None and user.invite_token_hash == hash_token(found.group(1))
+    assert user is not None
+    assert user.invite_token_hash == hash_token(found.group(1)), result.output
 
 
 class _AccessLog:
