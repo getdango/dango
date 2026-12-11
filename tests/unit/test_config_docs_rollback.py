@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from dango.transformation import model_docs, model_service
+from dango.transformation import model_docs, model_service, model_snapshot
 from dango.transformation.model_common import ModelServiceError
 from tests.unit.config_race_helpers import SecondWriter
 from tests.unit.test_config_docs_writers_locked import _entries, _marts, _models_project
@@ -58,7 +58,7 @@ class TestRollbackKeepsParallelDocs:
         self, tmp_path: Path
     ) -> None:
         schema = _models_project(tmp_path)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
+        other = SecondWriter(action=_update(tmp_path, "mb", "B"), wait=30)
         parse = _Parse(other)
 
         with patch.object(model_service, "parse_project", parse):
@@ -73,7 +73,7 @@ class TestRollbackKeepsParallelDocs:
 
     def test_a_failed_parse_keeps_the_file_another_call_created(self, tmp_path: Path) -> None:
         schema = _models_project(tmp_path, schema=False)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
+        other = SecondWriter(action=_update(tmp_path, "mb", "B"), wait=30)
         parse = _Parse(other)
 
         with patch.object(model_service, "parse_project", parse):
@@ -231,7 +231,7 @@ class TestRollbackKeepsParallelDocs:
             )
         )
         parse = _Parse(SecondWriter(action=lambda: None))
-        real_write = model_service.write_bytes_atomic
+        real_write = model_snapshot.write_bytes_atomic
 
         def write_back(path: Path, data: bytes) -> None:
             if path == sql_path:
@@ -240,7 +240,7 @@ class TestRollbackKeepsParallelDocs:
 
         with (
             patch.object(model_service, "parse_project", parse),
-            patch.object(model_service, "write_bytes_atomic", write_back),
+            patch.object(model_snapshot, "write_bytes_atomic", write_back),
         ):
             with pytest.raises(ModelServiceError, match="rolled back"):
                 model_service.update_model(tmp_path, "ma", sql="select 2 as x\n", parse=True)
@@ -270,9 +270,70 @@ class TestRollbackKeepsParallelDocs:
         assert "select 3 as x" in sql_path.read_text(encoding="utf-8")
         assert "description" not in _entries(schema)["ma"]
 
+    def test_a_refused_read_while_the_sql_is_written_never_leaves_it_undone(
+        self, tmp_path: Path
+    ) -> None:
+        """A read of the new SQL file refused (a virus scanner holding it) is no reason to keep
+        the new SQL when the change then fails: the undo still puts the old SQL back."""
+        _models_project(tmp_path)
+        sql_path = _marts(tmp_path) / "ma.sql"
+        parse = _Parse(SecondWriter(action=lambda: None))
+        real_snapshot_write = model_snapshot.FileSnapshot.write
+        real_atomic, real_read = model_snapshot.write_text_atomic, Path.read_bytes
+        writing, replaced = threading.Event(), threading.Event()
+        refused: list[Path] = []
+
+        def snapshot_write(snap: model_snapshot.FileSnapshot, path: Path, text: str) -> None:
+            writing.set()
+            try:
+                real_snapshot_write(snap, path, text)
+            finally:
+                writing.clear()
+
+        def atomic(path: Path, text: str) -> None:
+            real_atomic(path, text)
+            replaced.set()
+
+        def read_bytes(self: Path) -> bytes:
+            if self == sql_path and writing.is_set() and replaced.is_set() and not refused:
+                refused.append(self)
+                raise PermissionError(32, "The process cannot access the file")
+            return real_read(self)
+
+        with (
+            patch.object(model_service, "parse_project", parse),
+            patch.object(model_snapshot.FileSnapshot, "write", snapshot_write),
+            patch.object(model_snapshot, "write_text_atomic", atomic),
+            patch.object(Path, "read_bytes", read_bytes),
+        ):
+            with pytest.raises((ModelServiceError, PermissionError)):
+                model_service.update_model(tmp_path, "ma", sql="select 2 as x\n", parse=True)
+
+        assert sql_path.read_text(encoding="utf-8") == "select 1 as x\n"
+
+    def test_a_stop_right_after_the_sql_is_written_is_undone(self, tmp_path: Path) -> None:
+        """Ctrl+C (or any error) once the file is replaced still puts the old SQL back."""
+
+        class Stopped(BaseException):
+            pass
+
+        _models_project(tmp_path)
+        sql_path = _marts(tmp_path) / "ma.sql"
+        real_atomic = model_snapshot.write_text_atomic
+
+        def atomic_then_stop(path: Path, text: str) -> None:
+            real_atomic(path, text)
+            raise Stopped
+
+        with patch.object(model_snapshot, "write_text_atomic", atomic_then_stop):
+            with pytest.raises(Stopped):
+                model_service.update_model(tmp_path, "ma", sql="select 2 as x\n", parse=False)
+
+        assert sql_path.read_text(encoding="utf-8") == "select 1 as x\n"
+
     def test_a_failed_create_removes_only_its_own_entry(self, tmp_path: Path) -> None:
         schema = _models_project(tmp_path)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
+        other = SecondWriter(action=_update(tmp_path, "mb", "B"), wait=30)
         parse = _Parse(other)
 
         with patch.object(model_service, "parse_project", parse):
@@ -291,7 +352,7 @@ class TestRollbackKeepsParallelDocs:
         self, tmp_path: Path
     ) -> None:
         schema = _models_project(tmp_path)
-        other = SecondWriter(action=_update(tmp_path, "mb", "B"))
+        other = SecondWriter(action=_update(tmp_path, "mb", "B"), wait=30)
         sql_path = _marts(tmp_path) / "ma.sql"
         real_unlink = Path.unlink
 

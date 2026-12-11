@@ -30,8 +30,8 @@ from dango.transformation.model_docs import (
     upsert_model_docs,
     validate_column_entries,
 )
+from dango.transformation.model_snapshot import FileSnapshot
 from dango.transformation.model_sql import extract_refs, render_model_sql, validate_model_sql
-from dango.utils.atomic_files import write_bytes_atomic, write_text_atomic
 
 __all__ = [
     "CUSTOM_MODEL_LAYERS",
@@ -88,46 +88,6 @@ def parse_project(project_root: Path) -> tuple[bool, str]:
         return False, f"dbt parse could not run: {e}"
 
 
-class _Snapshot:
-    """Remembers prior bytes of files (None = absent) so a failed change can be undone.
-
-    The write and the undo run under the config lock, so a parallel call's write never lands
-    between the undo's check and its write back.
-    """
-
-    def __init__(self, project_root: Path) -> None:
-        self._root = project_root
-        self._prior: dict[Path, bytes | None] = {}
-        self._written: dict[Path, bytes] = {}
-
-    def write(self, path: Path, text: str) -> None:
-        """Write *text* to path, noting what the file held before and holds after."""
-        with config_transaction(self._root):
-            if path not in self._prior:
-                self._prior[path] = path.read_bytes() if path.exists() else None
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(path, text)
-            self._written[path] = path.read_bytes()
-
-    def restore(self) -> list[Path]:
-        """Put back every file this call wrote (a file it did not write is never touched).
-
-        A file no longer holding what this call wrote was changed by another call: it is left
-        as it is, and returned.
-        """
-        left: list[Path] = []
-        with config_transaction(self._root):
-            for path, written in self._written.items():
-                prior = self._prior.get(path)
-                if (path.read_bytes() if path.exists() else None) != written:
-                    left.append(path)
-                elif prior is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    write_bytes_atomic(path, prior)
-        return left
-
-
 def _check_upstream_exists(project_root: Path, upstream: list[str]) -> list[str]:
     known = (
         set(list_models(project_root))
@@ -153,7 +113,7 @@ def _apply(
     if parse:
         baseline_ok, _ = parse_project(project_root)
 
-    snap = _Snapshot(project_root)
+    snap = FileSnapshot(project_root)
     docs_wanted = description is not None or bool(columns)
     # Only this model's entry is put back on failure: the file holds the other models too
     docs_memo = DocsMemo(project_root, layer, name) if docs_wanted else None

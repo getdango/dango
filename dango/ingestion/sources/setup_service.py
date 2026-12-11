@@ -33,6 +33,7 @@ from dango.ingestion.sources.setup_schema import (
 )
 from dango.logging import get_logger
 from dango.utils.atomic_files import write_text_atomic
+from dango.utils.paths import is_inside
 from dango.utils.project_env import EnvFileError
 from dango.utils.project_env import env_has as _dotenv_has
 
@@ -276,8 +277,7 @@ def prepare_source(
 
     directory = norm_params.get("directory")
     if source_type in ("csv", "local_files") and isinstance(directory, str):
-        root = project_root.resolve()
-        if not (root / directory).resolve().is_relative_to(root):
+        if not is_inside(project_root, directory):
             errors.append(f"directory '{directory}' must be inside the project")
 
     source_config: dict[str, Any] = {}
