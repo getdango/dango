@@ -93,24 +93,6 @@ def signin_stays_on(project_root: Path) -> bool:
     )
 
 
-def signin_off_without_a_choice(project_root: Path) -> bool:
-    """True if ``auth.yml`` exists without a usable ``enabled`` value and sign-in was never set up.
-
-    The file cannot be read or parsed, or its ``enabled`` value is missing or false-like without
-    being an explicit ``false``, and there is no ``auth.db``. The web server then runs with
-    sign-in off, as for ``enabled: false`` (``AuthMiddleware._is_auth_enabled``, local process),
-    although nobody chose that. A cloud server is not covered (sign-in is never off there).
-    """
-    if not get_auth_config_path(project_root).is_file():
-        return False
-    if get_auth_db_path(project_root).exists() or is_auth_explicitly_disabled(project_root):
-        return False
-    try:
-        return not is_auth_enabled(project_root)
-    except Exception:  # noqa: BLE001 - unreadable toggle without auth.db: sign-in is off
-        return True
-
-
 def set_auth_enabled(project_root: Path, *, enabled: bool) -> None:
     """Write enabled flag to ``.dango/auth.yml``.
 

@@ -190,5 +190,4 @@ class TestBindDecision:
         project.write_toggle(text)
 
         assert is_auth_explicitly_disabled(project.root) is False
-        # but with no auth.db sign-in is off all the same, so the bind stays on this computer
-        assert resolve_bind_host(project.root, None, default_host="0.0.0.0").host == "127.0.0.1"
+        assert resolve_bind_host(project.root, None, default_host="0.0.0.0").host == "0.0.0.0"

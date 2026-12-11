@@ -48,3 +48,45 @@ def test_an_existing_database_still_opens(tmp_path: Path, folder: str) -> None:
     assert db.get_user_by_email(db_path, "a@example.com") is None
     assert db.list_users(db_path) == []
     assert not (tmp_path / folder / "auth.db?mode=rw").exists()
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("windows_path", "expected"),
+    [
+        # a UNC share: SQLite rejects a URI with a host part, so the plain path is opened
+        (r"\\server\share\proj\.dango\auth.db", (r"\\server\share\proj\.dango\auth.db", {})),
+        # a drive letter: a file URI that never creates the file
+        (r"C:\Users\Jo Ann\proj\.dango\auth.db", None),
+    ],
+)
+def test_windows_paths_pick_the_right_open(
+    monkeypatch: pytest.MonkeyPatch, windows_path: str, expected: tuple[str, dict[str, bool]] | None
+) -> None:
+    from pathlib import PureWindowsPath
+
+    class _Resolvable:
+        def __init__(self, _value: object) -> None:
+            pass
+
+        def resolve(self) -> PureWindowsPath:
+            return PureWindowsPath(windows_path)
+
+    seen: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        seen.append((args, kwargs))
+        raise _Stop
+
+    monkeypatch.setattr(db, "Path", _Resolvable)
+    monkeypatch.setattr(db.sqlite3, "connect", connect)
+    with pytest.raises(_Stop):
+        db._connect(Path("auth.db"))
+
+    if expected is not None:
+        assert seen == [((expected[0],), expected[1])]
+    else:
+        assert seen == [(("file:///C:/Users/Jo%20Ann/proj/.dango/auth.db?mode=rw",), {"uri": True})]
