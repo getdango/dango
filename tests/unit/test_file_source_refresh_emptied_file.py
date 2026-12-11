@@ -102,6 +102,16 @@ def _assert_refused(result: dict[str, Any], runner, before, name: str) -> None:
 # --- a file that had rows and now has none ------------------------------------------------
 
 
+def _file_names_cannot_be_compared(runner: DltPipelineRunner) -> None:
+    """The live table keeps a _dango_filename column (it is the loader's), but of a type the
+    comparison with the new table's file names fails on."""
+    _sql(
+        runner,
+        f"ALTER TABLE {LIVE} DROP COLUMN _dango_filename",
+        f"ALTER TABLE {LIVE} ADD COLUMN _dango_filename INTEGER[] DEFAULT [1]",
+    )
+
+
 @pytest.mark.parametrize("content", ["id,item\n", "id,item\n\n\n"], ids=["header", "blank-lines"])
 @pytest.mark.parametrize("name", ["a.csv", "b.csv"], ids=["first-file", "later-file"])
 def test_a_file_that_lost_all_its_rows_stops_the_refresh(kind, uploads, runner, name, content):
@@ -189,7 +199,7 @@ def test_a_build_that_cannot_be_dropped_never_hides_the_cause(kind, uploads, run
 
 def test_a_previous_table_that_cannot_be_checked_is_restored(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
-    _sql(runner, f"ALTER TABLE {LIVE} DROP COLUMN _dango_filename")
+    _file_names_cannot_be_compared(runner)
     write_good(uploads / "b.csv", [])
 
     result = _full(runner, src)
@@ -283,7 +293,7 @@ def test_control_repeated_rows_and_fewer_rows_do_not_stop_it(kind, uploads, runn
 
 def test_control_a_table_without_file_names_refreshes_when_no_file_is_empty(kind, uploads, runner):
     src = _seed(kind, uploads, runner)
-    _sql(runner, f"ALTER TABLE {LIVE} DROP COLUMN _dango_filename")
+    _file_names_cannot_be_compared(runner)
 
     result = _full(runner, src)
 

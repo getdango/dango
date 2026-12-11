@@ -17,7 +17,7 @@ from rich.markup import escape
 
 from dango.cli import console
 from dango.cli.commands.remote import remote
-from dango.cli.commands.remote_sync import _PROJECT_ROOT, _VENV_PYTHON, SERVICE_ENV
+from dango.cli.commands.remote_consts import _PROJECT_ROOT, _VENV_PYTHON, SERVICE_ENV
 from dango.exceptions import CloudSSHError
 
 # Server-side Dango code runs as the service user from /, never as root.

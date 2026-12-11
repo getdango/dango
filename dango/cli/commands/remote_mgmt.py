@@ -21,6 +21,7 @@ from rich.markup import escape
 
 from dango.cli import console
 from dango.cli.commands.remote import remote
+from dango.cli.commands.remote_consts import _VENV_PYTHON
 from dango.platform.cloud.backup import PROJECT_DIR as REMOTE_PROJECT_DIR
 from dango.platform.cloud.service_logs import (
     LOG_SERVICES,
@@ -533,8 +534,6 @@ def remote_ssh(ctx: click.Context) -> None:
 # query command
 # ---------------------------------------------------------------------------
 
-# Isolated (-I): never imports from the working directory or user site.
-_VENV_PYTHON = "/srv/dango/venv/bin/python3 -I"
 # Server-side Dango code runs as the service user from /, never as root in the project.
 _AS_SERVICE_USER = "cd / && runuser -u dango --"
 _AUTH_DB = "/srv/dango/project/.dango/auth.db"

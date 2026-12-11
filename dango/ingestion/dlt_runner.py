@@ -61,6 +61,11 @@ from dango.ingestion.pending_refresh import (
     unreloaded_resource_state,
     unreloaded_rows_refusal,
 )
+from dango.ingestion.pipeline_claims import (
+    shared_pipeline_notes,
+    shared_pipeline_refusal,
+    staging_pipeline_refusal,
+)
 from dango.ingestion.possible_duplicates import (
     WarningNotSaved,
     apply_to_result,
@@ -596,6 +601,25 @@ class DltPipelineRunner:
             return None
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    def _shared_pipeline_refusal(
+        self, source_name: str, pipeline_name: str
+    ) -> dict[str, Any] | None:
+        """Failed result when a full refresh would drop another source's pipeline state, or None."""
+        refusal = shared_pipeline_refusal(
+            self.project_root, source_name, pipeline_name, self.sources_of_this_sync
+        )
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    def _note_shared_pipeline(self, source_name: str) -> None:
+        """Print the `dango validate` warning when another source shares this pipeline (no refusal)."""
+        for note in shared_pipeline_notes(
+            self.project_root, source_name, self.sources_of_this_sync
+        ):
+            console.print(f"  [yellow]⚠️  {escape(note)}[/yellow]")
 
     def _load_credentials(self):
         """
@@ -1444,9 +1468,15 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
-        # A full refresh discards waiting rows: not those of a resource it does not reload
-        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+        # A full refresh discards waiting rows: not those of a resource it does not reload, nor
+        # any of a pipeline another source shares
+        if full_refresh and (
+            refused := self._shared_pipeline_refusal(source_name, pipeline_name)
+            or self._unreloaded_refusal(pipeline, source, source_name)
+        ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
+        if not full_refresh:
+            self._note_shared_pipeline(source_name)
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
@@ -2052,9 +2082,15 @@ class DltPipelineRunner:
             # Always restore original working directory
             os.chdir(original_cwd)
 
-        # A full refresh discards waiting rows: not those of a resource it does not reload
-        if full_refresh and (refused := self._unreloaded_refusal(pipeline, source, source_name)):
+        # A full refresh discards waiting rows: not those of a resource it does not reload, nor
+        # any of a pipeline another source shares (the pipeline is named after the source)
+        if full_refresh and (
+            refused := self._shared_pipeline_refusal(source_name, source_name)
+            or self._unreloaded_refusal(pipeline, source, source_name)
+        ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
+        if not full_refresh:
+            self._note_shared_pipeline(source_name)
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)
@@ -3699,7 +3735,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
         # Both schemas are dropped below, so first make sure neither holds anyone else's data
         refusal = self._staged_refresh_refusal(
-            source_name, [staging_dataset_name, staging_internal_dataset]
+            source_name,
+            [staging_dataset_name, staging_internal_dataset],
+            staging_pipeline_name,
         )
         if refusal is not None:
             console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
@@ -3932,10 +3970,19 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 "uses_replace_mode": uses_replace_mode,
             }
 
-    def _staged_refresh_refusal(self, source_name: str, schemas: list[str]) -> str | None:
-        """Why the staged full refresh must not use (and drop) *schemas*, or None."""
+    def _staged_refresh_refusal(
+        self, source_name: str, schemas: list[str], staging_pipeline: str
+    ) -> str | None:
+        """Why the staged full refresh must not use (and drop) *schemas* and *staging_pipeline*."""
         refusal = staged_refresh_claim_refusal(
             self.project_root, source_name, schemas, self.sources_of_this_sync
+        ) or staging_pipeline_refusal(
+            self.project_root,
+            source_name,
+            staging_pipeline,
+            schemas[0],
+            _checked_pipeline_dir(staging_pipeline),
+            self.sources_of_this_sync,
         )
         if refusal is not None:
             return refusal

@@ -4,7 +4,7 @@ Sources can load into one dataset (a `dlt_native` `dataset_name`). A staged `--f
 full refresh of a file source, drop or empty tables of that dataset. In a dataset that another source
 also loads into, Dango cannot tell whose rows a table holds, so they are refused when one of those
 tables already exists; tables that are not there yet are created. Also the `dango validate` warning
-for sources that share a dlt pipeline name. Local code: runs on Windows, macOS and Linux.
+for sources that share a dlt pipeline name (`pipeline_claims.py` refuses their full refresh). Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations

@@ -6,6 +6,7 @@ The rules of ``dango/ingestion/file_records.py`` on their own: who may delete ro
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import duckdb
@@ -67,7 +68,8 @@ def test_the_upload_page_keeps_its_rule(tmp_path: Path, records, name_shared) ->
     (tmp_path / "a").mkdir()
     entry = tmp_path / "a" / "x.csv"
     entry.write_text("id\n1\n", encoding="utf-8")
-    records = [(p.format(d=tmp_path), s) for p, s in records]
+    # native separators, as the loader records them
+    records = [(os.path.normpath(p.format(d=tmp_path)), s) for p, s in records]
     live = [p for p, s in records if s != "deleted"]
     expected = all(p == str(entry) for p in live) if live else not name_shared
     deletable = DeletableFile(path=entry, name_shared=name_shared)
