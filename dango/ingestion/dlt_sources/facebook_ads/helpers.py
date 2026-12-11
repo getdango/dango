@@ -61,11 +61,22 @@ def get_start_date(
     return start_date
 
 
-def process_report_item(item: AbstractObject) -> DictStrAny:
+def process_report_item(
+    item: AbstractObject, breakdown_columns: Sequence[str] = ()
+) -> DictStrAny:
+    """One insights row as a dict, with every merge key column filled.
+
+    A missing base key column becomes `no_<column>`. A breakdown column (part of the merge key
+    with a breakdown preset, B08) that is missing or null becomes `no_<column>` too: dlt refuses
+    a key column that is missing or NULL, which would fail the whole sync.
+    """
     d: DictStrAny = item.export_all_data()
     for pki in INSIGHTS_PRIMARY_KEY:
         if pki not in d:
             d[pki] = "no_" + pki
+    for column in breakdown_columns:
+        if d.get(column) is None:
+            d[column] = "no_" + column
 
     return d
 

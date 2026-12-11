@@ -168,6 +168,7 @@ def facebook_insights_source(
     # we load with a defined lag
     initial_load_start_date = pendulum.today().subtract(days=initial_load_past_days)
     initial_load_start_date_str = initial_load_start_date.isoformat()
+    breakdown_columns = INSIGHTS_BREAKDOWNS_OPTIONS[breakdowns]["breakdowns"]
 
     @dlt.resource(
         primary_key=insights_primary_key(breakdowns),
@@ -208,7 +209,10 @@ def facebook_insights_source(
                 ],
             }
             job = execute_job(account.get_insights(params=query, is_async=True))
-            yield list(map(process_report_item, job.get_result()))
+            yield [
+                process_report_item(item, breakdown_columns)
+                for item in job.get_result()
+            ]
             start_date = start_date.add(days=time_increment_days)
 
     return facebook_insights
@@ -291,6 +295,7 @@ def facebook_ads_combined(
 
     initial_load_start_date = pendulum.today().subtract(days=initial_load_past_days)
     initial_load_start_date_str = initial_load_start_date.isoformat()
+    breakdown_columns = INSIGHTS_BREAKDOWNS_OPTIONS[breakdowns]["breakdowns"]
 
     @dlt.resource(
         primary_key=insights_primary_key(breakdowns),
@@ -330,7 +335,10 @@ def facebook_ads_combined(
                 ],
             }
             job = execute_job(account.get_insights(params=query, is_async=True))
-            yield list(map(process_report_item, job.get_result()))
+            yield [
+                process_report_item(item, breakdown_columns)
+                for item in job.get_result()
+            ]
             start_date = start_date.add(days=time_increment_days)
 
     return campaigns, ads, ad_sets, ad_creatives, ads | leads, facebook_insights
