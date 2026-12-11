@@ -2,10 +2,13 @@
 
 `dango db clean` saves a copy of every table before it drops it (A12): Dango cannot tell a removed
 source's table from a full copy the user made under the same name, so nothing it drops is lost.
+The copy must hold every value exactly (any DuckDB type), and the statement `db clean` prints must
+load it back as it was.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,17 @@ from tests.factories.ownership_runs import raw_tables
 
 pytestmark = pytest.mark.unit
 
+# column type -> a value Parquet would not keep exactly (or could not load back)
+LOSSY_IN_PARQUET = {
+    "h": ("HUGEINT", "170141183460469231731687303715884105727::HUGEINT"),
+    "uh": ("UHUGEINT", "340282366920938463463374607431768211455::UHUGEINT"),
+    "iv": ("INTERVAL", "INTERVAL '1 month 2 days 03:00:00.000123'"),
+    "tz": ("TIMETZ", "'12:34:56+05:30'::TIMETZ"),
+    "un": ("UNION(i INTEGER, s VARCHAR)", "union_value(s := 'x')"),
+    "en": ("ENUM('x', 'y')", "'y'"),
+    "arr": ("INTEGER[3]", "[1, 2, 3]"),
+}
+
 
 @pytest.fixture(autouse=True)
 def _throwaway_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -41,18 +55,33 @@ def removed_source(root: Path) -> None:
     write_sources(root)
 
 
-def copies(root: Path) -> list[Path]:
-    return sorted((root / ".dango" / "db-clean-copies").glob("*/*.parquet"))
+def copy_files(root: Path) -> list[Path]:
+    return sorted((root / ".dango" / "db-clean-copies").glob("*/*.duckdb"))
 
 
-def parquet_ids(path: Path) -> list[int]:
-    con = duckdb.connect()
-    try:
-        return sorted(
-            r[0] for r in con.execute("SELECT id FROM read_parquet(?)", [str(path)]).fetchall()
-        )
-    finally:
-        con.close()
+def copied_tables(root: Path) -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for path in copy_files(root):
+        con = duckdb.connect(str(path), read_only=True)
+        try:
+            found |= set(
+                con.execute("SELECT schema_name, table_name FROM duckdb_tables()").fetchall()
+            )
+        finally:
+            con.close()
+    return found
+
+
+def values(con: Any, schema: str, table: str) -> list[tuple[Any, ...]]:
+    return con.execute(f'SELECT typeof(c), c::VARCHAR FROM "{schema}"."{table}"').fetchall()
+
+
+def printed_statement(output: str) -> str:
+    """The load-back SQL `db clean` printed (between `run on data/warehouse.duckdb:` and `Delete`)."""
+    flat = " ".join(output.split())
+    match = re.search(r"run on data/warehouse\.duckdb: (.*?) Delete the folder", flat)
+    assert match, output
+    return match.group(1)
 
 
 def test_every_dropped_table_has_a_copy_with_its_rows(
@@ -66,15 +95,18 @@ def test_every_dropped_table_has_a_copy_with_its_rows(
 
     assert result.exit_code == 0, result.output
     assert raw_tables(root) == {}
-    saved = {path.name for path in copies(root)}
-    assert saved == {f"raw_b.{table}.parquet" for table in dropped}
-    events = next(path for path in copies(root) if path.name == "raw_b.events.parquet")
-    assert parquet_ids(events) == [1, 2, 3, 4]
-    output = " ".join(result.output.split())
-    assert ".dango/db-clean-copies/" in output
+    assert copied_tables(root) == {("raw_b", table) for table in dropped}
+    (path,) = copy_files(root)
+    con = duckdb.connect(str(path), read_only=True)
+    try:
+        ids = sorted(r[0] for r in con.execute("SELECT id FROM raw_b.events").fetchall())
+    finally:
+        con.close()
+    assert ids == [1, 2, 3, 4]
+    assert ".dango/db-clean-copies/" in " ".join(result.output.split())
 
 
-def test_a_copy_can_be_loaded_back_with_the_printed_statement(
+def test_the_printed_statement_loads_a_copy_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = project(tmp_path, "p1")
@@ -83,26 +115,60 @@ def test_a_copy_can_be_loaded_back_with_the_printed_statement(
     result = db_clean(root, monkeypatch)
 
     assert result.exit_code == 0, result.output
-    output = " ".join(result.output.split())
-    assert "read_parquet(" in output
-    events = next(path for path in copies(root) if path.name == "raw_b.events.parquet")
+    statement = printed_statement(result.output)
     con = duckdb.connect(str(warehouse(root)))
     try:
-        con.execute("CREATE SCHEMA IF NOT EXISTS raw_b")
-        con.execute("CREATE TABLE raw_b.events AS SELECT * FROM read_parquet(?)", [str(events)])
+        con.execute(statement)
     finally:
         con.close()
     assert ids_in(root, "raw_b") == [1, 2, 3, 4]
 
 
+def test_every_column_type_is_kept_exactly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user's table in a removed source's schema, of types Parquet changes, comes back the same."""
+    root = project(tmp_path, "p1")
+    removed_source(root)
+    con = duckdb.connect(str(warehouse(root)))
+    try:
+        for table, (kind, value) in LOSSY_IN_PARQUET.items():
+            con.execute(f'CREATE TABLE raw_b."{table}" (c {kind})')
+            con.execute(f'INSERT INTO raw_b."{table}" VALUES ({value})')
+        before = {table: values(con, "raw_b", table) for table in LOSSY_IN_PARQUET}
+    finally:
+        con.close()
+
+    result = db_clean(root, monkeypatch)
+
+    assert result.exit_code == 0, result.output
+    con = duckdb.connect(str(warehouse(root)))
+    try:
+        kept = {
+            t
+            for (t,) in con.execute(
+                "SELECT table_name FROM duckdb_tables() WHERE schema_name = 'raw_b'"
+            ).fetchall()
+        }
+        (path,) = copy_files(root)
+        literal = str(path).replace("'", "''")
+        con.execute(f"ATTACH '{literal}' AS saved (READ_ONLY)")
+        for table in LOSSY_IN_PARQUET:
+            if table in kept:  # not dropped: unchanged in place
+                assert values(con, "raw_b", table) == before[table], table
+                continue
+            con.execute(f'CREATE TABLE raw_b."{table}" AS SELECT * FROM saved.raw_b."{table}"')
+            assert values(con, "raw_b", table) == before[table], table
+    finally:
+        con.close()
+
+
 class _FailingCopy:
-    """A write connection whose COPY of `target` raises; everything else is real."""
+    """A write connection whose copy of `target` raises; everything else is real."""
 
     def __init__(self, conn: Any, target: str) -> None:
         self._conn, self._target = conn, target
 
     def execute(self, query: str, *args: Any) -> Any:
-        if query.startswith("COPY") and self._target in query:
+        if query.startswith("CREATE TABLE") and self._target in query:
             raise duckdb.IOException("No space left on device")
         return self._conn.execute(query, *args)
 
@@ -120,7 +186,9 @@ def test_a_table_that_cannot_be_copied_keeps_its_whole_schema(
 
     def connect(path: Any, *args: Any, **kwargs: Any) -> Any:
         conn = real(path, *args, **kwargs)
-        return conn if (args or kwargs or path == ":memory:") else _FailingCopy(conn, '"events"')
+        if args or kwargs or path == ":memory:" or not str(path).endswith("warehouse.duckdb"):
+            return conn
+        return _FailingCopy(conn, '"events"')
 
     with monkeypatch.context() as patched:
         patched.setattr(duckdb, "connect", connect)
@@ -132,4 +200,4 @@ def test_a_table_that_cannot_be_copied_keeps_its_whole_schema(
     assert "a copy could not be saved first" in output
     assert "Nothing in raw_b was dropped." in output
     assert "Dropped" not in output
-    assert copies(root) == []
+    assert copy_files(root) == []
