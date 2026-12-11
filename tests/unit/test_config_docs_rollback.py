@@ -196,10 +196,13 @@ class TestRollbackKeepsParallelDocs:
         self, tmp_path: Path
     ) -> None:
         schema = _models_project(tmp_path)
+        # The other call must be done before the undo starts (that is the case tested), however
+        # slow the machine: wait for it as long as it takes, not a fixed moment.
         other = SecondWriter(
             action=lambda: model_service.update_model(
                 tmp_path, "ma", sql="select 3 as x\n", description="B", parse=False
-            )
+            ),
+            wait=30,
         )
         parse = _Parse(other)
 
@@ -210,10 +213,62 @@ class TestRollbackKeepsParallelDocs:
                 )
         other.finish()
 
+        assert parse.other_finished_during_parse is True
         assert _entries(schema)["ma"].get("description") == "B"
         written = (_marts(tmp_path) / "ma.sql").read_text(encoding="utf-8")
         assert "select 3 as x" in written and "select 2 as x" not in written
         assert "another call changed it" in str(failure.value)
+
+    def test_the_undo_of_the_sql_cannot_overwrite_what_another_call_saves_while_it_runs(
+        self, tmp_path: Path
+    ) -> None:
+        """The undo checks the SQL file, then writes it back: no other write may land between."""
+        _models_project(tmp_path)
+        sql_path = _marts(tmp_path) / "ma.sql"
+        other = SecondWriter(
+            action=lambda: model_service.update_model(
+                tmp_path, "ma", sql="select 3 as x\n", parse=False
+            )
+        )
+        parse = _Parse(SecondWriter(action=lambda: None))
+        real_write = model_service.write_bytes_atomic
+
+        def write_back(path: Path, data: bytes) -> None:
+            if path == sql_path:
+                other.start_and_wait_a_moment()  # a call that saves after the check
+            real_write(path, data)
+
+        with (
+            patch.object(model_service, "parse_project", parse),
+            patch.object(model_service, "write_bytes_atomic", write_back),
+        ):
+            with pytest.raises(ModelServiceError, match="rolled back"):
+                model_service.update_model(tmp_path, "ma", sql="select 2 as x\n", parse=True)
+        other.finish()
+
+        written = sql_path.read_text(encoding="utf-8")
+        assert "select 3 as x" in written and "select 1 as x" not in written
+
+    def test_a_failed_docs_change_leaves_the_sql_another_call_saved(self, tmp_path: Path) -> None:
+        """A change of the docs only never writes the model's SQL file back."""
+        schema = _models_project(tmp_path)
+        sql_path = _marts(tmp_path) / "ma.sql"
+        other = SecondWriter(
+            action=lambda: model_service.update_model(
+                tmp_path, "ma", sql="select 3 as x\n", parse=False
+            ),
+            wait=30,
+        )
+        parse = _Parse(other)
+
+        with patch.object(model_service, "parse_project", parse):
+            with pytest.raises(ModelServiceError, match="rolled back"):
+                model_service.update_model(tmp_path, "ma", description="A", parse=True)
+        other.finish()
+
+        assert parse.other_finished_during_parse is True
+        assert "select 3 as x" in sql_path.read_text(encoding="utf-8")
+        assert "description" not in _entries(schema)["ma"]
 
     def test_a_failed_create_removes_only_its_own_entry(self, tmp_path: Path) -> None:
         schema = _models_project(tmp_path)

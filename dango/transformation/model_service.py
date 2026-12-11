@@ -89,38 +89,42 @@ def parse_project(project_root: Path) -> tuple[bool, str]:
 
 
 class _Snapshot:
-    """Remembers prior bytes of files (None = absent) so a failed change can be undone."""
+    """Remembers prior bytes of files (None = absent) so a failed change can be undone.
 
-    def __init__(self) -> None:
+    The write and the undo run under the config lock, so a parallel call's write never lands
+    between the undo's check and its write back.
+    """
+
+    def __init__(self, project_root: Path) -> None:
+        self._root = project_root
         self._prior: dict[Path, bytes | None] = {}
-        self._written: dict[Path, bytes | None] = {}
+        self._written: dict[Path, bytes] = {}
 
-    def take(self, path: Path) -> None:
-        """Record path's current bytes (once)."""
-        if path not in self._prior:
-            self._prior[path] = path.read_bytes() if path.exists() else None
-
-    def note_written(self, path: Path) -> None:
-        """Record what path holds after this call's write."""
-        self._written[path] = path.read_bytes() if path.exists() else None
+    def write(self, path: Path, text: str) -> None:
+        """Write *text* to path, noting what the file held before and holds after."""
+        with config_transaction(self._root):
+            if path not in self._prior:
+                self._prior[path] = path.read_bytes() if path.exists() else None
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(path, text)
+            self._written[path] = path.read_bytes()
 
     def restore(self) -> list[Path]:
-        """Put every recorded file back (delete files that did not exist).
+        """Put back every file this call wrote (a file it did not write is never touched).
 
-        A file that no longer holds what this call wrote was changed by another call: it is
-        left as it is, and returned.
+        A file no longer holding what this call wrote was changed by another call: it is left
+        as it is, and returned.
         """
         left: list[Path] = []
-        for path, content in self._prior.items():
-            if path in self._written:
-                now = path.read_bytes() if path.exists() else None
-                if now != self._written[path]:
+        with config_transaction(self._root):
+            for path, written in self._written.items():
+                prior = self._prior.get(path)
+                if (path.read_bytes() if path.exists() else None) != written:
                     left.append(path)
-                    continue
-            if content is None:
-                path.unlink(missing_ok=True)
-            else:
-                write_bytes_atomic(path, content)
+                elif prior is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    write_bytes_atomic(path, prior)
         return left
 
 
@@ -149,16 +153,13 @@ def _apply(
     if parse:
         baseline_ok, _ = parse_project(project_root)
 
-    snap = _Snapshot()
-    snap.take(sql_path)
+    snap = _Snapshot(project_root)
     docs_wanted = description is not None or bool(columns)
     # Only this model's entry is put back on failure: the file holds the other models too
     docs_memo = DocsMemo(project_root, layer, name) if docs_wanted else None
     try:
         if content is not None:
-            sql_path.parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(sql_path, content)
-            snap.note_written(sql_path)
+            snap.write(sql_path, content)
             result.files_changed.append(rel_path(project_root, sql_path))
         if docs_wanted:
             with config_transaction(project_root):  # so the entry noted is the one written
