@@ -738,6 +738,12 @@ tests:
     - test_server_restore_refuses_symlinked_h2_destination
     - test_server_restore_sanitizes_metabase_yaml_outside_project
     - test_server_restore_writes_project_files_as_service_user
+    tests/unit/test_destroy_leftovers.py:
+    - test_a_failed_leftover_removal_stops_the_destroy
+    - test_a_failed_teardown_leaves_the_leftovers_for_the_retry
+    - test_destroy_removes_the_system_leftovers_after_the_teardown
+    - test_the_script_fails_when_a_user_cannot_be_removed
+    - test_the_script_removes_everything_and_can_run_again
     tests/unit/test_destroy_mount_guard.py:
     - test_a_check_that_cannot_run_refuses
     - test_a_failed_delete_is_not_reported_as_destroyed

@@ -616,7 +616,7 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             raise SystemExit(1)
 
     # --- Clean up remote server ---
-    from dango.platform.cloud import destroy_guard, destroy_teardown
+    from dango.platform.cloud import destroy_guard, destroy_leftovers, destroy_teardown
     from dango.platform.cloud.ssh import SSHManager
 
     key_path = _resolve_key_path(cloud_cfg, project_root)
@@ -674,6 +674,12 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
                 _stop_for_mounts([reason], f"{done} The dango user and its home were kept.")
             removed = ssh.exec_command(destroy_guard.REMOVE_USER_CMD, timeout=10)
             _require_removed(removed, "the dango user and its home", done)
+
+            # 4b. Remove what setup installed outside /srv/dango: backup timer, sudoers rules,
+            #     compose helper, runner users and their network rules
+            done = f"{done} The dango user and its home were removed."
+            removed = ssh.exec_command(destroy_leftovers.REMOVE_LEFTOVERS_CMD, timeout=60)
+            _require_removed(removed, "the backup timer, sudoers rules and runner users", done)
 
             # 5. Remove Caddy config
             ssh.exec_command(
