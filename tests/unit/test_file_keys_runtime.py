@@ -14,12 +14,14 @@ import shutil
 import time
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from dango.ingestion.file_records import DISAGREE_ERROR_TYPE
 from tests.factories.file_keys import (
     TABLE,
     legacy_load,
+    link,
     put,
     query,
     records,
@@ -122,6 +124,49 @@ def test_a_moved_filled_project_reloads_nothing(tmp_path: Path) -> None:
     assert all(str(moved) in r[0] for r in records(warehouse(moved)))
 
 
+class _FailingPathUpdate:
+    """A connection whose update of a record's path fails (the rest goes to the real one)."""
+
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+    def execute(self, sql: str, *args):
+        if sql.startswith("UPDATE _dango_file_metadata SET file_path"):
+            raise duckdb.IOException("planted: disk full")
+        return self._conn.execute(sql, *args)
+
+
+def test_a_failed_follow_keeps_the_old_paths_and_the_next_sync_follows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dango.ingestion.csv_loader import CSVLoader
+
+    original = _new_project(tmp_path)
+    put(original / "src", "a/x.csv", [1, 2])
+    put(original / "src", "y.csv", [3])
+    assert sync(original)["status"] == "success"
+    moved = tmp_path / "moved"
+    shutil.move(str(original), str(moved))
+    follow = CSVLoader._follow_moved_records
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            CSVLoader,
+            "_follow_moved_records",
+            lambda self, conn, record: follow(self, _FailingPathUpdate(conn), record),
+        )
+        result = sync(moved)
+
+    assert (result["status"], result["skipped"], result["new"]) == ("success", 2, 0)
+    _rows_match_disk(moved)
+    assert all(str(original) in r[0] for r in records(warehouse(moved)))
+
+    result = sync(moved)
+
+    assert (result["status"], result["skipped"], result["new"]) == ("success", 2, 0)
+    _rows_match_disk(moved)
+    assert all(str(moved) in r[0] for r in records(warehouse(moved)))
+
+
 def test_a_key_that_no_longer_matches_its_record_refuses(tmp_path: Path) -> None:
     project = _new_project(tmp_path)
     put(project / "src", "a/x.csv", [1, 2])
@@ -175,6 +220,36 @@ def test_a_moved_file_whose_new_copy_fails_keeps_its_rows(tmp_path: Path) -> Non
     assert _live(project) == [("a/x.csv", 2)]
 
 
+def test_a_reload_takes_only_its_own_rows_when_a_same_named_file_keeps_its_rows(
+    tmp_path: Path,
+) -> None:
+    """``b/c.csv`` became a broken link and keeps its earlier rows; in the moved project a new
+    ``a/c.csv`` loads, then is edited and reloads: its old rows go by its key, never by the name
+    the two share (a delete by name would take ``b/c.csv``'s kept rows too)."""
+    original = _new_project(tmp_path)
+    put(original / "src", "b/c.csv", [3])
+    assert sync(original)["status"] == "success"
+    (original / "src" / "b" / "c.csv").unlink()
+    link(tmp_path / "nowhere.csv", original / "src" / "b" / "c.csv")
+    sync(original)  # the broken link: its rows are kept
+    project = tmp_path / "moved"
+    shutil.move(str(original), str(project))
+    put(project / "src", "a/c.csv", [1, 2])
+    assert sync(project)["new"] == 1
+    put(project / "src", "a/c.csv", [1, 2, 4], time.time() + 60)
+
+    result = sync(project)
+
+    assert result["updated"] == 1, result
+    assert sorted(query(warehouse(project), f"SELECT id, _dango_file_path FROM {TABLE}")) == [
+        (1, "a/c.csv"),
+        (2, "a/c.csv"),
+        (3, "b/c.csv"),
+        (4, "a/c.csv"),
+    ]
+    assert sorted(_live(project)) == [("a/c.csv", 3), ("b/c.csv", 1)]
+
+
 def test_a_new_source_folder_inside_the_old_one_never_leaves_rows_behind(tmp_path: Path) -> None:
     """``directory`` changed from ``src`` to ``src/sub``: the same file gets a new key (D3)."""
     project = _new_project(tmp_path)
@@ -219,6 +294,70 @@ def test_a_new_source_folder_whose_keys_meet_old_keys_mixes_no_files(
     again = sync(project, directory="src/sub", pattern="*.csv")
     assert (again["status"], again["skipped"]) == ("success", 1)
     _rows_match_disk(project, "src/sub")
+
+
+@pytest.mark.parametrize("inside", [True, False], ids=["absolute-in-project", "absolute-outside"])
+def test_an_absolute_source_folder_changed_to_its_subfolder_mixes_no_files(
+    tmp_path: Path, inside: bool
+) -> None:
+    """The same as above with an absolute ``directory`` setting, in the project or outside it:
+    ``sub/x.csv`` has the same size and time as the old ``x.csv`` but other rows. The old record
+    is rebased (its path is its key now), so the new file loads instead of being taken as the old
+    one unchanged."""
+    project = _new_project(tmp_path)
+    folder = (project / "data_in") if inside else (tmp_path / "outside")
+    outer, inner = folder / "x.csv", folder / "sub" / "x.csv"
+    inner.parent.mkdir(parents=True)
+    outer.write_text("id,src\n1,out\n", encoding="utf-8")
+    inner.write_text("id,src\n3,inn\n", encoding="utf-8")
+    for path in (outer, inner):
+        os.utime(path, (OLD, OLD))
+    assert outer.stat().st_size == inner.stat().st_size
+    assert sync(project, directory=folder, pattern="*.csv")["status"] == "success"
+
+    result = sync(project, directory=folder / "sub", pattern="*.csv")
+
+    assert result["status"] == "success", result
+    _rows_match_disk(project, str(folder / "sub"))
+    assert _live(project) == [("x.csv", 1)]
+    assert [r[0] for r in records(warehouse(project)) if r[2] != "deleted"] == [str(inner)]
+    again = sync(project, directory=folder / "sub", pattern="*.csv")
+    assert (again["status"], again["skipped"]) == ("success", 1)
+
+
+@pytest.mark.parametrize(
+    ("path", "key", "setting", "copy"),
+    [
+        ("/old/proj/src/a/x.csv", "a/x.csv", "src", True),
+        ("/old/proj/src/x.csv", "x.csv", "src/sub", False),
+        ("/abs/outside/x.csv", "x.csv", "/abs/outside/sub", False),
+        ("/abs/outside/x.csv", "x.csv", "/abs/outside", False),
+        ("/old/shared/x.csv", "x.csv", "../shared", True),
+        ("/old/proj/src/x.csv", "/old/proj/src/x.csv", "src", False),
+    ],
+)
+def test_a_record_names_a_copied_project_only_through_a_relative_setting(
+    path: str, key: str, setting: str, copy: bool
+) -> None:
+    from dango.ingestion.file_key_rebase import _names_a_copy
+
+    assert _names_a_copy(path, key, Path(setting)) is copy
+
+
+def test_the_file_classification_is_printed_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sync that fills and rebases classifies the files again; the user sees one count."""
+    project = _new_project(tmp_path)
+    _legacy(project, {"sub/x.csv": [1, 2], "y.csv": [3]})
+    capsys.readouterr()
+
+    result = sync(project, directory="src/sub")
+
+    assert result["status"] == "success", result
+    out = capsys.readouterr().out
+    assert out.count("File classification") == 1, out
+    assert out.count("New: ") == 1, out
 
 
 def _case_insensitive(folder: Path) -> bool:
