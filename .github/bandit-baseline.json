@@ -5427,7 +5427,7 @@
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1192                 # Delete old data\n1193                 conn.execute(f\"DELETE FROM {target_table} WHERE _dango_filename = ?\", [filename])\n1194 \n",
+      "code": "2162                     raise RowsNotOwned()\n2163                 conn.execute(f\"DELETE FROM {target_table} WHERE _dango_filename = ?\", [filename])\n2164 \n",
       "col_offset": 29,
       "end_col_offset": 84,
       "filename": "dango/ingestion/csv_loader.py",
@@ -5438,16 +5438,16 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1193,
+      "line_number": 2163,
       "line_range": [
-        1193
+        2163
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
     },
     {
-      "code": "1243         try:\n1244             conn.execute(f\"DELETE FROM {target_table} WHERE _dango_filename = ?\", [filename])\n1245 \n",
+      "code": "2311                 return False\n2312             conn.execute(f\"DELETE FROM {target_table} WHERE _dango_filename = ?\", [filename])\n2313 \n",
       "col_offset": 25,
       "end_col_offset": 80,
       "filename": "dango/ingestion/csv_loader.py",
@@ -5458,9 +5458,9 @@
       },
       "issue_severity": "MEDIUM",
       "issue_text": "Possible SQL injection vector through string-based query construction.",
-      "line_number": 1244,
+      "line_number": 2312,
       "line_range": [
-        1244
+        2312
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
@@ -7517,6 +7517,46 @@
       "line_number": 186,
       "line_range": [
         186
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "123         conn.execute(\n124             f\"SELECT _dango_filename, COUNT(*) FROM {target_table} GROUP BY _dango_filename\"\n125         ).fetchall()\n",
+      "col_offset": 12,
+      "end_col_offset": 92,
+      "filename": "dango/ingestion/file_records.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 124,
+      "line_range": [
+        124
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "174         )\n175         conn.execute(f\"DELETE FROM {target_table}\")\n176         conn.execute(\n",
+      "col_offset": 21,
+      "end_col_offset": 50,
+      "filename": "dango/ingestion/file_records.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 175,
+      "line_range": [
+        175
       ],
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",

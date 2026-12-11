@@ -129,6 +129,17 @@ def _target(conn: duckdb.DuckDBPyConnection, columns: str) -> None:
     )
 
 
+def _recorded(conn: duckdb.DuckDBPyConnection, loader: CSVLoader, path: str) -> None:
+    """The file records a real load has, with *path* loaded: a reload or delete by name goes on
+    to the statement under test (the loader checks that the name's rows are this file's)."""
+    loader._setup_metadata_table(conn)
+    conn.execute(
+        "INSERT INTO _dango_file_metadata (source_name, file_path, rows_loaded, status) "
+        "VALUES ('src', ?, 1, 'loaded')",
+        [path],
+    )
+
+
 # DuckDB names the column after the quoted value (and not at all for a nested value): not read
 NO_COLUMN = "a value does not match the column's type"
 
@@ -152,6 +163,7 @@ def test_a_row_the_table_refuses_is_not_quoted(shape, tmp_path, data, out) -> No
     loader = _loader(tmp_path)
     conn = duckdb.connect()
     _target(conn, columns)
+    _recorded(conn, loader, str(data / "b.csv"))
 
     assert loader._load_new_file(conn, str(data / "b.csv"), "t", "src", True) is False
     assert loader._reload_updated_file(conn, str(data / "b.csv"), "t", "src", True) is False
@@ -169,8 +181,10 @@ def test_a_delete_refused_by_a_constraint_does_not_print_the_key(tmp_path, out) 
     conn.execute(f"INSERT INTO t VALUES ('b.csv', '{CELL}')")
     conn.execute("CREATE TABLE child (a VARCHAR REFERENCES t(a))")
     conn.execute(f"INSERT INTO child VALUES ('{CELL}')")
+    loader = _loader(tmp_path)
+    _recorded(conn, loader, "b.csv")
 
-    assert _loader(tmp_path)._delete_file_data(conn, "b.csv", "t", "src") is False
+    assert loader._delete_file_data(conn, "b.csv", "t", "src") is False
 
     assert "Failed to delete b.csv" in out.getvalue()
     _assert_clean(out.getvalue())
