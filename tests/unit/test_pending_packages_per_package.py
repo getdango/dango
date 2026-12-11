@@ -171,13 +171,13 @@ def test_when_no_listing_works_nothing_is_dropped(tmp_path: Any, method: str):
 # --- the same count under the lock, nested tables, and what is not known --------------------
 
 
-def first_count_fails() -> Any:
+def counts_before_the_run_fail(calls: list[str]) -> Any:
+    """The counts before extract fail (the total, then per table); the ones after work."""
     real = DltPipelineRunner._get_source_table_rows
-    calls = {"n": 0}
 
     def counting(self: DltPipelineRunner, *args: Any, **kwargs: Any) -> Any:
-        calls["n"] += 1
-        return None if calls["n"] == 1 else real(self, *args, **kwargs)
+        calls.append("count")
+        return None if len(calls) <= 2 else real(self, *args, **kwargs)
 
     return patch.object(DltPipelineRunner, "_get_source_table_rows", counting)
 
@@ -189,9 +189,17 @@ def test_the_count_under_the_lock_also_counts_per_package(tmp_path: Any, method:
     assert sync(runner, method, NAME, shop([1, 2, 3]))["status"] == "success"
     failed_at("normalize", runner, method, shop([4, 5]))
 
-    with first_count_fails():
+    calls: list[str] = []
+    recount = DltPipelineRunner._recount_under_lock
+    with (
+        counts_before_the_run_fail(calls),
+        patch.object(
+            DltPipelineRunner, "_recount_under_lock", autospec=True, side_effect=recount
+        ) as recounted,
+    ):
         result = sync(runner, method, NAME, shop([]))
 
+    assert recounted.called  # the refusal came from the count under the lock
     refused_as_empty(result)
     assert ids(runner, NAME, "dims") == [1, 2, 3]
 
