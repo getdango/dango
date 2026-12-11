@@ -385,18 +385,28 @@ def _drop_packages_of_this_run(pipeline: Any, this_run: frozenset[str]) -> bool:
     return True
 
 
-def _still_waiting(pipeline: Any, this_run: frozenset[str] | None) -> bool:
-    """True when a package this run's extract made is still waiting (False when dlt cannot say)."""
+def _waiting_of(pipeline: Any, this_run: frozenset[str] | None) -> frozenset[str] | None:
+    """Those of this run's load ids whose package still waits on disk (None when dlt cannot say).
+
+    An attempt that failed inside dlt names packages it never committed; they do not wait.
+    """
+    if this_run is None:
+        return None
     try:
         storages = _waiting_storages(pipeline)
-        return any(
-            storage.storage.has_folder(storage.get_package_path(load_id))
-            for load_id in this_run or ()
-            for storage in storages
+        return frozenset(
+            load_id
+            for load_id in this_run
+            if any(s.storage.has_folder(s.get_package_path(load_id)) for s in storages)
         )
     except Exception as exc:
         _logging.getLogger(__name__).debug("run_packages_unreadable: %s", type(exc).__name__)
-        return False
+        return None
+
+
+def _still_waiting(pipeline: Any, this_run: frozenset[str] | None) -> bool:
+    """True when a package this run's extract made is still waiting (False when dlt cannot say)."""
+    return bool(_waiting_of(pipeline, this_run))
 
 
 def _checked_pipeline_dir(pipeline_name: str) -> Path:
@@ -2199,7 +2209,7 @@ class DltPipelineRunner:
             console.print("  ⏳ Normalizing data...")
             with interrupts_stay_interrupts():
                 norm_info = pipeline.normalize()
-            self._run_load.normalized(this_run)
+            self._run_load.normalized(_waiting_of(pipeline, this_run))
 
             # Pre-load empty-replace protection (1.0.10-S13): abort BEFORE any DuckDB
             # write if a replace-mode table with existing data is about to be emptied.
@@ -2461,7 +2471,7 @@ class DltPipelineRunner:
                         with interrupts_stay_interrupts():
                             made.extract(pipeline, partial_source)
                             partial_norm = pipeline.normalize()
-                        self._run_load.normalized(made.ids)
+                        self._run_load.normalized(_waiting_of(pipeline, made.ids))
                         # this run's packages: the retry's, and the first extract's if it made any
                         this_run = made.ids
                         # This retry has no check of its own: count under the lock, every time
