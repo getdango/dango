@@ -126,7 +126,6 @@ if sys.platform == "win32":
 
     _SYNCHRONIZE = 0x00100000
     _WAIT_OBJECT_0 = 0
-    _ERROR_INVALID_PARAMETER = 87
 
     def _ended_but_listed(pid: int) -> bool:
         """True when Windows says the process with this PID has ended.
@@ -136,14 +135,13 @@ if sys.platform == "win32":
         back to the PID list): a process that has ended stays listed for as long as any
         process keeps a handle to it, and for a moment after it ends. The process object is
         signalled once the process has ended, so a zero-timeout wait on it is Windows' own
-        answer. When the process cannot be opened, the PID is gone only if psutil no longer
-        lists it either; any other failure (access denied) leaves psutil's answer standing.
+        answer. When the process cannot be opened (gone since psutil looked, or access denied),
+        psutil's answer stands: the next probe sees a gone PID as gone.
         """
         try:
             handle = _winapi.OpenProcess(_SYNCHRONIZE, False, pid)
-        except OSError as exc:
-            gone = getattr(exc, "winerror", None) == _ERROR_INVALID_PARAMETER
-            return gone and not psutil.pid_exists(pid)
+        except OSError:
+            return False
         try:
             return bool(_winapi.WaitForSingleObject(handle, 0) == _WAIT_OBJECT_0)
         except OSError:
