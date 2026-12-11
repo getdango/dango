@@ -3,7 +3,6 @@
 File upload, listing, and deletion endpoints for CSV and local_files sources.
 """
 
-import glob
 import logging
 import os
 import time
@@ -306,8 +305,15 @@ async def get_csv_files(
         # Get files on disk
         files_on_disk = {}
         if directory.exists():
-            pattern = str(directory / file_pattern)
-            for filepath in glob.glob(pattern):
+            # the loader's own listing (``**``, hidden folders, links); a lock file and a duplicate
+            # stay listed, as the delete guard treats them as the source's files
+            from dango.ingestion.csv_loader import SUPPORTED_READ_FUNCTIONS
+            from dango.ingestion.file_listing import list_source_files
+
+            listing = list_source_files(directory, file_pattern, SUPPORTED_READ_FUNCTIONS)
+            for filepath in sorted([*listing.files, *listing.kept, *listing.duplicates]):
+                if not os.path.exists(filepath):  # a broken link has no size to show
+                    continue
                 filename = os.path.basename(filepath)
                 stat = os.stat(filepath)
                 files_on_disk[filepath] = {

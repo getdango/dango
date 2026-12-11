@@ -178,7 +178,7 @@ def _already_running_message(source_name: str, holder_path: Path) -> str:
     operation, who = _holder(holder_path)
     running = ALREADY_RUNNING_PHRASE
     if operation == _RESTORE:
-        running = "a `dango backup restore` is running"
+        running = "a restore of this project is running"
     return (
         f"Source '{source_name}' was not synced: {running}{who}. "
         "Nothing was loaded or changed. Run it again when that has finished. If that process "
@@ -190,7 +190,7 @@ def _restore_refused_message(source_name: str, holder_path: Path) -> str:
     operation, who = _holder(holder_path)
     running = f"A sync of '{source_name}' is running{who}"
     if operation == _RESTORE:
-        running = f"Another `dango backup restore` of this project is running{who}"
+        running = f"Another restore of this project is running{who}"
     return (
         f"{running}. Wait for it to finish (or stop that process), then run the restore again. "
         "Nothing was restored."
