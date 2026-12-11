@@ -7257,6 +7257,52 @@
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "342                     rows = conn.execute(\n343                         f\"\"\"\n344                         SELECT file_path, rows_loaded, loaded_at, status, {key_column}\n345                         FROM _dango_file_metadata\n346                         WHERE source_name = ?\n347                         AND (status != 'deleted' OR loaded_at > NOW() - INTERVAL 7 DAY)\n348                         ORDER BY status = 'deleted', loaded_at DESC\n349                         \"\"\",\n350                         [source_name],\n",
+      "col_offset": 24,
+      "end_col_offset": 27,
+      "filename": "dango/web/routes/upload.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 343,
+      "line_range": [
+        343,
+        344,
+        345,
+        346,
+        347,
+        348,
+        349
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "586                     deleted = conn.execute(\n587                         f\"DELETE FROM {target_table} WHERE _dango_file_path = ?\", [deletable.key]\n588                     ).fetchone()\n",
+      "col_offset": 24,
+      "end_col_offset": 80,
+      "filename": "dango/web/routes/upload.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 587,
+      "line_range": [
+        587
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
     }
   ]
 }
