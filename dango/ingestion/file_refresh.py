@@ -11,7 +11,9 @@ refused result, an exception or an interrupt. Each build name is written to
 ``.dango/state/refresh_builds/<name>.json`` before anything loads, so a build a hard kill left behind
 is dropped by the next full refresh of the source, by that record and never by its name alone. The
 suffix keeps a leftover out of staging models, monitors and the catalog until then. A table this
-code did not make (an older ``<name>_pre_refresh_backup`` included) is never dropped or changed.
+code did not make (an older ``<name>_pre_refresh_backup`` included) is never dropped or changed,
+and neither is a live table the file loader did not make (no ``_dango_filename``): the refresh is
+refused before the load and again inside the swap (``foreign_table_refusal()``).
 Level 1 module; local code, runs on Windows, macOS and Linux.
 """
 
@@ -34,6 +36,7 @@ from rich.console import Console
 from rich.markup import escape
 
 from dango.exceptions import DbtLockError
+from dango.ingestion.file_records import FOREIGN_TABLE_ERROR_TYPE, foreign_table_error
 from dango.ingestion.interrupts import is_interrupt, reraise_if_interrupt
 from dango.utils.dbt_lock import DbtLock
 from dango.utils.refresh_backup import REFRESH_BACKUP_SUFFIX
@@ -178,6 +181,26 @@ def live_row_count(conn: duckdb.DuckDBPyConnection, refresh: FileRefresh) -> int
     return int(conn.execute("SELECT COUNT(*) FROM query_table(?)", [live]).fetchall()[0][0])
 
 
+def foreign_table_refusal(
+    conn: duckdb.DuckDBPyConnection, refresh: FileRefresh
+) -> dict[str, Any] | None:
+    """The failed result when the live table is not the file loader's (it is never replaced)."""
+    error = foreign_table_error(
+        conn, refresh.source_name, refresh.target_schema, refresh.source_name
+    )
+    if error is None:
+        return None
+    console.print(f"  [red]❌ {escape(error)}[/red]", soft_wrap=True)
+    return {
+        "status": "failed",
+        "source": refresh.source_name,
+        "error": error,
+        "error_type": FOREIGN_TABLE_ERROR_TYPE,
+        "rows_loaded": 0,
+        "uses_replace_mode": True,
+    }
+
+
 # --- Build ownership record -------------------------------------------------------------------
 
 
@@ -293,8 +316,8 @@ def begin_full_refresh(
 ) -> FileRefresh | dict[str, Any]:
     """Get ready to build: returns the ``FileRefresh``, or the failed result of a refusal.
 
-    ``guard(conn=...)`` is asked first; the result it returns is handed back and nothing is
-    touched. ``pre_refresh_rows=None`` (no table, or the earlier count failed) is counted again
+    ``guard(conn=...)`` is asked first, then ``foreign_table_refusal()``; a result either returns
+    is handed back and nothing is touched. ``pre_refresh_rows=None`` (no table, or the earlier count failed) is counted again
     here; a failure of that count, or of any other check, raises with nothing touched. Then the
     builds an earlier run left (only those on the record) are dropped, and the new build's name is
     recorded before anything loads. The live table is not touched here.
@@ -309,6 +332,8 @@ def begin_full_refresh(
     conn = _connect(duckdb_path, source_name, f"{label}-full-refresh-drop")
     try:
         blocked = guard(conn=conn) if guard is not None else None
+        if blocked is None:
+            blocked = foreign_table_refusal(conn, refresh)
         if blocked is not None:
             return blocked
         if refresh.previous_rows is None:
