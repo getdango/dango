@@ -509,8 +509,9 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
     """Run a scheduled data sync for the given sources.
 
     Called by APScheduler from a thread-pool executor.  When the scheduler
-    service is available, delegates to ``run_with_resilience`` for retry,
-    timeout, and cancellation support.
+    service is available, delegates to ``run_with_resilience`` for retry and
+    cancellation support. The time limit (``_timeout_minutes``) is enforced by the
+    job itself (``sync_deadline``), never by an exception injected into this thread.
 
     Sources are synced individually with cancellation checks between each source.
     dbt is coalesced after all sources complete.
@@ -524,8 +525,7 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
         from dango.platform.scheduling.resilience import ResilienceConfig, run_with_resilience
 
         job_id = f"schedule:{schedule_name}"
-        timeout = kwargs.pop("_timeout_minutes", None)
-        cfg = ResilienceConfig(timeout_minutes=timeout if timeout is not None else 60)
+        cfg = ResilienceConfig(timeout_minutes=_schedule_limit_minutes(kwargs))
 
         run_with_resilience(
             _run_scheduled_sync_impl,
@@ -534,6 +534,7 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
             scheduler_service=_scheduler_service,
             job_id=job_id,
             resilience=cfg,
+            inject_timeout=False,
             **kwargs,
         )
         return
@@ -541,14 +542,31 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
     return _run_scheduled_sync_impl(schedule_name, sources, **kwargs)
 
 
+def _schedule_limit_minutes(kwargs: dict[str, Any]) -> int:
+    """The schedule's ``timeout_minutes`` (stored in the job's kwargs), else the default."""
+    from dango.platform.sync_deadline import DEFAULT_SCHEDULE_LIMIT_MINUTES
+
+    value = kwargs.get("_timeout_minutes")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return DEFAULT_SCHEDULE_LIMIT_MINUTES
+
+
 def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: Any) -> None:
     """Implementation of ``run_scheduled_sync`` — extracted so the resilience
     wrapper can re-invoke on retry without re-entering the outer dispatch.
+
+    The job's deadline is its start plus the schedule's limit: each source sync is polled
+    with the time left and, past it, stopped with everything it started
+    (``sync_deadline.finish_timed_out``); no source starts after it. The job is then recorded
+    as timed out. The sync subprocesses write no execution row: the job's row is the only one.
     """
     project_root = Path(kwargs.get("project_root", "."))
     full_refresh = bool(kwargs.get("full_refresh", False))
     skip_dbt = bool(kwargs.get("skip_dbt", False))
     t0 = time.monotonic()
+    limit_minutes = _schedule_limit_minutes(kwargs)
+    deadline = t0 + limit_minutes * 60
 
     from dango.exceptions import JobCancelledError, JobTimeoutError
     from dango.platform.notifications.webhook import (
@@ -556,6 +574,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
         WebhookSender,
         load_notification_config,
     )
+    from dango.platform.sync_deadline import finish_timed_out, schedule_limit_message
     from dango.platform.sync_process import (
         cleanup_sync_status,
         launch_sync_subprocess,
@@ -566,6 +585,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
     from dango.utils.activity_log import log_activity
 
     sender = WebhookSender(load_notification_config(project_root))
+    limit_text = schedule_limit_message(limit_minutes)
     source_names = list(sources)
 
     record_id: int | None = None
@@ -614,7 +634,11 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
         for src in resolved:
             if _scheduler_service is not None and _scheduler_service.is_cancelled(job_id):
                 raise JobCancelledError(f"Sync cancelled between sources for {schedule_name}")
+            time_left = deadline - time.monotonic()
+            if time_left <= 0:
+                raise JobTimeoutError(limit_text)
 
+            started_at = datetime.now(tz=timezone.utc)
             process, sync_id, log_path = launch_sync_subprocess(
                 project_root,
                 sources=[src.name],
@@ -622,6 +646,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
                 skip_dbt=True,
                 source_label="scheduler",
                 max_lock_wait=_DBT_LOCK_WAIT_SECONDS,
+                record_execution=False,
             )
 
             success, _result = False, None
@@ -634,12 +659,23 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
                     broadcast_fn=_broadcast,
                     log_path=log_path,
                     sources=[src.name],
+                    max_poll_time=time_left,
+                    timeout_message=limit_text,
                 )
             finally:
-                # A sync that did not complete (timeout, cancel, error, failure) must have
+                # A sync that did not complete (limit, cancel, error, failure) must have
                 # ended before the job goes on or records its own outcome
                 if not success:
-                    stop_sync_process(project_root, process, sync_id, reported=_result is not None)
+                    if _result is not None and _result.get("timed_out"):
+                        finish_timed_out(
+                            project_root, process, sync_id, [src.name], limit_text, started_at
+                        )
+                    else:
+                        stop_sync_process(
+                            project_root, process, sync_id, reported=_result is not None
+                        )
+            if _result is not None and _result.get("timed_out"):
+                raise JobTimeoutError(limit_text)
 
             if not success:
                 error_msg = (

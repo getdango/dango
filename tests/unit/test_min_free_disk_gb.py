@@ -243,14 +243,15 @@ class TestRunSourceUsesTheSetting:
         with (
             _disk(free_gb),
             patch.object(runner, "_check_dependencies", return_value=(True, [])),
-            patch.object(runner, "_run_with_timeout", return_value=dispatched) as with_timeout,
+            patch.object(runner, "_run_dlt_source", return_value=dispatched) as dlt_sync,
+            patch.object(runner, "_run_dlt_native_source", return_value=dispatched) as native_sync,
             patch.object(runner, "_run_csv_source", return_value=dispatched) as csv_loader,
             patch.object(_db_health, "check_duckdb_health", return_value={"status": "new"}),
             patch("dango.utils.activity_log.log_activity"),
             patch("dango.utils.sync_history.save_sync_history_entry"),
         ):
             result = runner.run_source(_source(kind))
-        return result, (csv_loader if kind == "csv" else with_timeout)
+        return result, {"csv": csv_loader, "dlt": dlt_sync, "dlt_native": native_sync}[kind]
 
     def test_override_lets_three_gb_through(self, tmp_path: Path, kind: str) -> None:
         result, dispatch = self._run(_project(tmp_path, {KEY: 1}), kind, free_gb=3)

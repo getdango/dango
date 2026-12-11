@@ -149,15 +149,29 @@ class TestMcpRunSync:
 
 class TestInitialSync:
     def test_an_interrupted_source_is_a_failed_source(self, tmp_path: Path) -> None:
+        """The initial sync runs each source as a sync process (sync_trigger), which reports an
+        interrupted sync as failed: "stopped by a signal" (TestSyncTrigger above)."""
+        from unittest.mock import AsyncMock
+
         from dango.web.routes.initial_sync import _sync_single_source
 
-        source = MagicMock()
+        stopped = "Sync stopped by a signal before it finished (source 'src1')"
         with (
             patch("dango.config.helpers.load_config") as load,
-            patch("dango.ingestion.run_sync", return_value=dict(INTERRUPTED)),
+            patch("dango.platform.scheduling.history.record_start", return_value=1),
+            patch("dango.platform.scheduling.history_close.record_failure_if_running"),
+            patch(
+                "dango.platform.sync_process.launch_sync_subprocess",
+                return_value=(MagicMock(), "s1", None),
+            ),
+            patch(
+                "dango.platform.sync_process.poll_sync_status",
+                new_callable=AsyncMock,
+                return_value=(False, {"phase": "failed", "error": stopped}),
+            ),
         ):
-            load.return_value.sources.get_source.return_value = source
-            with pytest.raises(RuntimeError, match="interrupted"):
+            load.return_value.sources.get_source.return_value = MagicMock()
+            with pytest.raises(RuntimeError, match="stopped by a signal"):
                 asyncio.run(_sync_single_source(tmp_path, "src1"))
 
 

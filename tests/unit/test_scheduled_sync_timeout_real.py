@@ -218,9 +218,13 @@ def test_timed_out_sync_stops_cleanly_and_the_next_run_loads_each_row_once(
 ) -> None:
     (project / "slow").write_text("yes", encoding="utf-8")
     assert _run_job(project, children, time_out=True) == [("record_timeout", False)]
-    # the sync process unwound: its own record is finished and says why
-    status, error = _child_records(project)[-1]
-    assert status == "failed" and "stopped by a signal" in error
+    # the scheduled job keeps the only execution record: the sync process made none
+    assert _child_records(project) == []
+    if sys.platform != "win32":
+        # the sync process unwound and recorded why in its own history entry
+        from dango.utils.sync_history import load_sync_history
+
+        assert load_sync_history(project, "slow", limit=1)[0]["status"] == "interrupted"
     _run_again(project, children)
 
 
