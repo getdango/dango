@@ -79,6 +79,18 @@ def _restore_logging():
         structlog.configure(**config)
 
 
+@pytest.fixture
+def cli_logging(_restore_logging, capsys: pytest.CaptureFixture[str]) -> None:
+    """Log the way `dango` does, to the captured stderr: debug records stay off the console.
+
+    For tests that assert on console output of code that also logs. ``_restore_logging`` puts
+    the process back to unconfigured structlog, which prints every record to stdout.
+    """
+    from dango.logging import configure_logging
+
+    configure_logging(file_logging=False)
+
+
 @pytest.fixture(autouse=True)
 def _block_real_webbrowser_open(_restore_environ, monkeypatch):
     """Fail loudly if any test path reaches a real, unmocked webbrowser.open() call.

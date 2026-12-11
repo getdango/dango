@@ -19,7 +19,7 @@ import pytest
 
 from tests.factories.duckdb_holder import make_warehouse
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("cli_logging")]
 
 _COMMAND = f"{sys.executable} -m spacy download en_core_web_sm"
 
@@ -33,18 +33,6 @@ def _fresh_analyzer() -> Iterator[None]:
     yield
     pii_detector._analyzer = None
     pii_detector._analyzer_init_failed = False
-
-
-@pytest.fixture(autouse=True)
-def _cli_logging(capsys: pytest.CaptureFixture[str]) -> None:
-    """Log the way `dango` does, to the captured stderr: debug records stay off the console.
-
-    Without this the output depends on whether an earlier test in the process set logging up
-    (tests/conftest.py puts it back after every test).
-    """
-    from dango.logging import configure_logging
-
-    configure_logging(file_logging=False)
 
 
 def _flat(text: str) -> str:
