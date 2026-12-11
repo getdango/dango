@@ -423,6 +423,14 @@ def test_the_server_limit_is_the_web_limit_with_the_stop_grace() -> None:
     assert server_limit_prefix() == "timeout --kill-after=60 3600"
 
 
+def test_a_remote_client_waits_longer_than_the_server_limit() -> None:
+    """An equal wait gives up first (the server's clock starts later): "outcome unknown"."""
+    from dango.platform.sync_deadline import client_wait_seconds, server_limit_prefix
+
+    _, kill_after, limit = server_limit_prefix().split()
+    assert client_wait_seconds() > int(limit) + int(kill_after.split("=")[1])
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or shutil.which("timeout") is None,
     reason="the server limit uses coreutils timeout (Linux servers)",
