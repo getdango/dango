@@ -110,7 +110,7 @@ class TestReloadWithAnOldRecord:
             # an older version's state: a gone file's record and its 2 rows under the same name
             conn.execute(
                 "INSERT INTO _dango_file_metadata VALUES "
-                "('src', ?, 10, TIMESTAMP '2020-01-01 00:00:00', 2, 'loaded', now(), NULL)",
+                "('src', ?, 10, TIMESTAMP '2020-01-01 00:00:00', 2, 'loaded', now(), NULL, NULL)",
                 [str(data_dir / "gone" / "s.csv")],
             )
             conn.execute(f"INSERT INTO {SCHEMA}.src SELECT * FROM {SCHEMA}.src")
@@ -121,7 +121,9 @@ class TestReloadWithAnOldRecord:
         result = _sync(tmp_path, data_dir)
 
         assert result["status"] == "success"
-        assert result["deleted"] == 1
+        # 1.0.15: the old record is made one with the live record of its name (file identity,
+        # amendment 1) and the edited file reloads; the old record is not counted as a deleted file
+        assert (result["updated"], result["deleted"]) == (1, 0)
         assert _names(tmp_path) == [("s.csv", 3)]
         statuses = _query(tmp_path, "SELECT status FROM _dango_file_metadata ORDER BY file_path")
         assert sorted(statuses) == [("deleted",), ("updated",)]

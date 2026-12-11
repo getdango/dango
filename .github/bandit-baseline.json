@@ -7055,6 +7055,67 @@
       "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
       "test_id": "B608",
       "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "371     expected = {key: rows for key, status, rows in records.values() if status != _DELETED}\n372     found = dict(conn.execute(f\"SELECT {ROW_KEY}, COUNT(*) FROM {target} GROUP BY 1\").fetchall())\n373     for key in set(expected) | set(found):\n",
+      "col_offset": 30,
+      "end_col_offset": 84,
+      "filename": "dango/ingestion/file_keys.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 372,
+      "line_range": [
+        372
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "444                     conn.executemany(\n445                         f\"INSERT INTO temp.main.{_MAP} VALUES (?, ?)\", list(mapping.items())\n446                     )\n",
+      "col_offset": 24,
+      "end_col_offset": 69,
+      "filename": "dango/ingestion/file_keys.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 445,
+      "line_range": [
+        445
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
+    },
+    {
+      "code": "447                 conn.execute(\n448                     f\"UPDATE {target} SET {ROW_KEY} = m.key FROM temp.main.{_MAP} AS m \"\n449                     \"WHERE _dango_filename = m.name\"\n450                 )\n",
+      "col_offset": 20,
+      "end_col_offset": 52,
+      "filename": "dango/ingestion/file_keys.py",
+      "issue_confidence": "MEDIUM",
+      "issue_cwe": {
+        "id": 89,
+        "link": "https://cwe.mitre.org/data/definitions/89.html"
+      },
+      "issue_severity": "MEDIUM",
+      "issue_text": "Possible SQL injection vector through string-based query construction.",
+      "line_number": 448,
+      "line_range": [
+        448,
+        449
+      ],
+      "more_info": "https://bandit.readthedocs.io/en/1.9.4/plugins/b608_hardcoded_sql_expressions.html",
+      "test_id": "B608",
+      "test_name": "hardcoded_sql_expressions"
     }
   ]
 }

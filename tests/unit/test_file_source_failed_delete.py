@@ -123,7 +123,7 @@ def _refuse_deleted_status(runner: DltPipelineRunner) -> None:
         CREATE TABLE _dango_file_metadata (
             source_name VARCHAR, file_path VARCHAR, file_size BIGINT, file_mtime TIMESTAMP,
             rows_loaded BIGINT, status VARCHAR CHECK (status <> 'deleted'), loaded_at TIMESTAMP,
-            error_message VARCHAR, PRIMARY KEY (source_name, file_path)
+            error_message VARCHAR, file_key VARCHAR, PRIMARY KEY (source_name, file_path)
         )
         """,
         "INSERT INTO _dango_file_metadata SELECT * FROM main.records_copy",
