@@ -85,10 +85,17 @@ def _parquet_has_rows(path: str) -> bool:
         con.close()
 
 
-def _csv_has_rows(path: str) -> bool:
+def _csv_has_rows(path: str) -> bool | None:
+    # dlt writes a header unless the user's config sets include_header=false,
+    # so a single line is either a header alone or one row: unknown.
+    lines = 0
     with _open_text(path) as text:
-        text.readline()  # header
-        return any(line.strip() for line in text)
+        for line in text:
+            if line.strip():
+                lines += 1
+                if lines == 2:
+                    return True
+    return None if lines else False
 
 
 def job_has_rows(path: str, file_format: str) -> bool | None:
