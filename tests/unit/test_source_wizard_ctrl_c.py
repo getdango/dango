@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import click
 import pytest
 
 from dango.cli.source_wizard import SourceWizard
@@ -187,3 +188,26 @@ def test_no_wizard_prompt_swallows_ctrl_c() -> None:
                         missing.append(f"{name}:{node.lineno}")
     assert missing == []
     assert cancels_itself == ["handle_validation_result"]
+
+
+def test_ctrl_c_at_the_config_overwrite_question_keeps_it_and_says_so(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Asked after the save: no "Could not write config template" for a Ctrl+C."""
+    from dango.ingestion.sources import SOURCE_REGISTRY
+
+    source_type, metadata = next(
+        (k, v) for k, v in SOURCE_REGISTRY.items() if v.get("default_config")
+    )
+    key = next(iter(metadata["default_config"]))
+    config = project / ".dlt" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(f'[sources.{source_type}]\n{key} = "mine"\n', encoding="utf-8")
+
+    with patch("click.confirm", side_effect=click.Abort):
+        SourceWizard(project)._write_config_template(source_type, metadata)
+
+    out = capsys.readouterr().out
+    assert f"Kept the existing '{key}' config" in out
+    assert "Could not write" not in out
+    assert f'{key} = "mine"' in config.read_text(encoding="utf-8")

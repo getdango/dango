@@ -42,6 +42,19 @@ def _error(tmp_path: Path, port: int, platform: str, tools: set[str]) -> str:
     return str(raised.value)
 
 
+def test_platform_does_not_import_the_cli() -> None:
+    """``platform/`` is a level below ``cli/`` (ARCHITECTURE.md section 3)."""
+    import dango
+
+    root = Path(dango.__file__).parent / "platform"
+    offenders = [
+        path.name
+        for path in root.rglob("startup.py")
+        if "dango.cli.helpers.start_guard" in path.read_text(encoding="utf-8")
+    ]
+    assert offenders == []
+
+
 def test_windows_is_not_told_to_kill_9(tmp_path: Path, busy_port: int) -> None:
     message = _error(tmp_path, busy_port, "win32", {"lsof"})
 

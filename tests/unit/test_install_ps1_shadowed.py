@@ -25,7 +25,11 @@ def test_the_found_dango_is_compared_with_the_one_just_installed() -> None:
     body = _function("Install-DangoGlobal")
     on_path = body[body.index("Get-Command dango") :]
     assert re.search(r"Test-Path \$script:DangoExe", on_path)
-    assert re.search(r"-ne \[IO\.Path\]::GetFullPath\(\$script:DangoExe\)", on_path)
+    assert "-not (Test-SameFile $found.Source $script:DangoExe)" in on_path
+    # the saved PATH is checked here too, and the folder offered
+    shadowed = on_path[: on_path.index("# If dango already in PATH")]
+    assert "Test-OnSavedPath $userScriptsDir" in shadowed
+    assert "Add-UserPathEntry $userScriptsDir" in shadowed
     # both are named, and the new install is the one this window then uses
     assert "$($script:ShadowedDango)" in on_path and "$($script:DangoExe)" in on_path
     assert '$env:Path = "$userScriptsDir;$env:Path"' in on_path

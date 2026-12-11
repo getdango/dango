@@ -565,12 +565,75 @@ function Update-Dango {
     Write-Host ""
 }
 
-# After a global install that another dango on PATH shadows: say how to run the new one
+# True when the two paths are the same program, however they are spelled (8.3 short names too)
+function Test-SameFile {
+    param([string]$First, [string]$Second)
+
+    if ([IO.Path]::GetFullPath($First) -eq [IO.Path]::GetFullPath($Second)) { return $true }
+    try {
+        $firstBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($First))
+        $secondBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($Second))
+    } catch {
+        return $false
+    }
+    return $firstBytes -ceq $secondBytes
+}
+
+# True when new PowerShell windows will have the folder on PATH
+function Test-OnSavedPath {
+    param([string]$Dir)
+
+    $saved = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" +
+        [Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = @($saved -split ';' | ForEach-Object { $_.TrimEnd('\') })
+    return $entries -contains $Dir.TrimEnd('\')
+}
+
+# Ask, then add the folder to the saved User PATH and this window's PATH. Returns $true if added.
+function Add-UserPathEntry {
+    param([string]$Dir)
+
+    $response = Read-Answer -Name 'DANGO_INSTALL_ADD_TO_PATH' -Prompt "Would you like me to add it automatically? [y/N]" -Default 'n' -Pattern '^[YyNn]\z'
+    if ($response -notmatch '^[Yy]$') { return $false }
+
+    $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (@($currentPath -split ';') -notcontains $Dir) {
+        if ($currentPath) {
+            $newPath = $currentPath.TrimEnd(';') + ";" + $Dir
+        } else {
+            $newPath = $Dir
+        }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        Write-Success "Added to PATH"
+    } else {
+        Write-Info "Already in PATH"
+    }
+
+    # CRITICAL: Make dango visible in the current session immediately. Add to the session
+    # PATH instead of rebuilding it from the saved values, which would drop entries that
+    # only this session has.
+    if (@($env:Path -split ';') -notcontains $Dir) {
+        $env:Path = "$env:Path;$Dir"
+    }
+
+    # Set script-level flag so we know to show restart warning later
+    $script:PathWasAdded = $true
+    return $true
+}
+
+# After a global install that another dango on PATH shadows: say what makes 'dango' mean the new one
 function Write-ShadowedDangoNote {
     if ($script:ShadowedDango) {
-        Write-Warning-Message "Other PowerShell windows may still run the older 'dango':"
+        $newDir = Split-Path $script:DangoExe
+        Write-Warning-Message "New PowerShell windows run the older 'dango' while it is earlier on PATH:"
         Write-Host "  $($script:ShadowedDango)"
-        Write-Host "Remove that install, or run the new one by its full path:"
+        Write-Host "Remove that install, or move its folder after this one in your PATH (Windows searches"
+        Write-Host "the Machine PATH before the User PATH):"
+        Write-Host "  $newDir"
+        if (-not (Test-OnSavedPath $newDir)) {
+            Write-Host "That folder is not on your saved PATH yet: add it too."
+        }
+        Write-Host "Until then, run the new one by its full path:"
         Write-Host "  & `"$($script:DangoExe)`"" -ForegroundColor Yellow
         Write-Host ""
     }
@@ -627,7 +690,7 @@ function Install-DangoGlobal {
         # An older dango earlier on PATH (another Python, pipx) would answer instead of the one
         # just installed. If pip found Dango already installed elsewhere, DangoExe does not exist.
         if ((Test-Path $script:DangoExe) -and $found.Source -and
-            ([IO.Path]::GetFullPath($found.Source) -ne [IO.Path]::GetFullPath($script:DangoExe))) {
+            -not (Test-SameFile $found.Source $script:DangoExe)) {
             $script:ShadowedDango = $found.Source
             Write-Warning-Message "A different 'dango' is earlier on your PATH"
             Write-Host "  Just installed: $($script:DangoExe)"
@@ -635,6 +698,14 @@ function Install-DangoGlobal {
             Write-Host ""
             # This window (and 'dango init' below) uses the new install
             $env:Path = "$userScriptsDir;$env:Path"
+            if (-not (Test-OnSavedPath $userScriptsDir)) {
+                Write-Host "The new install's folder is not on your saved PATH, so new PowerShell windows"
+                Write-Host "could not find it even after the older one is removed:"
+                Write-Host "  $userScriptsDir" -ForegroundColor Yellow
+                Write-Host ""
+                Add-UserPathEntry $userScriptsDir | Out-Null
+                Write-Host ""
+            }
         }
     }
 
@@ -656,33 +727,8 @@ function Install-DangoGlobal {
         Write-Host "  $userScriptsDir" -ForegroundColor Yellow
         Write-Host ""
 
-        $response = Read-Answer -Name 'DANGO_INSTALL_ADD_TO_PATH' -Prompt "Would you like me to add it automatically? [y/N]" -Default 'n' -Pattern '^[YyNn]\z'
-
-        if ($response -match '^[Yy]$') {
-            # Add to user PATH
-            $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
-            if (@($currentPath -split ';') -notcontains $userScriptsDir) {
-                if ($currentPath) {
-                    $newPath = $currentPath.TrimEnd(';') + ";" + $userScriptsDir
-                } else {
-                    $newPath = $userScriptsDir
-                }
-                [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-                Write-Success "Added to PATH"
-            } else {
-                Write-Info "Already in PATH"
-            }
+        if (Add-UserPathEntry $userScriptsDir) {
             Write-Host ""
-
-            # CRITICAL: Make dango visible in the current session immediately. Add to the session
-            # PATH instead of rebuilding it from the saved values, which would drop entries that
-            # only this session has.
-            if (@($env:Path -split ';') -notcontains $userScriptsDir) {
-                $env:Path = "$env:Path;$userScriptsDir"
-            }
-
-            # Set script-level flag so we know to show restart warning later
-            $script:PathWasAdded = $true
 
             # Verify dango is now accessible
             if (Get-Command dango -ErrorAction SilentlyContinue) {
@@ -814,7 +860,7 @@ function Write-GlobalSuccess {
 
     # If we added PATH during install, user needs to restart PowerShell
     # (Even though dango works in THIS script, it won't work in user's terminal after script exits)
-    if ($script:PathWasAdded -eq $true) {
+    if ($script:PathWasAdded -eq $true -and -not $script:ShadowedDango) {
         Write-Host "=====================================================" -ForegroundColor Yellow
         Write-Host "[!] ONE MORE STEP" -ForegroundColor Yellow
         Write-Host "=====================================================" -ForegroundColor Yellow
@@ -939,7 +985,7 @@ function Main {
                     Write-ShadowedDangoNote
 
                     # Show restart warning if PATH was added
-                    if ($script:PathWasAdded -eq $true) {
+                    if ($script:PathWasAdded -eq $true -and -not $script:ShadowedDango) {
                         Write-Host "=====================================================" -ForegroundColor Yellow
                         Write-Host "[!] ONE MORE STEP" -ForegroundColor Yellow
                         Write-Host "=====================================================" -ForegroundColor Yellow
@@ -1125,6 +1171,9 @@ function Main {
 
 # Run main function
 $script:InstallerExitCode = 0
+# Under `irm ... | iex` script scope is the session's: forget an earlier run's findings
+$script:PathWasAdded = $false
+$script:ShadowedDango = $null
 try {
     Main
 }

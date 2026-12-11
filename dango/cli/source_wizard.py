@@ -1365,7 +1365,7 @@ def {module_name}_resource(api_key: str):
                 hdr_answers = inquirer.prompt(
                     hdr_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
                 )
-                if not hdr_answers:  # Ctrl+C → stop collecting headers
+                if not hdr_answers:  # no answer: stop collecting headers
                     break
                 h_name = hdr_answers["header_name"].strip()
                 h_value = hdr_answers["header_value"].strip()
@@ -1452,7 +1452,7 @@ def {module_name}_resource(api_key: str):
                     qp_answers = inquirer.prompt(
                         qp_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
                     )
-                    if not qp_answers:  # Ctrl+C → stop collecting params
+                    if not qp_answers:  # no answer: stop collecting params
                         break
                     p_name = qp_answers["param_name"].strip()
                     p_value = qp_answers["param_value"].strip()
@@ -2454,14 +2454,18 @@ def {module_name}_resource(api_key: str):
 
     def _write_config_template(self, source_type: str, metadata: dict[str, Any]) -> None:
         """Write default_config to .dlt/config.toml for pipeline stability (prompts on overwrite)."""
-        written = write_default_config(
-            self.project_root,
-            source_type,
-            confirm_overwrite=lambda key: click.confirm(
-                f"  Overwrite existing '{key}' config for {source_type}?",
-                default=False,
-            ),
-        )
+
+        def overwrite(key: str) -> bool:
+            """Ask whether to replace an existing key; Ctrl+C means no."""
+            question = f"  Overwrite existing '{key}' config for {source_type}?"
+            try:
+                return click.confirm(question, default=False)
+            except click.Abort:
+                # The source is already saved: Ctrl+C here keeps what the file has
+                console.print(f"\n  Kept the existing '{key}' config.")
+                return False
+
+        written = write_default_config(self.project_root, source_type, confirm_overwrite=overwrite)
         if written:
             console.print("[green]✅ Created config template: .dlt/config.toml[/green]")
             console.print(
