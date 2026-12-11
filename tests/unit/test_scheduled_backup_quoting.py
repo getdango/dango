@@ -263,7 +263,7 @@ class TestScheduledBackupRestoreQuoting:
         assert re.fullmatch(r".*/dango-restore-staging-[^/]+", extract[4])
         assert "--no-same-permissions" in extract
         # Project files are copied as the service user; every path stays one token.
-        copies = [t for t in runs if "cp" in t and str(project / first) + ";" in t]
+        copies = [t for t in runs if "cp" in t and f"t={project / first}" in t]
         assert copies
         cp_at = copies[0].index("cp")
         assert copies[0][cp_at - 4 : cp_at] == ["runuser", "-u", "dango", "--"]
