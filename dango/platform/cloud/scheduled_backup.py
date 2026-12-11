@@ -12,6 +12,7 @@ import contextlib
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -1232,6 +1233,7 @@ def _restore_from_spaces(
     warnings: list[str] = [locks.warning] if locks.warning else []
 
     copies_started = False
+    has_warehouse = False
     nothing_stopped = False
     try:
         try:
@@ -1266,25 +1268,42 @@ def _restore_from_spaces(
         copies_started = True
         _run_builder_script(hand_staging_to_service_user_cmd(str(staging)), step="restore_files")
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        for db_path in DATABASE_FILES:
-            if not (staging / db_path).exists():
-                continue
-            # A leftover live WAL would be replayed into the restored database.
-            # This path takes no safety backup, so keep it aside, not deleted.
-            for sidecar in wal_sidecar_names(db_path):
-                live = PROJECT_DIR / sidecar
-                if live.exists() or live.is_symlink():
-                    kept = f"{live}.pre-restore-{stamp}"
-                    _run_local(
-                        ["runuser", "-u", SERVICE_USER, "--", "mv", "-f", str(live), kept],
-                        step="restore_files",
-                    )
-                    _logger.warning("restore_wal_kept", path=kept)
-                    warnings.append(f"Live database WAL kept (no safety backup): {kept}")
+        has_warehouse = (staging / WAREHOUSE_FILE).is_file()
+        # Moved first: the warehouse is copied next.
         _run_builder_script(
             set_aside_pipeline_state_cmd(str(staging), str(PROJECT_DIR), stamp),
             step="restore_files",
         )
+        for db_path in DATABASE_FILES:
+            if not (staging / db_path).exists():
+                continue
+            # Copied next to itself and renamed into place, so a full disk never leaves it
+            # half-written.  A leftover live WAL would be replayed into the restored database:
+            # this path takes no safety backup, so it is kept aside (not deleted) just before
+            # the rename.  The staged copy is then removed, so the copy of data/ skips it.
+            keep: list[str] = []
+            kept_paths: list[str] = []
+            for sidecar in wal_sidecar_names(db_path):
+                live = shlex.quote(str(PROJECT_DIR / sidecar))
+                kept = f"{PROJECT_DIR / sidecar}.pre-restore-{stamp}"
+                keep.append(
+                    f"if [ -e {live} ] || [ -L {live} ]; then"
+                    f" runuser -u {SERVICE_USER} -- mv -f {live} {shlex.quote(kept)}; fi"
+                )
+                kept_paths.append(kept)
+            _run_builder_script(
+                restore_file_cmd(
+                    str(staging / db_path),
+                    str(PROJECT_DIR / db_path),
+                    before_rename=keep,
+                    remove_source=True,
+                ),
+                step="restore_files",
+            )
+            for kept in kept_paths:
+                if os.path.lexists(kept):
+                    _logger.warning("restore_wal_kept", path=kept)
+                    warnings.append(f"Live database WAL kept (no safety backup): {kept}")
         skip_auth_config = _staged_auth_config_refused(staging / AUTH_CONFIG_FILE)
         if skip_auth_config:
             # A restore never turns authentication off on a server.
@@ -1292,12 +1311,14 @@ def _restore_from_spaces(
             warnings.append(AUTH_CONFIG_SKIPPED_WARNING)
         for fpath in BACKUP_FILES:
             src = staging / fpath
-            if src.exists() and not (fpath == AUTH_CONFIG_FILE and skip_auth_config):
+            if fpath in DATABASE_FILES or (fpath == AUTH_CONFIG_FILE and skip_auth_config):
+                continue
+            if src.exists():
                 _run_builder_script(
                     restore_file_cmd(str(src), str(PROJECT_DIR / fpath)),
                     step="restore_files",
                 )
-        if (staging / WAREHOUSE_FILE).is_file():
+        if has_warehouse:
             warnings.append(DUPLICATE_ROWS_WARNING)
         if sanitized is not None:
             _run_builder_script(
@@ -1335,7 +1356,7 @@ def _restore_from_spaces(
         for note in runner_reapply.reapply_local():
             print(f"  Warning: {note}", file=sys.stderr)
             warnings.append(note)
-    except Exception:
+    except Exception as exc:
         if copies_started:
             # A failed copy leaves a partial, root-owned restore; give it back to
             # the service user before services restart on it.
@@ -1346,6 +1367,10 @@ def _restore_from_spaces(
 
             with contextlib.suppress(Exception):
                 runner_reapply.reapply_local()
+            from dango.platform.cloud.backup import RestoreFailedError
+
+            # The returned warnings are lost with this error: it carries the duplicates warning.
+            raise RestoreFailedError(exc, None, duplicates=has_warehouse) from exc
         raise
     finally:
         for leftover in (staging, private_dir, kept_dir):

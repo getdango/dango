@@ -471,6 +471,43 @@ def _restore_stopped(
     return ServiceGuardFiredError(extra, partly_applied=partly_applied or exc.partly_applied)
 
 
+class RestoreFailedError(CloudProvisioningError):
+    """A restore failed after it began writing project files; the message says how to get back.
+
+    The partly written state needs the safety backup's path (plain ``remote rollback`` never
+    picks a safety backup) and, when the archive held a warehouse, the duplicate-rows warning: the
+    dlt state was moved aside before the first file was copied, so it is not where it was either.
+    """
+
+    def __init__(
+        self,
+        cause: BaseException,
+        safety_path: str | None,
+        *,
+        duplicates: bool,
+        partly_applied: bool = False,
+    ) -> None:
+        self.safety_path = safety_path
+        lead = str(cause).strip() or type(cause).__name__
+        notes = [
+            lead,
+            "The restore stopped after it began writing project files"
+            + (", so it is only partly applied." if partly_applied else "; some may be restored."),
+        ]
+        if safety_path:
+            notes.append(
+                f"Your data from before the restore is kept in {safety_path}; "
+                f"`dango remote rollback --backup {safety_path}` puts it back."
+            )
+        else:
+            notes.append("No safety backup was made before this restore.")
+        if duplicates:
+            notes.append(
+                f"The dlt sync state was moved aside before the copy. {DUPLICATE_ROWS_WARNING}"
+            )
+        super().__init__(" ".join(notes))
+
+
 def _notify(callback: Callable[[str, str], None] | None, step: str, status: str) -> None:
     """Call the progress callback if provided."""
     if callback is not None:
@@ -1160,6 +1197,7 @@ def restore_from_archive(
     services_restarted = False
     copies_started = False
     files_copied = False  # the project files were copied: a stop now leaves a partial restore
+    has_warehouse = False  # the archive brings back the warehouse (the dlt state is moved aside)
     private_dir = ""
     kept_dir = ""
     moved_aside: list[str] = []
@@ -1193,11 +1231,17 @@ def restore_from_archive(
             # Project files are written as the service user, which owns the project tree.
             copies_started = True
             _run_checked(ssh, hand_staging_to_service_user_cmd(staging), step="restore_files")
-            restore_cmds: list[str] = []
+            q_staged_warehouse = shlex.quote(f"{staging}/{WAREHOUSE_FILE}")
+            has_warehouse = ssh.exec_command(f"test -f {q_staged_warehouse}").success
+            # Moved first: the warehouse is copied next.
+            restore_cmds: list[str] = [set_aside_pipeline_state_cmd(staging, PROJECT_DIR, stamp)]
             for db_path in DATABASE_FILES:
-                # Clear the live database's leftover WAL first, or it is replayed into
-                # the restored file on the next open.  Without a safety backup the WAL
-                # may hold the only copy of recent writes, so it is moved aside instead.
+                # Each database is copied next to itself and renamed into place, so a full disk
+                # never leaves it half-written.  Its leftover WAL is cleared just before the
+                # rename, or it is replayed into the restored file on the next open; without a
+                # safety backup the WAL may hold the only copy of recent writes, so it is moved
+                # aside instead.  The staged copy is then removed, so the copy of its directory
+                # (data/) does not write it again in place.
                 clear: list[str] = []
                 for side in (f"{PROJECT_DIR}/{s}" for s in wal_sidecar_names(db_path)):
                     q = shlex.quote(side)
@@ -1208,15 +1252,19 @@ def restore_from_archive(
                         clear.append(f"if [ -e {q} ]; then {AS_SERVICE_USER} mv -f {q} {kept}; fi")
                         moved_aside.append(f"{side}.pre-restore-{stamp}")
                 restore_cmds.append(
-                    f"if [ -f {shlex.quote(f'{staging}/{db_path}')} ]; then {' && '.join(clear)}; fi"
+                    restore_file_cmd(
+                        f"{staging}/{db_path}",
+                        f"{PROJECT_DIR}/{db_path}",
+                        before_rename=clear,
+                        remove_source=True,
+                    )
                 )
-            restore_cmds.append(set_aside_pipeline_state_cmd(staging, PROJECT_DIR, stamp))
             auth_warning = _auth_config_refusal(ssh, staging)
             skip_auth_config = auth_warning is not None
             if auth_warning:
                 warnings.append(auth_warning)
             for fpath in BACKUP_FILES:
-                if fpath == AUTH_CONFIG_FILE and skip_auth_config:
+                if fpath in DATABASE_FILES or (fpath == AUTH_CONFIG_FILE and skip_auth_config):
                     continue
                 restore_cmds.append(
                     restore_file_cmd(f"{staging}/{fpath}", f"{PROJECT_DIR}/{fpath}")
@@ -1236,7 +1284,7 @@ def restore_from_archive(
             copy_cmd = locks.copy_prefix + " && ".join(restore_cmds)
             _run_guarded(ssh, guard, copy_cmd, step="restore_files", timeout=300)
             files_copied = True
-            if ssh.exec_command(f"test -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')}").success:
+            if has_warehouse:
                 warnings.append(DUPLICATE_ROWS_WARNING)
             for kept_path in moved_aside:
                 if ssh.exec_command(f"test -e {shlex.quote(kept_path)}").success:
@@ -1282,6 +1330,11 @@ def restore_from_archive(
                     _logger.warning("runner_permissions_not_reapplied", detail=note)
             if isinstance(exc, ServiceGuardFiredError):
                 raise _restore_stopped(exc, safety_path, partly_applied=files_copied) from None
+            if copies_started and isinstance(exc, Exception):
+                # Files may have changed: say how to get back, and what the moved dlt state means.
+                raise RestoreFailedError(
+                    exc, safety_path, duplicates=has_warehouse, partly_applied=files_copied
+                ) from exc
             raise
         finally:
             _remove_leftovers(ssh, [p for p in (staging, private_dir, kept_dir) if p])

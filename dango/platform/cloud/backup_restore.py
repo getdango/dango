@@ -61,8 +61,11 @@ def copy_dir_cmd(src: str, dest: str) -> str:
 SERVICE_USER = "dango"
 #: Owner a symlinked ``data`` directory's target must have for a backup to follow it.
 BACKUP_SOURCE_OWNER = SERVICE_USER
-#: Name patterns left out of backups: database WALs and temporary files/directories.
-BACKUP_EXCLUDES = ("*.wal", "*.tmp", ".tmp")
+#: Suffix of the copy a restore writes next to a file before renaming it into place.
+RESTORE_TMP_SUFFIX = ".restore-tmp"
+#: Name patterns left out of backups: database WALs and temporary files/directories (including the
+#: partial copy a killed or failed restore can leave behind).
+BACKUP_EXCLUDES = ("*.wal", "*.tmp", ".tmp", f"*{RESTORE_TMP_SUFFIX}")
 #: Backed-up directory that may be a symlink (e.g. to block storage) owned by the service user.
 LINKABLE_DATA_DIR = "data"
 #: Prefix of the lines the backup copy step prints for each entry it skipped.
@@ -224,19 +227,46 @@ def hand_staging_to_service_user_cmd(staging: str) -> str:
     )
 
 
-def restore_file_cmd(src: str, dest: str, before: list[str] | None = None) -> str:
-    """Shell step restoring file *src* to project path *dest* as the service user.
+def restore_file_cmd(
+    src: str,
+    dest: str,
+    before: list[str] | None = None,
+    *,
+    before_rename: list[str] | None = None,
+    remove_source: bool = False,
+) -> str:
+    """Shell step restoring file *src* to project path *dest* as the service user, whole or not at all.
 
-    Writes are bounded by the service user's own permissions, so a symlink it planted
-    cannot redirect them.  *before* holds shell commands run first, only when *src* exists.
+    The copy goes to ``<dest>.restore-tmp`` and is renamed over *dest* only once complete, so a
+    full disk or a kill never leaves *dest* half-written; a failed copy removes the temporary
+    file.  A symlinked *dest* is followed (as the old copy in place did): its target is replaced
+    and the link kept.  A directory at *dest* fails the step.  Writes are bounded by the service
+    user's own permissions.  *before* runs first, only when *src* exists; *before_rename* runs
+    once the copy is complete (WAL sidecars are cleared there, so a failed copy keeps them).
+    *remove_source* deletes the staged *src* afterwards, so a later copy of its directory does
+    not write it again in place.
     """
-    q_dest = shlex.quote(dest)
+    q_src = shlex.quote(src)
+    user = AS_SERVICE_USER
+    target = (
+        f"t={shlex.quote(dest)}"
+        f' && if [ -L "$t" ]; then t=$({user} readlink -f "$t") && [ -n "$t" ]; fi'
+        f' && if [ -d "$t" ]; then echo "Refusing to replace a directory: $t" >&2; false; fi'
+        f' && tmp="$t{RESTORE_TMP_SUFFIX}"'
+    )
+    write = " && ".join(
+        [f'{user} cp {q_src} "$tmp"', *(before_rename or []), f'{user} mv -f "$tmp" "$t"']
+    )
     steps = [
         *(before or []),
-        f"{AS_SERVICE_USER} mkdir -p {shlex.quote(dest.rsplit('/', 1)[0])}",
-        f"{AS_SERVICE_USER} cp {shlex.quote(src)} {q_dest}",
+        f"{user} mkdir -p {shlex.quote(dest.rsplit('/', 1)[0])}",
+        target,
+        f'{user} rm -f "$tmp"',
+        f'{{ {write} || {{ {user} rm -f "$tmp"; false; }}; }}',
     ]
-    return f"if [ -f {shlex.quote(src)} ]; then {' && '.join(steps)}; fi"
+    if remove_source:
+        steps.append(f"{user} rm -f {q_src}")
+    return f"if [ -f {q_src} ]; then {' && '.join(steps)}; fi"
 
 
 #: Project directories a restore replaces instead of merging into: a restricted runner can

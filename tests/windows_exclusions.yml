@@ -839,6 +839,17 @@ tests:
     - test_private_dir_command_creates_modes
     - test_private_dir_command_refuses_symlinked_root
     - test_server_restore_stages_inside_private_root
+    tests/unit/test_safety_backup_junctions_and_tmp.py:
+    - test_the_server_backup_prune_step_removes_a_restore_tmp_file
+    tests/unit/test_server_restore_copy_failure.py:
+    - test_a_failed_restore_without_a_warehouse_does_not_warn_about_duplicates
+    - test_a_failure_after_the_copy_names_the_safety_backup_and_the_duplicates
+    - test_a_full_disk_never_leaves_a_half_written_database
+    - test_a_spaces_restore_that_runs_out_of_disk_keeps_the_warehouse_and_warns
+    - test_a_successful_restore_replaces_each_database_whole
+    - test_restore_file_cmd_refuses_a_directory_in_the_way
+    - test_restore_file_cmd_runs_before_rename_steps_only_after_a_whole_copy
+    - test_restore_file_cmd_writes_through_a_linked_file_and_keeps_the_link
     tests/unit/test_server_restore_vs_sync.py:
     - test_a_connection_dropped_between_steps_releases_the_locks
     - test_a_connection_dropped_during_the_copy_keeps_the_locks_until_the_copy_ends
