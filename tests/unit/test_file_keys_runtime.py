@@ -167,6 +167,23 @@ def test_a_failed_follow_keeps_the_old_paths_and_the_next_sync_follows(
     assert all(str(moved) in r[0] for r in records(warehouse(moved)))
 
 
+def test_a_moved_project_whose_absolute_setting_follows_it_reloads_nothing(tmp_path: Path) -> None:
+    """``directory`` is the absolute path of the project's own folder and is set to the new place
+    after the move: the records name the old place, and their keys stay (no reload)."""
+    original = _new_project(tmp_path)
+    put(original / "src", "a/x.csv", [1, 2])
+    put(original / "src", "y.csv", [3])
+    assert sync(original, directory=original / "src")["status"] == "success"
+    moved = tmp_path / "moved"
+    shutil.move(str(original), str(moved))
+
+    result = sync(moved, directory=moved / "src")
+
+    assert (result["status"], result["skipped"], result["new"]) == ("success", 2, 0)
+    _rows_match_disk(moved)
+    assert all(str(moved) in r[0] for r in records(warehouse(moved)))
+
+
 def test_a_key_that_no_longer_matches_its_record_refuses(tmp_path: Path) -> None:
     project = _new_project(tmp_path)
     put(project / "src", "a/x.csv", [1, 2])
@@ -325,23 +342,42 @@ def test_an_absolute_source_folder_changed_to_its_subfolder_mixes_no_files(
     assert (again["status"], again["skipped"]) == ("success", 1)
 
 
+def _abs(path: str) -> str:
+    return os.path.abspath(path)  # a drive on Windows
+
+
 @pytest.mark.parametrize(
-    ("path", "key", "setting", "copy"),
+    ("path", "key", "folder", "setting", "copy"),
     [
-        ("/old/proj/src/a/x.csv", "a/x.csv", "src", True),
-        ("/old/proj/src/x.csv", "x.csv", "src/sub", False),
-        ("/abs/outside/x.csv", "x.csv", "/abs/outside/sub", False),
-        ("/abs/outside/x.csv", "x.csv", "/abs/outside", False),
-        ("/old/shared/x.csv", "x.csv", "../shared", True),
-        ("/old/proj/src/x.csv", "/old/proj/src/x.csv", "src", False),
+        ("/old/proj/src/a/x.csv", "a/x.csv", "/new/proj/src", "src", True),
+        ("/old/proj/src/x.csv", "x.csv", "/new/proj/src/sub", "src/sub", False),
+        ("/old/shared/x.csv", "x.csv", "/new/shared", "../shared", True),
+        ("/old/proj/src/x.csv", "/old/proj/src/x.csv", "/new/proj/src", "src", False),
+        ("/old/proj/src/x.csv", "x.csv", "/new/proj/src", None, True),
+        ("/abs/outside/x.csv", "x.csv", "/abs/outside/sub", None, False),
+        ("/abs/outside/sub/x.csv", "x.csv", "/abs/outside", None, False),
+        ("/abs/outside/sub/x.csv", "sub/x.csv", "/abs/outside/sub", None, False),
+    ],
+    ids=[
+        "relative-copy",
+        "relative-subfolder",
+        "beside-the-project",
+        "path-as-key",
+        "absolute-moved-with-the-project",
+        "absolute-to-subfolder",
+        "absolute-to-parent",
+        "absolute-below-the-folder",
     ],
 )
-def test_a_record_names_a_copied_project_only_through_a_relative_setting(
-    path: str, key: str, setting: str, copy: bool
+def test_a_record_outside_the_project_keeps_its_key_only_as_a_copys(
+    path: str, key: str, folder: str, setting: str | None, copy: bool
 ) -> None:
     from dango.ingestion.file_key_rebase import _names_a_copy
 
-    assert _names_a_copy(path, key, Path(setting)) is copy
+    if key.startswith("/"):
+        key = _abs(key)
+    chosen = Path(setting) if setting else Path(_abs(folder))
+    assert _names_a_copy(_abs(path), key, _abs(folder), chosen) is copy
 
 
 def test_the_file_classification_is_printed_once(
