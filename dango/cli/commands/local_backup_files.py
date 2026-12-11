@@ -241,10 +241,12 @@ class RestoreState:
         ]
         try:
             refuse_name_clashes(self.project_root, written)
+            self.warehouse = warehouse_names(self.project_root, written, WAREHOUSE_FILE)
+            if len(self.warehouse) > 1:  # e.g. the name and its short name
+                raise name_clash_error([sorted(self.warehouse)])
         except NameClashError as exc:
             console.print(f"[red]Error:[/red] {escape(str(exc))}")
             raise click.Abort() from exc
-        self.warehouse = warehouse_names(self.project_root, written, WAREHOUSE_FILE)
         return self.warehouse
 
     def begin(self) -> None:
@@ -339,11 +341,13 @@ def is_safe_member_path(rel_path: str, *, windows: bool = os.name == "nt") -> bo
     """True if every part of *rel_path* is an ordinary file name on this system.
 
     ``..`` is refused everywhere: it passes the prefix check of :func:`is_backup_member`
-    and then points somewhere else.  On Windows, names the system would reject, rewrite
-    or open as something other than that file are refused too.
+    and then points somewhere else.  So are empty and ``.`` parts (``data/./warehouse.duckdb``
+    is the warehouse under a name no check would recognise; Dango never writes them).  On
+    Windows, names the system would reject, rewrite or open as something other than that file
+    are refused too.
     """
     parts = rel_path.split("/")
-    if ".." in parts:
+    if ".." in parts or "." in parts or "" in parts:
         return False
     return not windows or not any(
         _WINDOWS_FORBIDDEN.intersection(part)
@@ -420,6 +424,20 @@ def same_destination(project_root: Path, a: str, b: str) -> bool:
     return True
 
 
+def _short_name_of(project_root: Path, rel: str, target: str) -> bool:
+    """True if *rel* is a Windows 8.3 short name (``WAREHO~1.DUC``) of existing file *target*.
+
+    Such a name has a ``~`` and is the same file (same file id), though it has no name in common.
+    """
+    if "~" not in rel.rsplit("/", 1)[-1]:
+        return False
+    try:
+        a, b = os.lstat(project_root / rel), os.lstat(project_root / target)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 def warehouse_names(project_root: Path, rel_paths: list[str], warehouse: str) -> set[str]:
     """The names among *rel_paths* that write the warehouse *warehouse* on this disk."""
     key = _name_key(warehouse)
@@ -428,6 +446,7 @@ def warehouse_names(project_root: Path, rel_paths: list[str], warehouse: str) ->
         for rel in set(rel_paths)
         if rel == warehouse
         or (_name_key(rel) == key and same_destination(project_root, rel, warehouse))
+        or _short_name_of(project_root, rel, warehouse)
     }
 
 
@@ -453,9 +472,17 @@ def refuse_name_clashes(project_root: Path, rel_paths: list[str]) -> None:
         if clash:
             clashes.append(sorted(clash))
     if clashes:
-        listed = "; ".join(", ".join(group) for group in clashes)
-        raise NameClashError(
-            "The archive holds names that differ only in letter case (or accents), and this "
-            f"disk treats them as one file, so only one of them could be kept: {listed}. "
-            "Nothing was restored. Extract the archive by hand and choose which file to keep."
-        )
+        raise name_clash_error(clashes)
+
+
+def name_clash_error(clashes: list[list[str]]) -> NameClashError:
+    """The refusal for archive names that are one file on this disk, with what to do instead."""
+    listed = "; ".join(", ".join(group) for group in clashes)
+    return NameClashError(
+        "The archive holds names that this disk treats as one file (they differ only in letter "
+        f"case or accents, or one is the other's short name): {listed}. Only one of them could "
+        "be kept. A backup made on a Linux server can hold such names. Nothing was restored. "
+        "To restore it here, unpack the archive, rename or remove one of each group, and pack "
+        "and restore it again; or restore it to the server with `dango remote backup restore "
+        "<archive> --from-local`."
+    )

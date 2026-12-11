@@ -107,6 +107,42 @@ def _server(tmp_path: Path, project: Path) -> Iterator[MagicMock]:
         yield start
 
 
+#: ``mv`` that cannot rename anything onto the warehouse (after its copy is complete).
+_FAILING_MV = """#!/bin/sh
+for last; do :; done
+case "$last" in */data/warehouse.duckdb) echo "mv: $last: Input/output error" >&2; exit 1 ;; esac
+exec /bin/mv "$@"
+"""
+
+#: ``cp`` whose copy of a directory holding PARTIAL_CP_NAME writes that file in place, keeps its
+#: first 4 KiB and fails like a full disk: what the data/ merge would do to a database it copied.
+_IN_PLACE_CP = """#!/bin/sh
+for last; do :; done
+n=$#; i=0; src=""
+for a; do i=$((i+1)); [ "$i" -eq $((n - 1)) ] && src="$a"; done
+if [ -n "$CP_LOG" ]; then printf '%s\\t%s\\n' "${RUNUSER_AS:-root}" "$last" >> "$CP_LOG"; fi
+/bin/cp "$@" || exit $?
+if [ -d "$last" ] && [ -f "$src/$PARTIAL_CP_NAME" ]; then
+  python3 -c 'import os, sys; os.truncate(sys.argv[1], 4096)' "$last/$PARTIAL_CP_NAME"
+  echo "cp: $last/$PARTIAL_CP_NAME: No space left on device" >&2
+  exit 1
+fi
+"""
+
+
+def _rename_onto_the_warehouse_fails(shim: Path) -> None:
+    shim.mkdir(parents=True, exist_ok=True)
+    (shim / "mv").write_text(_FAILING_MV, encoding="utf-8")
+    (shim / "mv").chmod(0o755)
+
+
+def _state_in_place(project: Path) -> bool:
+    pipelines = project / ".dlt" / "pipelines"
+    return (pipelines / "mine" / "state.json").is_file() and not list(
+        pipelines.parent.glob("pipelines.pre-restore-*")
+    )
+
+
 def _warehouse_value(project: Path) -> list[str]:
     return duckdb_state(project / "data" / "warehouse.duckdb")[1]
 
@@ -139,7 +175,76 @@ def test_a_full_disk_never_leaves_a_half_written_database(
     message = _plain(str(raised.value))
     assert "No space left on device" in message, message
     assert f"dango remote rollback --backup {_SAFETY}" in message, message
-    assert "(duplicates)" in message, message
+    if name == "warehouse.duckdb":
+        # The warehouse was not replaced: its dlt state stays where it was, and no warning.
+        assert _state_in_place(project), list((project / ".dlt").iterdir())
+        assert "(duplicates)" not in message, message
+    else:
+        assert not _state_in_place(project)
+        assert "(duplicates)" in message, message
+
+
+def test_a_warehouse_that_cannot_be_renamed_into_place_keeps_its_dlt_state(
+    tmp_path: Path,
+) -> None:
+    """The state is moved just before the rename and put back when the rename fails."""
+    from dango.platform.cloud.backup import restore_from_archive
+
+    project = _project(tmp_path)
+    ssh = ShellSSH(tmp_path / "shim")
+    _rename_onto_the_warehouse_fails(tmp_path / "shim")
+    with _server(tmp_path, project), pytest.raises(CloudProvisioningError) as raised:
+        restore_from_archive(ssh, str(_archive(tmp_path)))
+
+    message = _plain(str(raised.value))
+    assert "Input/output error" in message, message
+    assert _warehouse_value(project) == ["live"]
+    assert _state_in_place(project), list((project / ".dlt").iterdir())
+    assert "(duplicates)" not in message, message
+    _no_tmp_left(project)
+
+
+def test_the_data_merge_never_copies_the_warehouse_again_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The staged warehouse is removed once renamed, so the data/ merge cannot half-write it."""
+    from dango.platform.cloud.backup import restore_from_archive
+
+    monkeypatch.setattr(backup_shell, "_CP_SHIM", _IN_PLACE_CP)
+    monkeypatch.setenv("PARTIAL_CP_NAME", "warehouse.duckdb")
+    project = _project(tmp_path)
+    ssh = ShellSSH(tmp_path / "shim")
+    with _server(tmp_path, project):
+        restore_from_archive(ssh, str(_archive(tmp_path)))
+
+    assert _warehouse_value(project) == ["archive"]
+
+
+def test_an_interrupted_copy_names_the_safety_backup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ctrl-C after the copy began: the interruption goes on, but the way back is printed."""
+    from dango.platform.cloud.backup import restore_from_archive
+
+    project = _project(tmp_path)
+    ssh = ShellSSH(tmp_path / "shim")
+    calls: list[int] = []
+
+    def reapply(_ssh: object, _warnings: list[str]) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+
+    with (
+        _server(tmp_path, project),
+        patch("dango.platform.cloud.runner_reapply.reapply", side_effect=reapply),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        restore_from_archive(ssh, str(_archive(tmp_path)))
+
+    err = _plain(capsys.readouterr().err)
+    assert f"dango remote rollback --backup {_SAFETY}" in err, err
+    assert "(duplicates)" in err, err
 
 
 def test_a_failure_after_the_copy_names_the_safety_backup_and_the_duplicates(
@@ -206,21 +311,49 @@ def test_a_successful_restore_replaces_each_database_whole(tmp_path: Path) -> No
 # --- remote backup restore (Spaces, run on the server) ------------------------------------------
 
 
-def test_a_spaces_restore_that_runs_out_of_disk_keeps_the_warehouse_and_warns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk_fills_on: None
-) -> None:
-    monkeypatch.setenv("PARTIAL_CP_NAME", "warehouse.duckdb")
-    project = _project(tmp_path)
+def _spaces_content(tmp_path: Path) -> None:
     content = _archive(tmp_path).parent.parent / "content" / _TOP
     content.rename(tmp_path / _TOP)
+
+
+@pytest.mark.parametrize("name", ["warehouse.duckdb", "auth.db"])
+def test_a_spaces_restore_that_runs_out_of_disk_keeps_each_database_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disk_fills_on: None, name: str
+) -> None:
+    monkeypatch.setenv("PARTIAL_CP_NAME", name)
+    project = _project(tmp_path)
+    _spaces_content(tmp_path)
     with pytest.raises(CloudProvisioningError) as raised:
         run_spaces_restore(tmp_path, project, _TOP)
 
-    assert _warehouse_value(project) == ["live"]
+    assert sqlite_values(project / ".dango" / "auth.db") == ["live"]
     _no_tmp_left(project)
     message = _plain(str(raised.value))
     assert "No space left on device" in message, message
-    assert "(duplicates)" in message, message
+    if name == "warehouse.duckdb":
+        assert _warehouse_value(project) == ["live"]
+        assert _state_in_place(project), list((project / ".dlt").iterdir())
+        assert "(duplicates)" not in message, message
+    else:
+        assert _warehouse_value(project) == ["archive"]
+        assert not _state_in_place(project)
+        assert "(duplicates)" in message, message
+
+
+def test_a_spaces_restore_whose_warehouse_cannot_be_renamed_keeps_its_dlt_state(
+    tmp_path: Path,
+) -> None:
+    project = _project(tmp_path)
+    _spaces_content(tmp_path)
+    _rename_onto_the_warehouse_fails(tmp_path / "shim")
+    with pytest.raises(CloudProvisioningError) as raised:
+        run_spaces_restore(tmp_path, project, _TOP)
+
+    message = _plain(str(raised.value))
+    assert _warehouse_value(project) == ["live"]
+    assert _state_in_place(project), list((project / ".dlt").iterdir())
+    assert "(duplicates)" not in message, message
+    _no_tmp_left(project)
 
 
 # --- restore_file_cmd on its own ---------------------------------------------------------------

@@ -50,7 +50,6 @@ from dango.platform.cloud.backup_restore import (
     restore_backup_dir_cmd,
     restore_file_cmd,
     restore_volume_file_cmd,
-    set_aside_pipeline_state_cmd,
     skipped_from_output,
     skipped_warning,
     wal_sidecar_names,
@@ -63,7 +62,12 @@ from dango.platform.cloud.compose_helper import (
     VERB_BUDGET,
     server_compose_cmd,
 )
-from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
+from dango.platform.cloud.restore_pipeline_state import (
+    DUPLICATE_ROWS_WARNING,
+    pipeline_state_moved_cmd,
+    put_back_pipeline_state_cmd,
+    set_aside_pipeline_state_cmd,
+)
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
 from dango.platform.cloud.restore_source_locks import hold_over_ssh
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
@@ -506,6 +510,14 @@ class RestoreFailedError(CloudProvisioningError):
                 f"The dlt sync state was moved aside before the copy. {DUPLICATE_ROWS_WARNING}"
             )
         super().__init__(" ".join(notes))
+
+
+def _state_moved(ssh: SSHManager, staging: str, stamp: str) -> bool:
+    """True if a failed restore got past the warehouse's dlt state move (or that cannot be told)."""
+    try:
+        return ssh.exec_command(pipeline_state_moved_cmd(staging, PROJECT_DIR, stamp)).success
+    except Exception:
+        return True
 
 
 def _notify(callback: Callable[[str, str], None] | None, step: str, status: str) -> None:
@@ -1233,16 +1245,17 @@ def restore_from_archive(
             _run_checked(ssh, hand_staging_to_service_user_cmd(staging), step="restore_files")
             q_staged_warehouse = shlex.quote(f"{staging}/{WAREHOUSE_FILE}")
             has_warehouse = ssh.exec_command(f"test -f {q_staged_warehouse}").success
-            # Moved first: the warehouse is copied next.
-            restore_cmds: list[str] = [set_aside_pipeline_state_cmd(staging, PROJECT_DIR, stamp)]
+            restore_cmds: list[str] = []
             for db_path in DATABASE_FILES:
                 # Each database is copied next to itself and renamed into place, so a full disk
                 # never leaves it half-written.  Its leftover WAL is cleared just before the
                 # rename, or it is replayed into the restored file on the next open; without a
                 # safety backup the WAL may hold the only copy of recent writes, so it is moved
                 # aside instead.  The staged copy is then removed, so the copy of its directory
-                # (data/) does not write it again in place.
+                # (data/) does not write it again in place.  The warehouse's dlt state is moved
+                # aside last, right before its rename, and put back if the rename fails.
                 clear: list[str] = []
+                undo: list[str] = []
                 for side in (f"{PROJECT_DIR}/{s}" for s in wal_sidecar_names(db_path)):
                     q = shlex.quote(side)
                     if safety_ok:
@@ -1251,11 +1264,15 @@ def restore_from_archive(
                         kept = shlex.quote(f"{side}.pre-restore-{stamp}")
                         clear.append(f"if [ -e {q} ]; then {AS_SERVICE_USER} mv -f {q} {kept}; fi")
                         moved_aside.append(f"{side}.pre-restore-{stamp}")
+                if db_path == WAREHOUSE_FILE:
+                    clear.append(set_aside_pipeline_state_cmd(staging, PROJECT_DIR, stamp))
+                    undo.append(put_back_pipeline_state_cmd(PROJECT_DIR))
                 restore_cmds.append(
                     restore_file_cmd(
                         f"{staging}/{db_path}",
                         f"{PROJECT_DIR}/{db_path}",
                         before_rename=clear,
+                        undo=undo,
                         remove_source=True,
                     )
                 )
@@ -1330,11 +1347,17 @@ def restore_from_archive(
                     _logger.warning("runner_permissions_not_reapplied", detail=note)
             if isinstance(exc, ServiceGuardFiredError):
                 raise _restore_stopped(exc, safety_path, partly_applied=files_copied) from None
-            if copies_started and isinstance(exc, Exception):
+            if copies_started:
                 # Files may have changed: say how to get back, and what the moved dlt state means.
-                raise RestoreFailedError(
-                    exc, safety_path, duplicates=has_warehouse, partly_applied=files_copied
-                ) from exc
+                failure = RestoreFailedError(
+                    exc,
+                    safety_path,
+                    duplicates=has_warehouse and _state_moved(ssh, staging, stamp),
+                    partly_applied=files_copied,
+                )
+                if isinstance(exc, Exception):
+                    raise failure from exc
+                print(f"\n{failure}", file=sys.stderr)  # Ctrl-C goes on; the way back is shown
             raise
         finally:
             _remove_leftovers(ssh, [p for p in (staging, private_dir, kept_dir) if p])

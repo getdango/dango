@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import re
+import sys
 import tarfile
 import unicodedata
 from pathlib import Path
@@ -225,6 +226,105 @@ def test_names_this_disk_keeps_apart_are_both_restored(
         tmp_path, project, {"data/uploads/a.csv": b"one\n", "data/uploads/A.csv": b"two\n"}
     )
     assert result.exit_code == 0, result.output
+
+
+def test_the_refusal_says_where_such_names_come_from_and_what_to_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Linux server backup can hold both names; restoring it on macOS or Windows is refused."""
+    project, _ = _project(tmp_path, monkeypatch)
+    _as_if_case_ignored(monkeypatch)
+    result = _restore(
+        tmp_path, project, {"data/uploads/a.csv": b"one\n", "data/uploads/A.csv": b"two\n"}
+    )
+    output = _plain(result.output)
+    assert result.exit_code != 0, output
+    assert "Linux server" in output, output
+    assert "rename or remove one" in output, output
+    assert "dango remote backup restore" in output and "--from-local" in output, output
+
+
+# --- other spellings of a path -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name", ["data/./warehouse.duckdb", "data//warehouse.duckdb", "data/uploads/./orders.csv"]
+)
+def test_a_name_with_an_empty_or_dot_part_is_never_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """``data/./warehouse.duckdb`` lands on the warehouse; no Dango archive has such names."""
+    project, pipelines = _project(tmp_path, monkeypatch)
+    result = _restore(tmp_path, project, {name: _archived_warehouse(tmp_path)})
+    output = _plain(result.output)
+    assert result.exit_code == 1, output
+    assert "Restore incomplete" in output, output
+    assert _value(project / _WAREHOUSE) == "live"
+    assert not (project / "data" / "uploads" / "orders.csv").exists()
+    assert (pipelines / "mine" / "state.json").read_text(encoding="utf-8") == "mine"
+
+
+@pytest.mark.parametrize("name", ["data/./x.csv", "data//x.csv", "./data/x.csv", "data/x.csv/"])
+def test_is_safe_member_path_refuses_empty_and_dot_parts(name: str) -> None:
+    from dango.cli.commands.local_backup_files import is_safe_member_path
+
+    assert not is_safe_member_path(name, windows=False)
+    assert is_safe_member_path("data/x.csv", windows=False)
+
+
+def test_a_short_name_of_the_warehouse_counts_as_the_warehouse(tmp_path: Path) -> None:
+    """Windows 8.3 names (``WAREHO~1.DUC``): one file under two names, found by its file id.
+
+    Simulated with a hard link, which has the same file id; a real short name is tested below.
+    ``~9`` keeps clear of the short name Windows itself may give the warehouse (``~1``).
+    """
+    from dango.cli.commands.local_backup_files import warehouse_names
+
+    root = tmp_path / "root"
+    make_duckdb(root / _WAREHOUSE, "live")
+    alias = root / "data" / "WAREHO~9.DUC"
+    alias.hardlink_to(root / _WAREHOUSE)
+    (root / "data" / "OTHER~1.CSV").write_text("x", encoding="utf-8")
+    names = ["data/WAREHO~9.DUC", "data/OTHER~1.CSV", "data/NEW~1.DUC"]
+    assert warehouse_names(root, names, _WAREHOUSE) == {"data/WAREHO~9.DUC"}
+
+
+def test_two_names_of_the_warehouse_by_file_id_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, pipelines = _project(tmp_path, monkeypatch)
+    (project / "data" / "WAREHO~9.DUC").hardlink_to(project / _WAREHOUSE)
+    archived = _archived_warehouse(tmp_path)
+    result = _restore(tmp_path, project, {_WAREHOUSE: archived, "data/WAREHO~9.DUC": archived})
+    output = _plain(result.output)
+    assert result.exit_code != 0, output
+    assert "Nothing was restored" in output, output
+    assert _value(project / _WAREHOUSE) == "live"
+    assert (pipelines / "mine" / "state.json").read_text(encoding="utf-8") == "mine"
+
+
+def _short_name(path: Path) -> str | None:
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(520)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 520)  # type: ignore[attr-defined]
+    short = Path(buffer.value).name if size else None
+    return short if short and short != path.name else None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="8.3 short names exist only on Windows")
+def test_a_real_short_name_of_the_warehouse_resets_the_state_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, pipelines = _project(tmp_path, monkeypatch)
+    short = _short_name(project / _WAREHOUSE)
+    if short is None:
+        pytest.skip("this volume makes no 8.3 short names")
+    result = _restore(tmp_path, project, {f"data/{short}": _archived_warehouse(tmp_path)})
+    assert result.exit_code == 0, result.output
+    assert _value(project / _WAREHOUSE) == "archive"
+    assert _state_moved(pipelines), result.output
+    assert "(duplicates)" in _plain(result.output), result.output
 
 
 # --- the disk probe itself -------------------------------------------------------------------

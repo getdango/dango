@@ -1194,7 +1194,6 @@ def _restore_from_spaces(
         hand_staging_to_service_user_cmd,
         restore_backup_dir_cmd,
         restore_file_cmd,
-        set_aside_pipeline_state_cmd,
         unsafe_tar_members,
         unsafe_tree_entries,
         wal_sidecar_names,
@@ -1203,7 +1202,11 @@ def _restore_from_spaces(
         METABASE_VOLUME_MISSING,
         has_local_h2,
     )
-    from dango.platform.cloud.restore_pipeline_state import DUPLICATE_ROWS_WARNING
+    from dango.platform.cloud.restore_pipeline_state import (
+        DUPLICATE_ROWS_WARNING,
+        put_back_pipeline_state_cmd,
+        set_aside_pipeline_state_cmd,
+    )
 
     # Refuse links and special files before touching anything (root reads staged files).
     unsafe = unsafe_tar_members(local_path)
@@ -1269,19 +1272,16 @@ def _restore_from_spaces(
         _run_builder_script(hand_staging_to_service_user_cmd(str(staging)), step="restore_files")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         has_warehouse = (staging / WAREHOUSE_FILE).is_file()
-        # Moved first: the warehouse is copied next.
-        _run_builder_script(
-            set_aside_pipeline_state_cmd(str(staging), str(PROJECT_DIR), stamp),
-            step="restore_files",
-        )
         for db_path in DATABASE_FILES:
             if not (staging / db_path).exists():
                 continue
             # Copied next to itself and renamed into place, so a full disk never leaves it
             # half-written.  A leftover live WAL would be replayed into the restored database:
             # this path takes no safety backup, so it is kept aside (not deleted) just before
-            # the rename.  The staged copy is then removed, so the copy of data/ skips it.
+            # the rename.  The staged copy is then removed, so the copy of data/ skips it.  The
+            # warehouse's dlt state is moved aside last, and put back if the rename fails.
             keep: list[str] = []
+            undo: list[str] = []
             kept_paths: list[str] = []
             for sidecar in wal_sidecar_names(db_path):
                 live = shlex.quote(str(PROJECT_DIR / sidecar))
@@ -1291,11 +1291,15 @@ def _restore_from_spaces(
                     f" runuser -u {SERVICE_USER} -- mv -f {live} {shlex.quote(kept)}; fi"
                 )
                 kept_paths.append(kept)
+            if db_path == WAREHOUSE_FILE:
+                keep.append(set_aside_pipeline_state_cmd(str(staging), str(PROJECT_DIR), stamp))
+                undo.append(put_back_pipeline_state_cmd(str(PROJECT_DIR)))
             _run_builder_script(
                 restore_file_cmd(
                     str(staging / db_path),
                     str(PROJECT_DIR / db_path),
                     before_rename=keep,
+                    undo=undo,
                     remove_source=True,
                 ),
                 step="restore_files",
@@ -1369,8 +1373,14 @@ def _restore_from_spaces(
                 runner_reapply.reapply_local()
             from dango.platform.cloud.backup import RestoreFailedError
 
-            # The returned warnings are lost with this error: it carries the duplicates warning.
-            raise RestoreFailedError(exc, None, duplicates=has_warehouse) from exc
+            # The returned warnings are lost with this error: it carries the duplicates warning
+            # once the warehouse step got past its dlt state move (its staged copy is removed
+            # after the rename; the state is moved just before it).
+            state_moved = has_warehouse and (
+                not (staging / WAREHOUSE_FILE).exists()
+                or any((PROJECT_DIR / ".dlt").glob(f"pipelines.pre-restore-{stamp}*"))
+            )
+            raise RestoreFailedError(exc, None, duplicates=state_moved) from exc
         raise
     finally:
         for leftover in (staging, private_dir, kept_dir):

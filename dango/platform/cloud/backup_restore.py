@@ -172,29 +172,10 @@ def auth_config_keeps_auth_on(text: str) -> bool:
     return isinstance(data, dict) and data.get("enabled") is True
 
 
-#: The warehouse; restoring it makes the live local dlt state stale (see :func:`set_aside_pipeline_state_cmd`).
+#: The warehouse; restoring it makes the live local dlt state stale (``restore_pipeline_state``).
 WAREHOUSE_FILE = "data/warehouse.duckdb"
 #: Project-relative dlt local state, left out of backups; not rebuilt from the warehouse.
 PIPELINE_STATE_DIR = ".dlt/pipelines"
-
-
-def set_aside_pipeline_state_cmd(staging: str, project_dir: str, stamp: str) -> str:
-    """Shell step moving the live dlt state aside when the archive carries a warehouse.
-
-    Local state newer than the restored warehouse would leave out the rows loaded since
-    the backup.  Dango does not rebuild the state from the warehouse, so the next sync starts
-    from the beginning and append-type sources can load duplicate rows.  Moved (not
-    deleted), and numbered if the target is taken; runs as the service user.  The server
-    sets ``DLT_DATA_DIR`` to the project's ``.dlt``, so this is where dlt keeps it.
-    """
-    live = shlex.quote(f"{project_dir}/{PIPELINE_STATE_DIR}")
-    kept = shlex.quote(f"{project_dir}/.dlt/pipelines.pre-restore-{stamp}")
-    return (
-        f"if [ -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')} ] &&"
-        f" {{ [ -e {live} ] || [ -L {live} ]; }}; then"
-        f' k={kept}; i=0; while [ -e "$k" ] || [ -L "$k" ]; do i=$((i+1)); k={kept}-$i; done;'
-        f' {AS_SERVICE_USER} mv -f {live} "$k"; fi'
-    )
 
 
 #: Largest ``auth.yml`` a server restore will check and restore (larger is refused).
@@ -233,6 +214,7 @@ def restore_file_cmd(
     before: list[str] | None = None,
     *,
     before_rename: list[str] | None = None,
+    undo: list[str] | None = None,
     remove_source: bool = False,
 ) -> str:
     """Shell step restoring file *src* to project path *dest* as the service user, whole or not at all.
@@ -242,9 +224,9 @@ def restore_file_cmd(
     file.  A symlinked *dest* is followed (as the old copy in place did): its target is replaced
     and the link kept.  A directory at *dest* fails the step.  Writes are bounded by the service
     user's own permissions.  *before* runs first, only when *src* exists; *before_rename* runs
-    once the copy is complete (WAL sidecars are cleared there, so a failed copy keeps them).
-    *remove_source* deletes the staged *src* afterwards, so a later copy of its directory does
-    not write it again in place.
+    once the copy is complete (WAL sidecars are cleared there, so a failed copy keeps them);
+    *undo* runs when that or the rename fails.  *remove_source* deletes the staged *src*
+    afterwards, so a later copy of its directory does not write it again in place.
     """
     q_src = shlex.quote(src)
     user = AS_SERVICE_USER
@@ -262,7 +244,7 @@ def restore_file_cmd(
         f"{user} mkdir -p {shlex.quote(dest.rsplit('/', 1)[0])}",
         target,
         f'{user} rm -f "$tmp"',
-        f'{{ {write} || {{ {user} rm -f "$tmp"; false; }}; }}',
+        f'{{ {write} || {{ {user} rm -f "$tmp"; {"; ".join([*(undo or []), "false"])}; }}; }}',
     ]
     if remove_source:
         steps.append(f"{user} rm -f {q_src}")
