@@ -13,6 +13,7 @@ from dango.config.comment_backup import keep_comment_copy
 from dango.config.transaction import config_transaction, write_config_text
 from dango.transformation.model_common import ModelServiceError
 from dango.utils.atomic_files import write_bytes_atomic
+from dango.utils.yaml_errors import yaml_error_text
 
 
 def _err(errors: list[str]) -> Exception:
@@ -26,7 +27,8 @@ def _load_yaml(path: Path) -> dict[str, Any]:
     except UnicodeDecodeError as e:
         raise _err([f"{path.name} is not valid UTF-8; re-save it as UTF-8"]) from e
     except (yaml.YAMLError, OSError) as e:
-        raise _err([f"{path.name} is not valid YAML: {e}"]) from e
+        # yaml_error_text, not str(e): the text must not quote the line (it can hold a secret)
+        raise _err([f"{path.name} is not valid YAML: {yaml_error_text(e)}"]) from e
     if data is None:
         return {}
     if not isinstance(data, dict):

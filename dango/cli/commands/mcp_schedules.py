@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings
+from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings, _safe_error
 from dango.cli.commands.mcp_server import mcp
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -103,7 +103,10 @@ def _activate(project_root: Path, schedule_name: str | None = None) -> dict[str,
             timeout=5,
         )
     except Exception as e:  # noqa: BLE001
-        return {"activation": "reload_failed", "activation_detail": f"Reload request failed: {e}"}
+        return {
+            "activation": "reload_failed",
+            "activation_detail": f"Reload request failed: {_safe_error(e)}",
+        }
     if resp.status_code == 200:
         result: dict[str, Any] = {
             "activation": "reloaded",
@@ -206,7 +209,7 @@ def _fmt_error(e: Exception) -> str:
     from pydantic import ValidationError
 
     if not isinstance(e, ValidationError):
-        return str(e)
+        return _safe_error(e)
     parts = []
     for err in e.errors():
         msg = str(err.get("msg", "")).removeprefix("Value error, ")
@@ -245,7 +248,7 @@ def list_schedules() -> dict[str, Any]:
     try:
         schedules = load_schedules_config(project_root).schedules
     except ConfigValidationError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
     running = _server_running(project_root)
     api = _scheduler_status(project_root) if running else None
@@ -452,7 +455,7 @@ def remove_schedule(schedule_name: str) -> dict[str, Any]:
             del schedules[idx]
             save_schedules_config(project_root, SchedulesConfig(schedules=schedules))
     except ConfigError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
     result: dict[str, Any] = {"status": "removed", "schedule_name": schedule_name}
     result.update(_activate(project_root))
     if git_warning := _git_warnings(project_root):
@@ -475,5 +478,5 @@ def reload_schedules() -> dict[str, Any]:
     try:
         load_schedules_config(project_root)
     except ConfigError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
     return {"status": "ok", **_activate(project_root)}

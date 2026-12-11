@@ -262,8 +262,11 @@ class TestStartFastapiServer:
         cmd = popen_args[0][0]
         assert cmd[0] == sys.executable
         assert cmd[1] == "-m"
-        assert cmd[2] == "uvicorn"
+        # uvicorn through the entry point that masks secrets in web.log
+        assert cmd[2] == "dango.web.uvicorn_masked"
         assert cmd[3] == "dango.web.app:app"
+        # `dango stop` / `dango start` recognise the server by these two words
+        assert "uvicorn" in cmd[2] and "dango.web.app" in cmd[3]
         assert "--host" in cmd
         assert "--port" in cmd
         assert "8080" in cmd
