@@ -42,6 +42,9 @@ def setup_credentials(monkeypatch):
         "_get_default_credentials",
         staticmethod(lambda *_a, **_k: (None, None)),
     )
+    # dlt starts telemetry once per process and looks its host up when it does; whether an
+    # earlier test already started it must not decide this test's result.
+    monkeypatch.setenv("RUNTIME__DLTHUB_TELEMETRY", "false")
     with blocked_network() as attempts:
         yield
     assert attempts == []

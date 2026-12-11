@@ -11,6 +11,7 @@ import keyring
 import keyring.backend
 import keyring.errors
 import pytest
+import structlog
 import yaml
 
 from tests import windows_exclusions
@@ -50,6 +51,32 @@ def _restore_environ():
     for name in set(os.environ) - set(saved):
         del os.environ[name]
     os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging():
+    """Undo logging set up by a test or by the code it ran (any `dango` command does).
+
+    structlog and the root logger are process-wide, so without this a test's captured output
+    depends on which test files ran earlier in the same worker.
+    """
+    from dango.logging import _DangoFileHandler
+
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    config = structlog.get_config() if structlog.is_configured() else None
+    yield
+    # Only the handlers configure_logging() adds; pytest manages its own (subclasses).
+    for handler in root.handlers[:]:
+        ours = type(handler) is logging.StreamHandler or isinstance(handler, _DangoFileHandler)
+        if ours and handler not in handlers:
+            root.removeHandler(handler)
+            handler.close()
+    root.setLevel(level)
+    if config is None:
+        structlog.reset_defaults()
+    else:
+        structlog.configure(**config)
 
 
 @pytest.fixture(autouse=True)
