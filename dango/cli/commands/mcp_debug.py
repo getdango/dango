@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root
+from dango.cli.commands.mcp_helpers import _get_project_root, _safe_error
 from dango.cli.commands.mcp_server import mcp
 from dango.utils.duckdb_lock_text import describe_error, is_duckdb_lock_error
 from dango.utils.redact import SECRET_KEY_RE, load_secret_values, redact_text
@@ -187,7 +187,7 @@ def validate_project(
             "checks": _redact_obj(checks),
         }
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Validation failed: {e}"}
+        return {"error": f"Validation failed: {_safe_error(e)}"}
 
 
 @mcp.tool()
@@ -265,7 +265,7 @@ def get_logs(
             truncated = True
         return {"log": log, "path": str(rel), "entries": entries, "truncated": truncated}
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not read logs: {e}"}
+        return {"error": f"Could not read logs: {_safe_error(e)}"}
 
 
 @mcp.tool()
@@ -309,7 +309,7 @@ def get_platform_status() -> dict[str, Any]:
             },
         }
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not get platform status: {e}"}
+        return {"error": f"Could not get platform status: {_safe_error(e)}"}
 
 
 _BUSY = "Warehouse is busy (a sync or dbt build is writing); retry shortly"
@@ -317,8 +317,8 @@ _BUSY = "Warehouse is busy (a sync or dbt build is writing); retry shortly"
 
 def _warehouse_error(e: Exception) -> dict[str, Any]:
     if is_duckdb_lock_error(e):
-        return {"error": describe_error(e)}
-    text = str(e)
+        return {"error": _safe_error(describe_error(e))}
+    text = _safe_error(e)
     if "lock" in text.lower() or "already open" in text.lower():
         return {"error": _BUSY}
     return {"error": text}
@@ -346,4 +346,4 @@ def get_warehouse_health() -> dict[str, Any]:
             "health": json.loads(json.dumps(health, default=str)),
         }
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not check warehouse health: {e}"}
+        return {"error": f"Could not check warehouse health: {_safe_error(e)}"}

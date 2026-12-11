@@ -181,6 +181,11 @@ def run_sync(
             }
 
     from dango.ingestion import run_sync as _run_sync
+    from dango.telemetry import refresh_dlt_telemetry
+
+    # This server runs syncs in its own long-lived process: a dlt telemetry opt-out made since
+    # an earlier sync must stop dlt's tracker now, not at the next restart.
+    refresh_dlt_telemetry(project_root)
 
     try:
         summary = _run_sync(

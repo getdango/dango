@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings
+from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings, _safe_error
 from dango.cli.commands.mcp_server import mcp
 
 _FILE_SUFFIXES = {".csv", ".json", ".jsonl", ".ndjson", ".parquet"}
@@ -254,7 +254,7 @@ def create_source(
             _undo_copy(copied, made_dir)
             raise
     except Exception as e:  # noqa: BLE001
-        return {"error": f"create_source failed: {type(e).__name__}: {e}"}
+        return {"error": f"create_source failed: {type(e).__name__}: {_safe_error(e)}"}
     return _with_git_warning(_result_dict(result, "created", extra), project_root)
 
 
@@ -298,7 +298,7 @@ def update_source(
         except SourceSetupError as e:
             return _service_error(e)
     except Exception as e:  # noqa: BLE001
-        return {"error": f"update_source failed: {type(e).__name__}: {e}"}
+        return {"error": f"update_source failed: {type(e).__name__}: {_safe_error(e)}"}
     return _with_git_warning(_result_dict(r, "updated"), project_root)
 
 
@@ -318,7 +318,7 @@ def set_source_enabled(source_name: str, enabled: bool) -> dict[str, Any]:
         except SourceSetupError as e:
             return _service_error(e)
     except Exception as e:  # noqa: BLE001
-        return {"error": f"set_source_enabled failed: {type(e).__name__}: {e}"}
+        return {"error": f"set_source_enabled failed: {type(e).__name__}: {_safe_error(e)}"}
     result = {
         "status": ("enabled" if enabled else "disabled") if changed else "unchanged",
         "source_name": source_name,
@@ -344,7 +344,7 @@ def remove_source(source_name: str, dry_run: bool = False, force: bool = False) 
         except SourceSetupError as e:
             return _service_error(e)
     except Exception as e:  # noqa: BLE001
-        return {"error": f"remove_source failed: {type(e).__name__}: {e}"}
+        return {"error": f"remove_source failed: {type(e).__name__}: {_safe_error(e)}"}
     result = dataclasses.asdict(r)
     if r.files_failed:
         failed = [w for w in r.warnings if w.startswith("Could not remove ")]
@@ -409,7 +409,7 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
         # pydantic's str(e) embeds input_value, which can be a pasted secret
         from pydantic import ValidationError
 
-        detail = "invalid config" if isinstance(e, ValidationError) else str(e)
+        detail = "invalid config" if isinstance(e, ValidationError) else _safe_error(e)
         return {"error": f"validate_source failed: {type(e).__name__}: {detail}"}
     return {
         "source_name": source_name,

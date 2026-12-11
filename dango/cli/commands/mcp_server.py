@@ -35,6 +35,7 @@ from dango.cli.commands.mcp_helpers import (
     _get_project_root,
     _get_query_timeout_seconds,
     _infer_layer,
+    _safe_error,
     _validate_select_only,
     fastmcp_without_dotenv,
 )
@@ -172,7 +173,7 @@ def get_catalog(source_filter: str | None = None) -> dict[str, Any]:
 
         return {"tables_by_schema": catalog, "total": sum(len(v) for v in catalog.values())}
     except Exception as e:
-        return {"error": describe_error(e, project_root)}
+        return {"error": _safe_error(describe_error(e, project_root))}
 
 
 @mcp.tool()
@@ -232,7 +233,7 @@ def get_lineage(model_name: str | None = None) -> dict[str, Any]:
             ],
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -259,7 +260,7 @@ def list_models() -> list[dict[str, Any]]:
             if n.get("resource_type") == "model"
         ]
     except Exception as e:
-        return [{"error": str(e)}]
+        return [{"error": _safe_error(e)}]
 
 
 @mcp.tool()
@@ -291,7 +292,7 @@ def get_model_sql(model_name: str) -> dict[str, Any]:
         )
         return {"name": model_name, "sql": sql, "path": str(sql_path)}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -319,7 +320,7 @@ async def query(sql: str, row_limit: int = 500) -> dict[str, Any]:
     try:
         _validate_select_only(sql)
     except ValueError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
     row_limit = min(row_limit, 500) if row_limit > 0 else 500
 
@@ -338,7 +339,7 @@ async def query(sql: str, row_limit: int = 500) -> dict[str, Any]:
     try:
         conn = await asyncio.to_thread(_connect_readonly_with_retry, db_path)
     except Exception as e:
-        return {"error": describe_error(e, project_root)}
+        return {"error": _safe_error(describe_error(e, project_root))}
 
     # asyncio.to_thread cannot forcibly stop a worker thread once it has
     # started executing — a plain asyncio.wait_for() around it only stops
@@ -363,7 +364,7 @@ async def query(sql: str, row_limit: int = 500) -> dict[str, Any]:
             pass  # already reporting the timeout below regardless of how the interrupted query unwound
         return {"error": f"Query timed out after {timeout_seconds} seconds"}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
     finally:
         if task.done():
             await asyncio.to_thread(conn.close)
@@ -403,7 +404,7 @@ def get_sync_history(source_name: str | None = None, limit: int = 10) -> list[di
         combined.sort(key=lambda h: h.get("timestamp") or "", reverse=True)
         return combined[:limit]
     except Exception as e:
-        return [{"error": str(e)}]
+        return [{"error": _safe_error(e)}]
 
 
 # ── Setup + status commands ───────────────────────────────────────────────────
