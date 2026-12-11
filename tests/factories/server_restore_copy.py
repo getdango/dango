@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import subprocess
 import tarfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -123,7 +124,11 @@ exec /bin/cp "$@"
 #: ``cp`` that is slow on the warehouse's copy (the client gives up meanwhile).
 _SLOW_CP = """#!/bin/sh
 for last; do :; done
-case "$last" in */data/warehouse.duckdb.restore-tmp) sleep 2 ;; esac
+case "$last" in
+  */data/warehouse.duckdb.restore-tmp)
+    if [ -n "$COPY_STARTED" ]; then : > "$COPY_STARTED"; fi
+    sleep 2 ;;
+esac
 exec /bin/cp "$@"
 """
 
@@ -139,18 +144,26 @@ rm -f "$src"
 class _ClientGivesUp(ShellSSH):
     """The restore's copy command keeps running on the "server" after the client stops waiting.
 
-    Like a Ctrl-C or the SSH read timeout: the client gets an error at once, the server's shell
-    carries on.
+    Like a Ctrl-C or the SSH read timeout: the client gets an error once the server is copying
+    the warehouse (``_SLOW_CP`` says when), and the server's shell carries on.  Raising earlier
+    would race the copy's own start (it takes its lock on staging first) against the cleanup.
     """
 
     def __init__(self, shim: Path) -> None:
         super().__init__(shim)
         self.running: list[subprocess.Popen[str]] = []
+        self._started = shim / "copy-started"
+        self._env["COPY_STARTED"] = str(self._started)
 
     def exec_command(self, command: str, timeout: int = 60, **kwargs: object) -> CommandResult:
         if ".restore-tmp" in command and not self.running:
             self.commands.append(command)
             self.running.append(subprocess.Popen(["bash", "-c", command], env=self._env, text=True))
+            deadline = time.monotonic() + 60
+            while not self._started.exists() and self.running[0].poll() is None:
+                if time.monotonic() > deadline:
+                    raise AssertionError("the warehouse copy never started")
+                time.sleep(0.05)
             raise CloudSSHError("SSH channel error: timed out")
         return super().exec_command(command, timeout=timeout, **kwargs)
 
