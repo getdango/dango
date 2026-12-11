@@ -680,6 +680,9 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             done = f"{done} The dango user and its home were removed."
             removed = ssh.exec_command(destroy_leftovers.REMOVE_LEFTOVERS_CMD, timeout=60)
             _require_removed(removed, "the backup timer, sudoers rules and runner users", done)
+            for note in (removed.stdout or "").splitlines():
+                if note.strip():
+                    _print_plain(f"Note: {note.strip()}")
 
             # 5. Remove Caddy config
             ssh.exec_command(

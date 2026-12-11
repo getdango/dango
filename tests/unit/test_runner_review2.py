@@ -173,7 +173,9 @@ def test_quiesce_text_clears_cron_at_linger_and_user_units() -> None:
     # the job cleanup happens before and after the kill loop
     assert text.count('crontab -r -u "$u"') == 2
     assert (
-        text.index('crontab -r -u "$u"') < text.index("pkill") < text.rindex('crontab -r -u "$u"')
+        text.index('crontab -r -u "$u"')
+        < text.index('kill_runner "$u"')
+        < text.rindex('crontab -r -u "$u"')
     )
 
 

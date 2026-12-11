@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from dango.platform.cloud.runner_scripts import RUNNER_USERS, q
+from dango.platform.cloud.runner_scripts import NOLOGIN, RUNNER_USERS, q
 
 __all__ = [
     "DEFAULT_PATHS",
@@ -31,6 +31,12 @@ __all__ = [
 ]
 
 _USERS = " ".join(RUNNER_USERS)
+#: Loop line (``$u`` set): skip a runner name with no account, or whose account has a login
+#: shell. Setup refuses such an account (``users_script`` exits 5) and never runs code as it, so
+#: it is someone else's: its processes, jobs and home are left alone.
+RUNNER_ACCOUNT_OR_SKIP = (
+    f'  [ "$(getent passwd "$u" 2>/dev/null | cut -d: -f7)" = {NOLOGIN} ] || continue'
+)
 _DENY_FILES = ("cron.deny", "at.deny")
 #: Relative to a runner home: what a nologin user could use to start code on its own.
 _HOME_UNITS = (
@@ -219,7 +225,7 @@ def cleanup_before_kill(paths: PersistencePaths = DEFAULT_PATHS) -> str:
     return "\n".join(
         [
             f"for u in {_USERS}; do",
-            '  getent passwd "$u" >/dev/null 2>&1 || continue',
+            RUNNER_ACCOUNT_OR_SKIP,
             "  " + _jobs_cleanup(paths),
             "done",
         ]
@@ -231,7 +237,7 @@ def cleanup_after_kill(paths: PersistencePaths = DEFAULT_PATHS) -> str:
     return "\n".join(
         [
             f"for u in {_USERS}; do",
-            '  getent passwd "$u" >/dev/null 2>&1 || continue',
+            RUNNER_ACCOUNT_OR_SKIP,
             "  " + _jobs_cleanup(paths),
             _home_cleanup(),
             "done",

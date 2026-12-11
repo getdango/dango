@@ -17,6 +17,7 @@ import posixpath
 from collections.abc import Sequence
 
 from dango.platform.cloud import runner_persistence as persistence
+from dango.platform.cloud import runner_procs
 from dango.platform.cloud.runner_scripts import (
     FORBIDDEN_GROUPS,
     NB_USER,
@@ -234,10 +235,12 @@ def quiesce_script(
     Permissions are re-applied only while no runner can race them.  A runner could otherwise
     start fresh processes outside ``dango-web`` (cron, ``at``, a lingering systemd user), so the
     crontab, ``at`` jobs and lingering are cleared first and again after the kill; user units and
-    autostart entries in the runner homes are removed once nothing runs.  Then every process of
-    both runner users is killed (``pkill -KILL -u``) until ``pgrep -u`` finds none; exits 8
-    when one survives or ``dango-web`` is still active after its stop.  Users that do not
-    exist yet are skipped.
+    autostart entries in the runner homes are removed once nothing runs.  Then the processes of
+    both runner users are killed until none is left; exits 8 when one survives or ``dango-web``
+    is still active after its stop.  Only processes in this PID namespace or in a user namespace
+    of their own count (``runner_procs``): another container's process that runs under the same
+    uid number is neither killed nor waited for.  Users that do not exist yet, and an account of
+    that name with a login shell (which setup refuses, so it is not a runner), are skipped.
     """
     lines = ["set -u"]
     if stop_web:
@@ -248,12 +251,13 @@ def quiesce_script(
         )
     lines.append(persistence.cleanup_before_kill(paths))
     lines += [
+        runner_procs.functions(),
         f"for u in {' '.join(RUNNER_USERS)}; do",
-        '  getent passwd "$u" >/dev/null 2>&1 || continue',
+        persistence.RUNNER_ACCOUNT_OR_SKIP,
         "  n=0",
-        '  while pgrep -u "$u" >/dev/null 2>&1; do',
+        '  while [ -n "$(runner_pids "$u")" ]; do',
         '    [ "$n" -lt 25 ] || { echo "processes of $u are still running" >&2; exit 8; }',
-        '    pkill -KILL -u "$u" >/dev/null 2>&1 || true',
+        '    kill_runner "$u"',
         "    n=$((n+1)); sleep 0.2",
         "  done",
         "done",
