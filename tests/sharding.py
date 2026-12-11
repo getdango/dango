@@ -19,18 +19,16 @@ import pytest
 _DEFAULT_SECONDS_PER_TEST = 0.5
 
 
-def assign_shards(
-    test_counts: dict[str, int], timings: dict[str, float], shards: int
-) -> dict[str, int]:
-    """Map each test file to a shard in ``1..shards``: longest file first, to the lightest shard.
-
-    A file with no recorded time (a new one) is estimated from its number of tests.
-    """
+def _estimate(test_counts: dict[str, int], timings: dict[str, float]) -> dict[str, float]:
+    """Seconds per file; a file with no recorded time is estimated from its number of tests."""
     recorded = [(timings[name], count) for name, count in test_counts.items() if name in timings]
     tests = sum(count for _, count in recorded)
     per_test = sum(s for s, _ in recorded) / tests if tests else _DEFAULT_SECONDS_PER_TEST
-    seconds = {name: timings.get(name, count * per_test) for name, count in test_counts.items()}
+    return {name: timings.get(name, count * per_test) for name, count in test_counts.items()}
 
+
+def assign_shards(seconds: dict[str, float], shards: int) -> dict[str, int]:
+    """Map each test file to a shard in ``1..shards``: longest file first, to the lightest shard."""
     loads = [0.0] * shards
     assigned = {}
     for name in sorted(seconds, key=lambda n: (-seconds[n], n)):
@@ -106,10 +104,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     counts: dict[str, int] = defaultdict(int)
     for item in items:
         counts[_file_of(item.nodeid)] += 1
-    assigned = assign_shards(counts, timings, total)
+    seconds = _estimate(counts, timings)
+    assigned = assign_shards(seconds, total)
 
     kept = [item for item in items if assigned[_file_of(item.nodeid)] == index]
     dropped = [item for item in items if assigned[_file_of(item.nodeid)] != index]
     if dropped:
         config.hook.pytest_deselected(items=dropped)
-        items[:] = kept
+    # Longest files first, so none starts late on one worker while the others sit idle (with
+    # --no-loadscope-reorder). The sort is stable: order inside a file does not change.
+    items[:] = sorted(kept, key=lambda i: (-seconds[_file_of(i.nodeid)], _file_of(i.nodeid)))

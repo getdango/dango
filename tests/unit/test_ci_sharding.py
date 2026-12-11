@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.sharding import assign_shards
+from tests.sharding import _estimate, assign_shards
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECK = ROOT / "scripts" / "check_test_shards.py"
@@ -20,20 +20,18 @@ CHECK = ROOT / "scripts" / "check_test_shards.py"
 pytestmark = pytest.mark.unit
 
 
-def test_assign_shards_balances_by_recorded_time_and_keeps_every_file() -> None:
-    counts = {"a": 1, "b": 1, "c": 1, "d": 1}
-    assigned = assign_shards(counts, {"a": 30.0, "b": 10.0, "c": 10.0, "d": 10.0}, 2)
+def test_assign_shards_balances_by_time_and_keeps_every_file() -> None:
+    assigned = assign_shards({"a": 30.0, "b": 10.0, "c": 10.0, "d": 10.0}, 2)
     assert assigned == {"a": 1, "b": 2, "c": 2, "d": 2}
 
 
-def test_assign_shards_estimates_new_files_from_their_test_count() -> None:
-    assigned = assign_shards({"old": 10, "new": 30}, {"old": 10.0}, 2)
-    assert assigned == {"new": 1, "old": 2}
+def test_estimate_uses_the_test_count_of_new_files() -> None:
+    assert _estimate({"old": 10, "new": 30}, {"old": 10.0}) == {"old": 10.0, "new": 30.0}
 
 
 def test_assign_shards_does_not_depend_on_collection_order() -> None:
-    counts = {f"f{i}": i % 5 + 1 for i in range(50)}
-    assert assign_shards(counts, {}, 3) == assign_shards(dict(reversed(counts.items())), {}, 3)
+    seconds = {f"f{i}": float(i % 5 + 1) for i in range(50)}
+    assert assign_shards(seconds, 3) == assign_shards(dict(reversed(seconds.items())), 3)
 
 
 def _run_check(tmp_path: Path, collected: list[str], shards: list[list[str]], expected: int):
@@ -126,7 +124,7 @@ def test_ci_shard_counts_and_result_job_agree(shard_job, result_job, check_name)
     assert result["name"] == check_name
     assert shard_job in result["needs"]
     assert result["if"].startswith("always()")
-    first = result["steps"][0]
-    assert first["if"] == f"needs.{shard_job}.result != 'success'"
-    assert "exit 1" in first["run"]
+    last = result["steps"][-1]  # runs even when an earlier step failed or the shards did
+    assert last["if"] == f"always() && needs.{shard_job}.result != 'success'"
+    assert "exit 1" in last["run"]
     assert f"--shards {total} " in _commands(result)

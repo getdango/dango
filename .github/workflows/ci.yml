@@ -97,27 +97,30 @@ jobs:
         # -n 4: one pytest-xdist worker per runner vCPU. Not "auto", which counts
         # physical cores (2 here). --dist loadfile keeps each test file on one
         # worker, in order, so module fixtures behave as in a serial run.
+        # --no-loadscope-reorder: start files in the order tests/sharding.py put them in
+        # (longest first), not by number of tests.
         run: >-
           python -m pytest -p tests.sharding --tb=short -q -m "not egress" -n 4 --dist loadfile
-          --shard=${{ matrix.shard }}/3 --shard-timings=tests/shard_timings.linux.json
+          --no-loadscope-reorder --shard=${{ matrix.shard }}/3 --shard-timings=tests/shard_timings.linux.json
           --shard-report=shard-reports/ran-${{ matrix.shard }}.json
           ${{ matrix.python-version == '3.12' && '--cov=dango --cov-report=' || '' }}
       # The unsharded list the aggregator compares the shards against.
       - name: List every test
-        if: matrix.shard == 1
+        if: matrix.shard == 1 && !cancelled()
         run: >-
           python -m pytest -p tests.sharding --collect-only -qq -m "not egress"
           --shard-report=shard-reports/all.json
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: tests-linux-py${{ matrix.python-version }}-shard${{ matrix.shard }}
           path: shard-reports/
           if-no-files-found: error
           overwrite: true
 
-  # The required checks. Each fails unless every shard passed (a failed, cancelled or skipped
-  # shard leaves the result other than "success") and its own Python's shards together ran
-  # every test exactly once. always(): a skipped required check would count as passed.
+  # The required checks. Each fails unless its own Python's shards together ran every test
+  # exactly once and every shard passed (a failed, cancelled or skipped shard leaves the result
+  # other than "success"). always(): a skipped required check would count as passed.
   test:
     name: Test (Python ${{ matrix.python-version }})
     needs: test-shard
@@ -128,11 +131,6 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - name: Every shard passed
-        if: needs.test-shard.result != 'success'
-        run: |
-          echo "Test shards ended as '${{ needs.test-shard.result }}'; see the 'Test shard' jobs."
-          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -163,6 +161,11 @@ jobs:
         if: matrix.python-version == '3.12'
         continue-on-error: true
         run: python scripts/find_assertionless_tests.py --fail-on-hits tests
+      - name: Every shard passed
+        if: always() && needs.test-shard.result != 'success'
+        run: |
+          echo "Test shards ended as '${{ needs.test-shard.result }}'; see the 'Test shard' jobs."
+          exit 1
 
   # Not a required check. Runs the whole unit suite on Windows so that portability failures
   # are visible on every PR. A red job is the intended signal; do not hide it.
@@ -213,15 +216,16 @@ jobs:
         # prints the stack of any test still running after 10 minutes, so a hang is traceable.
         run: >-
           python -m pytest tests/unit -p tests.sharding --tb=short -q -m "not egress"
-          -n 4 --dist loadfile -o faulthandler_timeout=600
+          -n 4 --dist loadfile --no-loadscope-reorder -o faulthandler_timeout=600
           --shard=${{ matrix.shard }}/3 --shard-timings=tests/shard_timings.windows.json
           --shard-report=shard-reports/ran-${{ matrix.shard }}.json
       - name: List every test
-        if: matrix.shard == 1
+        if: matrix.shard == 1 && !cancelled()
         run: >-
           python -m pytest tests/unit -p tests.sharding --collect-only -qq -m "not egress"
           --shard-report=shard-reports/all.json
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: tests-windows-shard${{ matrix.shard }}
           path: shard-reports/
@@ -238,11 +242,6 @@ jobs:
       (needs.windows-gate.result != 'success' || needs.windows-gate.outputs.run == 'true')
     runs-on: ubuntu-latest
     steps:
-      - name: Every shard passed
-        if: needs.test-windows-shard.result != 'success'
-        run: |
-          echo "Windows shards ended as '${{ needs.test-windows-shard.result }}'."
-          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -261,6 +260,11 @@ jobs:
           name: timings-windows
           path: shard-timings.json
           overwrite: true
+      - name: Every shard passed
+        if: always() && needs.test-windows-shard.result != 'success'
+        run: |
+          echo "Windows shards ended as '${{ needs.test-windows-shard.result }}'."
+          exit 1
 
   security:
     name: Security (pip-audit)
