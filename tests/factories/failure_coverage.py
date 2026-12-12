@@ -78,6 +78,8 @@ def _is_write(call: ast.Call) -> str | None:
         return f"file:{func.attr}"
     if func.attr in _DLT_STEPS and "pipeline" in ast.unparse(func.value).lower():
         return f"step:{func.attr}"
+    if func.attr == "delete_package":  # a dlt package storage deletes one waiting package
+        return "step:delete_package"
     return None
 
 

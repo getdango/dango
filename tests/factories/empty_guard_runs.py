@@ -103,3 +103,18 @@ def snapshot(runner, name) -> dict[str, list[tuple]]:
         }
     finally:
         con.close()
+
+
+def extract_setup_fails_once() -> Any:
+    """dlt's `Extract()` set-up (before dlt's try: no PipelineStepFailed, no ids) raises once."""
+    module = _real_importlib.import_module("dlt.pipeline.pipeline")
+    real = module.Extract
+    calls: list[int] = []
+
+    def factory(*args: Any, **kwargs: Any) -> Any:
+        if not calls:
+            calls.append(1)
+            raise PermissionError("sharing violation")
+        return real(*args, **kwargs)
+
+    return patch.object(module, "Extract", factory)
