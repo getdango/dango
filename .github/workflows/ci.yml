@@ -1,11 +1,25 @@
+# CI cost rule (checked by tests/unit/test_ci_sharding.py):
+#   pull_request   Test shards run for Python 3.12 only. `Test (Python 3.11)` and `Test (Python 3.13)`
+#                  still report, as a job that runs and passes with the note "runs in the merge queue".
+#                  `Test (Windows, Python 3.12)` (3 Windows shards) runs on every non-draft PR.
+#   merge_group    FULL matrix: Python 3.11, 3.12 and 3.13 sharded, plus Windows always. Nothing here
+#                  depends on pull_request and no required check is skipped.
+#   workflow_dispatch  Same full matrix as merge_group. To run it on a branch on demand:
+#                  `gh workflow run ci.yml --ref <branch>` (or Actions > CI > Run workflow).
+#   schedule       Nightly, Windows only (unchanged).
+#   push           Tests do not rerun (the merge queue tested that exact commit); the other jobs run.
+# A draft pull request skips every job (they run on `ready_for_review`); merge_group, dispatch, schedule are unaffected.
+# Every other job (css, lint, type-check, security, sast, egress, llm-checks) runs on every event but schedule.
+
 name: CI
 
 on:
   push:
     branches: [v1, main, v1.0.15]
   pull_request:
-    # `labeled` lets adding the `windows` label start the Windows job (see windows-gate).
-    types: [opened, synchronize, reopened, labeled]
+    # `labeled` stays so existing label-triggered runs still work (Windows now runs on every PR);
+    # `ready_for_review` starts every job when a draft is marked ready (jobs skip while it is a draft).
+    types: [opened, synchronize, reopened, labeled, ready_for_review]
     branches: [v1, main, 'v1.0.*']
   # GitHub's merge queue, when a branch has it on: every required check must report here, or
   # the queue waits for it until it times out. windows-gate runs the Windows job too.
@@ -24,7 +38,7 @@ concurrency:
 jobs:
   css:
     name: CSS build (tailwind)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -39,7 +53,7 @@ jobs:
 
   lint:
     name: Lint (ruff)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +69,7 @@ jobs:
 
   type-check:
     name: Type check (mypy)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,12 +88,13 @@ jobs:
   # To refresh the timings, download a run's `timings-*` artifact over the file.
   test-shard:
     name: Test shard (Python ${{ matrix.python-version }}, ${{ matrix.shard }}/3)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        # Pull requests: 3.12 only. Merge queue, dispatch: all three.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.11","3.12","3.13"]') }}
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
@@ -128,27 +143,38 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     needs: test-shard
-    if: always() && github.event_name != 'schedule'
+    if: always() && github.event_name != 'schedule' && github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
+      # Pull requests test 3.12 only: for the other Pythons this job passes with a note, and
+      # the merge queue runs the real thing. The `if` below is the "this Python has shards" test.
+      - name: Runs in the merge queue
+        if: github.event_name == 'pull_request' && matrix.python-version != '3.12'
+        run: |
+          echo "Python ${{ matrix.python-version }} runs in the merge queue, not on pull requests."
+          echo "### Python ${{ matrix.python-version }}: runs in the merge queue" >> "$GITHUB_STEP_SUMMARY"
+          echo "To run it on this branch now: gh workflow run ci.yml --ref <branch>" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - uses: actions/download-artifact@v4
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.12'
         with:
           pattern: tests-linux-py${{ matrix.python-version }}-shard*
           path: shard-reports
           merge-multiple: true
       - name: Every test ran exactly once
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.12'
         run: >-
           python scripts/check_test_shards.py --shards 3 --all shard-reports/all.json
           --write-timings shard-timings.json shard-reports/ran-*.json
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' || matrix.python-version == '3.12'
         with:
           name: timings-linux-py${{ matrix.python-version }}
           path: shard-timings.json
@@ -166,34 +192,27 @@ jobs:
         continue-on-error: true
         run: python scripts/find_assertionless_tests.py --fail-on-hits tests
       - name: Every shard passed
-        if: always() && needs.test-shard.result != 'success'
+        if: always() && needs.test-shard.result != 'success' && (github.event_name != 'pull_request' || matrix.python-version == '3.12')
         run: |
           echo "Test shards ended as '${{ needs.test-shard.result }}'; see the 'Test shard' jobs."
           exit 1
 
-  # Not a required check. Runs the whole unit suite on Windows so that portability failures
-  # are visible on every PR. A red job is the intended signal; do not hide it.
+  # Windows runs on every non-draft pull request, in the merge queue, on dispatch and nightly;
+  # only a push to an integration branch skips it (the queue tested that commit). Windows bugs
+  # first surfaced in the queue, so the queue should only find combination failures.
   windows-gate:
     name: Windows gate
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
       - id: decide
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          PR: ${{ github.event.pull_request.number }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'windows') }}
         run: |
-          if [ "$EVENT" != "pull_request" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if [ "$HAS_LABEL" = "true" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[].filename')
-          if echo "$files" | grep -Eq '^(dango/utils/atomic_files\.py|dango/cli/utils\.py|dango/utils/project_env\.py|dango/platform/|tests/windows_exclusions\.yml|tests/conftest\.py|tests/sharding\.py|tests/shard_timings\.windows\.json|scripts/install\.ps1|\.github/workflows/)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
+          if [ "$EVENT" = "push" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
 
   # Sharded like the Linux matrix, with its own timings (tests/shard_timings.windows.json).
   test-windows-shard:
@@ -236,13 +255,13 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # One result for the Windows run, under the name the single job had. Skipped only when the
-  # gate decided Windows is not needed.
+  # One result for the Windows run, under the name the single job had. Skipped only on a push
+  # (the gate says no) or for a draft pull request.
   test-windows:
     name: Test (Windows, Python 3.12)
     needs: [windows-gate, test-windows-shard]
     if: >-
-      always() &&
+      always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
       (needs.windows-gate.result != 'success' || needs.windows-gate.outputs.run == 'true')
     runs-on: ubuntu-latest
     steps:
@@ -272,7 +291,7 @@ jobs:
 
   security:
     name: Security (pip-audit)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     # Blocks merges. Accepted advisories live, with expiry dates, in
     # .github/pip-audit-ignores.txt (checked by scripts/check_audit_ignores.py).
     runs-on: ubuntu-latest
@@ -289,7 +308,7 @@ jobs:
 
   sast:
     name: SAST (bandit)
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     # The checker counts occurrences; Bandit's built-in baseline can hide a new
     # instance of the same finding in an already-listed file.
     runs-on: ubuntu-latest
@@ -304,7 +323,7 @@ jobs:
 
   egress:
     name: Egress allowlist
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -326,7 +345,7 @@ jobs:
 
   llm-checks:
     name: LLM checks
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
