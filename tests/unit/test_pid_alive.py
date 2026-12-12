@@ -98,6 +98,39 @@ def test_helper_unsignalable_pid_counts_as_alive() -> None:
         assert pid_alive(1) is True
 
 
+def test_a_process_windows_reports_ended_is_dead_though_psutil_lists_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """psutil on Windows keeps counting an ended process while its PID is still listed (a handle
+    to it is open, or Windows has not finished removing it); Windows' own answer decides."""
+    from dango.utils import process
+
+    _pid_exists(monkeypatch, True)
+    monkeypatch.setattr(process, "_ended_but_listed", lambda pid: pid == 4242)
+    assert process.pid_alive(4242) is False
+    assert process.is_process_running(4242) is False
+    assert process.pid_alive(4343) is True
+    assert process.is_process_running(4343) is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows process objects")
+def test_windows_an_ended_child_still_listed_has_ended() -> None:
+    """The Popen handle keeps the ended child's process object (and PID) on Windows."""
+    from dango.utils.process import _ended_but_listed, get_process_start_time, is_process_running
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        started = get_process_start_time(child.pid)
+        assert _ended_but_listed(child.pid) is False
+        assert is_process_running(child.pid, expected_start_time=started) is True
+    finally:
+        child.kill()
+        child.wait()
+    assert _ended_but_listed(child.pid) is True
+    assert is_process_running(child.pid, expected_start_time=started) is False
+    assert _ended_but_listed(os.getpid()) is False
+
+
 @pytest.mark.parametrize("pid", [-1, 2**80])
 def test_helper_invalid_pid_is_dead(pid: int) -> None:
     from dango.utils.process import pid_alive

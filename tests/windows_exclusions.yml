@@ -1010,9 +1010,6 @@ tests:
     - test_unverifiable_specs_pass_but_say_the_source_was_not_verified
     - test_verified_specs_do_not_claim_the_source_was_not_verified
     - test_wheel_path_with_spaces_is_passed_and_verified
-  "a killed child stays listed by psutil while its Popen handle is open (Windows keeps the process object; the helper documents zombies as alive). Reopen: pid_alive learns to treat an exited process as dead on Windows":
-    tests/unit/test_pid_alive.py:
-    - test_helper_live_child_alive_then_dead
   "sends a real SIGTERM to a child process: on Windows that is TerminateProcess, so the child never sees a catchable signal (the SIGINT cases run, as a real Ctrl+C). Reopen: never, unless Windows gets a catchable SIGTERM":
     tests/unit/test_file_source_real_signal.py:
     - test_real_signal_in_a_file_load_is_an_interrupt_and_keeps_the_previous_data[15-True-csv]

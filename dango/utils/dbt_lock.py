@@ -18,6 +18,7 @@ from typing import IO, Any
 import psutil
 
 from dango.exceptions import DbtLockError
+from dango.utils.process import pid_alive
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +174,9 @@ class DbtLock:
         try:
             process = psutil.Process(pid)
             same = abs(process.create_time() - created) < 1.0
-            alive = process.status() != psutil.STATUS_ZOMBIE
+            # psutil never reports a zombie on Windows, and lists an ended process while a
+            # handle to it is open: pid_alive asks Windows itself
+            alive = process.status() != psutil.STATUS_ZOMBIE and pid_alive(pid)
         except psutil.Error:
             return None
         return pid if same and alive else None

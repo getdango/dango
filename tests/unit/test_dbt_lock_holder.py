@@ -109,6 +109,21 @@ class TestOrphanedDbt:
         assert lock.acquire(timeout=0)
         lock.release()
 
+    def test_a_dbt_that_windows_reports_ended_frees_the_lock(
+        self, tmp_path: Path, running_child, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """psutil on Windows can still list a dbt that has ended (same PID, same start time,
+        never a zombie); Windows' own answer that it has ended frees the lock."""
+        from dango.utils import process
+
+        created = psutil.Process(running_child.pid).create_time()
+        _leave_orphan_record(tmp_path, running_child.pid, created)
+        monkeypatch.setattr(process, "_ended_but_listed", lambda pid: pid == running_child.pid)
+
+        lock = DbtLock(tmp_path, source="cli", operation="dbt run")
+        assert lock.acquire(timeout=0)
+        lock.release()
+
     def test_a_reused_process_id_is_not_taken_for_the_dbt(
         self, tmp_path: Path, running_child
     ) -> None:
