@@ -147,10 +147,8 @@ def test_every_required_check_reports_on_a_merge_queue_entry() -> None:
             "always() && github.event_name != 'schedule' && github.event_name != 'push' && "
             + DRAFT,
         }, job
-    # Windows: the gate says yes to every event that is not a pull request.
-    assert 'if [ "$EVENT" != "pull_request" ]; then echo "run=true"' in _commands(
-        jobs["windows-gate"]
-    )
+    # Windows: the gate says yes to every event but a push.
+    assert _commands(jobs["windows-gate"]).strip().endswith('echo "run=true" >> "$GITHUB_OUTPUT"')
 
 
 # --- CI tiers: cheap on pull requests, complete in the merge queue -------------------------------
@@ -176,7 +174,7 @@ def _evaluate(
     text = text.replace("github.event_name", repr(event))
     text = text.replace("matrix.python-version", repr(python))
     text = text.replace("needs.test-shard.result", repr(result))
-    gate_runs = "true" if event not in ("pull_request", "push") else "false"  # windows-gate's rule
+    gate_runs = "false" if event == "push" else "true"  # windows-gate's rule
     text = text.replace("needs.windows-gate.outputs.run", repr(gate_runs))
     text = text.replace("needs.windows-gate.result", repr("success"))
     return eval(text, {"__builtins__": {}})  # noqa: S307 - our own workflow file
@@ -213,7 +211,7 @@ def test_required_test_checks_report_on_pull_request_and_merge_group() -> None:
     assert jobs["test-windows"]["name"] == "Test (Windows, Python 3.12)"
     for event in ("pull_request", "merge_group"):
         assert _job_runs(aggregate, event), event  # one check per Python, never skipped
-    # Windows on a pull request keeps the gate rules; the job is allowed to skip only there.
+    # Windows reports on pull requests, merge groups and dispatch; skipped only on a push or a draft.
     assert "windows-gate" in jobs["test-windows"]["needs"]
 
 
@@ -223,7 +221,7 @@ def test_merge_group_tests_cannot_depend_on_pull_request_or_be_skipped() -> None
         for event in ("merge_group", "workflow_dispatch"):
             assert _job_runs(jobs[name], event), (name, event)
     gate = _commands(jobs["windows-gate"])
-    assert 'if [ "$EVENT" != "pull_request" ]; then echo "run=true"' in gate
+    assert gate.strip().splitlines()[-1] == 'echo "run=true" >> "$GITHUB_OUTPUT"'
     assert "merge_group" not in gate  # no event-specific exclusion beyond push
     windows = jobs["test-windows-shard"]
     assert windows["if"] == "needs.windows-gate.outputs.run == 'true'"
@@ -248,10 +246,8 @@ def test_merge_group_matrix_has_every_python_and_windows() -> None:
     jobs = _jobs()
     assert jobs["test-windows-shard"]["runs-on"] == "windows-latest"
     assert _job_runs(jobs["test-windows"], "merge_group")
-    # windows-gate says yes to a merge group (and dispatch): everything but pull_request and push.
-    assert 'if [ "$EVENT" != "pull_request" ]; then echo "run=true"' in _commands(
-        jobs["windows-gate"]
-    )
+    # windows-gate says yes to everything but a push.
+    assert _commands(jobs["windows-gate"]).strip().endswith('echo "run=true" >> "$GITHUB_OUTPUT"')
 
 
 def test_pull_request_shards_only_python_312() -> None:
@@ -283,10 +279,17 @@ def test_pull_request_other_pythons_run_and_pass_with_a_note(python: str) -> Non
     assert _step_runs(steps[-1], "pull_request", PRIMARY, result="failure")
 
 
-def test_pull_request_windows_keeps_its_gate_rules() -> None:
-    gate = _commands(_jobs()["windows-gate"])
-    assert "HAS_LABEL" in _jobs()["windows-gate"]["steps"][0]["env"]
-    assert "windows_exclusions" in gate and "\\.github/workflows/" in gate
+def test_pull_request_runs_windows_on_every_non_draft_pr() -> None:
+    jobs = _jobs()
+    gate = _commands(jobs["windows-gate"])
+    for gone in ("HAS_LABEL", "windows_exclusions", "gh api", "files"):
+        assert gone not in gate  # no path or label rule any more
+    assert _evaluate(jobs["test-windows-shard"]["if"], event="pull_request") is True
+    assert jobs["test-windows-shard"]["strategy"]["matrix"]["shard"] == [1, 2, 3]
+    assert _job_runs(jobs["windows-gate"], "pull_request", draft=False)
+    assert _job_runs(jobs["test-windows"], "pull_request", draft=False)
+    assert not _job_runs(jobs["test-windows"], "pull_request", draft=True)
+    assert not _job_runs(jobs["test-windows"], "push")
 
 
 def test_push_does_not_rerun_the_suite_and_other_jobs_still_run() -> None:

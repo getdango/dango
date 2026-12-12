@@ -1,7 +1,7 @@
 # CI cost rule (checked by tests/unit/test_ci_sharding.py):
 #   pull_request   Test shards run for Python 3.12 only. `Test (Python 3.11)` and `Test (Python 3.13)`
 #                  still report, as a job that runs and passes with the note "runs in the merge queue".
-#                  `Test (Windows, Python 3.12)` follows the windows-gate rules (paths or `windows` label).
+#                  `Test (Windows, Python 3.12)` (3 Windows shards) runs on every non-draft PR.
 #   merge_group    FULL matrix: Python 3.11, 3.12 and 3.13 sharded, plus Windows always. Nothing here
 #                  depends on pull_request and no required check is skipped.
 #   workflow_dispatch  Same full matrix as merge_group. To run it on a branch on demand:
@@ -17,7 +17,7 @@ on:
   push:
     branches: [v1, main, v1.0.15]
   pull_request:
-    # `labeled` lets adding the `windows` label start the Windows job (see windows-gate);
+    # `labeled` stays so existing label-triggered runs still work (Windows now runs on every PR);
     # `ready_for_review` starts every job when a draft is marked ready (jobs skip while it is a draft).
     types: [opened, synchronize, reopened, labeled, ready_for_review]
     branches: [v1, main, 'v1.0.*']
@@ -197,8 +197,9 @@ jobs:
           echo "Test shards ended as '${{ needs.test-shard.result }}'; see the 'Test shard' jobs."
           exit 1
 
-  # Not a required check. Runs the whole unit suite on Windows so that portability failures
-  # are visible on every PR. A red job is the intended signal; do not hide it.
+  # Windows runs on every non-draft pull request, in the merge queue, on dispatch and nightly;
+  # only a push to an integration branch skips it (the queue tested that commit). Windows bugs
+  # first surfaced in the queue, so the queue should only find combination failures.
   windows-gate:
     name: Windows gate
     if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
@@ -208,20 +209,10 @@ jobs:
     steps:
       - id: decide
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          PR: ${{ github.event.pull_request.number }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'windows') }}
         run: |
           if [ "$EVENT" = "push" ]; then echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if [ "$EVENT" != "pull_request" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          if [ "$HAS_LABEL" = "true" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --paginate --jq '.[].filename')
-          if echo "$files" | grep -Eq '^(dango/utils/atomic_files\.py|dango/cli/utils\.py|dango/utils/project_env\.py|dango/platform/|tests/windows_exclusions\.yml|tests/conftest\.py|tests/sharding\.py|tests/shard_timings\.windows\.json|scripts/install\.ps1|\.github/workflows/)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
 
   # Sharded like the Linux matrix, with its own timings (tests/shard_timings.windows.json).
   test-windows-shard:
@@ -264,8 +255,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  # One result for the Windows run, under the name the single job had. Skipped only when the
-  # gate decided Windows is not needed.
+  # One result for the Windows run, under the name the single job had. Skipped only on a push
+  # (the gate says no) or for a draft pull request.
   test-windows:
     name: Test (Windows, Python 3.12)
     needs: [windows-gate, test-windows-shard]
