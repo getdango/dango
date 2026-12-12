@@ -10,6 +10,8 @@ import yaml
 from packaging.requirements import Requirement
 from packaging.version import Version
 
+from tests.unit.test_ci_sharding import _python_versions
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -45,15 +47,13 @@ def test_ci_matrices_match_python_support() -> None:
     ci = _workflow("ci.yml")
     readiness = _workflow("release-readiness.yml")
     assert ci["jobs"]["test"]["name"] == "Test (Python ${{ matrix.python-version }})"
-    assert ci["jobs"]["test"]["strategy"]["matrix"]["python-version"] == [
-        "3.11",
-        "3.12",
-        "3.13",
-    ]
-    assert (
-        ci["jobs"]["test-shard"]["strategy"]["matrix"]["python-version"]
-        == ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
-    )
+    supported = ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    assert supported == ["3.11", "3.12", "3.13"]
+    # test-shard's matrix is an expression that depends on the event (#910).
+    for event in ("merge_group", "workflow_dispatch", "schedule"):
+        assert _python_versions(event) == supported
+    assert _python_versions("pull_request") == ["3.12"]
+    assert "3.12" in supported
     for job in ("clean-flow", "wheel-imports"):
         assert readiness["jobs"][job]["strategy"]["matrix"]["python-version"] == [
             "3.11",
