@@ -50,6 +50,10 @@ def test_ci_matrices_match_python_support() -> None:
         "3.12",
         "3.13",
     ]
+    assert (
+        ci["jobs"]["test-shard"]["strategy"]["matrix"]["python-version"]
+        == ci["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    )
     for job in ("clean-flow", "wheel-imports"):
         assert readiness["jobs"][job]["strategy"]["matrix"]["python-version"] == [
             "3.11",
