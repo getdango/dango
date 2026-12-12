@@ -76,6 +76,13 @@ class _Stop(Exception):
         (r"\\server\share\proj\.dango\auth.db", (r"\\server\share\proj\.dango\auth.db", {})),
         # a drive letter: a file URI that never creates the file
         (r"C:\Users\Jo Ann\proj\.dango\auth.db", None),
+        # the same drive with the extended-length prefix is a local file, not a share
+        (r"\\?\C:\Users\Jo Ann\proj\.dango\auth.db", None),
+        # an extended-length UNC share stays a share
+        (
+            r"\\?\UNC\server\share\proj\.dango\auth.db",
+            (r"\\?\UNC\server\share\proj\.dango\auth.db", {}),
+        ),
     ],
 )
 def test_windows_paths_pick_the_right_open(
@@ -87,7 +94,7 @@ def test_windows_paths_pick_the_right_open(
         def __init__(self, _value: object) -> None:
             pass
 
-        def resolve(self) -> PureWindowsPath:
+        def absolute(self) -> PureWindowsPath:
             return PureWindowsPath(windows_path)
 
     seen: list[tuple[tuple[object, ...], dict[str, object]]] = []
@@ -105,3 +112,13 @@ def test_windows_paths_pick_the_right_open(
         assert seen == [((expected[0],), expected[1])]
     else:
         assert seen == [(("file:///C:/Users/Jo%20Ann/proj/.dango/auth.db?mode=rw",), {"uri": True})]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the \\\\?\\ prefix is a Windows path form")
+def test_an_extended_length_path_to_a_missing_database_creates_nothing(tmp_path: Path) -> None:
+    # Path.resolve() keeps this prefix when the file is removed during its lookup; the UNC check
+    # then opened it with a plain connect, which created an empty auth.db.
+    db_path = tmp_path / "auth.db"
+    with pytest.raises(sqlite3.OperationalError):
+        db._connect(Path("\\\\?\\" + str(db_path.absolute())))
+    assert not db_path.exists()

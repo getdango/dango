@@ -29,11 +29,15 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     file first, and a removal between that check and the open must not leave an empty
     database behind. A missing file raises ``sqlite3.OperationalError``.
     """
-    resolved = Path(db_path).resolve()
-    if resolved.drive.startswith("\\\\"):  # UNC share: SQLite rejects a URI authority
-        conn = sqlite3.connect(str(resolved))
+    # absolute(), not resolve(): resolve() looks the file up, and on Windows a removal during
+    # that lookup leaves the \\?\ prefix on, which the UNC check below took for a share.
+    path = Path(db_path).absolute()
+    if str(path).startswith("\\\\?\\") and path.drive[5:6] == ":":  # \\?\C:\... is a local drive
+        path = type(path)(str(path)[4:])
+    if path.drive.startswith("\\\\"):  # UNC share: SQLite rejects a URI authority
+        conn = sqlite3.connect(str(path))
     else:
-        conn = sqlite3.connect(f"{resolved.as_uri()}?mode=rw", uri=True)
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
