@@ -486,3 +486,5 @@ which python3  # should point to venv/bin/python3, not /usr/bin/python3
 ```
 
 Hooks that run on every commit: trailing-whitespace, end-of-file-fixer, check-yaml, check-added-large-files, ruff, ruff-format, file-size-check, file-header-check, docstring-check, claude-md-staleness. Mypy runs only on manual invocation (`pre-commit run mypy --hook-stage manual`).
+
+**Before pushing:** run `python3 scripts/prepush.py` (from the worktree, venv active; `--base REF`, default `origin/v1.0.15`). It runs ruff, mypy, the file-size/header/docstring/CLAUDE.md checks, the bandit baseline (if installed) and the related unit tests (`-n 3`, isolated HOME, null keyring), stopping at the first failure. It prints a reminder when a change is Windows-sensitive; wait for the Windows CI run before marking such a PR ready.
