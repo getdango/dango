@@ -32,20 +32,26 @@ class SecondWriter:
         name: str = "late",
         *,
         action: Callable[[], None] | None = None,
+        wait: float = GIVE_THE_OTHER_WRITER,
     ) -> None:
+        """*wait*: how long ``start_and_wait_a_moment`` gives it. A test where the writer is
+        expected to finish (nothing it needs is held) can wait longer, so a slow machine does not
+        decide the outcome; a test where it is expected to be blocked keeps the short default."""
+
         def add_a_source() -> None:
             assert root is not None
             add_local_source(root, name)
 
         self._thread = threading.Thread(target=action or add_a_source)
         self._started = False
+        self._wait = wait
 
     def start_and_wait_a_moment(self) -> bool:
         """Start once; True if it finished while the caller still holds what it holds."""
         if not self._started:
             self._started = True
             self._thread.start()
-            self._thread.join(timeout=GIVE_THE_OTHER_WRITER)
+            self._thread.join(timeout=self._wait)
         return not self._thread.is_alive()
 
     def finish(self) -> None:
