@@ -135,4 +135,5 @@ def test_the_site_scan_finds_known_writes() -> None:
     assert "sql:ALTER" in sites["dango.ingestion.refresh_outcome._swap"]
     assert "file:rmtree" in sites["dango.ingestion.dlt_runner._cleanup_state_backup"]
     assert "step:load" in sites["dango.ingestion.dlt_runner._load_with_lock"]
+    assert "step:delete_package" in sites["dango.ingestion.dlt_runner._drop_packages_of_this_run"]
     assert "file:replace" in sites["dango.cli.commands.local_backup_files.replace_file"]
