@@ -15,6 +15,14 @@ whole_files:
   tests/unit/test_isolated_run_preflight.py: server restricted-user isolation (uid, ACLs, root-owned layout, runtime package); cannot be imported on Windows
   tests/unit/test_scheduled_backup_no_shell.py: server backup and its schedule (POSIX modes, uid, fcntl, server shell); cannot be imported on Windows
   tests/unit/test_server_compose.py: server Docker compose helper and render (fcntl, getuid, root-owned files, bash); cannot be imported on Windows
+  tests/unit/test_runner_accounts.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_hardening.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_isolation_scripts.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_p5b_followups.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_p5b_round1.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_p5b_round2.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_review2.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_review3.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
 tests:
   POSIX signals / SIGALRM / process groups / fork (Windows has none of these):
     tests/unit/test_marimo_readiness.py:
@@ -633,27 +641,12 @@ tests:
     - TestUsesIsolation::test_symlink_refused
     - TestUsesIsolation::test_world_or_group_writable_refused
     - TestUsesIsolation::test_wrong_owner_refused
-    tests/unit/test_runner_hardening.py:
-    - test_a_directory_swapped_after_listing_cannot_redirect_the_acl
-    - test_normalised_copy_removes_other_and_group_write_and_keeps_readability
-    - test_notebooks_acl_hands_setfacl_only_names_inside_its_own_directory
-    - test_precheck_refuses_a_group_or_other_writable_directory
-    - test_project_script_creates_missing_protected_paths_with_the_right_modes
-    - test_project_script_keeps_existing_content_and_a_data_symlink_target
-    - test_rsync_sends_the_normalised_copy_never_the_project_modes
-    - test_verify_flags_a_group_writable_venv_and_runner_writable_dirs
-    - test_verify_flags_other_writable_code
     tests/unit/test_runner_isolation.py:
     - test_read_record_trusts_only_a_clean_regular_file
     - test_record_and_launcher_trust_the_same_files
     tests/unit/test_runner_isolation_reapply.py:
     - test_record_python_merges_or_drops_the_key
     - test_spaces_restore_reapplies_permissions_while_services_are_stopped
-    tests/unit/test_runner_isolation_scripts.py:
-    - test_dirs_script_positive_control
-    - test_marker_script_writes_a_trusted_record
-    - test_project_script_puts_the_data_acl_on_a_symlink_target
-    - test_project_script_runs_against_a_temp_tree
     tests/unit/test_runner_notebook_tolerance.py:
     - test_hostile_tree_matrix_never_blocks_and_only_touches_real_python_files
     - test_many_directories_cost_no_process_per_directory
@@ -664,26 +657,6 @@ tests:
     - test_restored_marimo_session_files_get_the_notebook_acl
     - test_runner_owned_unreadable_directory_does_not_fail_the_acl_step
     - test_unreadable_directory_the_service_user_owns_is_made_traversable_and_processed
-    tests/unit/test_runner_p5b_followups.py:
-    - test_installer_runs_and_renders_the_hosts_range
-    tests/unit/test_runner_review2.py:
-    - test_deny_lists_are_created_with_both_runners
-    - test_notebooks_acl_runs_with_a_relative_path_entry
-    - test_pushed_directories_leave_out_fifos_and_keep_regular_files_and_links
-    - test_quiesce_removes_a_planted_link_inside_config_without_touching_its_target
-    - test_quiesce_removes_crontabs_at_jobs_and_linger_for_both_runners
-    - test_quiesce_removes_user_units_and_autostart_without_following_links
-    - test_restore_from_spaces_tells_the_user_when_permissions_were_not_reapplied
-    - test_service_user_scripts_drop_relative_and_empty_path_entries
-    - test_verify_fails_on_a_crontab_file_linger_or_user_unit
-    - test_verify_fails_when_a_runner_is_missing_from_a_deny_list
-    tests/unit/test_runner_review3.py:
-    - test_a_dangling_config_link_is_removed_and_the_next_verify_passes
-    - test_a_planted_directory_link_is_removed_and_the_next_verify_passes
-    - test_quiesce_removes_the_ssh_directory_and_stops_the_user_manager
-    - test_ssh_drop_in_denies_only_the_two_runners_atomically
-    - test_verify_alone_does_not_follow_a_config_link
-    - test_verify_fails_on_a_runner_ssh_directory_or_link
     tests/unit/test_runner_service_cwd.py:
     - test_positive_control_the_unwrapped_command_stays_in_the_starting_directory
     - test_rendered_command_runs_from_root_even_when_the_starting_directory_is_unreadable
