@@ -83,7 +83,7 @@ _AUTH_TOGGLE_CACHE_TTL: float = 5.0  # seconds
 # intentionally NOT public — they expose detailed system information.
 # Only /api/health (basic load-balancer probe) is unauthenticated.
 # Similarly, /dbt-docs/ and its JSON assets (/manifest.json,
-# /catalog.json) require auth — dbt model metadata is project data.
+# /catalog.json) require auth and dbt.view (routes/dbt.py): it is project data.
 
 # fmt: off
 _PUBLIC_EXACT: frozenset[str] = frozenset({

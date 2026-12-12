@@ -381,7 +381,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `platform/cloud/digitalocean.py` | 655 | — (DO REST API v2 client) |
 | `platform/cloud/server_setup.py` | 847 | — (server setup + install source detection) |
 | `cli/commands/auth.py` | 920 | — (13 auth subcommands) |
-| `auth/database.py` | 531 | — (SQLite CRUD) |
+| `auth/database.py` | 593 | — (SQLite CRUD) |
 | `web/routes/users.py` | 535 | — (admin user CRUD + invite) |
 | `platform/local/watcher.py` | 524 | — |
 | `cli/commands/schedule.py` | 1166 | — (schedule wizard + time customization) |
@@ -442,6 +442,8 @@ ruff check dango/
 ruff format --check dango/
 mypy dango/
 ```
+
+**Local test limits** (`tests/local_limits.py`; none apply when `CI` is set): pytest-xdist is capped at 3 workers; more than 3000 selected tests are refused unless `DANGO_FULL_TESTS=1` (run the related test files, or the whole suite in CI with `gh workflow run CI --ref <branch>`); only one run of more than 500 tests per machine at a time; `tmp_path` directories are kept only for failed tests of the last run.
 
 ### Git Workflow
 
