@@ -460,3 +460,26 @@ def create_fixture(repo: Path, evidence: Path) -> str:
         )
         require_success(record)
     return (evidence / "fixture-git-head/stdout.log").read_text().strip()
+
+
+def denial_event(command: dict, streams: dict) -> str:
+    """Bind one native JSON error to exact bounded child-output bytes, never human keywords."""
+    assert set(streams) == {"stdout.log", "stderr.log"}
+    for name, text in streams.items():
+        assert type(text) is str
+        raw = text.encode()
+        output = command["outputs"][name]
+        assert not output["truncated"]
+        assert len(raw) == output["observed"] == output["persisted"] <= 1048576
+        assert hashlib.sha256(raw).hexdigest() == output["sha256"]
+    diagnostic = "\n".join(streams.values())
+    errors = []
+    for line in diagnostic.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        assert len(line.encode()) <= 16384
+        value = json.loads(line)
+        if value["info"]["level"] == "error":
+            errors.append(line)
+    assert len(errors) == 1
+    return errors[0]

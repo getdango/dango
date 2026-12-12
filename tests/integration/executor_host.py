@@ -295,6 +295,9 @@ def expansion_gate(work: Path, commit: str) -> dict:
             ).hexdigest()
             == expected
         )
+    from executor_cases import denial_event
+
+    assert denial_event(denial["command"], denial["streams"]) == denial["diagnostic"]
     error = validate_profile_denial(
         denial["command"],
         json.loads((work / "evidence/captured-profile-denial/manifest.json").read_bytes()),
@@ -324,6 +327,7 @@ def validate_profile_denial(command, manifest, results, diagnostic):
     """Require an actual model engine read-only error, never a generic CLI/setup failure."""
     from uuid import UUID
 
+    assert command["argv"][command["argv"].index("--log-format") + 1] == "json"
     wait = command["wait"]
     assert type(wait["exit_code"]) is int and wait["exit_code"] > 0
     assert wait["known_exit"] and wait["group_exited"] and not wait["timed_out"]
@@ -344,20 +348,19 @@ def validate_profile_denial(command, manifest, results, diagnostic):
         results["results"][0]["unique_id"] == identity
         and results["results"][0]["status"] == "error"
     )
-    # Global diagnostics may contain warnings, echoed settings or documentation, never the cause.
-    message = results["results"][0]["message"]
-    assert type(message) is str and len(message) <= 16384
-    lines = [line.strip() for line in message.splitlines() if line.strip()]
-    if len(lines) == 2:
-        assert re.fullmatch(
-            r"(?:Runtime|Database) Error in model write_attempt \(models/write_attempt\.sql\)",
-            lines.pop(0),
-        )
-    assert len(lines) == 1
-    error = lines[0]
-    # Exact formats occur in the frozen ADBC2 libduckdb.so; actual dbt rendering remains a gate.
+    assert type(diagnostic) is str and len(diagnostic.encode()) <= 16384
+    info = json.loads(diagnostic)["info"]
+    assert info["invocation_id"] == manifest["metadata"]["invocation_id"]
+    assert (info["code"], info["name"], info["level"]) == ("1308", "DbDriverFailed", "error")
+    prefix = (
+        "[error] [DbDriverFailed (dbt1308)]: Failed to create schema 'sales' "
+        "in database 'captured' in remote for " + identity + ": "
+    )
+    assert type(info["msg"]) is str and info["msg"].startswith(prefix)
+    error = info["msg"][len(prefix) :]
+    assert results["results"][0]["message"] in {"Compilation Error", error}
     statement = (
-        r'(?:Invalid Input Error: )?Cannot execute statement of type "(?:CREATE|DROP|ALTER|INSERT|UPDATE|DELETE)" '
+        r'(?:Invalid Input Error: )?Cannot execute statement of type "(?:CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|EXECUTE)" '
         r'on database (?:"captured"|captured) which is attached in read-only mode!'
     )
     transaction = (
@@ -370,7 +373,7 @@ def validate_profile_denial(command, manifest, results, diagnostic):
 
 def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
     """Attempt table replacement via pinned dbt and the exact executor-produced v2 profile bytes."""
-    from executor_cases import run_command
+    from executor_cases import denial_event, run_command
 
     from dango.transformation import _dbt_telemetry_env
     from dango.transformation.executor_prepare import (
@@ -425,6 +428,8 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
                 str(target),
                 "--log-path",
                 str(work / "captured-write-logs"),
+                "--log-format",
+                "json",
                 "--select",
                 "write_attempt",
                 "--no-manage-state",
@@ -438,13 +443,12 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
             },
         )
     runtime.verify()
-    diagnostic = "\n".join(
-        (work / "evidence/captured-write-probe" / name).read_text()
+    streams = {
+        name: (work / "evidence/captured-write-probe" / name).read_bytes().decode()
         for name in ("stdout.log", "stderr.log")
-    )
+    }
+    diagnostic = "\n".join(streams.values())
     diagnostic = diagnostic.replace(rig.native.credential["password"], "[REDACTED]")
-    position = max(diagnostic.lower().find("read-only"), diagnostic.lower().find("read only"), 0)
-    diagnostic = diagnostic[max(0, position - 1024) : position + 3072]
     (work / "evidence/captured-profile-diagnostic.txt").write_text(diagnostic[:16384])
     manifest = json.loads((target / "manifest.json").read_bytes())
     results = json.loads((target / "run_results.json").read_bytes())
@@ -458,6 +462,9 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
         assert rig.native.credential["password"].encode() not in content
         (evidence / name).write_bytes(content)
         hashes[name] = hashlib.sha256(content).hexdigest()
+    assert all(rig.native.credential["password"] not in text for text in streams.values())
+    diagnostic = denial_event(command, streams)
+    (work / "evidence/captured-profile-diagnostic.txt").write_text(diagnostic)
     model_error = validate_profile_denial(command, manifest, results, diagnostic)
     assert rig.native.metadata(binding) == before
     with rig.allocator.attach(context, binding, read_only=True) as connection:
@@ -471,7 +478,8 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
         "status": "PASS_PINNED_DBT_CAPTURED_READ_ONLY",
         "profile_sha256": digest,
         "command": command,
-        "diagnostic": diagnostic[:16384],
+        "diagnostic": diagnostic,
+        "streams": streams,
         "model_error": model_error,
         "artifacts": hashes,
         "native_invocation_id": manifest["metadata"]["invocation_id"],
@@ -479,7 +487,10 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
         "finance_total": 7,
         "metadata_unchanged": True,
     }
-    (work / "evidence/captured-profile-denial.json").write_text(json.dumps(value))
+    raw_receipt = json.dumps(value).encode()
+    metadata = sum(path.stat().st_size for path in (work / "evidence").rglob("*.json"))
+    assert metadata + len(raw_receipt) <= command["budget"]["metadata"] == 8388608
+    (work / "evidence/captured-profile-denial.json").write_bytes(raw_receipt)
     release_pins(services, context, pins)
     rig.finish(context)
     return value
