@@ -192,7 +192,8 @@ def test_spaces_restore_writes_project_files_as_service_user(tmp_path: Path) -> 
 
     _assert_project_copies_as_dango(shim_dir, project, expected_min=4)
     copied_to = [dest for _, dest in cp_log(shim_dir)]
-    assert any(dest.endswith(".dango/metabase.yml") for dest in copied_to)
+    # copied next to itself, then renamed into place
+    assert any(dest.endswith(".dango/metabase.yml.restore-tmp") for dest in copied_to)
     assert (project / "data").is_symlink()
     assert (volume / "warehouse.duckdb").read_bytes() == b"archive-warehouse"
     assert "http://x" in (project / ".dango" / "metabase.yml").read_text()
