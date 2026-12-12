@@ -671,6 +671,7 @@ tests:
     - test_notebooks_acl_runs_with_a_relative_path_entry
     - test_pushed_directories_leave_out_fifos_and_keep_regular_files_and_links
     - test_quiesce_removes_a_planted_link_inside_config_without_touching_its_target
+    - test_quiesce_removes_crontabs_at_jobs_and_linger_for_both_runners
     - test_quiesce_removes_user_units_and_autostart_without_following_links
     - test_restore_from_spaces_tells_the_user_when_permissions_were_not_reapplied
     - test_service_user_scripts_drop_relative_and_empty_path_entries
