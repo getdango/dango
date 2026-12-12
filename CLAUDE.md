@@ -443,6 +443,8 @@ ruff format --check dango/
 mypy dango/
 ```
 
+**Local test limits** (`tests/local_limits.py`; none apply when `CI` is set): pytest-xdist is capped at 3 workers; more than 3000 selected tests are refused unless `DANGO_FULL_TESTS=1` (run the related test files, or the whole suite in CI with `gh workflow run CI --ref <branch>`); only one run of more than 500 tests per machine at a time; `tmp_path` directories are kept only for failed tests of the last run.
+
 ### Git Workflow
 
 **Integration branch:** during a release cycle, feature branches are created off that cycle's integration branch (e.g. `v1.0.13`) and PRs target it, NOT `main`. Your session prompt or task file names the exact base branch — follow it, not the general pattern below.
