@@ -128,18 +128,26 @@ class TestBothStreamsAreRead:
 @pytest.mark.unit
 class TestTimeoutAndDecodingUnchanged:
     def test_stderr_may_be_quiet_longer_than_timeout_while_stdout_is_busy(self):
+        timeout = 3.0
+        interval = 0.1  # 30x margin: a stall must last 3 s on a loaded runner to trip
+        sent: list[int] = []
+
         def script(channel: Any) -> None:
             channel.sendall_stderr(b"first ")
-            for _ in range(8):
-                time.sleep(0.25)
+            quiet_since = time.monotonic()
+            # Keep stdout busy until stderr has been quiet for longer than the timeout.
+            while time.monotonic() - quiet_since <= timeout * 1.2:
+                time.sleep(interval)
                 channel.sendall(b".")
+                sent.append(1)
             channel.sendall_stderr(b"second")
             _finish(channel)
 
         with _remote(script) as ssh:
-            result = ssh.exec_command("sync", timeout=1)
+            result = ssh.exec_command("sync", timeout=timeout)
 
-        assert result.stdout == "." * 8
+        assert len(sent) >= int(timeout / interval)
+        assert result.stdout == "." * len(sent)
         assert result.stderr == "first second"
 
     @pytest.mark.parametrize("stderr_busy", [False, True])
