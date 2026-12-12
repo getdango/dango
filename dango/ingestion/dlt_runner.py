@@ -1850,10 +1850,15 @@ class DltPipelineRunner:
 
         The packages are this run's by the load ids its extract made (*this_run*), deleted by id;
         an older waiting package (and the state matching it) stays. An empty set: the extract made
-        none. None (unknown: dlt could not say, and listing failed too), or a failed delete: nothing
-        more is dropped and the new state is kept, since they match.
+        none. No state backup (nothing to put back), None (unknown: dlt could not say, and listing
+        failed too), or a failed delete: nothing more is dropped and the new state is kept, since
+        they match; the next sync loads the rows once.
         """
-        if this_run is None or (this_run and not _drop_packages_of_this_run(pipeline, this_run)):
+        if (
+            state_backup is None
+            or this_run is None
+            or (this_run and not _drop_packages_of_this_run(pipeline, this_run))
+        ):
             self._cleanup_state_backup(state_backup)
             return
         self._restore_dlt_state(state_backup)
@@ -2511,9 +2516,9 @@ class DltPipelineRunner:
                         with interrupts_stay_interrupts():
                             made.extract(pipeline, partial_source)
                             partial_norm = pipeline.normalize()
-                        self._run_load.normalized(_waiting_of(pipeline, made.ids))
                         # this run's packages: the retry's, and the first extract's if it made any
                         this_run = _ids_or_listing(made, pipeline, waiting_before)
+                        self._run_load.normalized(_waiting_of(pipeline, this_run))
                         # This retry has no check of its own: count under the lock, every time
                         retry_check = (
                             partial(
@@ -4135,14 +4140,19 @@ Need help? Visit: https://github.com/getdango/dango/issues
             return None
 
         # Create backup with timestamp
-        timestamp = _backup_stamp()
-        backup_dir = pipeline_state_dir.parent / f"{pipeline_name}_backup_{timestamp}"
-
         # Only pipeline state and schemas are needed to restore. load/ and normalize/
         # hold the row data of extracted/loaded packages and must not be duplicated.
         try:
-            backup_dir.mkdir(mode=0o700)
-        except OSError as e:  # e.g. a backup from the same second already exists
+            try:
+                backup_dir = pipeline_state_dir.parent / f"{pipeline_name}_backup_{_backup_stamp()}"
+                backup_dir.mkdir(mode=0o700)
+            except FileExistsError:
+                # Another run's folder from this second (one killed mid-sync leaves it): take the
+                # next second's name. The folder is not ours, so it is left alone.
+                time.sleep(1.0 - datetime.now().microsecond / 1_000_000)
+                backup_dir = pipeline_state_dir.parent / f"{pipeline_name}_backup_{_backup_stamp()}"
+                backup_dir.mkdir(mode=0o700)
+        except OSError as e:  # without a backup, a refused run keeps its package and state
             console.print(f"  [dim]⚠️  Could not backup state: {self._rich_err(e)}[/dim]")
             return None
         try:
