@@ -433,6 +433,11 @@ def _ids_or_listing(
     return after - waiting_before
 
 
+def _backup_stamp() -> str:
+    """The time part of a state backup folder's name: ``YYYYmmdd_HHMMSS``."""
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
 def _checked_pipeline_dir(pipeline_name: str) -> Path:
     """Working dir of *pipeline_name*; ``ValueError`` if it is not a single path component."""
     from dango.utils.safe_names import contained_child, reject_backup_shaped_name
@@ -4130,7 +4135,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             return None
 
         # Create backup with timestamp
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _backup_stamp()
         backup_dir = pipeline_state_dir.parent / f"{pipeline_name}_backup_{timestamp}"
 
         # Only pipeline state and schemas are needed to restore. load/ and normalize/

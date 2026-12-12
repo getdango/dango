@@ -18,7 +18,7 @@ import pytest
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.custom_dataset_projects import ids_in, plant, tables_by_schema
 from tests.factories.dlt_state_projects import isolate_home, project, write_sources
-from tests.factories.empty_guard_runs import sync
+from tests.factories.empty_guard_runs import extract_setup_fails_once, sync
 from tests.factories.full_refresh_runs import (
     METHODS,
     entry_of,
@@ -172,6 +172,28 @@ class TestAMergeSyncIsRefused:
         assert merge(root, method, rows={"a": 6})["success_sources"] == ["a"]
 
         assert ids_in(root, "raw_a") == [1, 2, 3, 4, 5, 6]
+
+    def test_when_this_runs_packages_are_unknown_they_and_their_state_stay(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        """dlt cannot say the ids and the listing fails: restoring the old state while the
+        package stays would load rows 4-6 twice."""
+        root = project(tmp_path, "p", entry_of(method, "a"))
+        assert merge(root, method, rows={"a": 3})["success_sources"] == ["a"]
+        plant(root, "raw_a_staging", ["mine"])
+        with (
+            extract_setup_fails_once(),
+            patch("dango.ingestion.dlt_runner._listed", return_value=None),
+            patch("dango.ingestion.dlt_runner.time.sleep"),
+        ):
+            assert_refused(merge(root, method, rows={"a": 6}))
+        assert len(pending()) == 1
+        assert last_values() == [6]  # the state that matches the kept package
+        drop(root)
+
+        assert merge(root, method, rows={"a": 6})["success_sources"] == ["a"]
+
+        assert ids_in(root, "raw_a") == [1, 2, 3, 4, 5, 6]  # each once
 
     def test_without_a_state_backup_the_extracted_rows_are_kept(
         self, tmp_path: Path, method: str

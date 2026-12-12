@@ -7,7 +7,6 @@ the package stays would load the same append rows twice. Real dlt and DuckDB, bo
 
 from __future__ import annotations
 
-import importlib
 from typing import Any
 from unittest.mock import patch
 
@@ -16,12 +15,11 @@ import pytest
 
 from dango.ingestion import dlt_runner
 from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE, DltPipelineRunner
-from tests.factories.empty_guard_runs import METHODS, ids, sync
+from tests.factories.empty_guard_runs import METHODS, extract_setup_fails_once, ids, sync
 
 pytestmark = pytest.mark.unit
 
 NAME = "wr"
-_pipeline_module = importlib.import_module("dlt.pipeline.pipeline")
 _real_normalize = dlt.Pipeline.normalize
 
 
@@ -58,20 +56,6 @@ def pending() -> list[str]:
     return sorted(
         [*pipeline.list_extracted_load_packages(), *pipeline.list_normalized_load_packages()]
     )
-
-
-def extract_setup_fails_once() -> Any:
-    """dlt's `Extract()` set-up (before dlt's try: no PipelineStepFailed, no ids) raises once."""
-    real = _pipeline_module.Extract
-    calls: list[int] = []
-
-    def factory(*args: Any, **kwargs: Any) -> Any:
-        if not calls:
-            calls.append(1)
-            raise PermissionError("sharing violation")
-        return real(*args, **kwargs)
-
-    return patch.object(_pipeline_module, "Extract", factory)
 
 
 def state_save_fails_once() -> Any:
@@ -169,3 +153,53 @@ def test_an_older_package_stays_when_a_source_error_is_retried_then_refused(
     assert later["status"] == "success", later.get("error")
     assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6, 7]
     assert ids(runner, NAME, "dims") == [7, 8]
+
+
+def older_package(runner: DltPipelineRunner, method: str) -> list[str]:
+    """Ctrl+C right after normalize leaves an older package (facts 4 and 5) waiting."""
+
+    def interrupted(self: Any, *args: Any, **kwargs: Any) -> Any:
+        _real_normalize(self, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    with patch.object(dlt.Pipeline, "normalize", interrupted):
+        assert sync(runner, method, NAME, shop([4], facts=5))["status"] == "interrupted"
+    older = pending()
+    assert len(older) == 1
+    return older
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_older_package_stays_when_ids_are_unknown_then_refused(
+    tmp_path: Any, method: str
+) -> None:
+    """The listing that stands in for unknown ids counts only what appeared since the extract
+    began: the older package is not this run's and must not be dropped."""
+    runner = seeded(tmp_path, method)
+    older = older_package(runner, method)
+
+    with extract_setup_fails_once():
+        result = sync(runner, method, NAME, shop([], facts=6))
+
+    assert result.get("error_type") == EMPTY_REPLACE_PROTECTION_ERROR_TYPE, result
+    assert pending() == older
+    later = sync(runner, method, NAME, shop([7, 8], facts=7))
+    assert later["status"] == "success", later.get("error")
+    assert ids(runner, NAME, "facts") == [1, 2, 3, 4, 5, 6, 7]
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_unknown_ids_and_no_listing_keep_the_package_and_the_state(
+    tmp_path: Any, method: str
+) -> None:
+    """Ids unknown and the listing fails too: nothing is dropped and the new state stays."""
+    runner = seeded(tmp_path, method)
+    with (
+        extract_setup_fails_once(),
+        patch.object(dlt_runner, "_listed", return_value=None),
+    ):
+        result = sync(runner, method, NAME, shop([], facts=5))
+
+    assert result.get("error_type") == EMPTY_REPLACE_PROTECTION_ERROR_TYPE, result
+    assert len(pending()) == 1
+    next_sync_loads_each_row_once(runner, method)
