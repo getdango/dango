@@ -471,6 +471,15 @@ gh api repos/getdango/dango/pulls/NUMBER/update-branch -X PUT
 gh api repos/getdango/dango/git/refs/heads/feat/<task-name> -X DELETE
 ```
 
+### CI test tiers
+
+Tests are cheap on pull requests and complete in the merge queue (rule at the top of `.github/workflows/ci.yml`, enforced by `tests/unit/test_ci_sharding.py`):
+
+- **Pull request:** sharded tests run for Python 3.12 only. `Test (Python 3.11)` and `Test (Python 3.13)` still report, as a job that passes with the note "runs in the merge queue". `Test (Windows, Python 3.12)` (3 shards) runs on every non-draft PR, so Windows bugs surface before the queue; the queue only has to catch combination failures. Draft PRs skip every job and run them on `ready_for_review`.
+- **Merge queue (`merge_group`):** the full matrix: Python 3.11, 3.12, 3.13 sharded, plus Windows always.
+- **Push to an integration branch:** tests do not rerun; the merge queue already tested that commit. Nightly schedule runs are unchanged.
+- **Run the full matrix on demand** (e.g. before queueing a risky change): `gh workflow run ci.yml --ref <your-branch>` (or Actions > CI > Run workflow); `workflow_dispatch` runs the same full matrix as the merge queue.
+
 ### Pre-commit hooks
 
 Pre-commit hooks run automatically on `git commit`. The local hooks (`language: system`) use whatever `python3` is in your PATH.
