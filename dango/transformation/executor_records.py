@@ -75,16 +75,8 @@ class InstalledFile(Record):
                     raise ArtifactError("artifact_binding_mismatch")
                 digest = hashlib.sha256(stream.read()).hexdigest()
                 after = os.fstat(stream.fileno())
-            fields = (
-                "st_dev",
-                "st_ino",
-                "st_uid",
-                "st_gid",
-                "st_mode",
-                "st_size",
-                "st_mtime_ns",
-                "st_ctime_ns",
-            )
+            identity = ("st_dev", "st_ino", "st_uid", "st_gid", "st_mode")
+            fields = (*identity, "st_size", "st_mtime_ns", "st_ctime_ns")
             if any(getattr(before, key) != getattr(after, key) for key in fields):
                 raise ArtifactError("artifact_binding_mismatch")
             return cls(
@@ -151,21 +143,34 @@ class InstalledRuntime(Record):
             or self.fixture_sha256 != FIXTURE_HASH
         ):
             raise ValueError("artifact_invalid")
-        paths = [v.path for v in self.files()]
-        if len(set(paths)) != len(paths):
+        if len({v.path for v in self.files()}) != len(self.files()):
             raise ValueError("artifact_invalid")
         return self
 
     def files(self) -> tuple[InstalledFile, ...]:
         """Enumerate all distinct launch and native dependency bytes for revalidation."""
-        return (
-            self.launcher,
-            *self.payload,
-            self.interpreter,
-            self.adbc_manifest,
-            self.adbc_library,
-            *self.extensions,
-        )
+        tools = (self.launcher, *self.payload, self.interpreter)
+        return (*tools, self.adbc_manifest, self.adbc_library, *self.extensions)
+
+    def child_home(self, home: Path) -> str:
+        """Bind a fresh private home to the verified runtime's existing extension cache."""
+        self.verify()
+        root = Path(self.extensions[0].path).parent
+        names = {Path(value.path).name for value in self.extensions}
+        if (
+            home.resolve(strict=True) != home
+            or names != {"ducklake.duckdb_extension", "postgres_scanner.duckdb_extension"}
+            or any(
+                (root / "v2.0.0/linux_amd64" / Path(value.path).name).resolve(strict=True)
+                != Path(value.path)
+                for value in self.extensions
+            )
+        ):
+            raise ArtifactError("artifact_binding_mismatch")
+        cache = home / ".duckdb"
+        cache.mkdir(mode=0o700)
+        (cache / "extensions").symlink_to(root)
+        return str(home)
 
     def verify(self) -> None:
         """Recheck every installed file before process creation, without PATH discovery."""

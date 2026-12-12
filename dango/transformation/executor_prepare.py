@@ -366,7 +366,7 @@ def prepare_invocation(
 
     if {"profiles.yml", "catalogs.yml"} & files.keys() or plan.command != "build":
         raise ArtifactError("artifact_unsupported")
-    environment["HOME"] = str(private_directory(directory, ("home",)))
+    environment["HOME"] = runtime.child_home(private_directory(directory, ("home",)))
     stage = private_directory(directory, ("project",))
     inventory = stage_project(stage, files)
     native_catalog_recipe(stage, None, None, {})

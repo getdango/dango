@@ -434,7 +434,7 @@ def captured_profile_denial(rig, work, runtime, workspace, inputs, execution):
             {
                 **_dbt_telemetry_env(),
                 **runtime.environment,
-                "HOME": str(private_directory(work, ("captured-write-home",))),
+                "HOME": runtime.child_home(private_directory(work, ("captured-write-home",))),
             },
         )
     runtime.verify()
