@@ -34,6 +34,7 @@ from dango.ingestion.sources.setup_schema import (
 )
 from dango.ingestion.sources.setup_service import _dotenv_has, prepare_source_directory
 from dango.logging import get_logger
+from dango.utils.paths import is_inside
 
 logger = get_logger(__name__)
 
@@ -302,8 +303,7 @@ def _update_source_locked(
         st in ("csv", "local_files") and "directory" in params and "directory" in final
     )
     if directory_changed:
-        root = project_root.resolve()
-        if not (root / str(final["directory"])).resolve().is_relative_to(root):
+        if not is_inside(project_root, str(final["directory"])):
             errors.append(f"directory '{final['directory']}' must be inside the project")
 
     new["generic_config" if st not in DataSource.model_fields else st] = final

@@ -5,6 +5,7 @@ Generic process utilities shared by platform/ and cli/.
 
 import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,6 +121,41 @@ def ensure_std_fds() -> None:
             os.open(os.devnull, os.O_RDWR)
 
 
+if sys.platform == "win32":
+    import _winapi
+
+    _SYNCHRONIZE = 0x00100000
+    _WAIT_OBJECT_0 = 0
+
+    def _ended_but_listed(pid: int) -> bool:
+        """True when Windows says the process with this PID has ended.
+
+        psutil on Windows counts a process as existing while its PID is still listed, even
+        when its exit code says it has ended (``psutil_check_phandle``, and ``pid_exists`` falls
+        back to the PID list): a process that has ended stays listed for as long as any
+        process keeps a handle to it, and for a moment after it ends. The process object is
+        signalled once the process has ended, so a zero-timeout wait on it is Windows' own
+        answer. When the process cannot be opened (gone since psutil looked, or access denied),
+        psutil's answer stands: the next probe sees a gone PID as gone.
+        """
+        try:
+            handle = _winapi.OpenProcess(_SYNCHRONIZE, False, pid)
+        except OSError:
+            return False
+        try:
+            return bool(_winapi.WaitForSingleObject(handle, 0) == _WAIT_OBJECT_0)
+        except OSError:
+            return False
+        finally:
+            _winapi.CloseHandle(handle)
+
+else:
+
+    def _ended_but_listed(pid: int) -> bool:
+        """Windows only (see the Windows version); elsewhere psutil's answer stands."""
+        return False
+
+
 def pid_alive(pid: int) -> bool:
     """Return True if a process with this PID exists (cross-platform liveness probe).
 
@@ -127,10 +163,12 @@ def pid_alive(pid: int) -> bool:
     ``psutil.pid_exists``. Semantics match the POSIX ``os.kill(pid, 0)`` probe where they are
     deliberate: a zombie counts as alive (the PID still exists until reaped), and a process we
     may not signal (EPERM, another user's) counts as alive. A PID that is out of range is dead.
+    On Windows, where nothing is left to reap, a process Windows reports as ended is dead even
+    while psutil still lists its PID (see ``_ended_but_listed``).
     Does not verify identity: use :func:`is_process_running` with a recorded start time for that.
     """
     try:
-        return psutil.pid_exists(pid)
+        return psutil.pid_exists(pid) and not _ended_but_listed(pid)
     except (ValueError, OverflowError):
         return False
 
@@ -149,7 +187,8 @@ def is_process_running(pid: int, expected_start_time: float | None = None) -> bo
     expected_start_time is provided, this compares it against the live process's
     psutil.Process(pid).create_time(); a mismatch means the PID was reused and the
     originally-tracked process is gone, so this returns False even though *some*
-    process currently holds that PID number.
+    process currently holds that PID number. A process Windows reports as ended is not
+    running, even while psutil still lists it (see ``_ended_but_listed``).
 
     Args:
         pid: Process ID
@@ -163,7 +202,7 @@ def is_process_running(pid: int, expected_start_time: float | None = None) -> bo
         identity matches).
     """
     try:
-        if not psutil.pid_exists(pid):
+        if not psutil.pid_exists(pid) or _ended_but_listed(pid):
             return False
         if expected_start_time is None:
             return True

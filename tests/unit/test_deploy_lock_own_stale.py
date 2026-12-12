@@ -138,6 +138,31 @@ def test_a_dead_push_whose_server_step_still_runs_is_not_taken_over(tmp_path: Pa
     assert any("earlier push from this computer did not finish" in w for w in result.warnings)
 
 
+def test_a_push_that_windows_reports_ended_is_taken_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """psutil on Windows can still list a push process that has ended (same PID and start
+    time); Windows' own answer that it has ended counts, so the lock is taken over."""
+    from dango.utils import process
+
+    server = FakeServer()
+    _dead_push(server, tmp_path)
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        data = _lock(server)
+        data["client_pid"], data["client_started"] = child.pid, get_process_start_time(child.pid)
+        server.lock = json.dumps(data)
+        monkeypatch.setattr(process, "_ended_but_listed", lambda pid: pid == child.pid)
+
+        result = _deploy(server, tmp_path)
+    finally:
+        child.kill()
+        child.wait()
+
+    assert server.lock is None
+    assert any("earlier push from this computer did not finish" in w for w in result.warnings)
+
+
 def test_a_reused_process_id_counts_as_an_ended_push(tmp_path: Path) -> None:
     """The recorded PID is alive, but it started at another time: a different process has it."""
     import os
