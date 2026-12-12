@@ -50,6 +50,7 @@ def create_session(
     session_max_days: int = DEFAULT_SESSION_MAX_DAYS,
     is_partial: bool = False,
     partial_timeout_minutes: int = DEFAULT_PARTIAL_SESSION_TIMEOUT_MINUTES,
+    password_hash: str | None = None,
 ) -> tuple[str, Session]:
     """Create a new session and return ``(raw_token, session)``.
 
@@ -65,9 +66,15 @@ def create_session(
         is_partial: If ``True``, creates a short-lived partial session
             for 2FA intermediate state.
         partial_timeout_minutes: Lifetime for partial sessions in minutes.
+        password_hash: The user's password hash that the caller checked the password (or the
+            sign-in that led here) against. When given, the session is created only if it is
+            still the stored hash, in the same statement: a password reset in between wins.
 
     Returns:
         Tuple of ``(raw_token, Session)``.
+
+    Raises:
+        AuthenticationError: *password_hash* is no longer the user's password hash.
     """
     now = datetime.now(timezone.utc)
     raw_token = security.generate_session_token()
@@ -89,7 +96,12 @@ def create_session(
         ip_address=ip_address,
         user_agent=user_agent,
     )
-    db.create_session(db_path, session)
+    if password_hash is None:
+        db.create_session(db_path, session)
+    elif not db.create_session_if_password(db_path, session, password_hash):
+        from dango.exceptions import AuthenticationError
+
+        raise AuthenticationError("The password was just changed. Sign in again.")
     return raw_token, session
 
 

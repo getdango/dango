@@ -23,8 +23,21 @@ from dango.exceptions import UserExistsError, UserNotFoundError
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    """Open a SQLite connection with WAL mode and foreign keys enabled."""
-    conn = sqlite3.connect(str(db_path))
+    """Open the existing database with WAL mode and foreign keys enabled.
+
+    Never creates ``auth.db`` (``mode=rw``); only the migrations do. Callers check for the
+    file first, and a removal between that check and the open must not leave an empty
+    database behind. A missing file raises ``sqlite3.OperationalError``.
+    """
+    # absolute(), not resolve(): resolve() looks the file up, and on Windows a removal during
+    # that lookup leaves the \\?\ prefix on, which the UNC check below took for a share.
+    path = Path(db_path).absolute()
+    if str(path).startswith("\\\\?\\") and path.drive[5:6] == ":":  # \\?\C:\... is a local drive
+        path = type(path)(str(path)[4:])
+    if path.drive.startswith("\\\\"):  # UNC share: SQLite rejects a URI authority
+        conn = sqlite3.connect(str(path))
+    else:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -359,6 +372,45 @@ def create_session(db_path: Path, session: Session) -> Session:
     finally:
         conn.close()
     return session
+
+
+def create_session_if_password(db_path: Path, session: Session, password_hash: str) -> bool:
+    """Insert *session* only while the user's stored password hash is still *password_hash*.
+
+    One statement, so a password reset that commits between the caller's password check and
+    this insert makes it insert nothing (returns False) instead of a session the reset missed.
+    """
+    conn = _connect(db_path)
+    try:
+        cursor = conn.execute(
+            """
+            INSERT INTO sessions (
+                id, user_id, token_hash, is_active, is_partial,
+                created_at, expires_at, last_activity,
+                ip_address, user_agent
+            )
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ?)
+            """,
+            (
+                session.id,
+                session.user_id,
+                session.token_hash,
+                int(session.is_active),
+                int(session.is_partial),
+                session.created_at.isoformat(),
+                session.expires_at.isoformat(),
+                session.last_activity.isoformat(),
+                session.ip_address,
+                session.user_agent,
+                session.user_id,
+                password_hash,
+            ),
+        )
+        conn.commit()
+        return cursor.rowcount == 1
+    finally:
+        conn.close()
 
 
 def get_session_by_token(db_path: Path, token_hash: str) -> Session | None:

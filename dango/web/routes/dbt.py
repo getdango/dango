@@ -311,11 +311,16 @@ async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
 
 @router.get("/manifest.json")
 @router.get("/catalog.json")
-async def dbt_docs_assets(request: Request) -> Response:
+async def dbt_docs_assets(
+    request: Request,
+    user: User = Depends(require_permission("dbt.view")),
+) -> Response:
     """Proxy dbt docs JSON assets.
 
     dbt docs JavaScript loads these files using absolute paths,
-    so we need to proxy them from the nginx container.
+    so we need to proxy them from the nginx container. They hold model code and column
+    names, so they need ``dbt.view`` like the other dbt routes (with sign-in off, only a
+    local same-origin request passes).
     """
     dbt_docs_url = "http://localhost:8081"
     target_url = f"{dbt_docs_url}{request.url.path}"
@@ -340,11 +345,15 @@ async def dbt_docs_assets(request: Request) -> Response:
 
 @router.api_route("/dbt-docs/{path:path}", methods=["GET"])
 @router.api_route("/dbt-docs", methods=["GET"])
-async def dbt_docs_proxy(request: Request, path: str = "") -> Response:
+async def dbt_docs_proxy(
+    request: Request,
+    path: str = "",
+    user: User = Depends(require_permission("dbt.view")),
+) -> Response:
     """Reverse proxy for dbt docs with nav bar injection.
 
     Routes all requests to http://localhost:8081 and automatically
-    injects Dango nav bar into HTML responses.
+    injects Dango nav bar into HTML responses. Needs ``dbt.view`` (see ``dbt_docs_assets``).
     """
     dbt_docs_url = "http://localhost:8081"
 
