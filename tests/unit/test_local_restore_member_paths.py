@@ -223,8 +223,12 @@ def test_ordinary_names_are_accepted(name: str, windows: bool) -> None:
 
 
 @pytest.mark.parametrize("windows", [False, True])
-@pytest.mark.parametrize("name", ["data/..", "data/../x", "data/a/../../x", ".."])
+@pytest.mark.parametrize(
+    "name",
+    ["data/..", "data/../x", "data/a/../../x", "..", "data/.", "data/./x", "data//x", "data/x/"],
+)
 def test_dot_dot_is_refused_everywhere(name: str, windows: bool) -> None:
+    """``..`` points elsewhere; an empty or ``.`` part is another spelling of a path (round 2)."""
     from dango.cli.commands.local_backup_files import is_safe_member_path
 
     assert not is_safe_member_path(name, windows=windows)
@@ -238,7 +242,6 @@ def test_dot_dot_is_refused_everywhere(name: str, windows: bool) -> None:
         "C:",
         "C:x",
         "x:stream",
-        ".",
         "...",
         ".. ",
         "x.",

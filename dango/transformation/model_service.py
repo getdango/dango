@@ -30,8 +30,8 @@ from dango.transformation.model_docs import (
     upsert_model_docs,
     validate_column_entries,
 )
+from dango.transformation.model_snapshot import FileSnapshot
 from dango.transformation.model_sql import extract_refs, render_model_sql, validate_model_sql
-from dango.utils.atomic_files import write_bytes_atomic, write_text_atomic
 
 __all__ = [
     "CUSTOM_MODEL_LAYERS",
@@ -88,42 +88,6 @@ def parse_project(project_root: Path) -> tuple[bool, str]:
         return False, f"dbt parse could not run: {e}"
 
 
-class _Snapshot:
-    """Remembers prior bytes of files (None = absent) so a failed change can be undone."""
-
-    def __init__(self) -> None:
-        self._prior: dict[Path, bytes | None] = {}
-        self._written: dict[Path, bytes | None] = {}
-
-    def take(self, path: Path) -> None:
-        """Record path's current bytes (once)."""
-        if path not in self._prior:
-            self._prior[path] = path.read_bytes() if path.exists() else None
-
-    def note_written(self, path: Path) -> None:
-        """Record what path holds after this call's write."""
-        self._written[path] = path.read_bytes() if path.exists() else None
-
-    def restore(self) -> list[Path]:
-        """Put every recorded file back (delete files that did not exist).
-
-        A file that no longer holds what this call wrote was changed by another call: it is
-        left as it is, and returned.
-        """
-        left: list[Path] = []
-        for path, content in self._prior.items():
-            if path in self._written:
-                now = path.read_bytes() if path.exists() else None
-                if now != self._written[path]:
-                    left.append(path)
-                    continue
-            if content is None:
-                path.unlink(missing_ok=True)
-            else:
-                write_bytes_atomic(path, content)
-        return left
-
-
 def _check_upstream_exists(project_root: Path, upstream: list[str]) -> list[str]:
     known = (
         set(list_models(project_root))
@@ -149,16 +113,13 @@ def _apply(
     if parse:
         baseline_ok, _ = parse_project(project_root)
 
-    snap = _Snapshot()
-    snap.take(sql_path)
+    snap = FileSnapshot(project_root)
     docs_wanted = description is not None or bool(columns)
     # Only this model's entry is put back on failure: the file holds the other models too
     docs_memo = DocsMemo(project_root, layer, name) if docs_wanted else None
     try:
         if content is not None:
-            sql_path.parent.mkdir(parents=True, exist_ok=True)
-            write_text_atomic(sql_path, content)
-            snap.note_written(sql_path)
+            snap.write(sql_path, content)
             result.files_changed.append(rel_path(project_root, sql_path))
         if docs_wanted:
             with config_transaction(project_root):  # so the entry noted is the one written
