@@ -317,7 +317,13 @@ class ProjectInitializer:
         An exclusive create: a file (or a link, even a dangling one) another program saved
         meanwhile is never overwritten, and only a file this run created is recorded for the
         rollback (`init_rollback.CREATED_IF_MISSING`).
+
+        The `lexists` check comes first because Windows has no O_NOFOLLOW: there an exclusive
+        create follows a link to a missing file and creates that file. On POSIX the exclusive
+        create alone already refuses any link.
         """
+        if os.path.lexists(path):
+            return False
         try:
             handle = open(path, "x", encoding="utf-8", newline="\n")
         except FileExistsError:
