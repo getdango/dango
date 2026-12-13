@@ -423,7 +423,7 @@ def fill_file_keys(
                         f"{label} already has a column named {ROW_KEY} (any letter case) that "
                         "Dango did not fill. Dango records the file of each row in that column, "
                         "so nothing was changed and your column was kept as it is. Rename it "
-                        f"(ALTER TABLE {target} RENAME COLUMN {ROW_KEY} TO "
+                        f"(ALTER TABLE {target} RENAME COLUMN {quote_identifier(found[0])} TO "
                         f"{quote_identifier(ROW_KEY + '_kept')} on {_warehouse_file(conn)}), then "
                         "run the sync again."
                     )
