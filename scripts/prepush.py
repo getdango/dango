@@ -97,26 +97,89 @@ def build_steps(files: list[str]) -> list[tuple[str, list[str] | None, str]]:
     return s
 
 
-def run_tests(tests: list[str]) -> int:
-    """Run pytest -n 3 with isolated HOME, null keyring and a temp-dir lock."""
-    lock = Path(tempfile.gettempdir()) / "dango-prepush.lock"
+MAX_RUNS = 2  # machine-wide cap on concurrent prepush test runs
+CHUNK = 400  # max test files per pytest invocation
+WAIT_SECONDS = 1800  # bounded wait for a free slot
+STALE_SECONDS = 3600
+
+
+def _try_create(lock: Path) -> bool:
+    """Create the lock file exclusively; reclaim it once if it is stale."""
+    for _ in range(2):
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime <= STALE_SECONDS:
+                    return False
+                lock.unlink(missing_ok=True)
+            except OSError:
+                return False
+    return False
+
+
+def acquire_slot(
+    lock_dir: Path | None = None,
+    max_runs: int = MAX_RUNS,
+    wait: float = WAIT_SECONDS,
+    poll: float = 5.0,
+) -> Path | None:
+    """Take one of max_runs numbered lock files in the temp dir; None if none frees in time."""
+    base = lock_dir or Path(tempfile.gettempdir())
+    deadline = time.time() + wait
+    told = False
+    while True:
+        for i in range(max_runs):
+            lock = base / f"dango-prepush-{i}.lock"
+            if _try_create(lock):
+                return lock
+        if time.time() >= deadline:
+            return None
+        if not told:
+            print(f"waiting for a prepush test slot ({max_runs} max machine-wide)...", flush=True)
+            told = True
+        time.sleep(poll)
+
+
+def chunked(items: list[str], size: int | None = None) -> list[list[str]]:
+    """Split items into consecutive chunks of at most size (default CHUNK)."""
+    size = size or CHUNK
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def build_env(home: str, root: Path) -> dict[str, str]:
+    """Isolated HOME, null keyring, and PYTHONPATH pinned to this worktree root."""
+    env = {**os.environ, "HOME": home, "USERPROFILE": home}
+    env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+    old = os.environ.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(root) + (os.pathsep + old if old else "")
+    return env
+
+
+def run_tests(tests: list[str], root: Path | None = None) -> int:
+    """Run pytest -n 3 in chunks with isolated HOME; the slot lock caps machine load."""
+    root = root or Path(__file__).resolve().parents[1]
+    lock = acquire_slot()
+    if lock is None:
+        print(
+            f"no prepush test slot freed within {WAIT_SECONDS}s; remove stale dango-prepush-*.lock"
+        )
+        return 1
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        age = time.time() - lock.stat().st_mtime
-        if age < 3600:
-            print(f"another prepush/test run holds {lock}; remove it if stale")
-            return 1
-        lock.unlink()
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    try:
+        chunks = chunked(tests)
         with tempfile.TemporaryDirectory(prefix="prepush-home-") as home:
-            env = {**os.environ, "HOME": home, "USERPROFILE": home}
-            env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
-            cmd = [PY, "-m", "pytest", "-n", "3", "-q", *tests]
-            return subprocess.run(cmd, env=env).returncode
+            env = build_env(home, root)
+            for n, part in enumerate(chunks, 1):
+                print(f"tests chunk {n}/{len(chunks)}: {len(part)} files", flush=True)
+                rc = subprocess.run(
+                    [PY, "-m", "pytest", "-n", "3", "-q", *part], env=env, cwd=root
+                ).returncode
+                if rc:
+                    print(f"prepush FAILED in tests chunk {n}/{len(chunks)}")
+                    return rc
+        return 0
     finally:
-        os.close(fd)
         lock.unlink(missing_ok=True)
 
 
@@ -160,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"prepush FAILED at step '{name}'. Rerun: {shown}")
             return 1
     if windows_sensitive(args.base, files):
-        print("Windows-sensitive change: mark the PR ready only after the Windows CI run is green")
+        print("Windows-sensitive change: mark the PR ready only after its Windows CI run is green")
     print(f"prepush OK: {len(files)} files, {len(tests)} tests")
     return 0
 

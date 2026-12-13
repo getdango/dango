@@ -4,6 +4,7 @@ Tests for scripts/prepush.py: changed-file listing, module-to-test mapping, step
 """
 
 import importlib.util
+import os
 import subprocess
 from pathlib import Path
 
@@ -102,3 +103,59 @@ def test_stops_at_first_failure(
     assert prepush.main(["--base", "base"]) == 1
     assert len(ran) == 2
     assert "FAILED at step 'ruff format'" in capsys.readouterr().out
+
+
+def test_chunked_splits_at_size() -> None:
+    items = [f"t{i}" for i in range(9)]
+    assert prepush.chunked(items, 4) == [items[:4], items[4:8], items[8:]]
+    assert prepush.chunked([], 4) == []
+    assert len(prepush.chunked([str(i) for i in range(3834)])) == 10
+
+
+def test_slots_count_up_to_max_then_time_out(tmp_path: Path) -> None:
+    a = prepush.acquire_slot(tmp_path, max_runs=2, wait=0)
+    b = prepush.acquire_slot(tmp_path, max_runs=2, wait=0)
+    assert a and b and a != b
+    assert prepush.acquire_slot(tmp_path, max_runs=2, wait=0, poll=0) is None
+    a.unlink()
+    assert prepush.acquire_slot(tmp_path, max_runs=2, wait=0) == a
+
+
+def test_stale_slot_is_reclaimed(tmp_path: Path) -> None:
+    lock = tmp_path / "dango-prepush-0.lock"
+    lock.write_text("")
+    old = lock.stat().st_mtime - prepush.STALE_SECONDS - 10
+    os.utime(lock, (old, old))
+    assert prepush.acquire_slot(tmp_path, max_runs=1, wait=0) == lock
+
+
+def test_build_env_pins_pythonpath_and_isolates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("PYTHONPATH", "/other")
+    env = prepush.build_env("/h", tmp_path)
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(tmp_path), "/other"]
+    assert env["HOME"] == "/h"
+    assert env["PYTHON_KEYRING_BACKEND"].endswith("null.Keyring")
+
+
+def test_run_tests_chunks_and_reports_failing_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(prepush, "CHUNK", 2)
+    monkeypatch.setattr(prepush, "acquire_slot", lambda: tmp_path / "lock")
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(
+        cmd: list[str], env: dict[str, str], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((cmd, env))
+        return subprocess.CompletedProcess(cmd, 1 if len(calls) == 2 else 0)
+
+    monkeypatch.setattr(prepush.subprocess, "run", fake_run)
+    assert prepush.run_tests(["a", "b", "c", "d", "e"], tmp_path) == 1
+    assert [c[0][-2:] for c in calls] == [["a", "b"], ["c", "d"]]
+    assert all(c[1]["PYTHONPATH"].startswith(str(tmp_path)) for c in calls)
+    assert "tests chunk 2/3" in capsys.readouterr().out
