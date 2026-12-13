@@ -44,7 +44,9 @@ def moved_source_refusal(
     dataset's `_dlt_pipeline_state` records this pipeline, and a table it wrote is still there,
     those rows are the only copy of its history: a plain sync continues from the saved position into
     the new dataset, and a replace or full refresh of the other source would then remove them.
-    `dango sync <source> --full-refresh` loads the history into the new dataset first.
+    `dango sync <source> --full-refresh` loads the history into the new dataset first. Sources
+    that share one pipeline name (a `dango validate` warning) share its saved state too, so the
+    dataset another of them loads into is not an old one.
     """
     old, tables = saved
     if old is None or not tables:
@@ -57,6 +59,13 @@ def moved_source_refusal(
     except Exception:
         configured = []
     everyone = [*given, *configured]
+    if any(
+        other.name != source_name
+        and (pipeline_name_of(other) or "").casefold() == pipeline_name.casefold()
+        and old.casefold() in schemas_of(other)
+        for other in everyone
+    ):
+        return None  # another source of this pipeline loads there: the saved state is its too
     sharers = sorted(
         {
             other.name
