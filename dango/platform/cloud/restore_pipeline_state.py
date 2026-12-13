@@ -50,9 +50,11 @@ def set_aside_pipeline_state(
 ) -> list[Path]:
     """Move the local dlt state of pipelines *names* aside, next to themselves.
 
-    dlt keeps it in ``<DLT_DATA_DIR or ~>/.dlt/pipelines/<name>``, a directory shared by
-    every project on the machine, so only these pipelines are touched (links are renamed,
-    never followed).  A restored warehouse older than that state would otherwise never
+    Dango keeps it in the project's ``.dlt/pipelines/<name>`` (pass that as *extra_root*); with
+    ``DLT_DATA_DIR`` set, in ``$DLT_DATA_DIR/pipelines/<name>`` too, which may be shared by other
+    projects, so only these pipelines are touched (links are renamed, never followed). dlt's
+    machine-wide folder, where Dango 1.0.14 kept state, is never touched without ``DLT_DATA_DIR``:
+    it is no longer this project's.  A restored warehouse older than that state would otherwise never
     reload the rows loaded in between.  Dango does not rebuild the state from the
     warehouse, so the next sync starts from the beginning and append-type sources can load
     duplicate rows (:data:`DUPLICATE_ROWS_WARNING`).  The target is
@@ -62,9 +64,9 @@ def set_aside_pipeline_state(
     environment).  Each ``(old, new)`` pair is added to *journal* before its rename, so a caller
     interrupted here can still tell what moved.  Returns the new locations.
     """
-    from dango.ingestion.dlt_runner import _dlt_pipelines_dir
+    from dango.ingestion.pipeline_home import machine_pipelines_dir, operator_data_dir
 
-    roots = [_dlt_pipelines_dir()]
+    roots = [machine_pipelines_dir()] if operator_data_dir() else []
     if extra_root is not None and extra_root not in roots:
         roots.append(extra_root)
     stamp = time.strftime("%Y%m%d-%H%M%S")

@@ -118,7 +118,7 @@ def test_a_default_and_a_custom_source_are_both_kept_and_only_the_removed_one_is
     assert "Dropped raw_custom.events" in result.output
     assert "raw_custom" not in tables_by_schema(root)
     assert ids_in(root, "raw_a") == upto(5)
-    assert pipeline_dirs() == ["a"]
+    assert pipeline_dirs(root) == ["a"]
 
 
 def test_removing_a_custom_dataset_source_then_cleaning_drops_its_tables_and_state(
@@ -134,7 +134,7 @@ def test_removing_a_custom_dataset_source_then_cleaning_drops_its_tables_and_sta
 
     assert result.exit_code == 0, result.output
     assert "raw_custom" not in tables_by_schema(root)
-    assert pipeline_dirs() == ["a"]
+    assert pipeline_dirs(root) == ["a"]
 
 
 def test_a_disabled_source_is_still_configured(
@@ -163,7 +163,7 @@ def test_default_named_sources_behave_as_before(
     assert result.exit_code == 0, result.output
     assert tables_by_schema(root).keys() >= {"raw_kept"}
     assert "raw_gone" not in tables_by_schema(root)
-    assert pipeline_dirs() == ["kept"]
+    assert pipeline_dirs(root) == ["kept"]
 
 
 def test_the_mcp_orphan_report_uses_the_same_ownership(

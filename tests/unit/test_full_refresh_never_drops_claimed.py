@@ -26,7 +26,7 @@ from tests.factories.full_refresh_runs import (
 )
 from tests.factories.run_sync_runs import file_entry
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("machine_wide_dlt_state")]
 
 STAGING = "raw_a_fullrefresh_staging"
 INTERNAL = "raw_a_fullrefresh_staging_staging"

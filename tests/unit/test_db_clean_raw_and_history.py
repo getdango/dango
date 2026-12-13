@@ -201,7 +201,7 @@ def test_a_removed_raw_dataset_source_can_be_added_back_after_clean(
     output = cleaned(root, monkeypatch)
 
     assert raw_tables(root)["raw"] == before
-    assert pipeline_dirs() == ["b"]  # the data stays, so its cursor stays
+    assert pipeline_dirs(root) == ["b"]  # the data stays, so its cursor stays
     assert "Dropped raw." not in output
     assert "a later 'dango db clean'" not in output
     assert "Kept raw.events: dlt's record in raw stays" in output
@@ -358,7 +358,7 @@ def test_an_interrupted_clean_drops_nothing(
     assert "Dropped" not in result.output
     assert "Removed" not in result.output
     assert raw_tables(root) == before
-    assert pipeline_dirs() == ["b"]
+    assert pipeline_dirs(root) == ["b"]
     default_added_again(root)
 
 
@@ -397,7 +397,7 @@ def test_a_failed_drop_keeps_its_whole_schema_and_the_rest_is_still_cleaned(
     assert "Dropped raw_files.files" in result.output
     assert history(root) == {}
     assert "Removed 1/5 orphaned table(s)" in result.output
-    assert pipeline_dirs() == ["b"]
+    assert pipeline_dirs(root) == ["b"]
     default_added_again(root)
 
 

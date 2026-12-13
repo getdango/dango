@@ -36,7 +36,7 @@ def _project(
     home = tmp_path / "home"
     isolate_home(monkeypatch, home)
     monkeypatch.delenv("DANGO_CLOUD_MODE", raising=False)
-    pipelines = home / ".dlt" / "pipelines"
+    pipelines = tmp_path / "project" / ".dlt" / "pipelines"  # the project's own (1.0.15)
     for name in names:
         (pipelines / name).mkdir(parents=True)
         (pipelines / name / "state.json").write_text(name, encoding="utf-8")

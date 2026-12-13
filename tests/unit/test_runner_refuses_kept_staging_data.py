@@ -29,7 +29,7 @@ from tests.factories.full_refresh_runs import (
 )
 from tests.factories.refresh_cursor_runs import events, source
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("machine_wide_dlt_state")]
 
 ONE_TO_FIVE = [1, 2, 3, 4, 5]
 ONE_TO_NINE = list(range(1, 10))

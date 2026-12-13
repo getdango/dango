@@ -17,6 +17,7 @@ import click
 from rich.markup import escape
 
 from dango.cli import console
+from dango.ingestion.pipeline_home import adopt_machine_state
 from dango.platform.cloud.backup import (
     BACKUP_DIRS,
     BACKUP_FILES,
@@ -180,7 +181,7 @@ def reset_state_for_restored_warehouse(
             "[yellow]Warning:[/yellow] The restored sources.yml could not be loaded; "
             "resetting dlt state for the sources the project had before the restore."
         )
-    extra_root = project_root / ".dlt" / "pipelines" if on_server else None
+    extra_root = project_root / ".dlt" / "pipelines"  # the project's own (and the server's)
     moved: list[Path] = list(already_moved or [])
     failed: list[tuple[str, Exception]] = []
     for name in sorted(set(live_pipelines + (restored or []))):
@@ -250,7 +251,14 @@ class RestoreState:
         return self.warehouse
 
     def begin(self) -> None:
-        """Before the first file of a restore that brings back the warehouse (raises OSError)."""
+        """Before the first file of a restore that brings back the warehouse (raises OSError).
+
+        Makes the project's ``.dlt/pipelines`` first (copying its 1.0.14 state in, once), so the
+        state moved aside below is the one a later sync would use, and no stale machine-wide copy
+        is taken in after the restore.
+        """
+        if not self.on_server:
+            adopt_machine_state(self.project_root)
         write_marker(self.project_root, self.archive_path, self.pipelines)
 
     def before_warehouse(self, sidecars: list[Path]) -> None:
@@ -259,7 +267,7 @@ class RestoreState:
         A pipeline that cannot be moved here is tried again, and reported, by :meth:`finish`.
         """
         self._wals += [p for p in sidecars if p.is_file() and p.stat().st_size > 0]
-        extra_root = self.project_root / ".dlt" / "pipelines" if self.on_server else None
+        extra_root = self.project_root / ".dlt" / "pipelines"
         for name in self.pipelines:
             with contextlib.suppress(Exception):
                 set_aside_pipeline_state([name], extra_root, self._moves)

@@ -788,7 +788,6 @@ def source_inspect_state(ctx: click.Context, source_name: str) -> None:
       dango source inspect-state stripe
       dango source inspect-state my_dlt_native_source
     """
-    import os
 
     import duckdb
     from rich.table import Table
@@ -905,12 +904,12 @@ def source_inspect_state(ctx: click.Context, source_name: str) -> None:
                 console.print("[yellow]⚠ State was found but contains no resources.[/yellow]")
             console.print()
 
-        # --- 2. Local filesystem cache (~/.dlt/pipelines/{pipeline_name}/) ---
+        # --- 2. Local filesystem cache (<project>/.dlt/pipelines/{pipeline_name}/) ---
         from datetime import datetime
-        from pathlib import Path
 
-        dlt_home = os.path.expanduser("~/.dlt")
-        local_cache_path = Path(dlt_home) / "pipelines" / pipeline_name
+        from dango.ingestion.pipeline_home import project_pipelines_dir
+
+        local_cache_path = project_pipelines_dir(project_root) / pipeline_name
         if local_cache_path.exists():
             mtime = datetime.fromtimestamp(local_cache_path.stat().st_mtime)
             console.print(

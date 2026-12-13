@@ -26,7 +26,7 @@ from tests.factories.full_refresh_runs import (
 )
 from tests.factories.shared_dataset_runs import move_other, move_own, refused, sync_tables
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("machine_wide_dlt_state")]
 
 NATIVE = "dlt_native"
 MINE = [1, 2, 3]

@@ -31,6 +31,7 @@ pipeline = dlt.pipeline(
     "p",
     destination=dlt.destinations.duckdb(os.path.join(project, "data", "warehouse.duckdb")),
     dataset_name="raw",
+    pipelines_dir=os.path.join(project, ".dlt", "pipelines"),  # where Dango keeps it (1.0.15)
 )
 pipeline.run(items())
 """
@@ -56,7 +57,7 @@ def test_incremental_source_reloads_rows_loaded_after_the_backup(
 ) -> None:
     from dango.cli.commands.local_backup import backup_group
 
-    # Default dlt location (~/.dlt), as a local project uses it.
+    # The project's own pipelines folder, as a local project uses it (no DLT_DATA_DIR).
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -90,7 +91,8 @@ def test_incremental_source_reloads_rows_loaded_after_the_backup(
         )
     assert result.exit_code == 0, result.output
     assert _ids(project) == [1, 2, 3]
-    assert list((home / ".dlt" / "pipelines").glob("p.pre-restore-*")), "state not under ~/.dlt"
+    kept = list((project / ".dlt" / "pipelines").glob("p.pre-restore-*"))
+    assert kept, "state not set aside in the project's .dlt/pipelines"
 
     _sync(project, 8)
     assert _ids(project) == [1, 2, 3, 4, 5, 6, 7, 8]

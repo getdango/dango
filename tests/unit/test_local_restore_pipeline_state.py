@@ -1,6 +1,7 @@
 """tests/unit/test_local_restore_pipeline_state.py
 
-A local restore moves aside only the dlt state of the restored project's own pipelines, wherever dlt keeps it.
+A local restore moves aside only the dlt state of the restored project's own pipelines: in the project's
+own `.dlt/pipelines`, or in an operator's DLT_DATA_DIR. dlt's machine-wide folder (1.0.14's) is never moved.
 """
 
 from __future__ import annotations
@@ -55,18 +56,30 @@ def _project(tmp_path: Path, sources_yml: str) -> Path:
     return project
 
 
+def _own_state(project: Path) -> Path:
+    """The project's own pipelines folder with its pipeline `mine` (the default place)."""
+    own = project / ".dlt" / "pipelines"
+    (own / "mine").mkdir(parents=True)
+    (own / "mine" / "state.json").write_text("own")
+    return own
+
+
 @pytest.mark.unit
 def test_local_restore_moves_only_this_projects_pipelines_aside(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pipelines = _pipelines(tmp_path, monkeypatch)
+    machine = _pipelines(tmp_path, monkeypatch)
     project = _project(tmp_path, _SOURCES.format(name="mine"))
+    own = _own_state(project)
     result = _restore(tmp_path, project, _SOURCES.format(name="mine"))
     assert result.exit_code == 0, result.output
-    assert not (pipelines / "mine").exists(), "live pipeline state left in place"
-    kept = list(pipelines.glob("mine.pre-restore-*"))
-    assert len(kept) == 1 and (kept[0] / "state.json").read_text() == "mine"
-    assert (pipelines / "other_project" / "state.json").read_text() == "other_project"
+    assert not (own / "mine").exists(), "live pipeline state left in place"
+    kept = list(own.glob("mine.pre-restore-*"))
+    assert len(kept) == 1 and (kept[0] / "state.json").read_text() == "own"
+    # dlt's machine-wide folder (another project's, or 1.0.14's) is never moved
+    assert (machine / "mine" / "state.json").read_text() == "mine"
+    assert (machine / "other_project" / "state.json").read_text() == "other_project"
+    assert not list(machine.glob("*.pre-restore-*"))
 
 
 @pytest.mark.unit
@@ -90,12 +103,13 @@ def test_local_restore_honours_dlt_data_dir(
 def test_local_restore_falls_back_to_live_sources_when_restored_ones_unreadable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pipelines = _pipelines(tmp_path, monkeypatch)
+    machine = _pipelines(tmp_path, monkeypatch)
     project = _project(tmp_path, _SOURCES.format(name="mine"))
+    own = _own_state(project)
     result = _restore(tmp_path, project, "sources: [not valid")
     assert result.exit_code == 0, result.output
-    assert not (pipelines / "mine").exists()
-    assert (pipelines / "other_project").exists()
+    assert not (own / "mine").exists()
+    assert (machine / "mine").exists() and (machine / "other_project").exists()
     assert "sources" in result.output.lower() and "warning" in result.output.lower()
 
 
@@ -113,4 +127,4 @@ def test_local_restore_on_a_server_also_resets_the_services_project_state(
     assert result.exit_code == 0, result.output
     assert not service_state.exists(), "the web service's pipeline state left in place"
     assert len(list((project / ".dlt" / "pipelines").glob("mine.pre-restore-*"))) == 1
-    assert not (pipelines / "mine").exists()
+    assert (pipelines / "mine" / "state.json").read_text() == "mine"  # machine-wide: untouched
