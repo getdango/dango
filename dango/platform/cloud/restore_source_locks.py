@@ -151,12 +151,8 @@ def _end(process: _Process) -> None:
 class ServerSyncLocks:
     """What a restore holds. ``release`` may be called more than once."""
 
-    def __init__(
-        self, process: _Process | None = None, *, copy_prefix: str = "", warning: str | None = None
-    ) -> None:
+    def __init__(self, process: _Process | None = None, *, warning: str | None = None) -> None:
         self._process = process
-        #: Put before every command that writes the project, so the locks outlast the command.
-        self.copy_prefix = copy_prefix
         #: Why running syncs were not checked for, if they were not.
         self.warning = warning
 
@@ -179,7 +175,7 @@ def _answer(process: _Process) -> tuple[str, str]:
     return "", ""
 
 
-def _hold(start: Callable[[], _Process], copy_prefix: str = "") -> ServerSyncLocks:
+def _hold(start: Callable[[], _Process]) -> ServerSyncLocks:
     """Refuse only when a lock is held by someone else; anything else lets the restore go on."""
     process: _Process | None = None
     word = rest = ""
@@ -193,7 +189,7 @@ def _hold(start: Callable[[], _Process], copy_prefix: str = "") -> ServerSyncLoc
             _end(process)
         raise
     if word == "held":
-        return ServerSyncLocks(process, copy_prefix=copy_prefix)
+        return ServerSyncLocks(process)
     if process is not None:
         _end(process)
     if word == "busy":
@@ -207,13 +203,11 @@ def hold_over_ssh(ssh: SSHManager, python: str, project_dir: str, staging: str) 
     """Take the locks through *ssh*; *python* runs the server venv as the service user.
 
     *staging* is the restore's staging directory (its parent is root's alone, so the service
-    user cannot swap it): root's copy commands and the holder meet on it.
+    user cannot swap it): root's copy commands and the holder meet on it.  The copy commands take
+    their shared lock on it themselves (``backup.restore_from_archive``), holder or not.
     """
     command = f"{python} -c {shlex.quote(HOLDER_SCRIPT)} {shlex.quote(project_dir)} {shlex.quote(staging)}"
-    return _hold(
-        lambda: ssh.start_command(command, timeout=ANSWER_TIMEOUT),
-        copy_prefix=f"exec 9<{shlex.quote(staging)} && flock -s 9 && ",
-    )
+    return _hold(lambda: ssh.start_command(command, timeout=ANSWER_TIMEOUT))
 
 
 def hold_on_server(argv: list[str]) -> ServerSyncLocks:

@@ -242,6 +242,11 @@ def configure_logging(
         cache_logger_on_first_use=False,
     )
 
+    # httpx logs every request address at INFO ("HTTP Request: POST <url>"); a webhook address
+    # carries its secret in the path, so request lines are not logged (warnings and errors are).
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
     # Bind version at process start — static for the lifetime of the process.
     bind_contextvars(dango_version=dango.__version__)
 

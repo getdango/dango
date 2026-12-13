@@ -218,7 +218,10 @@ def source_edit(ctx: click.Context, name: str | None) -> None:
     try:
         parsed = yaml.safe_load(edited)
     except yaml.YAMLError as e:
-        console.print(f"[red]Invalid YAML:[/red] {escape(str(e))}")
+        from dango.utils.yaml_errors import yaml_error_text
+
+        # not str(e): it quotes the line, which can hold a password typed into the file
+        console.print(f"[red]Invalid YAML:[/red] {escape(yaml_error_text(e))}")
         console.print("[yellow]Changes NOT saved.[/yellow]")
         raise click.Abort() from e
 

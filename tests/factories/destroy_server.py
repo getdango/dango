@@ -133,6 +133,10 @@ class DestroyServer:
         self.commands: list[str] = []
         self.events: list[str] = []
         self.interrupt_rm: list[str] = []
+        #: Exit status of the system-leftovers script (destroy_leftovers.REMOVE_LEFTOVERS_CMD)
+        self.leftovers_rc = 0
+        #: What the system-leftovers script prints (its notes about kept accounts)
+        self.leftovers_stdout = ""
 
     # --- Docker state -----------------------------------------------------------
     def docker(self) -> dict[str, Any]:
@@ -174,8 +178,19 @@ class DestroyServer:
             if (self.compose / "active").exists():
                 return self._helper(branches[0])
             return self._sh(branches[1])
+        if "dango-backup.timer" in command and "userdel" in command:
+            # never run for real: it removes files under /etc and system users
+            self.events.append("leftovers")
+            return CommandResult(
+                self.leftovers_stdout,
+                "userdel failed" if self.leftovers_rc else "",
+                self.leftovers_rc,
+            )
         if command == "rm -rf /srv/dango":
+            self.events.append("srv")
             return self._remove_server_root()
+        if command.startswith("if id -u dango"):
+            self.events.append("user:dango")
         if command.startswith(("systemctl ", "rm -f ", "if id -u dango")):
             if command.startswith(("systemctl start", "systemctl stop")):
                 self.events.append("web:" + command.split()[1])
