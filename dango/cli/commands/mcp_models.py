@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings
+from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings, _safe_error
 from dango.cli.commands.mcp_server import mcp
 
 
@@ -89,7 +89,7 @@ def create_model(
             return _service_error(e)
         return _with_git_warning(_result_dict(r), project_root)
     except Exception as e:  # noqa: BLE001
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -130,7 +130,7 @@ def update_model(
             return _service_error(e)
         return _with_git_warning(_result_dict(r), project_root)
     except Exception as e:  # noqa: BLE001
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -185,7 +185,7 @@ def validate_model(model_name: str, layer: str, sql: str) -> dict[str, Any]:
             "sources": sources,
         }
     except Exception as e:  # noqa: BLE001
-        return {"valid": False, "error": str(e)}
+        return {"valid": False, "error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -235,7 +235,7 @@ def remove_model(
             _with_git_warning(out, project_root)
         return out
     except Exception as e:  # noqa: BLE001
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 def _refresh_metabase(project_root: Any) -> str:

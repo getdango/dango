@@ -15,6 +15,7 @@ from dango.cli.commands.mcp_helpers import (
     _connect_readonly_with_retry,
     _get_project_root,
     _git_warnings,
+    _safe_error,
 )
 from dango.cli.commands.mcp_server import mcp
 from dango.utils.duckdb_lock_text import describe_error
@@ -211,6 +212,7 @@ def get_table_schema(table_name: str, schema: str | None = None) -> dict[str, An
             docs = _docs_for_relation(project_root, detected_schema, table_name)
         except Exception as e:  # noqa: BLE001 - e.g. duplicate model names; schema still useful
             docs_error = "; ".join(getattr(e, "errors", None) or [str(e)])
+            docs_error = _safe_error(docs_error)
         doc_cols = (docs or {}).get("columns", {})
         columns = [
             {
@@ -237,7 +239,7 @@ def get_table_schema(table_name: str, schema: str | None = None) -> dict[str, An
             )
         return response
     except Exception as e:
-        return {"error": describe_error(e, project_root)}
+        return {"error": _safe_error(describe_error(e, project_root))}
 
 
 @mcp.tool()
@@ -307,7 +309,7 @@ def get_source_docs(source_name: str) -> dict[str, Any]:
 
         cfg = ConfigLoader(project_root).load_sources_config()
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not load .dango/sources.yml: {e}"}
+        return {"error": f"Could not load .dango/sources.yml: {_safe_error(e)}"}
     source = cfg.get_source(source_name)
     if source is None:
         names = [s.name for s in cfg.sources]
@@ -483,7 +485,7 @@ def generate_docs() -> dict[str, Any]:
     try:
         success, output = generate_dbt_docs(project_root)
     except Exception as e:  # noqa: BLE001
-        return {"status": "failed", "output": f"{type(e).__name__}: {e}"}
+        return {"status": "failed", "output": f"{type(e).__name__}: {_safe_error(e)}"}
     finally:
         if lock._acquired:
             lock.release()
