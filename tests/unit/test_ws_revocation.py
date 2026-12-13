@@ -26,6 +26,25 @@ from dango.web.routes.websocket import router as ws_router
 from tests.factories.auth_app_factories import AuthProject, build_client
 
 _CSRF = {"X-Requested-With": "XMLHttpRequest"}
+
+
+def _unlink_when_free(path: Path, timeout: float = 3.0) -> None:
+    """Delete ``path``, retrying while another handle briefly holds it.
+
+    On Windows an open file cannot be deleted, so a concurrent re-check that has
+    auth.db open makes ``unlink`` raise ``PermissionError``. POSIX never retries.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                pytest.fail(f"{path} still locked by another handle after {timeout}s")
+            time.sleep(0.02)
+
+
 _FAST = 0.01  # seconds between credential re-checks in polling tests
 _NEVER = 3600.0  # polling cannot help: only an explicit in-process signal can close
 
@@ -424,7 +443,7 @@ class TestNegativeControls:
         with _connect(client, cookie) as ws:
             ws.receive_json()
             for suffix in ("", "-wal", "-shm"):
-                Path(f"{project.db_path}{suffix}").unlink(missing_ok=True)
+                _unlink_when_free(Path(f"{project.db_path}{suffix}"))
 
             time.sleep(0.2)
 
