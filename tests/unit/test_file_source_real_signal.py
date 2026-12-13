@@ -31,52 +31,60 @@ NAME = "orders"
 SCHEMA = f"raw_{NAME}"
 _TABLES_SQL = f"SELECT table_name FROM information_schema.tables WHERE table_schema = '{SCHEMA}'"
 
-# The child interrupts nothing itself: it only announces (marker file) that a slow DuckDB query
-# for big.csv is running, and waits there for the parent's real signal.
+# The child interrupts nothing itself. A function DuckDB calls from inside the slow query for
+# big.csv writes the marker file, so the query is running when the parent sends its one real
+# signal. The query runs on DuckDB's default threads, as a person's load does. If the child is
+# still running STACKS_AFTER seconds after the marker, faulthandler writes every thread's stack to
+# child-stacks.txt (from a C thread, without the GIL), and trace.txt says whether Dango's signal
+# handler ran: a test that fails says where the child was.
+STACKS_AFTER = 40
 CHILD = (
     ACCEPT_CTRL_C
     + """
-import json, os, signal, sys, threading, time
+import faulthandler, json, os, sys, threading, time
 from pathlib import Path
 from dango.config.models import CSVSourceConfig, DataSource, LocalFilesSourceConfig, SourceType
-from dango.ingestion import csv_loader
+from dango.ingestion import csv_loader, interrupts
 from dango.ingestion.dlt_runner import DltPipelineRunner
 
 root, marker, kind, refresh = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "1"
 watchdog = threading.Timer(120, lambda: os._exit(97))
 watchdog.daemon = True
 watchdog.start()
-signal.signal(signal.SIGINT, signal.default_int_handler)
+stacks = open(root / "child-stacks.txt", "w", encoding="utf-8")
+faulthandler.dump_traceback_later(80, file=stacks)  # re-armed below once the marker is written
+trace = open(root / "trace.txt", "a", encoding="utf-8", buffering=1)
+product_handler = interrupts._raise_keyboard_interrupt
+
+def traced_handler(signum, frame):  # Dango's own handler, which sigterm_as_interrupt installs
+    trace.write("signal %d handler ran at %.3f\\n" % (signum, time.monotonic()))
+    product_handler(signum, frame)
+
+interrupts._raise_keyboard_interrupt = traced_handler
+"""
+    + f"STACKS_AFTER = {STACKS_AFTER}\n"
+    + """
 
 original = csv_loader.CSVLoader._build_insert_select
 
 def patched(self, conn, temp_table, target_table):
     name = conn.execute(f"SELECT _dango_filename FROM {temp_table} LIMIT 1").fetchone()[0]
     if name == "big.csv":
-        conn.execute("SET threads=1")
-        conn.execute("SET enable_progress_bar=true")
-        conn.execute("SET enable_progress_bar_print=false")
-        done = threading.Event()
+        # DuckDB's default threads, as in a person's load: after the interrupt, DuckDB's worker
+        # threads must stop too, or the cleanup statement waits for them (seen on Windows)
 
-        def announce_when_running():
-            # DuckDB can drop a SIGINT that arrives as a query starts, so announce only once the
-            # query reports progress (it is running)
-            try:
-                while not done.is_set() and conn.query_progress() < 0:
-                    time.sleep(0.01)
-                if not done.is_set():
-                    marker.write_text("in-load", encoding="utf-8")
-            except Exception:
-                return
+        def announce():
+            # called by DuckDB once, from inside the running query: the marker means the query runs
+            faulthandler.dump_traceback_later(STACKS_AFTER, file=stacks)
+            trace.write("marker at %.3f\\n" % time.monotonic())
+            marker.write_text("in-load", encoding="utf-8")
+            return 1
 
-        threading.Thread(target=announce_when_running, daemon=True).start()
-        try:
-            conn.execute(
-                "SELECT count(*) FROM range(2000000000) a(x), range(1000) b(y) "
-                "WHERE (x * y) % 7 = 1"
-            ).fetchall()
-        finally:
-            done.set()
+        conn.create_function("announce", announce, [], "INTEGER", side_effects=True)
+        conn.execute(
+            "WITH m AS MATERIALIZED (SELECT announce() AS a) SELECT count(*) "
+            "FROM range(2000000000) a(x), range(1000) b(y), m WHERE (x * y) % 7 = m.a"
+        ).fetchall()
     return original(self, conn, temp_table, target_table)
 
 csv_loader.CSVLoader._build_insert_select = patched
@@ -132,47 +140,40 @@ def _run_child_and_signal(root: Path, kind: str, refresh: bool, sig: int) -> tup
         creationflags=OWN_CONSOLE,
     )
     lines: list[str] = []
-    interrupted_seen = threading.Event()
-
-    def read_output() -> None:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            lines.append(line)
-            if "Sync interrupted" in line:
-                interrupted_seen.set()
-
-    reader = threading.Thread(target=read_output, daemon=True)
+    reader = threading.Thread(target=lambda: lines.extend(proc.stdout or ()), daemon=True)
     reader.start()
+
+    def failure(what: str) -> AssertionError:
+        proc.kill()
+        proc.wait()
+        reader.join(timeout=10)
+        notes = [
+            f"{what} (parent clock {time.monotonic():.3f}); its output:",
+            "".join(lines)[-2000:],
+        ]
+        for name in ("trace.txt", "child-stacks.txt"):
+            path = root / name
+            text = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+            notes.append(f"--- {name} ---\n{text[-4000:] or '(empty)'}")
+        return AssertionError("\n".join(notes))
+
     try:
         deadline = time.monotonic() + 90
         while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)  # waiting for the child's marker, not ordering anything
         if not marker.exists():
-            proc.kill()
-            proc.wait()
-            reader.join(timeout=10)
-            raise AssertionError(
-                f"child never reached the load; its output:\n{''.join(lines)[-2000:]}"
-            )
+            raise failure("child never reached the load")
+        # One signal, sent once the query is running (the marker). Never a second one: a person
+        # presses once, and a second Ctrl+C would land in the cleanup this test checks.
         if sig == signal.SIGINT:
-            # A single Ctrl+C that lands early in a DuckDB query can be dropped on Windows (a user
-            # presses again), so press again about every 10 s, at most 4 times, until the child
-            # prints "Sync interrupted". Never press after that: a second Ctrl+C must not hit cleanup.
-            for _ in range(4):
-                press_ctrl_c(proc)  # Ctrl+C, on Windows too
-                if interrupted_seen.wait(timeout=10) or proc.poll() is not None:
-                    break
+            press_ctrl_c(proc)  # Ctrl+C, on Windows too
         else:
             proc.send_signal(sig)
+        sent = time.monotonic()
         try:
-            proc.wait(timeout=60)
+            proc.wait(timeout=STACKS_AFTER + 20)  # the stacks are written by then
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            reader.join(timeout=10)
-            raise AssertionError(
-                f"child did not exit after the signal; its output:\n{''.join(lines)[-2000:]}"
-            ) from None
+            raise failure(f"child did not exit after the signal sent at {sent:.3f}") from None
         reader.join(timeout=10)
         return proc.returncode, "".join(lines)
     finally:

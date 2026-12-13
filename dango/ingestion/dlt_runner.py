@@ -54,6 +54,7 @@ from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
     reraise_if_interrupt,
     sigterm_as_interrupt,
+    stop_with_interrupts,
 )
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
@@ -217,14 +218,17 @@ def _connect_with_lock_retry(
     _LOCK_RETRY_WAIT = 10  # seconds — matches _load_with_lock()'s existing budget
     for _attempt in range(_LOCK_MAX_RETRIES):
         try:
-            return _duckdb.connect(str(duckdb_path))
+            # a Ctrl+C during a statement on it also stops DuckDB's threads (interrupts.py)
+            return stop_with_interrupts(_duckdb.connect(str(duckdb_path)))
         except Exception as _exc:
             if not _is_duckdb_lock_error(_exc):
                 raise
             if _attempt >= _LOCK_MAX_RETRIES - 1:
                 if project_root is not None:
-                    return _connect_with_metabase_stopped(
-                        duckdb_path, project_root, source_name, operation
+                    return stop_with_interrupts(
+                        _connect_with_metabase_stopped(
+                            duckdb_path, project_root, source_name, operation
+                        )
                     )
                 raise
             _logging.getLogger(__name__).warning(
