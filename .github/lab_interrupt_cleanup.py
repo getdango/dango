@@ -21,17 +21,18 @@ if product:
     from dango.ingestion.interrupts import sigterm_as_interrupt, stop_with_interrupts
 
     stop_with_interrupts(con)
-    sigterm_as_interrupt().__enter__()
+    handlers = sigterm_as_interrupt()  # kept: a collected context manager puts the defaults back
+    handlers.__enter__()
 con.execute(f"SET threads={threads}")
 t0 = time.monotonic()
 
 
 def _watchdog():
-    print("WATCHDOG: still running after 100 s", flush=True)
+    print("WATCHDOG: still running", flush=True)
     os._exit(9)
 
 
-wd = threading.Timer(100, _watchdog)
+wd = threading.Timer(float(os.environ.get("LAB_WATCHDOG", "100")), _watchdog)
 wd.daemon = True
 wd.start()
 if sys.platform == "win32":
