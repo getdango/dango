@@ -1,4 +1,5 @@
-# TEMPORARY (M7 lab, not to be merged): runs the real-signal scenario many times on Windows.
+# TEMPORARY (M7 lab, not to be merged): runs the real-signal scenario many times on Windows,
+# while a Windows test shard runs beside it (the load the flake was seen under).
 name: signal-lab
 
 on:
@@ -7,13 +8,14 @@ on:
 
 jobs:
   lab:
-    name: signal lab ${{ matrix.job }}
+    name: signal lab under shard ${{ matrix.shard }} (${{ matrix.copy }})
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        job: [1, 2, 3, 4]
+        shard: [1, 2, 3]
+        copy: [a, b]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,10 +23,27 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -c constraints.txt -e ".[dev]"
-      - name: lab
+      - name: lab under load
+        shell: bash
         env:
           DANGO_LOG_LEVEL: ERROR
-          SIGNAL_LAB_N: "60"
-        run: >-
-          python -m pytest tests/unit/test_zz_signal_lab.py -p no:cacheprovider --tb=short -q
-          -n 4 -o faulthandler_timeout=600
+          SIGNAL_LAB_N: "12"
+          SIGNAL_LAB_VARIANT: ${{ vars.SIGNAL_LAB_VARIANT || 'baseline' }}
+        run: |
+          python -m pytest tests/unit -p tests.sharding -q -m "not egress" -n 4 --dist loadfile \
+            --no-loadscope-reorder --shard=${{ matrix.shard }}/3 \
+            --shard-timings=tests/shard_timings.windows.json -p no:cacheprovider \
+            --ignore=tests/unit/test_zz_signal_lab.py > load.log 2>&1 &
+          LOADPID=$!
+          rounds=0
+          while kill -0 $LOADPID 2>/dev/null; do
+            rounds=$((rounds+1))
+            python -m pytest tests/unit/test_zz_signal_lab.py -p no:cacheprovider --tb=short -q \
+              -n 2 > "lab-$rounds.log" 2>&1 || true
+            echo "LABROUND $rounds: $(tail -1 lab-$rounds.log)"
+          done
+          wait $LOADPID || true
+          echo "LOAD RESULT: $(tail -1 load.log)"
+          grep -h -E "^(FAILED|ERROR)" load.log || true
+          for f in lab-*.log; do grep -q failed "$f" && { echo "===== $f"; cat "$f"; }; done
+          echo LAB DONE
