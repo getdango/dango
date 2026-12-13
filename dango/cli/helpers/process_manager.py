@@ -183,12 +183,13 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
 
         env = {**os.environ, "DANGO_PROJECT_ROOT": str(project_root)}
 
-        # Start uvicorn server
+        # Start uvicorn through dango.web.uvicorn_masked: the server's output is web.log, so the
+        # project's secrets are masked in it as it is written
         proc = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
-                "uvicorn",
+                "dango.web.uvicorn_masked",
                 "dango.web.app:app",
                 "--host",
                 host,

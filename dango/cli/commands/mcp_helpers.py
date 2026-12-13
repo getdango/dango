@@ -99,6 +99,26 @@ def _get_project_root() -> Path:
         ) from None
 
 
+def _safe_error(error: BaseException | str) -> str:
+    """Error text for a tool result with the project's secret values and secret patterns masked.
+
+    An exception's text can quote a connection string or a value from ``.env`` /
+    ``.dlt/secrets.toml``; the agent's client may log or show it. Patterns only when no project
+    resolves. Never raises.
+    """
+    text = error if isinstance(error, str) else str(error)
+    try:
+        from dango.utils.redact import redact_project_text
+
+        try:
+            root: Path | None = _get_project_root()
+        except Exception:  # noqa: BLE001 - no project: mask the patterns only
+            root = None
+        return redact_project_text(root, text)
+    except Exception:  # noqa: BLE001 - never return unmasked text
+        return "error text withheld (it could not be checked for secrets)"
+
+
 def _check_version_compatibility(project_root: Path) -> str | None:
     """Compare this running dango's version against the project's own
     recorded version (set once, at `dango init` time -- see
