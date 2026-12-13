@@ -22,7 +22,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -c constraints.txt -e ".[dev]"
+      - run: pip install -c constraints.txt -e ".[dev]" py-spy
+      - name: py-spy positive control
+        env:
+          SIGNAL_LAB_N: "1"
+        run: python -m pytest tests/unit/test_zz_signal_lab.py -k pyspy -p no:cacheprovider -q -s
       - name: lab under load
         shell: bash
         env:
@@ -38,8 +42,8 @@ jobs:
           rounds=0
           while kill -0 $LOADPID 2>/dev/null; do
             rounds=$((rounds+1))
-            python -m pytest tests/unit/test_zz_signal_lab.py -p no:cacheprovider --tb=short -q \
-              -n 2 > "lab-$rounds.log" 2>&1 || true
+            python -m pytest tests/unit/test_zz_signal_lab.py -k real_test -p no:cacheprovider \
+              --tb=short -q -n 2 --basetemp="D:/labtmp/r$rounds" > "lab-$rounds.log" 2>&1 || true
             echo "LABROUND $rounds: $(tail -1 lab-$rounds.log)"
           done
           wait $LOADPID || true

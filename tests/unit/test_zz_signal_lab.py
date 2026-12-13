@@ -213,3 +213,59 @@ def test_signal_lab(i, tmp_path):
     print(report)
     assert code == 0 and "RESULT:" in out and "interrupted" in out, report
     _ = signal  # keep import
+
+
+class _DumpingPopen(subprocess.Popen):
+    """Popen whose kill() first records the child's Python and native stacks (py-spy)."""
+
+    def kill(self) -> None:
+        if self.poll() is None:
+            dump = subprocess.run(
+                ["py-spy", "dump", "--native", "--locals", "--pid", str(self.pid)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            print(f"PY-SPY DUMP rc={dump.returncode}\n{dump.stdout}\n{dump.stderr}")
+            _STATE["dumped"] = dump.stdout + dump.stderr
+        super().kill()
+
+
+_STATE: dict[str, str] = {}
+
+
+@pytest.mark.skipif(LAB_N == 0, reason="lab only (SIGNAL_LAB_N)")
+@pytest.mark.parametrize("i", range(max(LAB_N, 1)))
+def test_real_test_repeated(i, tmp_path, monkeypatch):
+    """The real test, unchanged child and helper; stacks dumped before a kill."""
+    presses: list[str] = []
+    original_press = real.press_ctrl_c
+
+    def press(proc):
+        started = time.monotonic()
+        original_press(proc)
+        presses.append(f"{started:.3f} press took {time.monotonic() - started:.2f}s")
+
+    monkeypatch.setattr(real, "press_ctrl_c", press)
+    monkeypatch.setattr(real.subprocess, "Popen", _DumpingPopen)
+    _STATE.clear()
+    try:
+        real.test_real_signal_in_a_file_load_is_an_interrupt_and_keeps_the_previous_data(
+            "csv", signal.SIGINT, True, tmp_path
+        )
+    except BaseException as exc:
+        raise AssertionError(
+            f"{exc}\nPRESSES at {presses} (now {time.monotonic():.3f})\n"
+            f"DUMP:\n{_STATE.get('dumped', '(none)')}"
+        ) from None
+
+
+@pytest.mark.skipif(LAB_N == 0, reason="lab only (SIGNAL_LAB_N)")
+def test_pyspy_dump_works():
+    """Positive control: the stack dump used above can read a live child on this runner."""
+    proc = _DumpingPopen([sys.executable, "-c", "import time\ntime.sleep(60)"])
+    time.sleep(3)
+    _STATE.clear()
+    proc.kill()
+    proc.wait()
+    assert "sleep" in _STATE.get("dumped", ""), _STATE
