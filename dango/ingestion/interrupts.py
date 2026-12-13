@@ -82,8 +82,8 @@ def reraise_current_if_interrupt() -> None:
 # Warehouse write connections opened on the main thread (`_connect_with_lock_retry`). A Ctrl+C
 # reaches Python while DuckDB runs a statement, but DuckDB's own worker threads go on with it:
 # the next statement on that connection (a ROLLBACK, a DROP of a temp table, close()) then waits
-# until they have finished the whole interrupted statement, and a second Ctrl+C is not seen
-# meanwhile (seen on Windows). Telling DuckDB to stop the statement first ends that wait.
+# until they have finished the whole interrupted statement (seen on Windows), and no Python signal
+# handler runs meanwhile, so a second Ctrl+C does not help. Telling DuckDB to stop first ends it.
 _stoppable: weakref.WeakSet[duckdb.DuckDBPyConnection] = weakref.WeakSet()
 
 

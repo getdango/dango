@@ -41,7 +41,7 @@ STACKS_AFTER = 40
 CHILD = (
     ACCEPT_CTRL_C
     + """
-import faulthandler, json, os, sys, threading, time
+import faulthandler, json, os, signal, sys, threading, time
 from pathlib import Path
 from dango.config.models import CSVSourceConfig, DataSource, LocalFilesSourceConfig, SourceType
 from dango.ingestion import csv_loader, interrupts
@@ -51,6 +51,7 @@ root, marker, kind, refresh = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3],
 watchdog = threading.Timer(120, lambda: os._exit(97))
 watchdog.daemon = True
 watchdog.start()
+signal.signal(signal.SIGINT, signal.default_int_handler)  # as in a terminal, not inherited
 stacks = open(root / "child-stacks.txt", "w", encoding="utf-8")
 faulthandler.dump_traceback_later(80, file=stacks)  # re-armed below once the marker is written
 trace = open(root / "trace.txt", "a", encoding="utf-8", buffering=1)
