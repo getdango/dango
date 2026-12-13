@@ -102,7 +102,11 @@ class TestWebBind:
         assert _NOTICE not in _squash(result)
         assert "http://0.0.0.0:8080" in _squash(result)
 
-    @pytest.mark.parametrize("content", [None, b"", b"enabled: [unclosed\n", b"\xff\xfe\x00"])
+    # "enabled:" with no value and no auth.db: the migrations create auth.db before the first
+    # request, so the server runs with sign-in on and keeps listening on the network
+    @pytest.mark.parametrize(
+        "content", [None, b"", b"enabled:\n", b"enabled: [unclosed\n", b"\xff\xfe\x00"]
+    )
     def test_a_missing_or_broken_auth_file_is_unchanged(
         self, tmp_path: Path, content: bytes | None
     ) -> None:
@@ -160,7 +164,11 @@ class TestServeBind:
         assert check_port.call_args.args == (8800, "0.0.0.0")
         assert _NOTICE not in _squash(result)
 
-    @pytest.mark.parametrize("content", [None, b"", b"enabled: [unclosed\n", b"\xff\xfe\x00"])
+    # "enabled:" with no value and no auth.db: the migrations create auth.db before the first
+    # request, so the server runs with sign-in on and keeps listening on the network
+    @pytest.mark.parametrize(
+        "content", [None, b"", b"enabled:\n", b"enabled: [unclosed\n", b"\xff\xfe\x00"]
+    )
     def test_a_missing_or_broken_auth_file_is_unchanged(
         self, tmp_path: Path, content: bytes | None
     ) -> None:

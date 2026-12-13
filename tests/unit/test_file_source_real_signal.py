@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -130,24 +131,54 @@ def _run_child_and_signal(root: Path, kind: str, refresh: bool, sig: int) -> tup
         env=env,
         creationflags=OWN_CONSOLE,
     )
+    lines: list[str] = []
+    interrupted_seen = threading.Event()
+
+    def read_output() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            if "Sync interrupted" in line:
+                interrupted_seen.set()
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
     try:
         deadline = time.monotonic() + 90
         while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)  # waiting for the child's marker, not ordering anything
         if not marker.exists():
             proc.kill()
-            out, _ = proc.communicate()
-            raise AssertionError(f"child never reached the load; its output:\n{out[-2000:]}")
+            proc.wait()
+            reader.join(timeout=10)
+            raise AssertionError(
+                f"child never reached the load; its output:\n{''.join(lines)[-2000:]}"
+            )
         if sig == signal.SIGINT:
-            press_ctrl_c(proc)  # Ctrl+C, on Windows too
+            # A single Ctrl+C that lands early in a DuckDB query can be dropped on Windows (a user
+            # presses again), so press again about every 10 s, at most 4 times, until the child
+            # prints "Sync interrupted". Never press after that: a second Ctrl+C must not hit cleanup.
+            for _ in range(4):
+                press_ctrl_c(proc)  # Ctrl+C, on Windows too
+                if interrupted_seen.wait(timeout=10) or proc.poll() is not None:
+                    break
         else:
             proc.send_signal(sig)
-        out, _ = proc.communicate(timeout=60)
-        return proc.returncode, out
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            reader.join(timeout=10)
+            raise AssertionError(
+                f"child did not exit after the signal; its output:\n{''.join(lines)[-2000:]}"
+            ) from None
+        reader.join(timeout=10)
+        return proc.returncode, "".join(lines)
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.communicate()
+            proc.wait()
 
 
 @pytest.mark.parametrize("kind", ["csv", "local_files"])

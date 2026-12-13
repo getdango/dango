@@ -381,7 +381,7 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 | `platform/cloud/digitalocean.py` | 655 | — (DO REST API v2 client) |
 | `platform/cloud/server_setup.py` | 847 | — (server setup + install source detection) |
 | `cli/commands/auth.py` | 920 | — (13 auth subcommands) |
-| `auth/database.py` | 531 | — (SQLite CRUD) |
+| `auth/database.py` | 593 | — (SQLite CRUD) |
 | `web/routes/users.py` | 535 | — (admin user CRUD + invite) |
 | `platform/local/watcher.py` | 524 | — |
 | `cli/commands/schedule.py` | 1166 | — (schedule wizard + time customization) |
@@ -443,6 +443,8 @@ ruff format --check dango/
 mypy dango/
 ```
 
+**Local test limits** (`tests/local_limits.py`; none apply when `CI` is set): pytest-xdist is capped at 3 workers; more than 3000 selected tests are refused unless `DANGO_FULL_TESTS=1` (run the related test files, or the whole suite in CI with `gh workflow run CI --ref <branch>`); only one run of more than 500 tests per machine at a time; `tmp_path` directories are kept only for failed tests of the last run.
+
 ### Git Workflow
 
 **Integration branch:** during a release cycle, feature branches are created off that cycle's integration branch (e.g. `v1.0.13`) and PRs target it, NOT `main`. Your session prompt or task file names the exact base branch — follow it, not the general pattern below.
@@ -470,6 +472,15 @@ gh api repos/getdango/dango/pulls/NUMBER/update-branch -X PUT
 # Cleanup remote branch
 gh api repos/getdango/dango/git/refs/heads/feat/<task-name> -X DELETE
 ```
+
+### CI test tiers
+
+Tests are cheap on pull requests and complete in the merge queue (rule at the top of `.github/workflows/ci.yml`, enforced by `tests/unit/test_ci_sharding.py`):
+
+- **Pull request:** sharded tests run for Python 3.12 only. `Test (Python 3.11)` and `Test (Python 3.13)` still report, as a job that passes with the note "runs in the merge queue". `Test (Windows, Python 3.12)` (3 shards) runs on every non-draft PR, so Windows bugs surface before the queue; the queue only has to catch combination failures. Draft PRs skip every job and run them on `ready_for_review`.
+- **Merge queue (`merge_group`):** the full matrix: Python 3.11, 3.12, 3.13 sharded, plus Windows always.
+- **Push to an integration branch:** tests do not rerun; the merge queue already tested that commit. Nightly schedule runs are unchanged.
+- **Run the full matrix on demand** (e.g. before queueing a risky change): `gh workflow run ci.yml --ref <your-branch>` (or Actions > CI > Run workflow); `workflow_dispatch` runs the same full matrix as the merge queue.
 
 ### Pre-commit hooks
 
