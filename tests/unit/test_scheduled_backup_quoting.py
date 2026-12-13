@@ -108,12 +108,17 @@ class TestScheduledBackupVolumePathQuoting:
             tmp_path, tmp_path / "project", content.name, metabase_vol=vol
         )
 
-        cps = [e[len("run: ") :] for e in events if e.startswith("run: cp ") and "mv.db" in e]
+        # copied next to itself and renamed into place (restore_volume_file_cmd)
+        cps = [e[len("run: ") :] for e in events if e.startswith("run: ") and " mv.db" not in e]
+        cps = [c for c in cps if "metabase.db.mv.db.restore-tmp" in c]
         assert len(cps) == 1
         tokens = shlex.split(cps[0])
-        assert tokens[0] == "cp"
-        assert tokens[1].endswith("/metabase/metabase.db.mv.db")
-        assert tokens[2] == str(vol) + "/"
+        cp = tokens.index("cp")
+        assert tokens[cp + 1].endswith("/metabase/metabase.db.mv.db")
+        assert tokens[cp + 2] == f"{vol}/metabase.db.mv.db.restore-tmp"
+        mv = tokens.index("mv")
+        assert tokens[mv + 1 : mv + 3] == ["-f", tokens[cp + 2]]
+        assert tokens[mv + 3].rstrip(";") == f"{vol}/metabase.db.mv.db"  # shlex keeps the ";"
         assert (vol / "metabase.db.mv.db").read_text() == "h2-archive"
 
     def test_spaces_restore_clears_metabase_lock_markers(self, tmp_path: Path) -> None:
