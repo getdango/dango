@@ -181,7 +181,8 @@ class TestUpgradeFromTheMachineWideFolder:
         """A09 damage: the shared folder holds the position the last project loaded (p2's), so p1,
         which created it, does not take it (it is not p1's warehouse's position) and neither
         project continues from a guessed position: both are refused, and a full refresh repairs
-        each. Nothing of either is deleted."""
+        each. p2 is offered the copy (it is p2's warehouse's position), with the gap it leaves
+        named. Nothing of either is deleted."""
         p1 = project(tmp_path, "shop", entry(NAME))
         p2 = project(tmp_path, "shop-dev", entry(NAME))
         assert legacy_sync(p1, method, 5, monkeypatch)["status"] == "success"
@@ -198,6 +199,8 @@ class TestUpgradeFromTheMachineWideFolder:
             assert ids(root, NAME) == rows  # nothing loaded
             assert not (root / ".dlt" / "pipelines" / NAME).exists()
         assert str(machine) not in run_sync(p1, method, NAME, 8)["error"]  # not p1's position
+        offered = run_sync(p2, method, NAME, 8)["error"]
+        assert str(machine) in offered and "rows this project never got stay missing" in offered
         assert state_bytes(machine) == kept
         for root in (p1, p2):
             assert run_sync(root, method, NAME, 8, full_refresh=True)["status"] == "success"

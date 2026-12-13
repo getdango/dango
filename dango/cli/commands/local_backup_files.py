@@ -17,7 +17,7 @@ import click
 from rich.markup import escape
 
 from dango.cli import console
-from dango.ingestion.pipeline_home import adopt_machine_state
+from dango.ingestion.pipeline_home import NOTHING_COPIED_FOR_RESTORE, adopt_for_restore
 from dango.platform.cloud.backup import (
     BACKUP_DIRS,
     BACKUP_FILES,
@@ -259,10 +259,10 @@ class RestoreState:
     def begin(self) -> None:
         """Before the first file of a restore that brings back the warehouse (raises OSError).
 
-        Makes ``.dlt/pipelines`` first (with this project's current 1.0.14 positions), so the
-        state moved aside below is the one a later sync would use."""
-        if not self.on_server:
-            adopt_machine_state(self.project_root)
+        Makes ``.dlt/pipelines`` first (this project's current 1.0.14 positions; none when the
+        warehouse being replaced cannot be read), so the state set aside is a later sync's."""
+        if not self.on_server and not adopt_for_restore(self.project_root):
+            console.print(f"[yellow]Note:[/yellow] {NOTHING_COPIED_FOR_RESTORE}")
         write_marker(self.project_root, self.archive_path, self.pipelines)
 
     def before_warehouse(self, sidecars: list[Path]) -> None:

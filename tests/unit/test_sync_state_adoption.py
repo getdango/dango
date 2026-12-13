@@ -71,6 +71,29 @@ def made_here(root: Path, name: str) -> Path:
     return folder
 
 
+def warehouse_archive(root: Path, tmp_path: Path) -> Path:
+    """A backup archive of *root*'s warehouse as it is now."""
+    content = tmp_path / "backup-20260101-000000"
+    (content / "data").mkdir(parents=True)
+    (content / "data" / "warehouse.duckdb").write_bytes(
+        (root / "data" / "warehouse.duckdb").read_bytes()
+    )
+    archive = tmp_path / "backup-20260101-000000.tar.gz"
+    with tarfile.open(archive, mode="w:gz") as tf:
+        tf.add(str(content), arcname=content.name)
+    return archive
+
+
+def restore(root: Path, archive: Path) -> Any:
+    """``dango backup restore <archive> --yes`` in *root*."""
+    from dango.cli.commands.local_backup import backup_group
+
+    with patch("dango.cli.commands.local_backup.require_project_context", return_value=root):
+        return CliRunner().invoke(
+            backup_group, ["restore", str(archive), "--yes"], obj={"project_root": root}
+        )
+
+
 @contextmanager
 def warehouse_held(root: Path) -> Iterator[None]:
     """Another process holds the warehouse open for writing (no other process can read it)."""
@@ -200,6 +223,24 @@ class TestWhichFoldersAreCopied:
             "pipelines"
         ]
 
+    def test_a_stale_folder_holding_a_waiting_package_is_not_copied(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only a NEWER state with a waiting package (a failed last load) counts as current."""
+        import shutil
+
+        root = legacy_project(tmp_path, monkeypatch)
+        machine = machine_pipelines_dir() / NAME
+        old = tmp_path / "old-state"
+        shutil.copytree(machine, old)
+        assert legacy_sync(root, "native", 8, monkeypatch)["status"] == "success"
+        shutil.rmtree(machine)
+        shutil.copytree(old, machine)  # the position of 1..5, older than the warehouse's
+        (machine / "load" / "normalized" / "1700000000.1").mkdir(parents=True)
+
+        assert adopt_machine_state(root) == []
+        assert sorted(p.name for p in project_pipelines_dir(root).iterdir()) == [".gitignore"]
+
     def test_dlt_data_dir_turns_it_off(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -300,25 +341,13 @@ class TestStaleFoldersNeverComeBack:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
     ) -> None:
         """R8: restore's begin() takes the current position in first, then sets it aside."""
-        from dango.cli.commands.local_backup import backup_group
-
         root = project(tmp_path, "p", entry(NAME))
         assert legacy_sync(root, method, 5, monkeypatch)["status"] == "success"
-        content = tmp_path / "backup-20260101-000000"
-        (content / "data").mkdir(parents=True)
-        (content / "data" / "warehouse.duckdb").write_bytes(
-            (root / "data" / "warehouse.duckdb").read_bytes()
-        )
-        archive = tmp_path / "backup-20260101-000000.tar.gz"
-        with tarfile.open(archive, mode="w:gz") as tf:
-            tf.add(str(content), arcname=content.name)
+        archive = warehouse_archive(root, tmp_path)
         assert legacy_sync(root, method, 8, monkeypatch)["status"] == "success"
         machine_state = (machine_pipelines_dir() / NAME / "state.json").read_bytes()
 
-        with patch("dango.cli.commands.local_backup.require_project_context", return_value=root):
-            restored = CliRunner().invoke(
-                backup_group, ["restore", str(archive), "--yes"], obj={"project_root": root}
-            )
+        restored = restore(root, archive)
         assert restored.exit_code == 0, restored.output
         assert ids(root, NAME) == upto(5)
 
@@ -326,6 +355,31 @@ class TestStaleFoldersNeverComeBack:
         rows = ids(root, NAME)
         assert isinstance(rows, list) and sorted(set(rows)) == upto(10)  # 6..8 not missing
         assert (machine_pipelines_dir() / NAME / "state.json").read_bytes() == machine_state
+
+    def test_a_restore_over_a_damaged_warehouse_is_not_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        """N1: the warehouse is being replaced, so its position needs no proof; nothing is copied.
+
+        The next sync of the restored data has no saved position: refused, never continued from
+        the newer 1.0.14 position (which would skip rows).
+        """
+        root = project(tmp_path, "p", entry(NAME))
+        assert legacy_sync(root, method, 5, monkeypatch)["status"] == "success"
+        archive = warehouse_archive(root, tmp_path)
+        assert legacy_sync(root, method, 8, monkeypatch)["status"] == "success"
+        (root / "data" / "warehouse.duckdb").write_bytes(os.urandom(20_000))
+
+        restored = restore(root, archive)
+        assert restored.exit_code == 0, restored.output
+        assert "could not be read" in restored.output  # the note says why nothing was copied
+        assert ids(root, NAME) == upto(5)
+        assert sorted(p.name for p in project_pipelines_dir(root).iterdir()) == [".gitignore"]
+
+        refused = run_sync(root, method, NAME, 10)
+        assert refused["error_type"] == MISSING_STATE_ERROR_TYPE
+        assert str(machine_pipelines_dir() / NAME) not in refused["error"]  # 8 is not 5's position
+        assert ids(root, NAME) == upto(5)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -358,6 +412,35 @@ class TestWhenNoPositionIsNeeded:
         result = sync(DltPipelineRunner(root), method, NAME, merge_source(4))
         assert result["status"] == "success", result.get("error")
         assert ids(root, NAME) == upto(4)
+
+    def test_an_scd2_source_without_its_state_is_refused(self, tmp_path: Path, method: str) -> None:
+        """scd2 is not exempt: its history of versions would be rebuilt from today's rows."""
+        import dlt
+
+        from dango.ingestion.dlt_runner import DltPipelineRunner
+
+        root = project(tmp_path, "p", entry(NAME))
+
+        def scd2_source(n: int) -> Any:
+            disposition = {"disposition": "merge", "strategy": "scd2"}
+
+            @dlt.resource(name="events", write_disposition=disposition, primary_key="id")
+            def rows() -> Any:
+                yield from ({"id": i, "v": n} for i in range(1, n + 1))
+
+            @dlt.source(name=NAME)
+            def src() -> Any:
+                yield rows
+
+            return src()
+
+        assert sync(DltPipelineRunner(root), method, NAME, scd2_source(3))["status"] == "success"
+        import shutil
+
+        shutil.rmtree(root / ".dlt" / "pipelines" / NAME)
+        refused = sync(DltPipelineRunner(root), method, NAME, scd2_source(4))
+        assert refused["status"] == "failed"
+        assert refused["error_type"] == MISSING_STATE_ERROR_TYPE
 
     def test_an_unreadable_warehouse_refuses(self, tmp_path: Path, method: str) -> None:
         """R10: a warehouse that cannot be read is never taken as empty."""

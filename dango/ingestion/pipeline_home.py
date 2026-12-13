@@ -16,6 +16,10 @@ place in one step: a kill leaves either no project folder (the next run copies a
 copy. The machine-wide folders are never changed or deleted (another project, or Dango 1.0.14
 after a downgrade, may use them).
 
+A local restore uses `adopt_for_restore()`: the warehouse it replaces may be unreadable (the
+reason to restore), and then the folder is made empty instead (nothing copied, no position of it
+matters; the restored data's next sync is refused or starts fresh).
+
 `missing_state.missing_state_refusal()` stops a sync that would start from nothing while the
 warehouse already holds the source's data. Dango never guesses a position.
 
@@ -37,6 +41,9 @@ logger = get_logger(__name__)
 
 __all__ = [
     "MISSING_STATE_ERROR_TYPE",
+    "NOTHING_COPIED_FOR_RESTORE",
+    "WarehouseUnreadableError",
+    "adopt_for_restore",
     "position_of_this_warehouse",
     "adopt_machine_state",
     "machine_pipelines_dir",
@@ -53,6 +60,17 @@ MISSING_STATE_ERROR_TYPE = "sync_state_missing"
 GITIGNORE_TEXT = "# Dango: saved sync state and copies of extracted rows. Never commit them.\n*\n"
 
 _ADOPTING = "pipelines.adopting-"
+
+#: Printed by a local restore that replaces a warehouse it could not read (`adopt_for_restore`).
+NOTHING_COPIED_FOR_RESTORE = (
+    "The warehouse being replaced could not be read, so no saved sync position was copied from "
+    "dlt's machine-wide folder. A source whose restored data needs one is refused at its next "
+    "sync, with the way out."
+)
+
+
+class WarehouseUnreadableError(OSError):
+    """The warehouse could not be read, so which machine-wide folders are current is unknown."""
 
 
 def operator_data_dir() -> bool:
@@ -239,7 +257,7 @@ def _warehouse(project_root: Path) -> Any:
 
         return duckdb.connect(str(path), read_only=True)
     except Exception as exc:
-        raise OSError(_UNREADABLE) from exc
+        raise WarehouseUnreadableError(_UNREADABLE) from exc
 
 
 _UNREADABLE = (
@@ -294,21 +312,23 @@ def _current_machine_folders(project_root: Path, target: Path) -> list[Path]:
     try:
         return [entry for entry in candidates if _is_current(con, entry)]
     except Exception as exc:
-        raise OSError(_UNREADABLE) from exc
+        raise WarehouseUnreadableError(_UNREADABLE) from exc
     finally:
         con.close()
 
 
-def adopt_machine_state(project_root: Path) -> list[str]:
+def adopt_machine_state(project_root: Path, *, copy: bool = True) -> list[str]:
     """Create ``<project>/.dlt/pipelines`` when missing, with copies of this project's positions.
 
     Returns the names copied (empty when the folder already exists, ``DLT_DATA_DIR`` is set, or no
     machine-wide folder is this project's current position, `_current_machine_folders()`). The
     copies, each checked against its original, are gathered in
     ``.dlt/pipelines.adopting-<pid>-<token>`` and renamed into place in one step. Raises
-    ``OSError`` when the copy fails or the warehouse cannot be read: the project folder is then
-    still absent (nothing half-made), and the caller must not sync, or the run would start from no
-    state. Temporary copies a killed run left are removed once their process is gone.
+    ``OSError`` when the copy fails, and `WarehouseUnreadableError` when the warehouse cannot be
+    read: the project folder is then still absent (nothing half-made), and the caller must not
+    sync, or the run would start from no state. Temporary copies a killed run left are removed
+    once their process is gone. ``copy=False`` (a restore replacing a warehouse it could not read)
+    makes the folder empty: with no state, a later sync of data is refused, never continued.
     """
     if operator_data_dir():
         return []
@@ -318,7 +338,7 @@ def adopt_machine_state(project_root: Path) -> list[str]:
         _remove_dead_copies(dot_dlt)
         _ensure_gitignore(target)
         return []
-    current = _current_machine_folders(project_root, target)
+    current = _current_machine_folders(project_root, target) if copy else []
     dot_dlt.mkdir(parents=True, exist_ok=True)
     _remove_dead_copies(dot_dlt)
     temp = dot_dlt / f"{_ADOPTING}{os.getpid()}-{secrets.token_hex(4)}"
@@ -361,3 +381,19 @@ def position_of_this_warehouse(project_root: Path, folder: Path) -> bool:
         return False
     finally:
         con.close()
+
+
+def adopt_for_restore(project_root: Path) -> bool:
+    """`adopt_machine_state()` before a local restore replaces the warehouse.
+
+    Returns False when the warehouse could not be read: it is being replaced, so no position of it
+    matters, and ``.dlt/pipelines`` is made empty instead (a later sync of the restored data has no
+    position: refused, or a fresh start when there is no data; never continued from a 1.0.14 one).
+    Raises ``OSError`` for any other failure (the restore then stops before changing a file).
+    """
+    try:
+        adopt_machine_state(project_root)
+    except WarehouseUnreadableError:
+        adopt_machine_state(project_root, copy=False)
+        return False
+    return True

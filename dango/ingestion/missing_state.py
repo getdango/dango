@@ -179,7 +179,9 @@ def missing_state_refusal(
         # or another project's, and following the hint would load rows twice or skip rows.
         text += (
             f" {machine} holds the position this warehouse last loaded; to continue from it "
-            f"instead, copy that folder to {folder} and sync again."
+            f"instead, copy that folder to {folder} and sync again. If another project folder "
+            f"also synced with it before Dango 1.0.15, rows this project never got stay missing "
+            f"that way; the full refresh above brings them back."
         )
     return text
 
