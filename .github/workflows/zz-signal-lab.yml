@@ -34,7 +34,7 @@ jobs:
         env:
           DANGO_LOG_LEVEL: ERROR
         run: |
-          python .github/lab_make_copies.py ${{ matrix.shard }} 20 | tr -d '\\r' > files.txt
+          python .github/lab_make_copies.py ${{ matrix.shard }} 20 | tr -d '\r' > files.txt
           head -3 files.txt
           python -m pytest $(cat files.txt) -q -m "not egress" -n 4 --dist loadfile \
             --no-loadscope-reorder -p no:cacheprovider --tb=short -o faulthandler_timeout=600 \
