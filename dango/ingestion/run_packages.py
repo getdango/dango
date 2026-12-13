@@ -1,13 +1,9 @@
 """dango/ingestion/run_packages.py
 
-The load packages a sync loads, package by package. dlt's `load()` loads every package that waits
-(normalized, not loaded), oldest load id first, an earlier failed run's included. For a replace
-table the last package that writes its table chain (the root table and its nested tables) decides
-what the table holds: dlt copies the whole chain from staging at the end of each package.
+Which waiting load packages are this run's. dlt's `load()` loads every package that waits
+(normalized, not loaded), oldest load id first, an earlier failed run's included. What that load
+does to each table is read by `waiting_packages.read_load_plan()`.
 
-- `rows_after_load()`: the rows each table gets from that last package, for the empty-replace
-  guard. A run's combined count (`norm_info.row_counts`) adds an older package's rows to this
-  run's and can hide that this run's package empties a table.
 - `run_load_ids()`: the load ids of the packages one extract step made (dlt's
   `ExtractInfo.loads_ids`). They are the record of which waiting packages are this run's: a
   refused run deletes exactly those, and an older package an earlier failed run left stays.
@@ -22,72 +18,13 @@ Reads the local pipeline only. Local code: Windows, macOS and Linux.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Any
 
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["RunLoadIds", "rows_after_load", "run_load_ids"]
-
-
-def _rows_by_package(norm_info: Any) -> dict[str, dict[str, int]]:
-    """Rows per table of each package this normalize step made (empty when dlt cannot say)."""
-    counts: dict[str, dict[str, int]] = {}
-    try:
-        for load_id, steps in norm_info.metrics.items():
-            tables = counts.setdefault(str(load_id), {})
-            for step in steps:
-                for table, metrics in step["table_metrics"].items():
-                    tables[table] = tables.get(table, 0) + int(metrics.items_count)
-    except Exception as exc:
-        logger.debug("normalize_metrics_unreadable", error_type=type(exc).__name__)
-        return {}
-    return counts
-
-
-def _root(parents: Mapping[str, str], table: str) -> str:
-    seen = {table}
-    while table in parents and parents[table] not in seen:
-        table = parents[table]
-        seen.add(table)
-    return table
-
-
-def rows_after_load(pipeline: Any, norm_info: Any) -> dict[str, int]:
-    """Rows each table of this run's normalize step holds once dlt has loaded every package.
-
-    A table whose chain is last written by a package this step normalized gets that package's
-    rows (0 when the package writes the chain but not the table). Otherwise, and when the waiting
-    packages cannot be read, the run's combined count is used, as before.
-    """
-    combined = {k: v for k, v in norm_info.row_counts.items() if not k.startswith("_dlt")}
-    known = _rows_by_package(norm_info)
-    if not known:
-        return combined
-    parents: dict[str, str] = {}
-    last: dict[str, str] = {}
-    try:
-        for load_id in sorted(pipeline.list_normalized_load_packages()):
-            info = pipeline.get_load_package_info(load_id)
-            for name, table in info.schema.tables.items():
-                if table.get("parent"):
-                    parents[name] = table["parent"]
-            for jobs in info.jobs.values():
-                for job in jobs:
-                    name = job.job_file_info.table_name
-                    if not name.startswith("_dlt"):
-                        last[_root(parents, name)] = load_id
-    except Exception as exc:
-        logger.debug("pending_packages_unreadable", error_type=type(exc).__name__)
-        return combined
-    rows = dict(combined)
-    for table in set(combined) | {t for counts in known.values() for t in counts}:
-        load_id = last.get(_root(parents, table))
-        if load_id in known and not table.startswith("_dlt"):
-            rows[table] = known[load_id].get(table, 0)
-    return rows
+__all__ = ["RunLoadIds", "run_load_ids"]
 
 
 def run_load_ids(extract_info: Any) -> frozenset[str] | None:
