@@ -3,11 +3,15 @@
 Which other dlt pipelines have loaded rows into a dataset, and which tables each one wrote: the
 evidence that a table of a shared dataset holds rows of another source, configured or removed.
 
-A pipeline counts only when both hold: its local folder was made in this project (`made_by_project`)
-and its `state.json` names the dataset, and the dataset's `_dlt_pipeline_state` records it (dlt
-writes that row with the pipeline's first load, so a first sync that was refused before it loaded
-does not count). Its tables are those its local dlt schema lists. A pipeline whose local folder is
-gone, or was made in another folder (a moved project), is not known: that never refuses anything.
+A pipeline counts only when both hold: its local `state.json` names the dataset, and the dataset's
+`_dlt_pipeline_state` records it (dlt writes that row with the pipeline's first load, so a first
+sync that was refused before it loaded does not count). A pipeline no configured source uses (a
+removed source's) must also have been made in this project folder (`made_by_project`); a configured
+source's pipeline need not, so moving or renaming the project folder keeps the protection (the
+warehouse's own record is the evidence). Its tables are those its local dlt schema lists. A
+pipeline whose local folder is gone is not known, and neither is one whose only load into the
+dataset was a staged `--full-refresh` (its local schema lists no tables until its next plain sync):
+that never refuses anything.
 Local code: runs on Windows, macOS and Linux.
 """
 
@@ -27,7 +31,14 @@ from dango.validation import quote_identifier
 
 logger = get_logger(__name__)
 
-__all__ = ["LoadTables", "Writer", "load_tables", "loaded_writers", "local_writers"]
+__all__ = [
+    "LoadTables",
+    "Writer",
+    "load_tables",
+    "loaded_writers",
+    "local_writers",
+    "saved_dataset",
+]
 
 # `_backup_dlt_state()` copies state.json and schemas/ into `<pipeline>_backup_<stamp>`
 _BACKUP = re.compile(r".+_backup_\d{8}_\d{6}")
@@ -62,7 +73,24 @@ def _schema_tables(folder: Path) -> frozenset[str]:
     return frozenset(tables)
 
 
-def _local_writer(folder: Path, dataset: str, project_root: Path) -> Writer | None:
+def saved_dataset(pipeline_name: str) -> tuple[str | None, frozenset[str]]:
+    """The dataset the local state of *pipeline_name* names (None: none or unreadable), and the
+    tables its local schema lists. Read it before `dlt.pipeline()`, which may rewrite the state."""
+    if not pipeline_name or Path(pipeline_name).name != pipeline_name:
+        return None, frozenset()
+    folder = _pipelines_dir() / pipeline_name
+    try:
+        configured = json.loads((folder / "state.json").read_text(encoding="utf-8"))["dataset_name"]
+    except Exception:
+        return None, frozenset()
+    if not isinstance(configured, str) or not configured:
+        return None, frozenset()
+    return configured, _schema_tables(folder)
+
+
+def _local_writer(
+    folder: Path, dataset: str, project_root: Path, configured_names: set[str]
+) -> Writer | None:
     if _BACKUP.fullmatch(folder.name) or not folder.is_dir():
         return None
     try:
@@ -76,18 +104,23 @@ def _local_writer(folder: Path, dataset: str, project_root: Path) -> Writer | No
     wanted = dataset.casefold()
     if wanted not in (configured.casefold(), dlt_dataset_name(configured).casefold()):
         return None
-    if not made_by_project(folder, project_root):
+    if folder.name.casefold() not in configured_names and not made_by_project(folder, project_root):
         return None
     tables = _schema_tables(folder)
     return Writer(folder.name, folder, tables) if tables else None
 
 
-def local_writers(project_root: Path, dataset: str, own: Iterable[str]) -> list[Writer]:
-    """This project's local dlt pipelines, other than *own* (any case), whose state names *dataset*.
+def local_writers(
+    project_root: Path, dataset: str, own: Iterable[str], configured: Iterable[str] = ()
+) -> list[Writer]:
+    """Local dlt pipelines, other than *own* (any case), whose state names *dataset*.
 
-    Reads local files only (never the warehouse); an unreadable folder or file is left out.
+    A pipeline whose name is not in *configured* (the pipeline names configured sources use) must
+    have been made in *project_root*. Reads local files only (never the warehouse); an unreadable
+    folder or file is left out.
     """
     skip = {name.casefold() for name in own if name}
+    configured_names = {name.casefold() for name in configured if name}
     try:
         folders = sorted(_pipelines_dir().iterdir())
     except OSError:
@@ -96,7 +129,7 @@ def local_writers(project_root: Path, dataset: str, own: Iterable[str]) -> list[
     for folder in folders:
         if folder.name.casefold() in skip:
             continue
-        writer = _local_writer(folder, dataset, project_root)
+        writer = _local_writer(folder, dataset, project_root, configured_names)
         if writer is not None:
             found.append(writer)
     return found

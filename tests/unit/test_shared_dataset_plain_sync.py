@@ -93,7 +93,8 @@ def unclaimed(can_move: bool) -> str:
     return (
         f"{keep} the rows you want to keep into another schema, then delete the folder "
         f"{pipelines_dir() / 'b'} (only that pipeline's saved state: its rows stay in the "
-        "warehouse) and run this again."
+        "warehouse) and run this again. If that pipeline was an earlier name of 'a', its rows are "
+        "its own: delete the folder and run this again."
     )
 
 

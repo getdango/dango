@@ -23,7 +23,12 @@ import duckdb
 from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource, SourceType
 from dango.config.source_datasets import pipeline_name_of, schemas_of
-from dango.ingestion.dataset_writers import Writer, load_tables, loaded_writers, local_writers
+from dango.ingestion.dataset_writers import (
+    Writer,
+    load_tables,
+    loaded_writers,
+    local_writers,
+)
 from dango.ingestion.interrupts import reraise_if_interrupt
 from dango.ingestion.staging_cleanup import MergeStagingRefused
 from dango.logging import get_logger
@@ -216,7 +221,9 @@ def _unclaimed_advice(source_name: str, own: DataSource | None, writers: list[Wr
     )
     return (
         f"{keep} the rows you want to keep into another schema, then delete the folder {folders} "
-        "(only that pipeline's saved state: its rows stay in the warehouse) and run this again."
+        "(only that pipeline's saved state: its rows stay in the warehouse) and run this again. "
+        f"If that pipeline was an earlier name of '{source_name}', its rows are its own: delete "
+        "the folder and run this again."
     )
 
 
@@ -274,7 +281,9 @@ def _unclaimed_refusal(
     that moved to another dataset since its last sync. Only this project's local pipelines are
     known; without one, the warehouse is not read.
     """
-    candidates = local_writers(project_root, dataset, [name for name in own_names if name])
+    candidates = local_writers(
+        project_root, dataset, [name for name in own_names if name], _by_pipeline(everyone)
+    )
     if not candidates or (conn is None and not duckdb_path.exists()):
         return None
     start = f"Source '{source_name}' was not fully refreshed: "
@@ -321,14 +330,17 @@ def plain_load_check(
     None. Without another such pipeline, nothing else is read. Call it under the dbt lock.
     """
     listed = list(given)
+    readable = True
     try:
         configured = ConfigLoader(project_root).load_sources_config().sources
     except Exception as exc:
         logger.debug("shared_dataset_config_unreadable", error_type=type(exc).__name__)
-        configured = []
+        configured, readable = [], False
     everyone = [*listed, *configured]
     own_names = [getattr(pipeline, "pipeline_name", None), *_own_names(source_name, everyone)]
-    candidates = local_writers(project_root, dataset, [name for name in own_names if name])
+    candidates = local_writers(
+        project_root, dataset, [name for name in own_names if name], _by_pipeline(everyone)
+    )
     if not candidates or not warehouse().exists():
         return None
     try:
@@ -354,6 +366,13 @@ def plain_load_check(
     sources = _by_pipeline(everyone)
     removed = sorted(changes.removes & present)
     theirs = [w for w in writers if any(key in w.tables for key in removed)]
+    if theirs and not readable:
+        raise SharedTableRefused(
+            f"Source '{source_name}' was not synced: this load replaces the table(s) "
+            f"{_listed(removed)} in the dataset {dataset}, and another pipeline loaded rows into "
+            "them too. .dango/sources.yml could not be read, so Dango cannot tell which source "
+            "that is. Nothing was written to the warehouse. Fix the file and sync again."
+        )
     if theirs:
         hits = [key for key in removed if any(key in w.tables for w in theirs)]
         own = next((source for source in everyone if source.name == source_name), None)

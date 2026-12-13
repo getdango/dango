@@ -32,6 +32,7 @@ from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schem
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
+from dango.ingestion.dataset_writers import saved_dataset
 from dango.ingestion.empty_guard import (
     EmptyReplaceRefused,
     disposition_name,
@@ -55,6 +56,7 @@ from dango.ingestion.interrupts import (
     reraise_if_interrupt,
     sigterm_as_interrupt,
 )
+from dango.ingestion.moved_source import moved_source_refusal
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
     unreloaded_resource_state,
@@ -649,6 +651,30 @@ class DltPipelineRunner:
         """Failed result when a full refresh would drop another source's pipeline state, or None."""
         refusal = shared_pipeline_refusal(
             self.project_root, source_name, pipeline_name, self.sources_of_this_sync
+        )
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    def _moved_source_refusal(
+        self,
+        source_name: str,
+        pipeline_name: str,
+        dataset_name: str,
+    ) -> dict[str, Any] | None:
+        """Failed result when a plain sync would leave a moved source's history in a shared dataset.
+
+        Runs before `dlt.pipeline()`: that call rewrites the dataset the saved state names.
+        """
+        refusal = moved_source_refusal(
+            self.project_root,
+            source_name,
+            pipeline_name,
+            saved_dataset(pipeline_name),
+            dlt_dataset_name(dataset_name),
+            self.sources_of_this_sync,
+            lambda: self.duckdb_path,
         )
         if refusal is None:
             return None
@@ -1500,6 +1526,11 @@ class DltPipelineRunner:
 
             # Create pipeline with DuckDB destination
             pipeline_name = config.pipeline_name or source_name
+            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
+            if not full_refresh and (
+                refused := self._moved_source_refusal(source_name, pipeline_name, dataset_name)
+            ):
+                return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
                 pipeline_name=pipeline_name,
                 destination=_warehouse_destination(self.duckdb_path),
@@ -2142,6 +2173,11 @@ class DltPipelineRunner:
             dataset_name = self._get_dataset_name(source_config, source_type, metadata)
 
             # Create pipeline with DuckDB destination
+            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
+            if not full_refresh and (
+                refused := self._moved_source_refusal(source_name, source_name, dataset_name)
+            ):
+                return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
                 pipeline_name=source_name,
                 destination=_warehouse_destination(self.duckdb_path),

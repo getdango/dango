@@ -77,12 +77,14 @@ def sync_tables(
     *,
     tags: bool = False,
     disposition: Any = "append",
+    incremental: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """`run_sync` of *sources*; dlt source `n` loads the ids `contents[n][table]` into each table.
 
     With `tags`, every table also gets the nested table `<table>__tags`. Every table is written
-    with *disposition* (`merge`: primary key `id`).
+    with *disposition* (`merge`: primary key `id`); with *incremental*, from a saved position (the
+    cursor is the id).
     """
 
     def make(fixture_name: str) -> Any:
@@ -93,7 +95,7 @@ def sync_tables(
                     0,
                     table=table,
                     store=ids,
-                    incremental=False,
+                    incremental=incremental,
                     tags=tags,
                     disposition=disposition,
                     key=key,
