@@ -222,7 +222,7 @@ def test_remove_from_a_shared_dataset_warns_about_the_other_sources_full_refresh
     assert "dango sync crm --full-refresh" in note
     assert "are refused for the tables 'shop' loaded rows into" in note
     assert "any other table there can still be dropped or emptied" in note
-    assert (pipelines_dir() / "shop" / "state.json").exists()  # the saved state the note names
+    assert (pipelines_dir(root) / "shop" / "state.json").exists()  # the saved state the note names
     assert "can remove" not in out
     cleaned(root, monkeypatch)
     assert "events" in tables_by_schema(root)["raw_both"]
