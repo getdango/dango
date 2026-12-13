@@ -8,9 +8,13 @@ a kill or a client that stops waiting would.
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
 import subprocess
 import tarfile
 import time
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -157,6 +161,8 @@ class _ClientGivesUp(ShellSSH):
         self.running: list[subprocess.Popen[str]] = []
         self._started = shim / "copy-started"
         self._env["COPY_STARTED"] = str(self._started)
+        self._staging_fd: int | None = None
+        self._closer: weakref.finalize | None = None
 
     def exec_command(self, command: str, timeout: int = 60, **kwargs: object) -> CommandResult:
         if ".restore-tmp" in command and not self.running:
@@ -167,8 +173,32 @@ class _ClientGivesUp(ShellSSH):
                 if time.monotonic() > deadline:
                     raise AssertionError("the warehouse copy never started")
                 time.sleep(0.05)
+            # The copy holds its shared lock on staging now; keep the directory open, so the
+            # lock can be checked after the cleanup has removed its path.
+            locked = re.search(r"exec 9<(\S+) && flock -s 9", command)
+            assert locked, "the copy command takes no lock on staging"
+            self._staging_fd = os.open(shlex.split(locked.group(1))[0], os.O_RDONLY)
+            self._closer = weakref.finalize(self, os.close, self._staging_fd)
             raise CloudSSHError("SSH channel error: timed out")
         return super().exec_command(command, timeout=timeout, **kwargs)
+
+    def copy_running(self) -> bool:
+        """True while the copy still holds its shared lock on staging (its files are not all
+        written yet).  The copy runs in a subshell of ``keepalive``, whose outer shell only stops
+        the printer and exits once the lock is let go, so that shell may still be alive here."""
+        import fcntl  # POSIX only; this module is also imported on Windows
+
+        assert self._staging_fd is not None, "the copy was never started"
+        try:
+            fcntl.flock(self._staging_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(self._staging_fd, fcntl.LOCK_UN)
+        return False
+
+    def close(self) -> None:
+        if self._closer is not None:
+            self._closer()
 
 
 def _rename_onto_the_warehouse_fails(shim: Path) -> None:

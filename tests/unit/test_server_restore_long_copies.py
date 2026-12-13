@@ -298,21 +298,24 @@ def test_services_start_only_once_a_copy_the_client_gave_up_on_has_ended(
     at_start: list[tuple[bool, list[str]]] = []
     at_reapply: list[bool] = []
 
+    # "Running" is the copy's lock on staging, not its shell's process: keepalive's outer shell
+    # lives on for a moment after the copy's subshell let go of the lock.
     def started(*_a: object, **_k: object) -> None:
-        at_start.append((ssh.running[0].poll() is None, _warehouse_value(project)))
+        at_start.append((ssh.copy_running(), _warehouse_value(project)))
 
     try:
         with (
             _server(tmp_path, project) as start,
             patch(
                 "dango.platform.cloud.runner_reapply.reapply",
-                side_effect=lambda *_a: at_reapply.append(ssh.running[0].poll() is None),
+                side_effect=lambda *_a: at_reapply.append(ssh.copy_running()),
             ),
             pytest.raises(CloudProvisioningError) as raised,
         ):
             start.side_effect = started
             restore_from_archive(ssh, str(_archive(tmp_path)))
     finally:
+        ssh.close()
         _finish(ssh.running)
     assert at_start == [(False, ["archive"])], "the site was started beside a running copy"
     assert at_reapply and not any(at_reapply), "permissions were re-applied under a running copy"
