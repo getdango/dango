@@ -118,6 +118,8 @@ def shared_dataset_refusal(
     given: Iterable[DataSource],
     duckdb_path: Path,
     conn: Any | None = None,
+    *,
+    pipeline_name: str | None = None,
 ) -> str | None:
     """Why a full refresh of *source_name* must not drop or empty *tables* of *dataset* (None: it may).
 
@@ -146,8 +148,9 @@ def shared_dataset_refusal(
         if other.name != source_name and dataset.casefold() in schemas_of(other)
     }
     if not others:
+        own_names = (pipeline_name, *_own_names(source_name, everyone))
         return _unclaimed_refusal(
-            project_root, source_name, dataset, wanted, everyone, duckdb_path, conn
+            project_root, source_name, dataset, wanted, everyone, duckdb_path, conn, own_names
         )
     theirs = " and with ".join(f"source '{name}'" for name in sorted(others))
     start = f"{start}it shares the dataset {dataset} with {theirs}, and "
@@ -263,6 +266,7 @@ def _unclaimed_refusal(
     everyone: list[DataSource],
     duckdb_path: Path,
     conn: Any | None,
+    own_names: Iterable[str | None],
 ) -> str | None:
     """Why a full refresh must not drop or empty a table another local pipeline loaded rows into.
 
@@ -270,7 +274,7 @@ def _unclaimed_refusal(
     that moved to another dataset since its last sync. Only this project's local pipelines are
     known; without one, the warehouse is not read.
     """
-    candidates = local_writers(project_root, dataset, _own_names(source_name, everyone))
+    candidates = local_writers(project_root, dataset, [name for name in own_names if name])
     if not candidates or (conn is None and not duckdb_path.exists()):
         return None
     start = f"Source '{source_name}' was not fully refreshed: "
@@ -305,7 +309,7 @@ def plain_load_check(
     pipeline: Any,
     dataset: str,
     given: Iterable[DataSource],
-    duckdb_path: Path,
+    warehouse: Callable[[], Path],
     connect: Callable[[], Any],
 ) -> str | None:
     """Before dlt loads *pipeline*'s waiting packages into *dataset*: whose rows that would remove.
@@ -323,9 +327,9 @@ def plain_load_check(
         logger.debug("shared_dataset_config_unreadable", error_type=type(exc).__name__)
         configured = []
     everyone = [*listed, *configured]
-    own_names = (pipeline.pipeline_name, *_own_names(source_name, everyone))
-    candidates = local_writers(project_root, dataset, own_names)
-    if not candidates or not duckdb_path.exists():
+    own_names = [getattr(pipeline, "pipeline_name", None), *_own_names(source_name, everyone)]
+    candidates = local_writers(project_root, dataset, [name for name in own_names if name])
+    if not candidates or not warehouse().exists():
         return None
     try:
         changes = load_tables(pipeline)

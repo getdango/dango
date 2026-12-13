@@ -608,6 +608,8 @@ class DltPipelineRunner:
         tables: set[str],
         uses_replace_mode: bool,
         conn: "duckdb.DuckDBPyConnection | None" = None,
+        *,
+        pipeline_name: str | None = None,
     ) -> dict[str, Any] | None:
         """Failed result when a full refresh must not drop or empty *tables* of *dataset*, or None."""
         refusal = shared_dataset_refusal(
@@ -618,6 +620,7 @@ class DltPipelineRunner:
             self.sources_of_this_sync,
             self.duckdb_path,
             conn,
+            pipeline_name=pipeline_name,
         )
         if refusal is None:
             return None
@@ -3565,7 +3568,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             pipeline,
             _written_dataset(pipeline),
             self.sources_of_this_sync,
-            self.duckdb_path,
+            lambda: self.duckdb_path,
             lambda: _connect_with_lock_retry(self.duckdb_path, source_name, "shared-table-check"),
         )
         if note is not None:
@@ -3901,7 +3904,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             # loads into, none may exist: checked before anything is loaded, and again in the swap.
             replaced = set(staged_counts) | set(scoped_counts or {})
             refused = self._shared_table_refusal(
-                source_name, dataset_name, replaced, uses_replace_mode
+                source_name, dataset_name, replaced, uses_replace_mode, pipeline_name=pipeline_name
             )
             if refused is not None:
                 staging_pipeline.drop_pending_packages()
@@ -4001,7 +4004,12 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 try:
                     # One of them may have been written while the staging load ran
                     refused = self._shared_table_refusal(
-                        source_name, dataset_name, replaced, uses_replace_mode, db
+                        source_name,
+                        dataset_name,
+                        replaced,
+                        uses_replace_mode,
+                        db,
+                        pipeline_name=pipeline_name,
                     )
                     db.execute(f'CREATE SCHEMA IF NOT EXISTS "{dataset_name}"')
                     for table_name in replaced if refused is None else ():
