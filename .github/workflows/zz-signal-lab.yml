@@ -23,16 +23,24 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -c constraints.txt -e ".[dev]" py-spy
+      - name: interrupt then cleanup, multi-threaded DuckDB (product check)
+        shell: bash
+        run: |
+          for t in 1 4; do for i in 1 2 3; do
+            d=$(mktemp -d); echo "threads=$t run=$i"; python -u .github/lab_interrupt_cleanup.py $t 0 30000000000 "$d"
+          done; done
       - name: shard with copies
         shell: bash
         env:
           DANGO_LOG_LEVEL: ERROR
         run: |
-          python .github/lab_make_copies.py ${{ matrix.shard }} 20 > files.txt
+          python .github/lab_make_copies.py ${{ matrix.shard }} 20 | tr -d '\\r' > files.txt
+          head -3 files.txt
           python -m pytest $(cat files.txt) -q -m "not egress" -n 4 --dist loadfile \
             --no-loadscope-reorder -p no:cacheprovider --tb=short -o faulthandler_timeout=600 \
             > run.log 2>&1 || true
           echo "RESULT: $(tail -1 run.log)"
+          head -20 run.log
           echo "COPY FAILURES: $(grep -c -E '^FAILED tests/unit/test_zzcopy' run.log)"
           grep -E "^(FAILED|ERROR) " run.log | cut -c1-220 || true
           if grep -q -E '^FAILED tests/unit/test_zzcopy' run.log; then
