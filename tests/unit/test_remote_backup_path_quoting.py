@@ -23,7 +23,23 @@ from dango.exceptions import CloudProvisioningError
 from dango.platform.cloud import backup
 from dango.platform.cloud.restore_rename import leftover_check_cmd
 from dango.platform.cloud.ssh import CommandResult, SSHManager
+from dango.platform.cloud.ssh_streams import keepalive
 from tests.factories.backup_shell import shim_env
+
+_HEAD, _TAIL = keepalive("\0").split("\0")
+
+
+def _inner(command: str) -> str:
+    """*command* without its ``keepalive`` wrapper (long server steps print while they run)."""
+    if command.startswith(_HEAD) and command.endswith(_TAIL):
+        return command[len(_HEAD) : -len(_TAIL)]
+    return command
+
+
+def _removals(commands: list[str]) -> list[str]:
+    """The ``rm -rf ...`` part of each cleanup (after its check that no copy holds staging)."""
+    return ["rm -rf " + c.split("rm -rf ", 1)[1] for c in commands if "rm -rf " in c]
+
 
 HOSTILE_NAMES = [
     "My Backup (1).tar.gz",
@@ -141,7 +157,7 @@ def test_rollback_quotes_backup_path(path: str) -> None:
     ssh = FakeSSH()
     _patched_restore(ssh, path)
 
-    tar_cmd = next(c for c in ssh.commands if "tar -xzf" in c)
+    tar_cmd = _inner(next(c for c in ssh.commands if "tar -xzf" in c))
     staging = shlex.split(tar_cmd)[2]
     assert re.fullmatch(r"/srv/dango/\.restore/dango-restore-staging-[0-9a-f]{32}", staging)
     assert len(ssh.commands) >= 5
@@ -167,7 +183,7 @@ def test_rollback_quotes_backup_path(path: str) -> None:
         "--no-same-permissions",
     ]
     # staging and the Metabase scratch directory are removed together
-    assert any(c.startswith(f"rm -rf {shlex.quote(staging)}") for c in ssh.commands)
+    assert any(c.startswith(f"rm -rf {shlex.quote(staging)}") for c in _removals(ssh.commands))
     test_cmd = ssh.commands[0]
     assert shlex.split(test_cmd) == ["test", "-f", path]
 
@@ -261,7 +277,7 @@ def test_restore_extracts_create_archive_layout_whatever_the_file_name(
 
     assert (project / "data" / "warehouse.duckdb").read_bytes() == b"db"
     assert (project / "dbt" / "models" / "m.sql").read_text() == "select 1"
-    rm_cmds = [shlex.split(c) for c in ssh.commands if c.startswith("rm ")]
+    rm_cmds = [shlex.split(c) for c in _removals(ssh.commands)]
     assert len(rm_cmds) == 1
     assert rm_cmds[0][:2] == ["rm", "-rf"] and len(rm_cmds[0]) == 4
     assert re.fullmatch(
@@ -318,7 +334,7 @@ def test_restore_layout_guard(
             _patched_restore_with(ssh, str(archive))
         assert not project.exists()
         assert not any(c.startswith("chown ") for c in ssh.commands)
-    assert len([c for c in ssh.commands if c.startswith("rm -rf ")]) == 1
+    assert len(_removals(ssh.commands)) == 1
 
 
 def test_failed_extraction_still_removes_only_generated_staging() -> None:

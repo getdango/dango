@@ -5,7 +5,6 @@
 
 import logging
 import os
-import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -90,16 +89,17 @@ def test_rollback_closes_dango_log_handler_before_removing_dango_dir(
     logging.getLogger("dango.test").warning("opens the log file")
     assert handlers[0].stream is not None
 
-    real_rmtree = shutil.rmtree
+    real_unlink = Path.unlink
     seen: list[bool] = []
 
-    def checking_rmtree(target: Any, *args: Any, **kwargs: Any) -> None:
+    def checking_unlink(target: Path, *args: Any, **kwargs: Any) -> None:
         # Windows refuses to delete an open file, so the handler must be closed first.
         seen.append(handlers[0].stream is None)
         assert not [h for h in root.handlers if isinstance(h, _DangoFileHandler)]
-        real_rmtree(target, *args, **kwargs)
+        real_unlink(target, *args, **kwargs)
 
-    monkeypatch.setattr(shutil, "rmtree", checking_rmtree)
+    # The rollback removes the files this run wrote one by one (the log file among them)
+    monkeypatch.setattr(Path, "unlink", checking_unlink)
 
     initializer._rollback_initialization()
 

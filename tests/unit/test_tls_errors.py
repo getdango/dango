@@ -212,6 +212,7 @@ def test_start_prints_guidance_and_exits_1(
 # --- spaCy model download -------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("cli_logging")
 def test_spacy_download_certificate_failure_prints_guidance(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -224,9 +225,9 @@ def test_spacy_download_certificate_failure_prints_guidance(
     monkeypatch.setattr(pii_detector, "_analyzer_init_failed", False)
     with patch("urllib.request.urlretrieve", side_effect=urllib.error.URLError(_CERT)):
         assert pii_detector._get_analyzer() is None
-    out = capsys.readouterr().out
-    assert "REQUESTS_CA_BUNDLE" in out and "SSL_CERT_FILE" in out
-    assert "Traceback" not in out
+    captured = capsys.readouterr()
+    assert "REQUESTS_CA_BUNDLE" in captured.out and "SSL_CERT_FILE" in captured.out
+    assert "Traceback" not in captured.out + captured.err  # log records go to stderr
 
 
 def test_spacy_download_other_failure_has_no_certificate_guidance(

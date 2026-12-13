@@ -15,6 +15,14 @@ whole_files:
   tests/unit/test_isolated_run_preflight.py: server restricted-user isolation (uid, ACLs, root-owned layout, runtime package); cannot be imported on Windows
   tests/unit/test_scheduled_backup_no_shell.py: server backup and its schedule (POSIX modes, uid, fcntl, server shell); cannot be imported on Windows
   tests/unit/test_server_compose.py: server Docker compose helper and render (fcntl, getuid, root-owned files, bash); cannot be imported on Windows
+  tests/unit/test_runner_accounts.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_hardening.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_isolation_scripts.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_p5b_followups.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_p5b_round1.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_p5b_round2.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_review2.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
+  tests/unit/test_runner_review3.py: server runner isolation shell scripts run under a POSIX shell with fake tools and POSIX paths (BYOS servers are Linux); a Windows temp path breaks the script
 tests:
   POSIX signals / SIGALRM / process groups / fork (Windows has none of these):
     tests/unit/test_marimo_readiness.py:
@@ -633,27 +641,12 @@ tests:
     - TestUsesIsolation::test_symlink_refused
     - TestUsesIsolation::test_world_or_group_writable_refused
     - TestUsesIsolation::test_wrong_owner_refused
-    tests/unit/test_runner_hardening.py:
-    - test_a_directory_swapped_after_listing_cannot_redirect_the_acl
-    - test_normalised_copy_removes_other_and_group_write_and_keeps_readability
-    - test_notebooks_acl_hands_setfacl_only_names_inside_its_own_directory
-    - test_precheck_refuses_a_group_or_other_writable_directory
-    - test_project_script_creates_missing_protected_paths_with_the_right_modes
-    - test_project_script_keeps_existing_content_and_a_data_symlink_target
-    - test_rsync_sends_the_normalised_copy_never_the_project_modes
-    - test_verify_flags_a_group_writable_venv_and_runner_writable_dirs
-    - test_verify_flags_other_writable_code
     tests/unit/test_runner_isolation.py:
     - test_read_record_trusts_only_a_clean_regular_file
     - test_record_and_launcher_trust_the_same_files
     tests/unit/test_runner_isolation_reapply.py:
     - test_record_python_merges_or_drops_the_key
     - test_spaces_restore_reapplies_permissions_while_services_are_stopped
-    tests/unit/test_runner_isolation_scripts.py:
-    - test_dirs_script_positive_control
-    - test_marker_script_writes_a_trusted_record
-    - test_project_script_puts_the_data_acl_on_a_symlink_target
-    - test_project_script_runs_against_a_temp_tree
     tests/unit/test_runner_notebook_tolerance.py:
     - test_hostile_tree_matrix_never_blocks_and_only_touches_real_python_files
     - test_many_directories_cost_no_process_per_directory
@@ -664,25 +657,6 @@ tests:
     - test_restored_marimo_session_files_get_the_notebook_acl
     - test_runner_owned_unreadable_directory_does_not_fail_the_acl_step
     - test_unreadable_directory_the_service_user_owns_is_made_traversable_and_processed
-    tests/unit/test_runner_p5b_followups.py:
-    - test_installer_runs_and_renders_the_hosts_range
-    tests/unit/test_runner_review2.py:
-    - test_deny_lists_are_created_with_both_runners
-    - test_notebooks_acl_runs_with_a_relative_path_entry
-    - test_pushed_directories_leave_out_fifos_and_keep_regular_files_and_links
-    - test_quiesce_removes_a_planted_link_inside_config_without_touching_its_target
-    - test_quiesce_removes_user_units_and_autostart_without_following_links
-    - test_restore_from_spaces_tells_the_user_when_permissions_were_not_reapplied
-    - test_service_user_scripts_drop_relative_and_empty_path_entries
-    - test_verify_fails_on_a_crontab_file_linger_or_user_unit
-    - test_verify_fails_when_a_runner_is_missing_from_a_deny_list
-    tests/unit/test_runner_review3.py:
-    - test_a_dangling_config_link_is_removed_and_the_next_verify_passes
-    - test_a_planted_directory_link_is_removed_and_the_next_verify_passes
-    - test_quiesce_removes_the_ssh_directory_and_stops_the_user_manager
-    - test_ssh_drop_in_denies_only_the_two_runners_atomically
-    - test_verify_alone_does_not_follow_a_config_link
-    - test_verify_fails_on_a_runner_ssh_directory_or_link
     tests/unit/test_runner_service_cwd.py:
     - test_positive_control_the_unwrapped_command_stays_in_the_starting_directory
     - test_rendered_command_runs_from_root_even_when_the_starting_directory_is_unreadable
@@ -738,6 +712,18 @@ tests:
     - test_server_restore_refuses_symlinked_h2_destination
     - test_server_restore_sanitizes_metabase_yaml_outside_project
     - test_server_restore_writes_project_files_as_service_user
+    tests/unit/test_destroy_leftovers.py:
+    - test_a_failed_leftover_removal_stops_the_destroy
+    - test_a_failed_teardown_leaves_the_leftovers_for_the_retry
+    - test_a_kept_account_is_reported
+    - test_an_account_dango_did_not_create_is_kept_and_not_killed
+    - test_an_account_from_the_directory_service_is_kept
+    - test_an_account_that_does_not_match_setup_is_kept
+    - test_destroy_removes_the_system_leftovers_after_the_teardown
+    - test_only_this_namespace_and_runner_made_namespaces_are_killed
+    - test_the_script_fails_when_a_user_cannot_be_removed
+    - test_the_script_removes_everything_and_can_run_again
+    - test_the_users_go_before_their_network_rules
     tests/unit/test_destroy_mount_guard.py:
     - test_a_check_that_cannot_run_refuses
     - test_a_failed_delete_is_not_reported_as_destroyed
@@ -782,6 +768,8 @@ tests:
     tests/unit/test_metabase_connection_lock.py:
     - "TestRestoreRelock::test_restore_clears_markers_and_next_start_relocks"
     - "TestRestoreRelock::test_restore_without_metabase_volume_keeps_markers"
+    tests/unit/test_metabase_yaml_error_no_secret.py:
+    - test_the_server_side_sanitizer_prints_no_config_text
     tests/unit/test_project_files_service_session.py:
     - "TestNonRootPathNeverEmitsRunuser::test_all_remote_env_commands_issue_no_runuser"
     - "TestRemoteEnvCommandsInBothSessions::test_set_get_list_delete"
@@ -800,6 +788,9 @@ tests:
     - "TestUpgradeGuard::test_guard_command_waits_while_upgrade_running"
     tests/unit/test_remote_recovery_review.py:
     - "TestRebuildCoverage::test_guard_waits_in_real_sh_while_spacy_download_runs"
+    tests/unit/test_remote_repair_restore_copy.py:
+    - test_the_busy_check_answers_without_waiting
+    - test_the_left_stopped_note_promises_a_restart_only_with_an_armed_guard
     tests/unit/test_restore_correctness.py:
     - test_a_backup_without_metabase_data_restores_without_a_volume
     - test_a_complete_archive_extracts
@@ -839,6 +830,16 @@ tests:
     - test_private_dir_command_creates_modes
     - test_private_dir_command_refuses_symlinked_root
     - test_server_restore_stages_inside_private_root
+    tests/unit/test_runner_procs.py:
+    - test_a_container_under_the_runner_uid_is_neither_killed_nor_waited_for
+    - test_a_host_pid_container_under_the_runner_uid_is_spared
+    - test_a_namespace_the_runner_made_is_still_killed
+    - test_a_process_whose_namespace_links_cannot_be_read_is_killed
+    - test_a_root_that_cannot_be_read_counts_as_a_runner_process
+    - test_a_runner_made_namespace_that_survives_still_fails_quiesce
+    - test_an_account_dango_did_not_create_is_left_alone
+    - test_an_account_with_a_login_shell_is_left_alone
+    - test_without_namespace_links_every_process_of_the_runner_is_killed
     tests/unit/test_safety_backup_junctions_and_tmp.py:
     - test_the_server_backup_prune_step_removes_a_restore_tmp_file
     tests/unit/test_server_restore_copy_failure.py:
@@ -853,6 +854,12 @@ tests:
     - test_restore_file_cmd_runs_before_rename_steps_only_after_a_whole_copy
     - test_restore_file_cmd_writes_through_a_linked_file_and_keeps_the_link
     - test_the_data_merge_never_copies_the_warehouse_again_in_place
+    tests/unit/test_server_restore_copy_safety.py:
+    - test_a_full_disk_on_the_metabase_copy_leaves_the_old_h2_whole
+    - test_a_full_disk_on_the_spaces_metabase_copy_leaves_the_old_h2_whole
+    - test_the_copy_wait_blocks_while_a_copy_holds_staging
+    - test_the_metabase_copy_keeps_the_file_mode_and_refuses_a_directory
+    - test_without_the_sync_lock_holder_a_running_copy_still_keeps_staging
     tests/unit/test_server_restore_interrupted.py:
     - test_a_client_that_gives_up_mid_copy_still_gets_the_state_moved_and_the_warning
     - test_a_failed_warehouse_copy_never_moves_an_inherited_k_into_the_project
@@ -860,6 +867,16 @@ tests:
     - test_an_interrupted_copy_names_the_safety_backup
     - test_put_back_ignores_a_k_the_shell_inherited
     - test_the_state_move_does_not_depend_on_the_staged_warehouse
+    tests/unit/test_server_restore_long_copies.py:
+    - test_a_backup_copy_longer_than_the_read_timeout_completes
+    - test_a_fired_guard_is_still_the_first_line
+    - test_a_wait_cut_short_leaves_the_site_stopped_and_says_how_to_start_it
+    - test_a_warehouse_copy_longer_than_the_read_timeout_completes
+    - test_every_long_server_command_prints_while_it_runs
+    - test_keepalive_ends_with_the_command
+    - test_keepalive_prints_while_the_command_runs_and_keeps_its_exit_status
+    - test_services_start_only_once_a_copy_the_client_gave_up_on_has_ended
+    - test_the_spaces_restore_copies_have_no_time_cap
     tests/unit/test_server_restore_vs_sync.py:
     - test_a_connection_dropped_between_steps_releases_the_locks
     - test_a_connection_dropped_during_the_copy_keeps_the_locks_until_the_copy_ends
@@ -1010,9 +1027,6 @@ tests:
     - test_unverifiable_specs_pass_but_say_the_source_was_not_verified
     - test_verified_specs_do_not_claim_the_source_was_not_verified
     - test_wheel_path_with_spaces_is_passed_and_verified
-  "a killed child stays listed by psutil while its Popen handle is open (Windows keeps the process object; the helper documents zombies as alive). Reopen: pid_alive learns to treat an exited process as dead on Windows":
-    tests/unit/test_pid_alive.py:
-    - test_helper_live_child_alive_then_dead
   "sends a real SIGTERM to a child process: on Windows that is TerminateProcess, so the child never sees a catchable signal (the SIGINT cases run, as a real Ctrl+C). Reopen: never, unless Windows gets a catchable SIGTERM":
     tests/unit/test_file_source_real_signal.py:
     - test_real_signal_in_a_file_load_is_an_interrupt_and_keeps_the_previous_data[15-True-csv]

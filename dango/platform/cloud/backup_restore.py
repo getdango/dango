@@ -22,6 +22,7 @@ from dango.platform.cloud.restore_rename import (
     RENAME_COMMAND,
     SAME_FILESYSTEM_ERROR,
 )
+from dango.platform.cloud.ssh_streams import keepalive
 
 if TYPE_CHECKING:
     from dango.platform.cloud.ssh import SSHManager
@@ -372,14 +373,30 @@ def clear_metabase_lock_state_cmd(project_dir: str) -> str:
 
 
 def restore_volume_file_cmd(src: str, volume: str, name: str) -> str:
-    """Shell step copying *src* into a root-written volume; refuses symlinked destinations."""
+    """Shell step copying *src* into a root-written volume; refuses symlinked destinations.
+
+    Copied to ``<name>.restore-tmp`` and renamed into place, so a full disk (or Metabase started
+    mid-copy) never finds the file half-written; the copy gets the old file's owner and mode (else
+    the volume's owner), since Metabase writes it as its own user.  A directory there is refused.
+    """
     dest = f"{volume}/{name}"
-    q_vol, q_dest = shlex.quote(volume), shlex.quote(dest)
+    q_vol, q_dest, q_tmp = (
+        shlex.quote(volume),
+        shlex.quote(dest),
+        shlex.quote(f"{dest}.restore-tmp"),
+    )
     refusal = shlex.quote(f"Refusing to write through a symlink: {dest}")
+    not_a_file = shlex.quote(f"Refusing to replace a directory: {dest}")
+    keep_owner = (
+        f"if [ -e {q_dest} ]; then chown --reference={q_dest} {q_tmp}"
+        f" && chmod --reference={q_dest} {q_tmp}; else chown --reference={q_vol} {q_tmp}; fi"
+    )
     return (
         f"if [ -f {shlex.quote(src)} ]; then"
         f" if [ -L {q_vol} ] || [ -L {q_dest} ]; then echo {refusal} >&2; false;"
-        f" else cp {shlex.quote(src)} {q_dest}; fi; fi"
+        f" elif [ -d {q_dest} ]; then echo {not_a_file} >&2; false;"
+        f" else rm -f {q_tmp} && {{ {{ cp {shlex.quote(src)} {q_tmp} && {{ {keep_owner}; }}"
+        f" && mv -f {q_tmp} {q_dest}; }} || {{ rm -f {q_tmp}; false; }}; }}; fi; fi"
     )
 
 
@@ -442,8 +459,10 @@ def extract_checked_archive(
     q_staging = shlex.quote(staging)
     try:
         result = ssh.exec_command(
-            f"mkdir -p {q_staging} && tar -xzf {shlex.quote(archive_path)} -C {q_staging}"
-            f" {SAFE_EXTRACT_OPTIONS}",
+            keepalive(
+                f"mkdir -p {q_staging} && tar -xzf {shlex.quote(archive_path)} -C {q_staging}"
+                f" {SAFE_EXTRACT_OPTIONS}"
+            ),
             timeout=300,
         )
         if not result.success:

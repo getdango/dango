@@ -283,10 +283,27 @@ class TestNotProvablyCommittedStillRestores:
         assert (cursor(), cursor("other")) == (3, 3)
 
     def test_package_cannot_be_read(self, tmp_path: Any, method: str) -> None:
+        """The package cannot be read when the committed check asks, after the load.
+
+        Before the load it can (an unreadable package then refuses the load before anything is
+        written: test_waiting_packages_guard.py).
+        """
         runner = seeded(tmp_path, method)
+        real_info = dlt.Pipeline.get_load_package_info
+        loaded: list[bool] = []
+
+        def disk_full(self: Any, *args: Any, **kwargs: Any) -> Any:
+            loaded.append(True)
+            raise OSError("full")
+
+        def info(self: Any, load_id: str) -> Any:
+            if loaded:
+                raise OSError("unreadable")
+            return real_info(self, load_id)
+
         with (
-            patch.object(dlt.Pipeline, "_update_last_run_context", side_effect=OSError("full")),
-            patch.object(dlt.Pipeline, "get_load_package_info", side_effect=OSError("unreadable")),
+            patch.object(dlt.Pipeline, "_update_last_run_context", disk_full),
+            patch.object(dlt.Pipeline, "get_load_package_info", info),
             pytest.raises(Exception, match="full"),
         ):
             run(runner, method, source(5))

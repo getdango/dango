@@ -157,6 +157,15 @@ INSIGHTS_BREAKDOWNS_OPTIONS: Dict[TInsightsBreakdownOptions, Any] = {
     },
 }
 
+def insights_primary_key(breakdowns: str) -> tuple:
+    """The insights key for a breakdown preset: one row per ad, day AND breakdown value.
+
+    Dango: without the breakdown columns, the rows Facebook returns per age, country, device
+    etc. share one key and a merge keeps only one of them (B08).
+    """
+    return INSIGHTS_PRIMARY_KEY + tuple(INSIGHTS_BREAKDOWNS_OPTIONS[breakdowns]["breakdowns"])
+
+
 INSIGHT_FIELDS_TYPES: TTableSchemaColumns = {
     "campaign_id": {"data_type": "bigint"},
     "adset_id": {"data_type": "bigint"},

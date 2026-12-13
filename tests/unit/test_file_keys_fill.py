@@ -237,6 +237,31 @@ def test_an_upper_case_key_column_holding_only_nulls_is_refused_and_its_rename_l
     ]
 
 
+@pytest.mark.parametrize("name", ["_DANGO_FILE_PATH", "_DANGO_FİLE_PATH"])
+def test_the_rename_advice_runs_as_written_for_the_column_as_spelled(
+    project: Path, name: str
+) -> None:
+    """The advice renames the column as found: DuckDB's ``lower()`` folds the Turkish dotted
+    capital I (U+0130) to ``i``, so the check finds that spelling, but its binder does not, so a
+    statement naming the lower-case key would fail."""
+    _legacy(project, {"a/x.csv": [1, 2]})
+    db = _db(project)
+    query(db, f'ALTER TABLE {TABLE} ADD COLUMN "{name}" VARCHAR')
+    query(db, f"UPDATE {TABLE} SET \"{name}\" = 'mine-' || id")
+
+    result = sync(project)
+
+    assert (result["status"], result["error_type"]) == ("error", FILE_KEYS_ERROR_TYPE)
+    advice = result["error"].split("(ALTER TABLE ", 1)[1].split(" on ", 1)[0]
+    assert f'RENAME COLUMN "{name}" TO "_dango_file_path_kept"' in advice
+    query(db, f"ALTER TABLE {advice}")
+    assert query(db, f"SELECT _dango_file_path_kept FROM {TABLE} ORDER BY id") == [
+        ("mine-1",),
+        ("mine-2",),
+    ]
+    assert sync(project)["status"] == "success"
+
+
 def test_the_rename_advice_names_the_warehouse_in_use(project: Path) -> None:
     """The refusal's ALTER TABLE advice names the warehouse the loader opened, not a default."""
     from dango.config.models import CSVSourceConfig

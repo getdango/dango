@@ -1,6 +1,7 @@
 """dango/platform/cloud/ssh_streams.py
 
-Read a remote command's stdout and stderr together, so neither can stall the other.
+Read a remote command's stdout and stderr together, so neither can stall the other; and make a
+long remote command print now and then, so a silent one is not mistaken for a dead connection.
 """
 
 from __future__ import annotations
@@ -9,6 +10,28 @@ import threading
 from typing import Any
 
 _CHUNK = 32768
+
+#: Seconds between the blank lines a :func:`keepalive` command prints.
+KEEPALIVE_SECONDS = 30
+
+
+def keepalive(command: str) -> str:
+    """*command* (run in a subshell) printing a blank line every :data:`KEEPALIVE_SECONDS`.
+
+    The command timeout limits how long stdout may stay silent (:func:`read_streams`), so a long
+    copy that prints nothing would look like a dead connection and the client would stop waiting
+    while the server carries on.  With these lines the timeout measures only a lost connection.
+
+    The printer starts first, holds only stdout (and none of the command's own descriptors, such as
+    a lock), and ends with the command, or within one interval of its shell being killed.  The
+    command's exit status is kept, and its own lines are never split; blank lines may come before,
+    between or after them, so callers match output lines by content, not by position.
+    """
+    seconds = KEEPALIVE_SECONDS
+    return (
+        f"( while sleep {seconds} </dev/null >/dev/null 2>&1; kill -0 $$ 2>/dev/null; do echo; done )"
+        f" </dev/null 2>/dev/null & _ka=$!; ( {command}\n); _rc=$?; kill $_ka 2>/dev/null; exit $_rc"
+    )
 
 
 def read_streams(stdout: Any, stderr: Any, timeout: float) -> tuple[str, str]:

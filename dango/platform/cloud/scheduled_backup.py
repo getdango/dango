@@ -104,8 +104,12 @@ def _acquire_backup_lock() -> Any:
     return lock_fd
 
 
-def _run_local(args: list[str], *, step: str, timeout: int = 120) -> str:
-    """Run a command (argument list, no shell) locally, raising on failure. Returns stdout."""
+def _run_local(args: list[str], *, step: str, timeout: int | None = 120) -> str:
+    """Run a command (argument list, no shell) locally, raising on failure. Returns stdout.
+
+    ``timeout=None`` for a step that copies project data: it runs until it ends, since a time
+    limit would stop it on a large project and leave its ``cp`` running.
+    """
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -148,7 +152,7 @@ def _staged_auth_config_refused(staged_auth: Path) -> bool:
     return not auth_config_keeps_auth_on(text)
 
 
-def _run_builder_script(script: str, *, step: str, timeout: int = 120) -> str:
+def _run_builder_script(script: str, *, step: str, timeout: int | None = 120) -> str:
     """Run a script built by :mod:`backup_restore` under ``sh -c``, raising on failure.
 
     Those builders are shared with the SSH restore path, which needs one string, and
@@ -1194,6 +1198,7 @@ def _restore_from_spaces(
         hand_staging_to_service_user_cmd,
         restore_backup_dir_cmd,
         restore_file_cmd,
+        restore_volume_file_cmd,
         unsafe_tar_members,
         unsafe_tree_entries,
         wal_sidecar_names,
@@ -1221,6 +1226,7 @@ def _restore_from_spaces(
         _run_local(
             ["tar", "-xzf", str(local_path), "-C", str(staging), *SAFE_EXTRACT_OPTIONS.split()],
             step="extract",
+            timeout=None,
         )
         # Re-check what was extracted (the archive file could change after the check).
         unsafe = unsafe_tree_entries(staging)
@@ -1269,7 +1275,9 @@ def _restore_from_spaces(
         kept_dir = _private_restore_dir("dango-restore-kept", service_write=True)
         # Project files are written as the service user, which owns the project tree.
         copies_started = True
-        _run_builder_script(hand_staging_to_service_user_cmd(str(staging)), step="restore_files")
+        _run_builder_script(
+            hand_staging_to_service_user_cmd(str(staging)), step="restore_files", timeout=None
+        )
         stamp = time.strftime("%Y%m%d-%H%M%S")
         has_warehouse = (staging / WAREHOUSE_FILE).is_file()
         for db_path in DATABASE_FILES:
@@ -1304,6 +1312,7 @@ def _restore_from_spaces(
                     remove_source=True,
                 ),
                 step="restore_files",
+                timeout=None,
             )
             for kept in kept_paths:
                 if os.path.lexists(kept):
@@ -1322,6 +1331,7 @@ def _restore_from_spaces(
                 _run_builder_script(
                     restore_file_cmd(str(src), str(PROJECT_DIR / fpath)),
                     step="restore_files",
+                    timeout=None,
                 )
         if has_warehouse:
             warnings.append(DUPLICATE_ROWS_WARNING)
@@ -1329,11 +1339,13 @@ def _restore_from_spaces(
             _run_builder_script(
                 restore_file_cmd(str(sanitized), str(PROJECT_DIR / METABASE_CONFIG_FILE)),
                 step="restore_files",
+                timeout=None,
             )
         for dpath in BACKUP_DIRS:
             _run_builder_script(
                 restore_backup_dir_cmd(str(staging), str(PROJECT_DIR), dpath, str(kept_dir)),
                 step="restore_dirs",
+                timeout=None,
             )
 
         # Root writes only the Metabase volume, and never through a symlink.
@@ -1347,14 +1359,20 @@ def _restore_from_spaces(
                         raise CloudProvisioningError(
                             f"Refusing to write through a symlink: {vol / h2}"
                         )
-                    _run_local(["cp", str(src), metabase_vol + "/"], step="restore_metabase")
+                    _run_builder_script(
+                        restore_volume_file_cmd(str(src), metabase_vol, h2),
+                        step="restore_metabase",
+                        timeout=None,
+                    )
                     h2_restored = True
         if h2_restored:
             # The restored Metabase database may hold unlocked connection details.
             _run_builder_script(
                 clear_metabase_lock_state_cmd(str(PROJECT_DIR)), step="restore_metabase"
             )
-        _run_local(["chown", "-R", "dango:dango", "/srv/dango/project"], step="fix_ownership")
+        _run_local(
+            ["chown", "-R", "dango:dango", "/srv/dango/project"], step="fix_ownership", timeout=None
+        )
         # the restore can recreate protected paths without their denials (services are stopped)
         from dango.platform.cloud import runner_reapply
 
@@ -1366,7 +1384,7 @@ def _restore_from_spaces(
             # A failed copy leaves a partial, root-owned restore; give it back to
             # the service user before services restart on it.
             with contextlib.suppress(Exception):  # best effort; keep the original error
-                subprocess.run(["chown", "-R", "dango:dango", "/srv/dango/project"], timeout=120)
+                subprocess.run(["chown", "-R", "dango:dango", "/srv/dango/project"], timeout=None)
             # notebooks/ may already be recreated without its ACL; put it back before services start
             from dango.platform.cloud import runner_reapply
 
