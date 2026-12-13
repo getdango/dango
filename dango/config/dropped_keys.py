@@ -70,7 +70,7 @@ def unknown_keys_dropped_from(
     every key that *new* lacks counts). Empty when the file is missing or is not a YAML mapping.
     """
     try:
-        old = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        old = yaml.safe_load(path.read_bytes().decode("utf-8-sig"))
     except (OSError, ValueError, yaml.YAMLError):
         return []
     if not isinstance(old, dict):
