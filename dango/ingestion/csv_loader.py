@@ -277,7 +277,21 @@ class CSVLoader:
         """
         return value.replace("'", "''")
 
-    def load(
+    def load(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Load CSV files incrementally; the DuckDB connection is closed on every exit,
+        including an exception (an open handle keeps DuckDB's per-path instance alive)."""
+        self._open_conn = None
+        try:
+            return self._load(*args, **kwargs)
+        finally:
+            conn, self._open_conn = self._open_conn, None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # already closed, or nothing left to release
+                    pass
+
+    def _load(
         self,
         source_name: str,
         config: CSVSourceConfig,
@@ -345,6 +359,7 @@ class CSVLoader:
         conn = _connect_with_lock_retry(
             self.duckdb_path, source_name, "csv-loader-write", project_root=self.project_root
         )
+        self._open_conn = conn
 
         # Create schema
         conn.execute(f"CREATE SCHEMA IF NOT EXISTS {quote_identifier(target_schema)}")
