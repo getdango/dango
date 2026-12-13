@@ -212,17 +212,19 @@ class TestAMergeSyncIsRefused:
     def test_when_the_package_cannot_be_deleted_it_and_its_state_stay(
         self, tmp_path: Path, method: str
     ) -> None:
-        """Putting the old state back while the package stays would load rows 4-6 twice."""
+        """The undo stays written down: the next sync finishes it first, so rows 4-6 load once."""
         root = project(tmp_path, "p", entry_of(method, "a"))
         assert merge(root, method, rows={"a": 3})["success_sources"] == ["a"]
         plant(root, "raw_a_staging", ["mine"])
         with patch("dango.ingestion.dlt_runner._waiting_storages", side_effect=OSError("locked")):
             assert_refused(merge(root, method, rows={"a": 6}))
         assert len(pending()) == 1
-        assert last_values() == [6]  # the state that matches the kept package
+        (backup,) = Path(dlt.attach("a").working_dir).parent.glob("a_backup_*")
+        assert (backup / "undo.json").exists()
         drop(root)
 
         assert merge(root, method, rows={"a": 6})["success_sources"] == ["a"]
+        assert not backup.exists()
 
         assert ids_in(root, "raw_a") == [1, 2, 3, 4, 5, 6]  # each once
 

@@ -6,6 +6,7 @@ Generic runner for all dlt verified sources + custom CSV/REST API sources.
 import importlib
 import logging as _logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -90,6 +91,7 @@ from dango.ingestion.staging_cleanup import (
 )
 from dango.ingestion.status_codes import has_status_code
 from dango.ingestion.table_indexes import replace_table
+from dango.ingestion.undo_run import finish_undo, interrupted_undos, write_marker
 from dango.ingestion.waiting_packages import load_refusal, read_load_plan
 from dango.utils.dlt_data_error_text import error_text
 from dango.utils.dlt_error_text import rewrite_dlt_advice
@@ -1516,6 +1518,25 @@ class DltPipelineRunner:
         if not full_refresh:
             self._note_shared_pipeline(source_name)
 
+        # An undo an earlier sync did not finish (killed, or a locked file) is finished first
+        stop, finished = self._finish_interrupted_undos(pipeline, pipeline_name)
+        if stop:
+            stop = redacted_error_text(self.project_root, stop)
+            console.print(f"  [red]❌ {self._rich_err(stop)}[/red]")
+            return {
+                "status": "failed",
+                "source": source_name,
+                "error": stop,
+                "rows_loaded": 0,
+                "uses_replace_mode": uses_replace_mode,
+            }
+        if finished:
+            pipeline = dlt.pipeline(
+                pipeline_name=pipeline_name,
+                destination=_warehouse_destination(self.duckdb_path),
+                dataset_name=dataset_name,
+            )
+
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
 
@@ -1848,22 +1869,78 @@ class DltPipelineRunner:
     def _undo_this_run(
         self, pipeline: Any, state_backup: Path | None, this_run: frozenset[str] | None
     ) -> None:
-        """Drop this run's packages and put the pipeline state back, before anything loaded.
+        """Put the old pipeline state back and delete this run's packages, before anything loaded.
 
         The packages are this run's by the load ids its extract made (*this_run*), deleted by id;
         an older waiting package (and the state matching it) stays. An empty set: the extract made
-        none. No state backup (nothing to put back), None (unknown: dlt could not say, and listing
-        failed too), or a failed delete: nothing more is dropped and the new state is kept, since
-        they match; the next sync loads the rows once.
+        none. The undo is written down first (``undo.json`` in the state backup, see ``undo_run``),
+        so a kill between the two steps is finished by the next sync instead of leaving the old
+        state next to a package that still waits (the next run would load it and extract the same
+        rows again). Without a state backup (nothing to put back), with unknown ids (None: dlt
+        could not say, and listing failed too), or when the undo cannot be written down: nothing is
+        deleted and the new state is kept, since they match; a later sync loads the rows once. A
+        step that fails leaves the undo for the next sync to finish.
         """
-        if (
-            state_backup is None
-            or this_run is None
-            or (this_run and not _drop_packages_of_this_run(pipeline, this_run))
-        ):
+        if state_backup is None or this_run is None:
+            if state_backup is None and this_run != frozenset():
+                console.print(
+                    "  [dim]No state backup: this run's data is kept with the new state "
+                    "and loads on the next sync[/dim]"
+                )
             self._cleanup_state_backup(state_backup)
             return
-        self._restore_dlt_state(state_backup)
+        try:
+            write_marker(state_backup, this_run)
+        except OSError as exc:
+            console.print(
+                f"  [dim]Could not write down the undo ({self._rich_err(exc)}): this run's data "
+                "is kept with the new state and loads on the next sync[/dim]"
+            )
+            self._cleanup_state_backup(state_backup)
+            return
+        if problem := self._finish_undo(pipeline, state_backup):
+            console.print(
+                f"  [yellow]⚠️  The undo is not finished ({self._rich_err(problem)}); "
+                "the next sync of this source finishes it first[/yellow]"
+            )
+
+    @staticmethod
+    def _finish_undo(pipeline: Any, backup_dir: Path) -> str | None:
+        """The steps of one written-down undo that are not done (``undo_run.finish_undo``)."""
+        named = re.fullmatch(r"(.+)_backup_\d{8}_\d{6}", backup_dir.name)
+        if named is None:
+            return "the folder is not a Dango state backup"
+        return finish_undo(
+            backup_dir,
+            backup_dir.parent / named.group(1),
+            lambda ids: _drop_packages_of_this_run(pipeline, ids),
+            lambda ids: _waiting_of(pipeline, ids) is None or bool(_waiting_of(pipeline, ids)),
+        )
+
+    def _finish_interrupted_undos(
+        self, pipeline: Any, pipeline_name: str
+    ) -> tuple[str | None, bool]:
+        """At the start of a dlt sync, before its own backup: finish an undo that was cut short.
+
+        A ``<pipeline>_backup_*`` folder with ``undo.json`` is an undo a kill or a lock stopped.
+        Returns (a message when the sync must stop, whether an undo was finished); the caller makes
+        the pipeline object again after a finished one. Folders without ``undo.json`` stay.
+        """
+        finished = False
+        for backup in interrupted_undos(_checked_pipeline_dir(pipeline_name).parent, pipeline_name):
+            console.print(
+                f"  [dim]Finishing an undo an earlier sync did not complete ({backup.name})[/dim]"
+            )
+            if problem := self._finish_undo(pipeline, backup):
+                return (
+                    f"An earlier sync of '{pipeline_name}' was stopped while it undid a refused "
+                    f"run, and the undo cannot be finished: {problem}. Nothing was loaded. Close "
+                    f"whatever may use the folder {backup} (another sync, an editor, a virus "
+                    "scanner) and run the sync again.",
+                    finished,
+                )
+            finished = True
+        return None, finished
 
     def _merge_staging_refused(
         self,
@@ -1876,18 +1953,10 @@ class DltPipelineRunner:
     ) -> dict[str, Any]:
         """Failed result of a load that was refused before dlt wrote anything.
 
-        What this run extracted (its load ids, *this_run*) is dropped and the state put back.
-        Without a state backup, when this run's ids are unknown (None), or when a delete fails,
-        both are kept: they match, and a later run loads them.
+        What this run extracted (its load ids, *this_run*) is dropped and the state put back, by
+        the same helper as the empty-replace refusal (``_undo_this_run``, same rules).
         """
-        if (
-            state_backup is not None
-            and this_run is not None
-            and (not this_run or _drop_packages_of_this_run(pipeline, this_run))
-        ):
-            self._restore_dlt_state(state_backup)
-        else:
-            self._cleanup_state_backup(state_backup)
+        self._undo_this_run(pipeline, state_backup, this_run)
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {
             "status": "failed",
@@ -2157,6 +2226,25 @@ class DltPipelineRunner:
             return {**refused, "uses_replace_mode": uses_replace_mode}
         if not full_refresh:
             self._note_shared_pipeline(source_name)
+
+        # An undo an earlier sync did not finish (killed, or a locked file) is finished first
+        stop, finished = self._finish_interrupted_undos(pipeline, source_name)
+        if stop:
+            stop = redacted_error_text(self.project_root, stop)
+            console.print(f"  [red]❌ {self._rich_err(stop)}[/red]")
+            return {
+                "status": "failed",
+                "source": source_name,
+                "error": stop,
+                "rows_loaded": 0,
+                "uses_replace_mode": uses_replace_mode,
+            }
+        if finished:
+            pipeline = dlt.pipeline(
+                pipeline_name=source_name,
+                destination=_warehouse_destination(self.duckdb_path),
+                dataset_name=dataset_name,
+            )
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)
