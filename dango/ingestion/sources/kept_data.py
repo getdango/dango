@@ -132,7 +132,9 @@ def kept_data_warnings(
         refresh = " or ".join(f"`dango sync {other} --full-refresh`" for other in sharers)
         lines.append(
             f"{PREFIX}{who} {loads} into this dataset, so Dango cannot tell whose rows these "
-            f"tables hold: {_listed(tables)}. `dango db clean` keeps them, and {refresh} can now "
-            "drop or empty tables there."
+            f"tables hold: {_listed(tables)}. `dango db clean` keeps them. While the saved state of "
+            f"'{name}' stays in this project (it is kept while these tables are there), {refresh} "
+            f"and a sync that replaces a table are refused for the tables '{name}' loaded rows "
+            "into; any other table there can still be dropped or emptied."
         )
     return lines

@@ -33,6 +33,7 @@ from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schem
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
+from dango.ingestion.dataset_writers import saved_dataset
 from dango.ingestion.empty_guard import (
     EmptyReplaceRefused,
     disposition_name,
@@ -56,6 +57,7 @@ from dango.ingestion.interrupts import (
     reraise_if_interrupt,
     sigterm_as_interrupt,
 )
+from dango.ingestion.moved_source import moved_source_refusal
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
     unreloaded_resource_state,
@@ -76,7 +78,7 @@ from dango.ingestion.possible_duplicates import (
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.run_packages import RunLoadIds
-from dango.ingestion.shared_dataset import shared_dataset_refusal
+from dango.ingestion.shared_dataset import plain_load_check, shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
@@ -622,6 +624,8 @@ class DltPipelineRunner:
         tables: set[str],
         uses_replace_mode: bool,
         conn: "duckdb.DuckDBPyConnection | None" = None,
+        *,
+        pipeline_name: str | None = None,
     ) -> dict[str, Any] | None:
         """Failed result when a full refresh must not drop or empty *tables* of *dataset*, or None."""
         refusal = shared_dataset_refusal(
@@ -632,6 +636,7 @@ class DltPipelineRunner:
             self.sources_of_this_sync,
             self.duckdb_path,
             conn,
+            pipeline_name=pipeline_name,
         )
         if refusal is None:
             return None
@@ -660,6 +665,30 @@ class DltPipelineRunner:
         """Failed result when a full refresh would drop another source's pipeline state, or None."""
         refusal = shared_pipeline_refusal(
             self.project_root, source_name, pipeline_name, self.sources_of_this_sync
+        )
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    def _moved_source_refusal(
+        self,
+        source_name: str,
+        pipeline_name: str,
+        dataset_name: str,
+    ) -> dict[str, Any] | None:
+        """Failed result when a plain sync would leave a moved source's history in a shared dataset.
+
+        Runs before `dlt.pipeline()`: that call rewrites the dataset the saved state names.
+        """
+        refusal = moved_source_refusal(
+            self.project_root,
+            source_name,
+            pipeline_name,
+            saved_dataset(pipeline_name),
+            dlt_dataset_name(dataset_name),
+            self.sources_of_this_sync,
+            lambda: self.duckdb_path,
         )
         if refusal is None:
             return None
@@ -1511,6 +1540,11 @@ class DltPipelineRunner:
 
             # Create pipeline with DuckDB destination
             pipeline_name = config.pipeline_name or source_name
+            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
+            if not full_refresh and (
+                refused := self._moved_source_refusal(source_name, pipeline_name, dataset_name)
+            ):
+                return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
                 pipeline_name=pipeline_name,
                 destination=_warehouse_destination(self.duckdb_path),
@@ -2241,6 +2275,11 @@ class DltPipelineRunner:
             dataset_name = self._get_dataset_name(source_config, source_type, metadata)
 
             # Create pipeline with DuckDB destination
+            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
+            if not full_refresh and (
+                refused := self._moved_source_refusal(source_name, source_name, dataset_name)
+            ):
+                return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
                 pipeline_name=source_name,
                 destination=_warehouse_destination(self.duckdb_path),
@@ -3600,6 +3639,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 console.print("  [dim]🔒 Lock acquired for write phase[/dim]")
                 if before_load is not None:
                     before_load()
+                if ensure_staging:
+                    # Not the staged refresh's own pipeline: it loads into a schema of its own
+                    self._check_shared_tables(pipeline, source_name)
 
                 # dlt must not use a staging schema that holds anything but its own staging tables
                 refusal = merge_staging_refusal(
@@ -3673,6 +3715,21 @@ Need help? Visit: https://github.com/getdango/dango/issues
         finally:
             if _metabase_was_stopped:
                 start_metabase_after_writes(self.project_root)
+
+    def _check_shared_tables(self, pipeline: Any, source_name: str) -> None:
+        """Raise `SharedTableRefused` when the load would remove rows another pipeline loaded into
+        its dataset; print a note when it appends or merges into such a table. Under the dbt lock."""
+        note = plain_load_check(
+            self.project_root,
+            source_name,
+            pipeline,
+            _written_dataset(pipeline),
+            self.sources_of_this_sync,
+            lambda: self.duckdb_path,
+            lambda: _connect_with_lock_retry(self.duckdb_path, source_name, "shared-table-check"),
+        )
+        if note is not None:
+            console.print(f"  [yellow]⚠️  {escape(note)}[/yellow]")
 
     def _run_extract_with_retry(
         self,
@@ -4004,7 +4061,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             # loads into, none may exist: checked before anything is loaded, and again in the swap.
             replaced = set(staged_counts) | set(scoped_counts or {})
             refused = self._shared_table_refusal(
-                source_name, dataset_name, replaced, uses_replace_mode
+                source_name, dataset_name, replaced, uses_replace_mode, pipeline_name=pipeline_name
             )
             if refused is not None:
                 staging_pipeline.drop_pending_packages()
@@ -4104,7 +4161,12 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 try:
                     # One of them may have been written while the staging load ran
                     refused = self._shared_table_refusal(
-                        source_name, dataset_name, replaced, uses_replace_mode, db
+                        source_name,
+                        dataset_name,
+                        replaced,
+                        uses_replace_mode,
+                        db,
+                        pipeline_name=pipeline_name,
                     )
                     db.execute(f'CREATE SCHEMA IF NOT EXISTS "{dataset_name}"')
                     for table_name in replaced if refused is None else ():

@@ -21,7 +21,7 @@ from dango.ingestion.dlt_runner import DltPipelineRunner
 from dango.ingestion.sources.registry import SOURCE_REGISTRY
 from dango.ingestion.sources.setup_lifecycle import remove_source
 from tests.factories.custom_dataset_projects import tables_by_schema, warehouse
-from tests.factories.dlt_state_projects import entry, isolate_home, write_sources
+from tests.factories.dlt_state_projects import entry, isolate_home, pipelines_dir, write_sources
 from tests.factories.ownership_runs import cleaned, load, sql
 from tests.unit.test_sync_full_refresh_prompt import _invoke
 
@@ -219,7 +219,10 @@ def test_remove_from_a_shared_dataset_warns_about_the_other_sources_full_refresh
 
     note = sentence_with(out, "raw_both.events")
     assert "source 'crm' also loads into" in note
-    assert "dango sync crm --full-refresh" in note and "drop or empty" in note
+    assert "dango sync crm --full-refresh" in note
+    assert "are refused for the tables 'shop' loaded rows into" in note
+    assert "any other table there can still be dropped or emptied" in note
+    assert (pipelines_dir() / "shop" / "state.json").exists()  # the saved state the note names
     assert "can remove" not in out
     cleaned(root, monkeypatch)
     assert "events" in tables_by_schema(root)["raw_both"]
