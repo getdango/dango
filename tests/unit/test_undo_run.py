@@ -139,6 +139,129 @@ def test_a_second_sync_after_the_finish_does_not_put_the_state_back(
     assert calls == [] and ud.rows(project) == FINAL
 
 
+def _interrupted(project: Path, method: str, **patches) -> None:
+    """A refused run with a real KeyboardInterrupt raised inside its undo."""
+    try:
+        result = ud.sync(project, method, ud.REFUSED)
+    except KeyboardInterrupt:
+        return
+    assert result["status"] in ("interrupted", "failed"), result
+
+
+@pytest.mark.parametrize("method", ud.METHODS)
+@pytest.mark.parametrize("where", ["after_put_back", "in_drop"])
+def test_ctrl_c_during_the_undo_keeps_the_marker_and_the_next_sync_finishes_it(
+    project: Path, method: str, where: str
+) -> None:
+    _prepared(project, method)
+    if where == "after_put_back":
+        real = undo_run.put_back_state
+        calls: list[int] = []
+
+        def put_then_interrupt(*args):
+            real(*args)
+            if not calls:
+                calls.append(1)
+                raise KeyboardInterrupt
+
+        patcher = patch.object(undo_run, "put_back_state", put_then_interrupt)
+    else:
+        patcher = patch.object(
+            dlt_runner, "_drop_packages_of_this_run", side_effect=KeyboardInterrupt
+        )
+    with patcher:
+        _interrupted(project, method)
+    (backup,) = ud.backups()
+    assert (backup / "undo.json").exists()
+    assert ud.sync(project, method, ud.GOOD)["status"] == "success"
+    assert ud.rows(project) == FINAL
+    assert ud.backups() == []
+
+
+@pytest.mark.parametrize("method", ud.METHODS)
+def test_a_package_that_cannot_be_deleted_is_kept_with_the_new_state_and_nothing_blocks(
+    project: Path, method: str
+) -> None:
+    _prepared(project, method)
+    with patch.object(dlt_runner, "_drop_packages_of_this_run", return_value=False):
+        _refused(ud.sync(project, method, ud.REFUSED))
+    assert ud.backups() == []  # no marker left to block anything
+    assert ud.sync(project, method, ud.GOOD)["status"] == "success"
+    assert ud.rows(project) == FINAL
+
+
+@pytest.mark.parametrize("method", ud.METHODS)
+def test_a_delete_that_keeps_failing_does_not_block_the_next_sync_of_a_cut_short_undo(
+    project: Path, method: str
+) -> None:
+    """The start-of-sync finish falls back the same way: new state back, package kept."""
+    _prepared(project, method)
+    real = undo_run.put_back_state
+
+    def put_then_interrupt(*args):
+        real(*args)
+        raise KeyboardInterrupt
+
+    with patch.object(undo_run, "put_back_state", put_then_interrupt):
+        _interrupted(project, method)
+    assert ud.backups()
+    with patch.object(dlt_runner, "_drop_packages_of_this_run", return_value=False):
+        assert ud.sync(project, method, ud.GOOD)["status"] == "success"
+    assert ud.rows(project) == FINAL
+    assert ud.backups() == []
+
+
+@pytest.mark.parametrize("method", ud.METHODS)
+def test_a_backup_without_state_json_deletes_nothing(project: Path, method: str) -> None:
+    _prepared(project, method)
+
+    def backup_without_state(self, name):
+        made = real_backup(self, name)
+        (made / "state.json").unlink()
+        return made
+
+    real_backup = dlt_runner.DltPipelineRunner._backup_dlt_state
+    with patch.object(dlt_runner.DltPipelineRunner, "_backup_dlt_state", backup_without_state):
+        _refused(ud.sync(project, method, ud.REFUSED))
+    assert ud.sync(project, method, ud.GOOD)["status"] == "success"
+    assert ud.rows(project) == FINAL
+
+
+def test_a_marker_in_a_folder_without_state_json_deletes_nothing(tmp_path: Path) -> None:
+    backup = tmp_path / "p_backup_20260101_000000"
+    backup.mkdir()
+    undo_run.write_marker(backup, frozenset({"1700000000.1"}))
+    dropped: list[object] = []
+    problem, _ = undo_run.finish_undo(
+        backup, tmp_path / "p", lambda ids: dropped.append(ids) or True, lambda ids: True
+    )
+    assert problem and "state.json" in problem and dropped == [] and backup.exists()
+
+
+def test_a_marker_without_ids_never_puts_the_state_back(tmp_path: Path) -> None:
+    backup, live = tmp_path / "p_backup_20260101_000000", tmp_path / "p"
+    backup.mkdir()
+    live.mkdir()
+    (backup / "state.json").write_text("old", encoding="utf-8")
+    (live / "state.json").write_text("newer after a later load", encoding="utf-8")
+    undo_run.write_marker(backup, frozenset())
+    assert undo_run.finish_undo(backup, live, lambda ids: True, lambda ids: True) == (None, False)
+    assert (live / "state.json").read_text(encoding="utf-8") == "newer after a later load"
+    assert not backup.exists()
+
+
+def test_a_pipeline_finishes_only_its_own_backup_folders(tmp_path: Path) -> None:
+    for name in ("shop_backup_20260101_000000", "shop_eu_backup_20260101_000000"):
+        (tmp_path / name).mkdir()
+        undo_run.write_marker(tmp_path / name, frozenset({"1.0"}))
+    assert [p.name for p in undo_run.interrupted_undos(tmp_path, "shop")] == [
+        "shop_backup_20260101_000000"
+    ]
+    assert [p.name for p in undo_run.interrupted_undos(tmp_path, "shop_eu")] == [
+        "shop_eu_backup_20260101_000000"
+    ]
+
+
 # --- the helper alone ---
 
 
@@ -175,7 +298,7 @@ def test_unreadable_marker_stops_without_deleting_anything(tmp_path: Path) -> No
     backup.mkdir()
     (backup / "undo.json").write_text(json.dumps({"load_ids": ["../x"]}), encoding="utf-8")
     dropped: list[object] = []
-    problem = undo_run.finish_undo(
+    problem, _ = undo_run.finish_undo(
         backup, tmp_path / "p", lambda ids: dropped.append(ids) or True, lambda ids: True
     )
     assert problem and dropped == [] and backup.exists()

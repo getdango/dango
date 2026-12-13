@@ -23,6 +23,7 @@ from pathlib import Path
 
 MARKER = "undo.json"
 _TMP = ".undo-tmp"
+NEW_STATE = "new"  # the state of the run being undone, kept in the backup until the undo is done
 # dlt's load ids are timestamps. Only such names are ever passed on to a delete: a marker that was
 # changed by hand must not make a delete reach outside the pipeline's own packages.
 _LOAD_ID = re.compile(r"\d{1,20}(\.\d{1,12})?")
@@ -32,7 +33,7 @@ def write_marker(backup_dir: Path, load_ids: frozenset[str]) -> None:
     """Write ``undo.json`` atomically (a kill leaves the whole file or none). Raises ``OSError``."""
     target = backup_dir / MARKER
     temp = backup_dir / (MARKER + _TMP)
-    with open(temp, "w", encoding="utf-8") as handle:
+    with open(temp, "w", encoding="utf-8", newline="\n") as handle:
         json.dump({"load_ids": sorted(load_ids)}, handle)
         handle.flush()
         os.fsync(handle.fileno())
@@ -85,7 +86,7 @@ def put_back_state(backup_dir: Path, pipeline_dir: Path) -> None:
     """
     pipeline_dir.mkdir(parents=True, exist_ok=True)
     for entry in backup_dir.iterdir():
-        if entry.name.startswith(MARKER):
+        if entry.name.startswith(MARKER) or entry.name == NEW_STATE:
             continue
         target = pipeline_dir / entry.name
         if not entry.is_dir():
@@ -108,33 +109,72 @@ def remove_marker(backup_dir: Path) -> None:
     os.remove(backup_dir / MARKER)
 
 
+def keep_new_state(backup_dir: Path, pipeline_dir: Path) -> None:
+    """Copy the pipeline's current state (``state.json``, ``schemas/``) into ``backup/new``.
+
+    Written before ``undo.json``: if the packages cannot be deleted, this is the state that matches
+    them. Raises ``OSError``.
+    """
+    target = backup_dir / NEW_STATE
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir()
+    for name in ("state.json", "schemas"):
+        src = pipeline_dir / name
+        if src.is_dir():
+            shutil.copytree(src, target / name)
+        elif src.is_file():
+            shutil.copy2(src, target / name)
+
+
 def finish_undo(
     backup_dir: Path,
     pipeline_dir: Path,
     drop: Callable[[frozenset[str]], bool],
     waiting: Callable[[frozenset[str]], bool],
-) -> str | None:
-    """Do the steps of a written-down undo that are not done; None when it is complete.
+) -> tuple[str | None, bool]:
+    """Do the steps of a written-down undo that are not done: (problem, kept).
 
-    Otherwise a short reason, and ``undo.json`` stays so the next sync tries again. *drop* deletes
-    the packages by id (False when a delete failed); *waiting* says whether any of them still waits.
-    The state is put back only while one of them still waits (so after a drop it is never put back
-    again) or when the run made none.
+    problem is None when the undo is complete, else a short reason naming what failed; then
+    ``undo.json`` stays so the next sync tries again. *drop* deletes the packages by id (False when
+    a delete failed); *waiting* says whether any of them still waits. The old state is put back
+    only while one of them still waits (so after a drop it is never put back again). When the delete
+    fails with an error (not a kill), the new state is put back from ``backup/new`` instead, the
+    packages stay and ``kept`` is True: they match, and the next load takes them once. Nothing is
+    deleted unless the old state can be put back (the backup holds ``state.json``).
     """
     try:
         ids = read_marker(backup_dir)
     except ValueError as exc:
-        return str(exc)
-    if not ids or waiting(ids):
-        try:
-            put_back_state(backup_dir, pipeline_dir)
-        except OSError as exc:
-            return f"the old pipeline state could not be put back ({type(exc).__name__}: {exc})"
-        if ids and not drop(ids):
-            return "this run's waiting data could not be deleted"
+        return f"{exc} in {backup_dir}", False
+    if ids:
+        if not (backup_dir / "state.json").is_file():
+            return f"{backup_dir} holds no state.json to put back, so nothing was deleted", False
+        if waiting(ids):
+            try:
+                put_back_state(backup_dir, pipeline_dir)
+            except OSError as exc:
+                return f"the old pipeline state could not be put back ({exc})", False
+            if not drop(ids):
+                new = backup_dir / NEW_STATE
+                if not new.is_dir():
+                    return (
+                        f"this run's waiting data under {pipeline_dir} could not be deleted",
+                        False,
+                    )
+                try:
+                    put_back_state(new, pipeline_dir)
+                except OSError as exc:
+                    return f"the new pipeline state could not be put back ({exc})", False
+                kept = True
+            else:
+                kept = False
+        else:
+            kept = False
+    else:
+        kept = False
     try:
         remove_marker(backup_dir)
     except OSError as exc:
-        return f"{MARKER} could not be removed ({type(exc).__name__}: {exc})"
+        return f"undo.json could not be removed ({exc})", False
     shutil.rmtree(backup_dir, ignore_errors=True)  # without the marker it is a plain leftover
-    return None
+    return None, kept

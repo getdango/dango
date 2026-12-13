@@ -91,7 +91,13 @@ from dango.ingestion.staging_cleanup import (
 )
 from dango.ingestion.status_codes import has_status_code
 from dango.ingestion.table_indexes import replace_table
-from dango.ingestion.undo_run import finish_undo, interrupted_undos, write_marker
+from dango.ingestion.undo_run import (
+    MARKER,
+    finish_undo,
+    interrupted_undos,
+    keep_new_state,
+    write_marker,
+)
 from dango.ingestion.waiting_packages import load_refusal, read_load_plan
 from dango.utils.dlt_data_error_text import error_text
 from dango.utils.dlt_error_text import rewrite_dlt_advice
@@ -433,6 +439,12 @@ def _ids_or_listing(
     if waiting_before is None or after is None:
         return None
     return after - waiting_before
+
+
+def _pipeline_of(backup_dir: Path) -> str | None:
+    """The pipeline a state backup folder belongs to (None when the name is not a backup's)."""
+    named = re.fullmatch(r"(.+)_backup_\d{8}_\d{6}", backup_dir.name)
+    return named.group(1) if named else None
 
 
 def _backup_stamp() -> str:
@@ -1881,15 +1893,26 @@ class DltPipelineRunner:
         deleted and the new state is kept, since they match; a later sync loads the rows once. A
         step that fails leaves the undo for the next sync to finish.
         """
-        if state_backup is None or this_run is None:
-            if state_backup is None and this_run != frozenset():
+        keep = (
+            "No state backup"
+            if state_backup is None
+            else "The state backup holds no state.json"
+            if not (state_backup / "state.json").is_file() or _pipeline_of(state_backup) is None
+            else None
+        )
+        if keep or this_run is None:
+            if keep and this_run != frozenset():
                 console.print(
-                    "  [dim]No state backup: this run's data is kept with the new state "
+                    f"  [dim]{keep}: this run's data is kept with the new state "
                     "and loads on the next sync[/dim]"
                 )
             self._cleanup_state_backup(state_backup)
             return
+        if not this_run:  # the extract made no package: only the state goes back
+            self._restore_dlt_state(state_backup)
+            return
         try:
+            keep_new_state(state_backup, state_backup.parent / str(_pipeline_of(state_backup)))
             write_marker(state_backup, this_run)
         except OSError as exc:
             console.print(
@@ -1898,21 +1921,27 @@ class DltPipelineRunner:
             )
             self._cleanup_state_backup(state_backup)
             return
-        if problem := self._finish_undo(pipeline, state_backup):
+        problem, kept = self._finish_undo(pipeline, state_backup)
+        if problem:
             console.print(
                 f"  [yellow]⚠️  The undo is not finished ({self._rich_err(problem)}); "
                 "the next sync of this source finishes it first[/yellow]"
             )
+        elif kept:
+            console.print(
+                "  [dim]This run's data could not be deleted: it is kept with the new state "
+                "and loads on the next sync[/dim]"
+            )
 
     @staticmethod
-    def _finish_undo(pipeline: Any, backup_dir: Path) -> str | None:
+    def _finish_undo(pipeline: Any, backup_dir: Path) -> tuple[str | None, bool]:
         """The steps of one written-down undo that are not done (``undo_run.finish_undo``)."""
-        named = re.fullmatch(r"(.+)_backup_\d{8}_\d{6}", backup_dir.name)
-        if named is None:
-            return "the folder is not a Dango state backup"
+        name = _pipeline_of(backup_dir)
+        if name is None:
+            return "the folder is not a Dango state backup", False
         return finish_undo(
             backup_dir,
-            backup_dir.parent / named.group(1),
+            backup_dir.parent / name,
             lambda ids: _drop_packages_of_this_run(pipeline, ids),
             lambda ids: _waiting_of(pipeline, ids) is None or bool(_waiting_of(pipeline, ids)),
         )
@@ -1931,14 +1960,18 @@ class DltPipelineRunner:
             console.print(
                 f"  [dim]Finishing an undo an earlier sync did not complete ({backup.name})[/dim]"
             )
-            if problem := self._finish_undo(pipeline, backup):
+            problem, kept = self._finish_undo(pipeline, backup)
+            if problem:
                 return (
                     f"An earlier sync of '{pipeline_name}' was stopped while it undid a refused "
                     f"run, and the undo cannot be finished: {problem}. Nothing was loaded. Close "
-                    f"whatever may use the folder {backup} (another sync, an editor, a virus "
-                    "scanner) and run the sync again.",
+                    "whatever may use the files named (another sync, an editor, a virus scanner) "
+                    f"and run the sync again. Do not delete {backup.name}: it records the "
+                    "unfinished undo.",
                     finished,
                 )
+            if kept:
+                console.print("  [dim]That run's data is kept with the new state[/dim]")
             finished = True
         return None, finished
 
@@ -4394,6 +4427,11 @@ Need help? Visit: https://github.com/getdango/dango/issues
         import shutil
 
         if not backup_dir or not backup_dir.exists():
+            return
+        if (backup_dir / MARKER).exists():
+            # An undo written down but not finished (an interrupt arrived in it): the next sync
+            # finishes it; removing the folder would lose what it needs.
+            console.print("  [dim]An undo is not finished; the next sync finishes it[/dim]")
             return
 
         try:
