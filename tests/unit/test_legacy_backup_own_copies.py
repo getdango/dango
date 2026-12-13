@@ -49,6 +49,18 @@ class TestOwnCopiesAreNotReported:
         (backups / "pre-restore-20261201-101501-a1b2c3d4.tar.gz.4242.part").write_bytes(b"x")
         assert find_legacy_backup_artifacts(tmp_path) == []
 
+    def test_init_force_copies_alone(self, tmp_path: Path) -> None:
+        backups = _backups(tmp_path)
+        (backups / "init-force-20261201T101500Z").mkdir()
+        (backups / "init-force-20261201T101500Z-a1b2c3").mkdir()
+        assert find_legacy_backup_artifacts(tmp_path) == []
+        assert legacy_backup_artifact_warning(tmp_path) is None
+
+    def test_replaced_ssh_keys_alone(self, tmp_path: Path) -> None:
+        backups = _backups(tmp_path)
+        (backups / "ssh-keys").mkdir()
+        assert find_legacy_backup_artifacts(tmp_path) == []
+
 
 @pytest.mark.unit
 class TestOtherFilesAreStillReported:

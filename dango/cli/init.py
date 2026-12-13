@@ -729,7 +729,7 @@ Version requirements and platform support for this Dango project.
 |----|---------|-------|
 | macOS | 12 (Monterey)+ | Primary development platform |
 | Ubuntu | 22.04 LTS | Recommended for cloud deployment |
-| Windows | WSL2 only | Native Windows is not supported |
+| Windows | 10 and 11 | Native (PowerShell, `install.ps1`) or WSL2. `dango deploy` and `dango remote push` need WSL2 |
 
 ## Docker
 
@@ -1214,11 +1214,6 @@ on-run-end:
       path: ../data/warehouse.duckdb
       schema: main
       threads: 4
-
-      # DuckDB-specific settings
-      extensions:
-        - httpfs
-        - parquet
 
       # Settings
       settings:

@@ -221,7 +221,7 @@ def guide_env_setup(
     questions = [
         Confirm("open_file", message="Would you like me to open .env in your editor?", default=True)
     ]
-    answers = prompt(questions, theme=GreenPassion())
+    answers = prompt(questions, theme=GreenPassion(), raise_keyboard_interrupt=True)
 
     if answers and answers["open_file"]:
         if open_file_in_default_app(env_file):
@@ -279,8 +279,8 @@ def handle_validation_result(
     for var in missing_vars:
         console.print(f"  • {var}")
 
-    console.print(f"\n[bold]Note:[/bold] Source '{source_name}' has been saved to sources.yml")
-    console.print("However, it won't work until you add valid credentials.\n")
+    console.print(f"\n[bold]Note:[/bold] Source '{source_name}' is not saved yet. If you skip")
+    console.print("validation it is saved, but won't work until you add valid credentials.\n")
 
     # Offer retry
     questions = [
