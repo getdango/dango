@@ -39,6 +39,7 @@ jobs:
             --shard-timings=tests/shard_timings.windows.json -p no:cacheprovider \
             --ignore=tests/unit/test_zz_signal_lab.py > load.log 2>&1 &
           LOADPID=$!
+          mkdir -p D:/labtmp
           rounds=0
           while kill -0 $LOADPID 2>/dev/null; do
             rounds=$((rounds+1))
