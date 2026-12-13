@@ -14,6 +14,7 @@ import pytest
 
 from dango.config.models import CSVSourceConfig
 from dango.ingestion.csv_loader import CSVLoader
+from dango.ingestion.file_keys import ROW_KEY
 
 pytestmark = pytest.mark.unit
 
@@ -33,7 +34,7 @@ def _rows(db: Path) -> tuple[list[str], list[tuple]]:
     try:
         cur = con.execute(
             "SELECT * EXCLUDE (_dango_filename, _dango_file_mtime, _dango_loaded_at, "
-            "_dango_deleted) FROM raw_x.x ORDER BY id"
+            f"_dango_deleted, {ROW_KEY}) FROM raw_x.x ORDER BY id"
         )
         return [d[0] for d in cur.description], cur.fetchall()
     finally:
