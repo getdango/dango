@@ -1,8 +1,9 @@
 """tests/factories/dlt_state_projects.py
 
 Scratch projects on disk with `dlt_native` sources, real dlt pipelines against a local DuckDB under a
-throwaway HOME (the local default pipelines dir, no DLT_DATA_DIR), and the CLI/service calls that remove
-a source or clean the warehouse.
+throwaway HOME (each project's own `.dlt/pipelines`, no DLT_DATA_DIR; `share_machine_folder()` gives
+1.0.14's one folder for every project), and the CLI/service calls that remove a source or clean the
+warehouse.
 """
 
 from __future__ import annotations
@@ -48,10 +49,16 @@ def isolate_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
 
 
-def pipelines_dir() -> Path:
+def pipelines_dir(root: Path | None = None) -> Path:
+    """The pipelines folder of project *root* (with no root: dlt's machine-wide one)."""
     from dango.ingestion.dlt_runner import _dlt_pipelines_dir
 
-    return _dlt_pipelines_dir()
+    return _dlt_pipelines_dir(root)
+
+
+def share_machine_folder(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    """Every project keeps its state in one folder, as 1.0.14 did: an operator's shared DLT_DATA_DIR."""
+    monkeypatch.setenv("DLT_DATA_DIR", str(home / ".dlt"))
 
 
 def entry(name: str, **native: Any) -> dict[str, Any]:
@@ -182,6 +189,9 @@ def db_clean(
     )
 
 
-def pipeline_dirs() -> list[str]:
-    root = pipelines_dir()
-    return sorted(p.name for p in root.iterdir()) if root.exists() else []
+def pipeline_dirs(project_root: Path | None = None) -> list[str]:
+    """Pipeline folder names of project *project_root* (no root: the machine-wide folder)."""
+    root = pipelines_dir(project_root)
+    if not root.exists():
+        return []
+    return sorted(p.name for p in root.iterdir() if not p.name.startswith("."))
