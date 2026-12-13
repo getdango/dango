@@ -75,7 +75,7 @@ from dango.ingestion.possible_duplicates import (
 from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.run_packages import RunLoadIds
-from dango.ingestion.shared_dataset import shared_dataset_refusal
+from dango.ingestion.shared_dataset import plain_load_check, shared_dataset_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
@@ -3479,6 +3479,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 console.print("  [dim]🔒 Lock acquired for write phase[/dim]")
                 if before_load is not None:
                     before_load()
+                if ensure_staging:
+                    # Not the staged refresh's own pipeline: it loads into a schema of its own
+                    self._check_shared_tables(pipeline, source_name)
 
                 # dlt must not use a staging schema that holds anything but its own staging tables
                 refusal = merge_staging_refusal(
@@ -3552,6 +3555,21 @@ Need help? Visit: https://github.com/getdango/dango/issues
         finally:
             if _metabase_was_stopped:
                 start_metabase_after_writes(self.project_root)
+
+    def _check_shared_tables(self, pipeline: Any, source_name: str) -> None:
+        """Raise `SharedTableRefused` when the load would remove rows another pipeline loaded into
+        its dataset; print a note when it appends or merges into such a table. Under the dbt lock."""
+        note = plain_load_check(
+            self.project_root,
+            source_name,
+            pipeline,
+            _written_dataset(pipeline),
+            self.sources_of_this_sync,
+            self.duckdb_path,
+            lambda: _connect_with_lock_retry(self.duckdb_path, source_name, "shared-table-check"),
+        )
+        if note is not None:
+            console.print(f"  [yellow]⚠️  {escape(note)}[/yellow]")
 
     def _run_extract_with_retry(
         self,
