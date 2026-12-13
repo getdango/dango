@@ -19,11 +19,8 @@ a file read with no rows.
   deletes whose one live record is on the delete list while no file of that name is left (1.0.14
   deleted the rows and marked the record in two statements: the run deletes and retires it anyway).
 - ``refusal_before_sync(by_key=True)``: the same per file key (``_dango_file_path`` against the one
-  live record of each ``file_key``, see ``file_keys.py``), once the keys are filled. The loader finds,
-  reloads and deletes rows by key.
-- ``may_delete_rows()``: the upload page's rule for deleting rows by file name: only when every live
-  record of that name is one of the records the delete is for. A ``deleted`` record owns no rows,
-  so it never makes a delete possible.
+  live record of each ``file_key``, see ``file_keys.py``), once the keys are filled. The loader and
+  the upload page find, reload and delete rows by key.
 
 Local code: Windows, macOS, Linux.
 """
@@ -33,7 +30,7 @@ from __future__ import annotations
 import contextlib
 import os
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,7 +39,6 @@ import duckdb
 from rich.console import Console
 from rich.markup import escape
 
-from dango.ingestion.file_error_text import FileShapeError
 from dango.ingestion.shared_dataset import shared_dataset_note
 from dango.validation import quote_identifier
 
@@ -53,50 +49,9 @@ _SHOWN_NAMES = 5
 _DELETED = "deleted"
 
 
-class RowsNotOwned(FileShapeError):
-    """A reload whose name-delete would also take rows another live record of the name owns."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "another file recorded as loaded has the same name, so its rows cannot be replaced by "
-            "name; its earlier rows were kept"
-        )
-
-
 def is_live(status: str | None) -> bool:
     """A record that says its file's rows are in the table (any status but ``deleted``)."""
     return status != _DELETED
-
-
-def may_delete_rows(
-    records: Iterable[tuple[str, str | None]],
-    name: str,
-    is_own: Callable[[str], bool],
-    *,
-    untracked_ok: bool = False,
-) -> bool:
-    """True if the rows named *name* may be deleted by name for the records *is_own* accepts.
-
-    *records* are the source's ``(file_path, status)`` rows. The rows go only when every live
-    record of *name* is one of these; rows of a name no live record has go only with
-    *untracked_ok* (the upload page: a file no sync loaded, when no other file has its name).
-    """
-    live = [path for path, status in records if is_live(status) and os.path.basename(path) == name]
-    if live:
-        return all(is_own(path) for path in live)
-    return untracked_ok
-
-
-def source_records(
-    conn: duckdb.DuckDBPyConnection, source_name: str
-) -> list[tuple[str, str | None]]:
-    """The ``(file_path, status)`` records of *source_name*."""
-    return list(
-        conn.execute(
-            "SELECT file_path, status FROM _dango_file_metadata WHERE source_name = ?",
-            [source_name],
-        ).fetchall()
-    )
 
 
 @dataclass

@@ -39,11 +39,7 @@ from dango.web.helpers import (
 )
 from dango.web.routes.sync import run_sync_task
 from dango.web.routes.websocket import ws_manager
-from dango.web.source_file_guard import (
-    check_deletable_source_file,
-    records_of_file,
-    rows_belong_to_file,
-)
+from dango.web.source_file_guard import check_deletable_source_file, records_of_file
 
 logger = logging.getLogger(__name__)
 
@@ -302,8 +298,13 @@ async def get_csv_files(
         else:
             directory = Path(directory)
 
-        # Get files on disk
-        files_on_disk = {}
+        # Files on disk and the loader's records are joined by key (the path below the source
+        # folder, ``ingestion/file_keys.py``), so a copied or moved project lists its files as
+        # loaded although its records still name the old project's paths
+        from dango.ingestion.file_keys import file_key
+
+        folder = str(directory)
+        files_on_disk: dict[str, dict[str, Any]] = {}
         if directory.exists():
             # the loader's own listing (``**``, hidden folders, links); a lock file and a duplicate
             # stay listed, as the delete guard treats them as the source's files
@@ -314,83 +315,78 @@ async def get_csv_files(
             for filepath in sorted([*listing.files, *listing.kept, *listing.duplicates]):
                 if not os.path.exists(filepath):  # a broken link has no size to show
                     continue
-                filename = os.path.basename(filepath)
                 stat = os.stat(filepath)
-                files_on_disk[filepath] = {
-                    "filename": filename,
+                files_on_disk[file_key(filepath, folder)] = {
+                    "filename": os.path.basename(filepath),
                     "size": stat.st_size,
                     "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
                     "path": filepath,
                 }
 
-        # Get files from metadata table
-        files_loaded = {}
+        # The loader's records, one per key (a live record before a deleted one)
+        files_loaded: dict[str, dict[str, Any]] = {}
         duckdb_path = get_duckdb_path()
         if duckdb_path.exists():
             conn = duckdb.connect(str(duckdb_path), config={"access_mode": "read_only"})
+            try:
+                columns = {
+                    name
+                    for (name,) in conn.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_name = '_dango_file_metadata'"
+                    ).fetchall()
+                }
+                if columns:
+                    key_column = "file_key" if "file_key" in columns else "NULL"
+                    # deleted files only if loaded within the last 7 days
+                    rows = conn.execute(
+                        f"""
+                        SELECT file_path, rows_loaded, loaded_at, status, {key_column}
+                        FROM _dango_file_metadata
+                        WHERE source_name = ?
+                        AND (status != 'deleted' OR loaded_at > NOW() - INTERVAL 7 DAY)
+                        ORDER BY status = 'deleted', loaded_at DESC
+                        """,
+                        [source_name],
+                    ).fetchall()
+                    for filepath, rows_loaded, loaded_at, status, key in rows:
+                        files_loaded.setdefault(
+                            key or file_key(filepath, folder),
+                            {
+                                "filename": os.path.basename(filepath),
+                                "rows_loaded": rows_loaded,
+                                "loaded_at": loaded_at.isoformat() if loaded_at else None,
+                                "status": status,
+                                "path": filepath,
+                            },
+                        )
+            finally:
+                conn.close()
 
-            # Check if metadata table exists
-            result = conn.execute("""
-                SELECT table_name
-                FROM information_schema.tables
-                WHERE table_name = '_dango_file_metadata'
-            """).fetchall()
-
-            if result:
-                # Get loaded files for this source
-                # Include deleted files only if loaded within last 7 days
-                rows = conn.execute(
-                    """
-                    SELECT file_path, rows_loaded, loaded_at, status
-                    FROM _dango_file_metadata
-                    WHERE source_name = ?
-                    AND (status != 'deleted' OR loaded_at > NOW() - INTERVAL 7 DAY)
-                    ORDER BY loaded_at DESC
-                """,
-                    [source_name],
-                ).fetchall()
-
-                for row in rows:
-                    filepath, rows_loaded, loaded_at, status = row
-                    filename = os.path.basename(filepath)
-                    files_loaded[filepath] = {
-                        "filename": filename,
-                        "rows_loaded": rows_loaded,
-                        "loaded_at": loaded_at.isoformat() if loaded_at else None,
-                        "status": status,
-                        "path": filepath,
-                    }
-
-            conn.close()
-
-        # Combine information
         all_files = []
-
-        # Files on disk
-        for filepath, info in files_on_disk.items():
+        for key, info in files_on_disk.items():
+            record = files_loaded.get(key)
             file_info = {
                 "filename": info["filename"],
-                "path": filepath,
+                "path": info["path"],
                 "size": info["size"],
                 "modified": info["modified"],
                 "on_disk": True,
-                "loaded": filepath in files_loaded,
+                "loaded": record is not None,
             }
-
-            if filepath in files_loaded:
-                file_info["rows_loaded"] = files_loaded[filepath]["rows_loaded"]
-                file_info["loaded_at"] = files_loaded[filepath]["loaded_at"]
-                file_info["status"] = files_loaded[filepath]["status"]
-
+            if record is not None:
+                file_info["rows_loaded"] = record["rows_loaded"]
+                file_info["loaded_at"] = record["loaded_at"]
+                file_info["status"] = record["status"]
             all_files.append(file_info)
 
-        # Files in database but not on disk (deleted)
-        for filepath, info in files_loaded.items():
-            if filepath not in files_on_disk:
+        # Files in the records but not on disk (deleted)
+        for key, info in files_loaded.items():
+            if key not in files_on_disk:
                 all_files.append(
                     {
                         "filename": info["filename"],
-                        "path": filepath,
+                        "path": info["path"],
                         "size": None,
                         "modified": None,
                         "on_disk": False,
@@ -537,30 +533,20 @@ async def delete_csv_file(
             ) from e
 
         cleanup_failed = False
-        rows_kept = False
+        refused: str | None = None
         conn = None
         try:
             conn = duckdb.connect(str(duckdb_path_resolved))
-            conn.execute("BEGIN TRANSACTION")
-
-            # Delete rows for this file from raw table (if table exists)
-            # CSV sources use schema raw_{source_name}, not "raw"
             target_schema = f"raw_{source_name}"
             target_table = f'"{target_schema}"."{source_name}"'
-            logger.info(f"Deleting from {target_table} WHERE _dango_filename = '{filename}'")
-
-            # Check if table exists first
             table_exists = (
                 conn.execute(
-                    """
-                    SELECT COUNT(*) FROM information_schema.tables
-                    WHERE table_schema = ? AND table_name = ?
-                    """,
+                    "SELECT COUNT(*) FROM information_schema.tables "
+                    "WHERE table_schema = ? AND table_name = ?",
                     [target_schema, source_name],
                 ).fetchone()[0]
                 > 0
             )
-
             metadata_table_exists = (
                 conn.execute(
                     "SELECT COUNT(*) FROM information_schema.tables "
@@ -568,44 +554,70 @@ async def delete_csv_file(
                 ).fetchone()[0]
                 > 0
             )
-            records: list[tuple[str, str | None]] = []
-            if metadata_table_exists:
-                records = conn.execute(
-                    "SELECT file_path, status FROM _dango_file_metadata WHERE source_name = ?",
-                    [source_name],
-                ).fetchall()
-            # Rows are deleted by file name: only when they are this file's (tracked at this
-            # path, or no other tracked or present file has the name)
-            rows_kept = table_exists and not rows_belong_to_file(records, deletable)
-
-            if rows_kept:
-                logger.info(f"Keeping rows named {filename}: another source file has that name")
-            elif table_exists:
-                # DuckDB reports the affected row count as the DELETE's own result row
-                deleted = conn.execute(
-                    f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename]
-                ).fetchone()
-                rows_deleted = deleted[0] if deleted else 0
-                logger.info(f"Deleted {rows_deleted} rows from {target_table}")
-            else:
-                logger.warning(
-                    f"Table {target_table} doesn't exist - file was never synced. Skipping data deletion."
+            # Rows and records are found by the file's key (its path below the source folder):
+            # first the source's keys are filled and follow the folder setting, as a plain sync
+            # does (each its own transaction; a refusal changes nothing and deletes nothing)
+            if table_exists and not metadata_table_exists:
+                refused = (
+                    f"The file records of '{source_name}' are missing, so its rows cannot be told "
+                    f"apart by file. Run 'dango sync {source_name} --full-refresh' to load every "
+                    "file again."
                 )
+            elif table_exists:
+                from dango.ingestion.file_key_delete import keys_ready_for_delete
 
-            if metadata_table_exists:
-                # this file's own records (however its path was written), never another's
-                for recorded in {file_path, *records_of_file(records, deletable)}:
-                    conn.execute(
-                        """
-                        DELETE FROM _dango_file_metadata
-                        WHERE source_name = ? AND file_path = ?
-                        """,
-                        [source_name, recorded],
+                refused = keys_ready_for_delete(
+                    conn,
+                    project_root,
+                    source_name=source_name,
+                    folder=listed_dir,
+                    setting=Path(read_directory(project_root, source_directory)),
+                    pattern=file_pattern,
+                )
+                if refused is not None:
+                    conn = None  # closed by the refusal
+            if refused is None:
+                # Rows and records go in ONE transaction under the DuckDB write lock: either both
+                # are removed or neither is, so the next sync never trusts a record whose rows are
+                # gone. The lock keeps this write from colliding with a running sync.
+                conn.execute("BEGIN TRANSACTION")
+                if table_exists:
+                    # DuckDB reports the affected row count as the DELETE's own result row
+                    deleted = conn.execute(
+                        f"DELETE FROM {target_table} WHERE _dango_file_path = ?", [deletable.key]
+                    ).fetchone()
+                    rows_deleted = deleted[0] if deleted else 0
+                    logger.info(f"Deleted {rows_deleted} rows from {target_table}")
+                else:
+                    logger.warning(
+                        f"Table {target_table} doesn't exist - file was never synced. "
+                        "Skipping data deletion."
                     )
-                logger.info("Deleted the file's metadata records")
-
-            conn.execute("COMMIT")
-            logger.info(f"DB cleanup complete for file: {filename}")
+                if metadata_table_exists:
+                    # this file's records: its key, and (records without a key while no table
+                    # exists) the records of the same directory entry, however its path was written
+                    records = conn.execute(
+                        "SELECT file_path, status FROM _dango_file_metadata WHERE source_name = ?",
+                        [source_name],
+                    ).fetchall()
+                    keyed = conn.execute(
+                        "SELECT COUNT(*) FROM information_schema.columns "
+                        "WHERE table_name = '_dango_file_metadata' AND column_name = 'file_key'"
+                    ).fetchone()[0]
+                    if keyed:
+                        conn.execute(
+                            "DELETE FROM _dango_file_metadata WHERE source_name = ? AND file_key = ?",
+                            [source_name, deletable.key],
+                        )
+                    for recorded in {file_path, *records_of_file(records, deletable)}:
+                        conn.execute(
+                            "DELETE FROM _dango_file_metadata "
+                            "WHERE source_name = ? AND file_path = ?",
+                            [source_name, recorded],
+                        )
+                    logger.info("Deleted the file's metadata records")
+                conn.execute("COMMIT")
+                logger.info(f"DB cleanup complete for file: {filename}")
 
         except Exception as e:
             logger.error(f"ERROR during DB cleanup: {type(e).__name__}: {str(e)}")
@@ -629,6 +641,8 @@ async def delete_csv_file(
 
         # Never unlink a file whose rows or metadata could not be cleaned up: the next sync
         # would otherwise leave data from a file that no longer exists.
+        if refused is not None:
+            raise HTTPException(status_code=409, detail=f"{refused} The file was not deleted.")
         if cleanup_failed:
             raise HTTPException(
                 status_code=500,
@@ -652,8 +666,6 @@ async def delete_csv_file(
 
         # Log activity
         log_message = f"Deleted file: {filename}"
-        if rows_kept:
-            log_message += "; its rows were kept (another file of this source has the same name)"
         append_log_entry(
             {
                 "timestamp": datetime.now(tz=timezone.utc).isoformat(),
@@ -669,7 +681,6 @@ async def delete_csv_file(
             project_root,
             source_name=source_name,
             filename=filename,
-            rows_kept=rows_kept,
         )
 
         # Trigger dbt run for downstream models (in background)
@@ -677,16 +688,9 @@ async def delete_csv_file(
             background_tasks.add_task(run_dbt_after_delete, source_name)
             logger.info(f"Triggered dbt run for {source_name} after file deletion")
 
-        message = f"File deleted: {filename}"
-        if rows_kept:
-            message += (
-                f". Its rows were kept: another file of this source has the name {filename}, "
-                "so the rows with that name may be that file's"
-            )
         return {
             "success": True,
-            "message": message,
-            "rows_kept": rows_kept,
+            "message": f"File deleted: {filename}",
             "file_path": file_path,
             "source_name": source_name,
             "background_sync": True,

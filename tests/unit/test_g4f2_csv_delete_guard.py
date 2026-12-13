@@ -30,15 +30,19 @@ def _project(tmp_path: Path) -> Path:
     data.mkdir()
     conn = duckdb.connect(str(data / "warehouse.duckdb"))
     conn.execute('CREATE SCHEMA "raw_sales"')
-    conn.execute('CREATE TABLE "raw_sales"."sales" (id INTEGER, _dango_filename VARCHAR)')
-    conn.execute("INSERT INTO \"raw_sales\".\"sales\" VALUES (1, 'synced.csv'), (2, 'other.csv')")
-    # the loader's tracking table (CSVLoader._setup_metadata_table)
+    conn.execute(
+        'CREATE TABLE "raw_sales"."sales" '
+        "(id INTEGER, _dango_filename VARCHAR, _dango_file_path VARCHAR)"
+    )
+    # the loader's tracking table (CSVLoader._setup_metadata_table), keyed as 1.0.15 writes it
     conn.execute(
         "CREATE TABLE _dango_file_metadata (source_name VARCHAR, file_path VARCHAR, "
         "file_size BIGINT, file_mtime TIMESTAMP, rows_loaded BIGINT, status VARCHAR, "
-        "loaded_at TIMESTAMP, error_message VARCHAR, PRIMARY KEY (source_name, file_path))"
+        "loaded_at TIMESTAMP, error_message VARCHAR, file_key VARCHAR, "
+        "PRIMARY KEY (source_name, file_path))"
     )
     conn.close()
+    _add_rows(tmp_path, "synced.csv", "other.csv")
     (data / "warehouse.duckdb.wal").write_text("wal")
     (data / "synced.csv").write_text("id\n1\n")
     (data / "fresh.csv").write_text("id\n2\n")
@@ -254,10 +258,17 @@ def _write(path: Path, text: str) -> Path:
     return path
 
 
-def _add_rows(root: Path, *names: str) -> None:
+def _add_rows(root: Path, *keys: str) -> None:
+    """One row per key (a path below ``data``) and the live record that owns it."""
     conn = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
-    for i, name in enumerate(names):
-        conn.execute('INSERT INTO "raw_sales"."sales" VALUES (?, ?)', [100 + i, name])
+    for i, key in enumerate(keys):
+        name = key.rsplit("/", 1)[-1]
+        conn.execute('INSERT INTO "raw_sales"."sales" VALUES (?, ?, ?)', [100 + i, name, key])
+        conn.execute(
+            "INSERT INTO _dango_file_metadata VALUES "
+            "('sales', ?, 1, '2026-01-01', 1, 'loaded', '2026-01-01', NULL, ?)",
+            [str(root / "data" / Path(*key.split("/"))), key],
+        )
     conn.close()
 
 
@@ -294,7 +305,7 @@ class TestALinkIsNeverDeletedThrough:
         _write(root / "data" / "sub" / "c.csv", "id\n3\n")
         _write(root / "data" / "sub" / "deep" / "d.csv", "id\n4\n")
         _link(root / "data" / "linkdir", root / "data" / "sub", folder=True)
-        _add_rows(root, "c.csv", "d.csv")
+        _add_rows(root, "sub/c.csv", "sub/deep/d.csv")
         real = root / "data" / rel.replace("linkdir", "sub")
 
         resp = _delete(_client(root, pattern="**/*.csv"), root / "data" / rel)
@@ -309,7 +320,7 @@ class TestALinkIsNeverDeletedThrough:
         root = _project(tmp_path)
         real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
         _link(root / "data" / "linkdir", root / "data" / "sub", folder=True)
-        _add_rows(root, "c.csv")
+        _add_rows(root, "sub/c.csv")
         through = root / "data" / "linkdir" / "c.csv"
 
         reachable = _delete(_client(root, pattern="**/*.csv"), through)
@@ -333,7 +344,7 @@ class TestALinkIsNeverDeletedThrough:
         root = _project(tmp_path)
         real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
         _link(root / "data" / "linkdir", root / "data" / "sub", folder=True)
-        _add_rows(root, "c.csv")
+        _add_rows(root, "sub/c.csv")
 
         resp = _delete(_client(root, pattern="**/*.csv"), real)
 
@@ -347,7 +358,7 @@ class TestALinkIsNeverDeletedThrough:
         root = _project(tmp_path)
         real = _write(root / "data" / "sub" / "c.csv", "id\n3\n")
         _link(root / "data" / "other" / "c.csv", real)
-        _add_rows(root, "c.csv")
+        _add_rows(root, "sub/c.csv")
 
         resp = _delete(_client(root, pattern="**/*.csv"), root / "data" / "other" / "c.csv")
 
@@ -361,7 +372,7 @@ class TestALinkIsNeverDeletedThrough:
         root = _project(tmp_path)
         target = _write(root / "data" / "archive" / "x.csv", "id\n9\n")
         _link(root / "data" / "latest.csv", target)
-        _add_rows(root, "latest.csv", "x.csv")
+        _add_rows(root, "latest.csv", "archive/x.csv")
 
         resp = _delete(_client(root, pattern="*.csv"), root / "data" / "latest.csv")
 
