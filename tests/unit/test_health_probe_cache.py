@@ -64,6 +64,18 @@ def isolated_app_and_docker() -> Iterator[None]:
         real_app.state.project_root = saved
 
 
+@pytest.fixture(autouse=True)
+def generous_response_budget() -> Iterator[None]:
+    """Tests of the cache's states must not depend on how fast the machine runs a cold probe.
+
+    The first real probe imports modules and builds an httpx client (a TLS context, slow on a
+    loaded Windows runner); under the production 0.75 s budget that can finish late and the
+    request correctly reports "unavailable". Tests that are about the budget patch it themselves.
+    """
+    with patch("dango.web.health_probe.RESPONSE_BUDGET_SECONDS", 30.0):
+        yield
+
+
 def _serve(tmp_path: Path, metabase_url: str) -> None:
     root = tmp_path / "proj"
     (root / ".dango").mkdir(parents=True)
@@ -306,7 +318,8 @@ def test_a_metabase_slower_than_the_budget_keeps_its_last_known_state(
         double.mode, double.delay = "slow_starting", 0.9
         clock.now += 6
         started = time.monotonic()
-        during = await _metabase_state(client)
+        with patch("dango.web.health_probe.RESPONSE_BUDGET_SECONDS", 0.3):
+            during = await _metabase_state(client)
         elapsed = time.monotonic() - started
         after = during
         for _ in range(20):  # inside the new cache window once the slow probe has finished
@@ -318,7 +331,7 @@ def test_a_metabase_slower_than_the_budget_keeps_its_last_known_state(
     with patch(_CLOCK, clock):
         first, during, elapsed, after = _scenario(run)
     assert (first, during, after) == ("ok", "ok", "starting")
-    assert elapsed < 1.2
+    assert 0.2 < elapsed < 0.8  # it waited for the budget (0.3 s), not for the 0.9 s answer
     assert double.hits == 2
 
 
