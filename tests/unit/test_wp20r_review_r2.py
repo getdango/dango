@@ -38,7 +38,7 @@ def test_a_pipeline_name_shaped_like_a_state_backup_is_refused_with_a_clear_mess
     with pytest.raises(ValueError, match="reserved"):
         DataSource(name=_RESERVED, type=SourceType.CHESS)
     with patch(_PIPELINES, return_value=tmp_path), pytest.raises(ValueError, match="reserved"):
-        _checked_pipeline_dir(_RESERVED)
+        _checked_pipeline_dir(_RESERVED, tmp_path)
 
 
 @pytest.mark.unit

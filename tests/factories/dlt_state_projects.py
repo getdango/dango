@@ -52,8 +52,9 @@ def isolate_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
 def pipelines_dir(root: Path | None = None) -> Path:
     """The pipelines folder of project *root* (with no root: dlt's machine-wide one)."""
     from dango.ingestion.dlt_runner import _dlt_pipelines_dir
+    from dango.ingestion.pipeline_home import machine_pipelines_dir
 
-    return _dlt_pipelines_dir(root)
+    return machine_pipelines_dir() if root is None else _dlt_pipelines_dir(root)
 
 
 def share_machine_folder(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:

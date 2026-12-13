@@ -137,7 +137,7 @@ class TestARefreshThatWouldRemoveAnotherSourcesRowsIsRefused:
         # may write, and with allow_empty_replace it empties those it did not reload
         root = project(tmp_path, "p", *entries(method))
         both_synced(root, method, their_table="orders")
-        shutil.rmtree(pipelines_dir() / "a")
+        shutil.rmtree(pipelines_dir(root) / "a")
         con = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
         con.execute(f'DROP TABLE "{shared_by(method)}".events')
         con.close()

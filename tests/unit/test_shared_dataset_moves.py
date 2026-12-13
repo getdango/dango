@@ -1,0 +1,194 @@
+"""tests/unit/test_shared_dataset_moves.py
+
+A13, after review (PR-919-r1): the protection of another source's rows in a shared dataset holds when
+that source moves to a dataset of its own and syncs plainly (F1), when the project folder is moved
+(F2); an unreadable sources.yml gives neutral advice (F4); and dlt's refresh modes count as replacing
+(F5). Real dlt + DuckDB.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from dango.config.loader import ConfigLoader
+from dango.ingestion import dataset_writers
+from dango.ingestion.dataset_writers import load_tables
+from tests.factories.custom_dataset_projects import tables_by_schema
+from tests.factories.dlt_state_projects import isolate_home, project
+from tests.factories.full_refresh_runs import entry_of, error_of, source_of
+from tests.unit.test_shared_dataset_plain_sync import ok, pair, rows, sync
+
+pytestmark = pytest.mark.unit
+
+NATIVE = "dlt_native"
+MINE = [1, 2, 3]
+THEIRS = [101, 102, 103, 104]
+
+
+@pytest.fixture(autouse=True)
+def _throwaway_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    isolate_home(monkeypatch, tmp_path / "home")
+
+
+class TestASourceThatMovedAndSyncsPlainly:
+    """F1: b (incremental) leaves `shared` for `b_own`; its old rows are its only history."""
+
+    def _moved(self, tmp_path: Path) -> tuple[Path, Any, Any, list[int]]:
+        root, a, b = pair(tmp_path)
+        store = list(THEIRS)
+        ok(sync(root, b, {"events": store}, incremental=True))
+        project(tmp_path, "p", entry_of(NATIVE, "a", "shared"), entry_of(NATIVE, "b", "b_own"))
+        return root, a, source_of(NATIVE, "b", "b_own"), store
+
+    def test_its_plain_sync_is_refused_until_it_is_fully_refreshed(self, tmp_path: Path) -> None:
+        root, a, b_own, store = self._moved(tmp_path)
+        store.append(105)
+
+        for _ in range(2):  # the refused run leaves the saved dataset as it was
+            summary = sync(root, b_own, {"events": store}, incremental=True)
+            assert error_of(summary, "b") == (
+                "Source 'b' was not synced: its dataset_name changed from shared to b_own, and "
+                "shared, which source 'a' also loads into, still holds its table(s) events: the "
+                "only copy of the rows it loaded so far. A plain sync would load only new rows "
+                "into b_own, and a later replace or full refresh of the other source could then "
+                "remove the old ones. Nothing was loaded. Run `dango sync b --full-refresh` "
+                "first: it loads all of its rows into b_own (or set dataset_name back to shared)."
+            )
+        assert sync(root, a, {"events": MINE}, disposition="replace")["failed_count"] == 1
+        assert sync(root, a, {"events": MINE}, full_refresh=True)["failed_count"] == 1
+        assert rows(root, "shared") == {"events": THEIRS}
+
+        # following it: b's whole history in b_own, then a may replace its table
+        ok(sync(root, b_own, {"events": store}, incremental=True, full_refresh=True))
+        store.append(106)
+        ok(sync(root, b_own, {"events": store}, incremental=True))
+        ok(sync(root, a, {"events": MINE}, disposition="replace"))
+        assert rows(root, "b_own") == {"events": [*THEIRS, 105, 106]}
+        assert rows(root, "shared") == {"events": MINE}
+
+    def test_the_registry_method_checks_it_too(self, tmp_path: Path) -> None:
+        # `a` was a dlt_native source in `shared`; it is now a registry source (dataset raw_a)
+        root, a, b = pair(tmp_path)
+        ok(sync(root, a, {"events": MINE}))
+        ok(sync(root, b, {"events": THEIRS}))
+        project(tmp_path, "p", entry_of("registry", "a"), entry_of(NATIVE, "b", "shared"))
+
+        summary = sync(root, source_of("registry", "a"), {"events": MINE})
+
+        assert error_of(summary, "a").startswith(
+            "Source 'a' was not synced: its dataset_name changed from shared to raw_a, and "
+            "shared, which source 'b' also loads into, still holds its table(s) events"
+        )
+        assert rows(root, "shared") == {"events": [*MINE, *THEIRS]}
+        assert "raw_a" not in tables_by_schema(root)
+
+    def test_a_move_out_of_a_dataset_nobody_else_uses_is_not_refused(self, tmp_path: Path) -> None:
+        root = project(tmp_path, "p", entry_of(NATIVE, "b", "alone"))
+        ok(sync(root, source_of(NATIVE, "b", "alone"), {"events": THEIRS}, incremental=True))
+        project(tmp_path, "p", entry_of(NATIVE, "b", "b_own"))
+
+        ok(
+            sync(
+                root, source_of(NATIVE, "b", "b_own"), {"events": [*THEIRS, 105]}, incremental=True
+            )
+        )
+
+    def test_a_source_that_stays_is_not_refused(self, tmp_path: Path) -> None:
+        root, a, b = pair(tmp_path)
+        ok(sync(root, b, {"events": THEIRS}, incremental=True))
+        ok(sync(root, b, {"events": [*THEIRS, 105]}, incremental=True))
+        assert rows(root, "shared") == {"events": [*THEIRS, 105]}
+
+
+class TestAMovedProjectFolder:
+    """F2: dlt records the folder a pipeline was made in once; moving the project keeps the rule."""
+
+    def test_a_configured_sharers_rows_stay_protected(self, tmp_path: Path) -> None:
+        root, a, b = pair(tmp_path)
+        ok(sync(root, b, {"events": THEIRS}))
+        moved = tmp_path / "p_renamed"
+        shutil.move(str(root), str(moved))
+
+        summary = sync(moved, a, {"events": MINE}, disposition="replace")
+
+        assert "and source 'b' loaded rows into them too" in error_of(summary, "a")
+        assert rows(moved, "shared") == {"events": THEIRS}
+
+    def test_another_projects_removed_pipeline_still_does_not_count(self, tmp_path: Path) -> None:
+        # a pipeline no configured source uses must still have been made in this folder
+        root, a, b = pair(tmp_path)
+        ok(sync(root, b, {"events": THEIRS}))
+        project(tmp_path, "p", entry_of(NATIVE, "a", "shared"))
+        moved = tmp_path / "p_renamed"
+        shutil.move(str(root), str(moved))
+
+        assert dataset_writers.local_writers(moved, "shared", ["a"], ["a"]) == []
+        assert [w.pipeline for w in dataset_writers.local_writers(moved, "shared", ["a"], ["b"])]
+
+
+def test_an_unreadable_sources_yml_gives_no_advice_to_delete_a_folder(tmp_path: Path) -> None:
+    """F4."""
+    root, a, b = pair(tmp_path)
+    ok(sync(root, b, {"events": THEIRS}))
+    real = ConfigLoader.load_sources_config
+
+    def broken_in_the_check(self: ConfigLoader) -> Any:
+        import traceback
+
+        if any(frame.name == "plain_load_check" for frame in traceback.extract_stack()):
+            raise ValueError("sources.yml broken mid-sync")
+        return real(self)
+
+    with patch.object(ConfigLoader, "load_sources_config", broken_in_the_check):
+        summary = sync(root, a, {"events": MINE}, disposition="replace")
+
+    assert error_of(summary, "a") == (
+        "Source 'a' was not synced: this load replaces the table(s) events in the dataset shared, "
+        "and another pipeline loaded rows into them too. .dango/sources.yml could not be read, so "
+        "Dango cannot tell which source that is. Nothing was written to the warehouse. Fix the "
+        "file and sync again."
+    )
+    assert rows(root, "shared") == {"events": THEIRS}
+
+
+class TestLoadTablesReadsDltRefreshModes:
+    """F5: a package whose state drops or truncates tables replaces them, whatever it writes."""
+
+    @staticmethod
+    def pipeline(state: dict[str, Any]) -> Any:
+        def job(table: str) -> Any:
+            return SimpleNamespace(job_file_info=SimpleNamespace(table_name=table))
+
+        tables = {
+            "events": {"write_disposition": "append"},
+            "events__tags": {"parent": "events"},
+            "orders": {"write_disposition": "merge"},
+            "other": {"write_disposition": "append"},
+        }
+        info = SimpleNamespace(
+            schema=SimpleNamespace(tables=tables), jobs={"new_jobs": [job("other")]}
+        )
+        return SimpleNamespace(
+            list_normalized_load_packages=lambda: ["1"],
+            get_load_package_info=lambda load_id: info,
+            get_load_package_state=lambda load_id: state,
+        )
+
+    def test_truncated_and_dropped_tables_are_replaced(self) -> None:
+        state = {"truncated_tables": ["events"], "dropped_tables": [{"name": "orders"}]}
+
+        found = load_tables(self.pipeline(state))
+
+        assert found.removes == {"events", "events__tags", "orders"}
+        assert found.adds == {"other"}
+
+    def test_without_a_refresh_mode_nothing_is_replaced(self) -> None:
+        found = load_tables(self.pipeline({}))
+
+        assert found.removes == set() and found.adds == {"other"}
