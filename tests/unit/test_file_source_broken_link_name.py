@@ -130,6 +130,9 @@ def test_two_files_rows_under_one_name_are_repaired_once_the_old_file_is_gone(
             "FROM _dango_file_metadata",
             [old],
         )
+        # an earlier version wrote no file paths (keys)
+        conn.execute(f"UPDATE {TABLE} SET _dango_file_path = NULL")
+        conn.execute("UPDATE _dango_file_metadata SET file_key = NULL")
     finally:
         conn.close()
     assert len(_rows(runner)) == 4

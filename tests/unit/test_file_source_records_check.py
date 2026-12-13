@@ -265,59 +265,61 @@ def test_a_deleted_record_never_deletes_the_rows_of_a_live_file(
     assert _rows(runner) == [(1, "top.csv"), (10, "x.csv"), (11, "x.csv"), (12, "x.csv")]
 
 
-# ---- delete by name: only for the one live record that owns the name ----
+# ---- delete by key: only the rows of the file the delete is for ----
 
 
 def _table_with(conn, records: list[tuple[str, str, int]], rows: dict[str, int]) -> None:
+    """Rows per key (file name = the key's last part) and records keyed by their path below /s."""
     conn.execute(f"CREATE SCHEMA {SCHEMA}")
-    conn.execute(f"CREATE TABLE {TABLE} (id INTEGER, _dango_filename VARCHAR)")
+    conn.execute(
+        f"CREATE TABLE {TABLE} (id INTEGER, _dango_filename VARCHAR, _dango_file_path VARCHAR)"
+    )
     CSVLoader(Path("."), Path("x"))._setup_metadata_table(conn)
-    for name, count in rows.items():
+    for key, count in rows.items():
         for i in range(count):
-            conn.execute(f"INSERT INTO {TABLE} VALUES (?, ?)", [i, name])
+            conn.execute(f"INSERT INTO {TABLE} VALUES (?, ?, ?)", [i, key.rsplit("/")[-1], key])
     for path, status, loaded in records:
         conn.execute(
-            "INSERT INTO _dango_file_metadata (source_name, file_path, rows_loaded, status) "
-            "VALUES (?, ?, ?, ?)",
-            [NAME, path, loaded, status],
+            "INSERT INTO _dango_file_metadata (source_name, file_path, rows_loaded, status, "
+            "file_key) VALUES (?, ?, ?, ?, ?)",
+            [NAME, path, loaded, status, path.removeprefix("/s/")],
         )
 
 
 @pytest.mark.parametrize(
-    ("records", "delete_for", "allowed"),
+    ("records", "delete_for"),
     [
-        ([("/s/a/x.csv", "loaded", 2), ("/s/b/x.csv", "loaded", 3)], "/s/a/x.csv", False),
-        ([("/s/a/x.csv", "deleted", 2), ("/s/b/x.csv", "loaded", 5)], "/s/a/x.csv", False),
-        ([("/s/a/x.csv", "loaded", 5), ("/s/b/x.csv", "deleted", 3)], "/s/a/x.csv", True),
-        ([("/s/a/x.csv", "updated", 5)], "/s/a/x.csv", True),
+        ([("/s/a/x.csv", "loaded", 2), ("/s/b/x.csv", "loaded", 3)], "/s/a/x.csv"),
+        ([("/s/a/x.csv", "loaded", 2), ("/s/b/x.csv", "deleted", 3)], "/s/a/x.csv"),
+        ([("/s/a/x.csv", "updated", 2)], "/s/a/x.csv"),
     ],
-    ids=["two-live-records", "for-a-deleted-record", "own-live-record", "updated-record"],
+    ids=["another-live-record-of-the-name", "beside-a-deleted-record", "updated-record"],
 )
-def test_rows_are_deleted_by_name_only_for_the_live_record_that_owns_them(
-    tmp_path, records, delete_for, allowed
-) -> None:
+def test_a_delete_takes_only_the_rows_of_its_own_key(tmp_path, records, delete_for) -> None:
     conn = duckdb.connect(str(tmp_path / "w.duckdb"))
     try:
-        _table_with(conn, records, {"x.csv": 5, "y.csv": 1})
+        _table_with(conn, records, {"a/x.csv": 2, "b/x.csv": 3, "y.csv": 1})
         loader = CSVLoader(tmp_path, tmp_path / "w.duckdb")
+        loader._folder = "/s"
+        loader._record_keys = {p: p.removeprefix("/s/") for p, _s, _n in records}
         conn.execute("BEGIN TRANSACTION")
-        assert loader._delete_file_data(conn, delete_for, TABLE, NAME) is allowed
+        assert loader._delete_file_data(conn, delete_for, TABLE, NAME) is True
         conn.execute("COMMIT")
-        left = conn.execute(f"SELECT _dango_filename, count(*) FROM {TABLE} GROUP BY 1").fetchall()
-        assert dict(left) == ({"y.csv": 1} if allowed else {"x.csv": 5, "y.csv": 1})
+        left = conn.execute(f"SELECT _dango_file_path, count(*) FROM {TABLE} GROUP BY 1").fetchall()
+        assert dict(left) == {"b/x.csv": 3, "y.csv": 1}
         status = conn.execute(
             "SELECT status FROM _dango_file_metadata WHERE file_path = ?", [delete_for]
         ).fetchone()[0]
-        assert status == ("deleted" if allowed else {p: s for p, s, _n in records}[delete_for])
+        assert status == "deleted"
     finally:
         conn.close()
 
 
-def test_a_reload_never_deletes_the_rows_of_another_live_record_of_its_name(
+def test_a_reload_replaces_only_its_own_rows_and_a_gone_record_of_its_name_is_made_one(
     src_dir, runner
 ) -> None:
-    """The reload's delete by name goes through the same rule: another live record of the name
-    (one the reload does not replace) keeps the reload from deleting, and the file fails by name."""
+    """A second live record of the name, its file gone (left by an earlier version): the fill makes
+    it one with the listed file's record, and the reload replaces every row of the name."""
     a = _put(src_dir, "a/x.csv", ["10,x", "11,x"])
     src = _source("csv", src_dir)
     assert run_method(runner, src)["status"] == "success"
@@ -328,39 +330,19 @@ def test_a_reload_never_deletes_the_rows_of_another_live_record_of_its_name(
     )
     _put(src_dir, "a/x.csv", ["20,x"])
     bump_mtime(a)
-    loader = CSVLoader(runner.project_root, runner.duckdb_path)
-    conn = duckdb.connect(str(runner.duckdb_path))
-    try:
-        assert (
-            loader._reload_updated_file(conn, str(a), TABLE, NAME, skip_schema_check=True) is False
-        )
-    finally:
-        conn.close()
 
-    assert [f["file"] for f in loader.failed_files] == ["x.csv"]
-    assert "same name" in loader.failed_files[0]["reason"]
-    assert _rows(runner) == [(10, "x.csv"), (11, "x.csv")]
-    # once the other path is one it replaces, the same reload goes through
-    conn = duckdb.connect(str(runner.duckdb_path))
-    try:
-        assert loader._reload_updated_file(
-            conn,
-            str(a),
-            TABLE,
-            NAME,
-            skip_schema_check=True,
-            replaces=[str(src_dir / "b" / "x.csv")],
-        )
-    finally:
-        conn.close()
+    result = run_method(runner, src)
+
+    assert result["status"] == "success", result.get("error")
     assert _rows(runner) == [(20, "x.csv")]
+    assert _records(runner, src_dir)["b/x.csv"][0] == "deleted"
 
 
-def test_a_new_copy_that_cannot_replace_the_old_record_keeps_both_files_rows(
+def test_a_new_copy_whose_old_path_is_not_paired_still_keeps_every_files_rows(
     kind, src_dir, runner
 ) -> None:
     """The moved copy loads without taking over the old path's rows (its rows could not be counted
-    first): the old path's name-delete would take the new copy's rows too, so it is refused."""
+    first): the old path's delete is by its own key, so the new copy's rows stay."""
     _put(src_dir, "a/x.csv", ["10,x", "11,x"])
     _put(src_dir, "k.csv", ["1,k"])
     src = _source(kind, src_dir)
@@ -371,13 +353,10 @@ def test_a_new_copy_that_cannot_replace_the_old_record_keeps_both_files_rows(
     with patch.object(CSVLoader, "_has_rows", return_value=False):
         moved = run_method(runner, src)
 
-    assert moved["status"] == "partial", moved
-    assert [f["file"] for f in moved["failed_files"]] == ["x.csv"]
-    assert (10, "x.csv") in _rows(runner)
-    repaired = run_method(runner, src)  # the gone record's rows go when the copy loads again
-    assert repaired["status"] == "success", repaired.get("error")
+    assert moved["status"] == "success", moved.get("error")
     assert _rows(runner) == [(1, "k.csv"), (10, "x.csv"), (11, "x.csv")]
     assert run_method(runner, src)["status"] == "success"
+    assert _rows(runner) == [(1, "k.csv"), (10, "x.csv"), (11, "x.csv")]
 
 
 # ---- no file left: the refusal names a way out that works ----
