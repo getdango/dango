@@ -24,6 +24,8 @@ CASES = [
         ("plain-sync", INTERRUPT),
         ("plain-sync-no-removal", EXCEPTION),
         ("plain-sync-no-removal", INTERRUPT),
+        ("plain-sync-moved-project", EXCEPTION),
+        ("plain-sync-moved-project", INTERRUPT),
         ("full-refresh", EXCEPTION),
         ("full-refresh", INTERRUPT),
         ("full-refresh-allow-empty", EXCEPTION),
@@ -32,7 +34,13 @@ CASES = [
 ] + [
     (f"{kind}-{name}", PERSISTENT)
     for kind in ("csv", "local_files")
-    for name in ("plain-sync", "plain-sync-no-removal", "full-refresh", "full-refresh-allow-empty")
+    for name in (
+        "plain-sync",
+        "plain-sync-no-removal",
+        "plain-sync-moved-project",
+        "full-refresh",
+        "full-refresh-allow-empty",
+    )
 ]
 
 

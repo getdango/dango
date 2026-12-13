@@ -1,7 +1,7 @@
 """dango/ingestion/file_records.py
 
 Whether a csv / local_files source's file records agree with the rows of its raw table, and who may
-delete rows by file name.
+delete rows by file name (the upload page; the loader deletes by file key).
 
 Each row of ``raw_<name>.<name>`` carries only its file's name (``_dango_filename``), and each file
 the loader loaded has a record in ``_dango_file_metadata`` (path, ``rows_loaded``, status). A record
@@ -18,9 +18,9 @@ a file read with no rows.
   without ``_dango_filename`` (not the loader's: its schema check names it), and a name this run
   deletes whose one live record is on the delete list while no file of that name is left (1.0.14
   deleted the rows and marked the record in two statements: the run deletes and retires it anyway).
-- ``may_delete_rows()``: the one rule for deleting rows by file name (every loader delete and reload,
-  and the upload page's delete): only when every live record of that name is one of the records the
-  delete is for. A ``deleted`` record owns no rows, so it never makes a delete possible.
+- ``refusal_before_sync(by_key=True)``: the same per file key (``_dango_file_path`` against the one
+  live record of each ``file_key``, see ``file_keys.py``), once the keys are filled. The loader and
+  the upload page find, reload and delete rows by key.
 
 Local code: Windows, macOS, Linux.
 """
@@ -30,7 +30,7 @@ from __future__ import annotations
 import contextlib
 import os
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,7 +39,6 @@ import duckdb
 from rich.console import Console
 from rich.markup import escape
 
-from dango.ingestion.file_error_text import FileShapeError
 from dango.ingestion.shared_dataset import shared_dataset_note
 from dango.validation import quote_identifier
 
@@ -50,50 +49,9 @@ _SHOWN_NAMES = 5
 _DELETED = "deleted"
 
 
-class RowsNotOwned(FileShapeError):
-    """A reload whose name-delete would also take rows another live record of the name owns."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "another file recorded as loaded has the same name, so its rows cannot be replaced by "
-            "name; its earlier rows were kept"
-        )
-
-
 def is_live(status: str | None) -> bool:
     """A record that says its file's rows are in the table (any status but ``deleted``)."""
     return status != _DELETED
-
-
-def may_delete_rows(
-    records: Iterable[tuple[str, str | None]],
-    name: str,
-    is_own: Callable[[str], bool],
-    *,
-    untracked_ok: bool = False,
-) -> bool:
-    """True if the rows named *name* may be deleted by name for the records *is_own* accepts.
-
-    *records* are the source's ``(file_path, status)`` rows. The rows go only when every live
-    record of *name* is one of these; rows of a name no live record has go only with
-    *untracked_ok* (the upload page: a file no sync loaded, when no other file has its name).
-    """
-    live = [path for path, status in records if is_live(status) and os.path.basename(path) == name]
-    if live:
-        return all(is_own(path) for path in live)
-    return untracked_ok
-
-
-def source_records(
-    conn: duckdb.DuckDBPyConnection, source_name: str
-) -> list[tuple[str, str | None]]:
-    """The ``(file_path, status)`` records of *source_name*."""
-    return list(
-        conn.execute(
-            "SELECT file_path, status FROM _dango_file_metadata WHERE source_name = ?",
-            [source_name],
-        ).fetchall()
-    )
 
 
 @dataclass
@@ -111,12 +69,34 @@ def records_disagree(
     target_table: str,
     table_exists: bool,
     gone: Collection[str] = (),
+    by_key: bool = False,
 ) -> Disagreement | None:
     """None when the rows of *target_table* match the live records of *source_name* by file name.
 
     A name is left out when its only live record's path is in *gone* (paths this run deletes, of
     names no file on disk has): the run deletes every row of it and retires the record anyway.
+    *by_key*: also per file key (``_dango_file_path`` against the one live record of each
+    ``file_key``, see ``file_keys.py``; a key whose record's path is in *gone* is left out), and
+    the names of both are listed.
     """
+    by_name = _names_disagree(conn, source_name, target_table, table_exists, gone)
+    if not by_key or not table_exists:
+        return by_name
+    by_keys = _keys_disagree(conn, source_name, target_table, gone)
+    if by_keys is None:
+        return by_name
+    if by_name is not None:
+        by_keys.names = sorted(set(by_keys.names) | set(by_name.names))
+    return by_keys
+
+
+def _names_disagree(
+    conn: duckdb.DuckDBPyConnection,
+    source_name: str,
+    target_table: str,
+    table_exists: bool,
+    gone: Collection[str],
+) -> Disagreement | None:
     records = list(
         conn.execute(
             "SELECT file_path, rows_loaded FROM _dango_file_metadata "
@@ -147,6 +127,39 @@ def records_disagree(
     if not names:
         return None
     shown = sorted(("rows with no file name" if n is None else n) for n in names)
+    return Disagreement(len(records), names=shown)
+
+
+def _keys_disagree(
+    conn: duckdb.DuckDBPyConnection, source_name: str, target_table: str, gone: Collection[str]
+) -> Disagreement | None:
+    records = list(
+        conn.execute(
+            "SELECT file_path, file_key, rows_loaded FROM _dango_file_metadata "
+            "WHERE source_name = ? AND status IS DISTINCT FROM ?",
+            [source_name, _DELETED],
+        ).fetchall()
+    )
+    expected: dict[str | None, int | None] = {}
+    exempt: set[str | None] = set()
+    for path, key, rows in records:
+        # two live records of one key, or a record without a key, cannot be proven
+        expected[key] = None if key is None or key in expected or rows is None else rows
+        if path in gone:
+            exempt.add(key)
+    found: dict[str | None, int] = dict(
+        conn.execute(
+            f"SELECT _dango_file_path, COUNT(*) FROM {target_table} GROUP BY _dango_file_path"
+        ).fetchall()
+    )
+    keys = [
+        k
+        for k in set(expected) | set(found)
+        if k not in exempt and (expected.get(k, 0) is None or expected.get(k, 0) != found.get(k, 0))
+    ]
+    if not keys:
+        return None
+    shown = sorted({"rows with no file" if k is None else k.rsplit("/", 1)[-1] for k in keys})
     return Disagreement(len(records), names=shown)
 
 
@@ -282,6 +295,7 @@ def refusal_before_sync(
     files_left: bool,
     allow_empty_replace: bool,
     gone: Collection[str] = (),
+    by_key: bool = False,
 ) -> dict[str, Any] | None:
     """A plain sync's result when the live table's rows and the records disagree, else None.
 
@@ -289,7 +303,8 @@ def refusal_before_sync(
     the table emptied. *conn* is closed when a result is returned or the check raises. With no
     file left and no table, nothing is checked: there is no row anywhere and nothing to load.
     A table or view without ``_dango_filename`` is refused (``foreign_table_error()``): it is not
-    the loader's, so nothing is written into it. *gone* is passed to ``records_disagree()``.
+    the loader's, so nothing is written into it. *gone* and *by_key* are passed to
+    ``records_disagree()``.
     """
     if not files_left and not table_exists:
         return None
@@ -301,7 +316,7 @@ def refusal_before_sync(
         found = (
             None
             if foreign
-            else records_disagree(conn, source_name, target_table, table_exists, gone)
+            else records_disagree(conn, source_name, target_table, table_exists, gone, by_key)
         )
     except BaseException:
         conn.close()

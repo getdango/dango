@@ -51,13 +51,16 @@ from dango.ingestion.csv_type_fit import (
     value_shapes,
 )
 from dango.ingestion.file_error_text import FileReadError, describe_file_error
-from dango.ingestion.file_listing import list_source_files
-from dango.ingestion.file_records import (
-    RowsNotOwned,
-    may_delete_rows,
-    refusal_before_sync,
-    source_records,
+from dango.ingestion.file_key_rebase import rebase_keys
+from dango.ingestion.file_keys import (
+    FillPlace,
+    below_setting,
+    file_key,
+    fill_file_keys,
+    fill_needed,
 )
+from dango.ingestion.file_listing import FileListing, list_source_files
+from dango.ingestion.file_records import refusal_before_sync
 from dango.ingestion.interrupts import (
     is_interrupt,
     reraise_current_if_interrupt,
@@ -172,6 +175,10 @@ class CSVLoader:
         self._unreadable: set[str] = set()  # files pre-validation could not read (left out)
         self._undeleted: set[str] = set()  # names of removed files whose rows could not be removed
         self._delete_problem = ""  # why the last delete failed (fixed wording, no table content)
+        self._folder = ""  # the source folder as listed: a file's key is its path below it
+        self._record_keys: dict[str, str] = {}  # recorded path -> key, of the current load()
+        self._moved_records: list[tuple[str, str]] = []  # (listed path, key) of a record elsewhere
+        self._records_seen = 0  # records the last classification read
 
     def _record_failed_file(
         self, filepath: str, error: BaseException | None, reason: str | None = None
@@ -266,6 +273,10 @@ class CSVLoader:
         if failure is not None:
             raise failure
 
+    def _key(self, filepath: str) -> str:
+        """The key of a listed file (``file_keys.file_key``): its path below the source folder."""
+        return file_key(filepath, self._folder)
+
     @staticmethod
     def _sql_quote(value: str) -> str:
         """Escape a string for safe interpolation inside a single-quoted SQL literal.
@@ -338,6 +349,7 @@ class CSVLoader:
 
         if not directory.exists():
             raise FileNotFoundError(f"CSV directory not found: {directory}")
+        self._folder = str(directory)
 
         # Get current files matching pattern
         pattern = str(directory / config.file_pattern)
@@ -374,27 +386,29 @@ class CSVLoader:
         # folder setting changed): no listing of this source picks it up again, so the current
         # file of its name replaces its rows like a moved file (`replaces` below).
         prev_loaded = conn.execute(
-            "SELECT file_path FROM _dango_file_metadata WHERE source_name = ? AND status IN ('loaded', 'updated')",
+            "SELECT file_path, file_key FROM _dango_file_metadata "
+            "WHERE source_name = ? AND status IN ('loaded', 'updated')",
             [record],
         ).fetchall()
         current_set = set(current_files)
+        current_keys = {self._key(f) for f in current_files}
         loaded_paths = {r[0] for r in prev_loaded}
         # A link that cannot be followed is named in the result (a full refresh must not swap
-        # it away); a lock file is only noted
-        loaded_names = {os.path.basename(p) for p in loaded_paths}
+        # it away); a lock file is only noted. Its own rows (by its key) stay.
+        loaded_keys = {key or self._key(path) for path, key in prev_loaded}
         for left_out, why in listing.failed.items():
-            kept_rows = (
-                "; its earlier rows were kept" if os.path.basename(left_out) in loaded_names else ""
-            )
+            kept_rows = "; its earlier rows were kept" if self._key(left_out) in loaded_keys else ""
             self._record_failed_file(left_out, None, reason=f"skipped: {why}{kept_rows}")
-        for (old_path,) in prev_loaded:
+        for old_path, _key in prev_loaded:
             if (
                 old_path not in current_set
+                and self._key(old_path) not in current_keys
                 and _inside(old_path, directory)
                 and os.path.lexists(old_path)
             ):
                 clash = by_name.get(os.path.basename(old_path))
-                if clash:
+                # a case-only rename of a folder (macOS, Windows): the old spelling is this file
+                if clash and not _same_file(old_path, clash[0]):
                     conn.close()
                     return self._duplicate_filename_error(
                         directory, {os.path.basename(old_path): [old_path, *clash]}
@@ -406,24 +420,7 @@ class CSVLoader:
         else:
             console.print(f"  Found {len(current_files)} file(s)")
 
-        # Classify files
-        classified = self._classify_files(conn, record, current_files)
-        # A file left out of the listing keeps the rows it already has (it is not a deleted file)
-        left_out_names = {os.path.basename(p) for p in listing.kept}
-        # (by path; by name only for a name no loading file has, since rows are keyed by name)
-        classified["deleted"] = [
-            f
-            for f in classified["deleted"]
-            if f not in listing.kept
-            and (os.path.basename(f) not in left_out_names or os.path.basename(f) in by_name)
-        ]
-
-        console.print(
-            f"  New: {len(classified['new'])} | "
-            f"Updated: {len(classified['updated'])} | "
-            f"Unchanged: {len(classified['unchanged'])} | "
-            f"Deleted: {len(classified['deleted'])}"
-        )
+        classified = self._classify_listed(conn, record, current_files, listing, by_name)
 
         # Target table name
         # Use source_name as the table name within raw_{source_name} schema
@@ -440,7 +437,8 @@ class CSVLoader:
             on_disk = {os.path.basename(p) for p in [*current_files, *listing.kept]}
             on_disk.update(os.path.basename(p) for p in listing.duplicates)
             gone = [f for f in classified["deleted"] if os.path.basename(f) not in on_disk]
-            refused = refusal_before_sync(
+            check = partial(
+                refusal_before_sync,
                 conn,
                 self.project_root,
                 source_name=source_name,
@@ -451,17 +449,68 @@ class CSVLoader:
                 allow_empty_replace=allow_empty_replace,
                 gone=gone,
             )
+            # rows and records written before 1.0.15 (or by 1.0.14) get their file's key, proven,
+            # once their rows match the records by file name
+            if fill_needed(conn, source_name, target_schema, table_name, table_exists):
+                refused = check(by_key=False)
+                if refused is not None:
+                    return refused
+                place = FillPlace(
+                    folder=self._folder,
+                    setting=config.directory,
+                    listed={f: self._key(f) for f in current_files},
+                    present=partial(
+                        _still_there, set(current_files), listing, directory, config.directory
+                    ),
+                    gone=gone,
+                )
+                try:
+                    filled = fill_file_keys(
+                        conn,
+                        source_name=source_name,
+                        schema=target_schema,
+                        table=table_name,
+                        table_exists=table_exists,
+                        place=place,
+                    )
+                except BaseException:
+                    conn.close()
+                    raise
+                if filled.refusal is not None:
+                    return filled.refusal
+                # keys given, records made one (the file of a name's rows loads again)
+                classified = self._classify_listed(conn, record, current_files, listing, by_name)
+            # the source folder changed: this project's files get the key their path has now
+            try:
+                rebased = rebase_keys(
+                    conn,
+                    source_name=source_name,
+                    schema=target_schema,
+                    table=table_name,
+                    table_exists=table_exists,
+                    folder=self._folder,
+                    project_root=str(self.project_root),
+                    setting=config.directory,
+                )
+            except BaseException:
+                conn.close()
+                raise
+            if rebased.refusal is not None:
+                return rebased.refusal
+            if rebased.keyed:
+                classified = self._classify_listed(conn, record, current_files, listing, by_name)
+            refused = check(by_key=True)
             if refused is not None:
                 return refused
+
+        self._print_classification(current_files, classified)
+        self._follow_moved_records(conn, record)
 
         # Empty-replace protection, before any write: every source file is gone.
         if not allow_empty_replace and not current_files and table_exists:
             blocked = self._empty_replace_block(conn, source_name, target_table, classified)
             if blocked:
                 return blocked
-
-        if table_exists:
-            self._reload_shared_names(classified, by_name, loaded_paths)
 
         # PRE-VALIDATE: Check ALL file schemas match before loading ANY data
         # This prevents partial data loading when schema mismatches exist
@@ -544,6 +593,8 @@ class CSVLoader:
         stats = {
             "new": 0,
             "updated": 0,
+            # records the fill made one with a name's live record are not deleted files: their
+            # rows are that file's to reload (design amendment 1)
             "deleted": 0,
             "skipped": len(classified["unchanged"]),
             "total_rows": 0,
@@ -558,17 +609,27 @@ class CSVLoader:
                 loading = {
                     os.path.basename(f) for f, _m in classified["new"] + classified["updated"]
                 }
+                failing = {entry["file"] for entry in self.failed_files}
                 kept = []
                 for f in classified["deleted"]:
                     name = os.path.basename(f)
-                    if name not in by_name:
+                    copy = by_name[name][0] if name in loading else None
+                    # a copy that cannot be read or already failed keeps the old rows until it
+                    # loads; a 0-row copy is a normal delete (the empty-replace block applies);
+                    # a gone file whose name only an unchanged file has goes by its own key
+                    if (
+                        copy is not None
+                        and f in loaded_paths
+                        and (
+                            copy in self._unreadable
+                            or copy in self._date_failures
+                            or name in failing
+                            or self._has_rows(conn, copy)
+                        )
+                    ):
+                        replaces.setdefault(name, []).append(f)
+                    else:
                         kept.append(f)
-                    elif f in loaded_paths and name in loading:
-                        # 0-row/unreadable copy: normal delete (empty-replace block applies)
-                        if self._has_rows(conn, by_name[name][0]):
-                            replaces.setdefault(name, []).append(f)
-                        else:
-                            kept.append(f)
                 classified["deleted"] = kept
 
             ok_paths = {f for f, _m in classified["unchanged"]}
@@ -607,18 +668,12 @@ class CSVLoader:
 
             # A path that is the same real file as another match is dropped from the table only
             # once the file kept in its place is there (loaded now or already unchanged)
+            keeper_of = {self._key(d): k for d, k in listing.duplicates.items()}
             classified["deleted"] = [
                 f
                 for f in classified["deleted"]
-                if f not in listing.duplicates or listing.duplicates[f] in ok_paths
-            ]
-
-            # Rows are deleted by file name: an older record sharing the name of a file that was
-            # left out, could not be read or failed this run must not delete that file's rows
-            protected = {os.path.basename(p) for p in listing.kept | self._unreadable}
-            protected |= {entry["file"] for entry in self.failed_files}
-            classified["deleted"] = [
-                f for f in classified["deleted"] if os.path.basename(f) not in protected
+                if self._record_keys[f] not in keeper_of
+                or keeper_of[self._record_keys[f]] in ok_paths
             ]
 
             # Empty-replace protection: loads are done, deletions are the last write.
@@ -725,24 +780,38 @@ class CSVLoader:
             conn.close()
             raise
 
-    @staticmethod
-    def _reload_shared_names(
-        classified: dict[str, list], by_name: dict[str, list[str]], loaded_paths: set[str]
-    ) -> None:
-        """A gone file still recorded as loaded under the name of an unchanged file on disk (two
-        files' rows under one name, left by an earlier version): the file on disk is loaded again,
-        so its load replaces every row of that name (``replaces``) and marks the gone one deleted.
-        """
-        loading = {os.path.basename(f) for f, _m in classified["new"] + classified["updated"]}
-        shared = {
-            os.path.basename(f)
-            for f in classified["deleted"]
-            if f in loaded_paths and os.path.basename(f) in by_name
-        }
-        again = [e for e in classified["unchanged"] if os.path.basename(e[0]) in shared - loading]
-        if again:
-            classified["unchanged"] = [e for e in classified["unchanged"] if e not in again]
-            classified["updated"] = classified["updated"] + again
+    def _classify_listed(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        record: str,
+        current_files: list[str],
+        listing: FileListing,
+        by_name: dict[str, list[str]],
+    ) -> dict[str, list]:
+        """``_classify_files`` for the listing, less the records of files left out of it."""
+        classified = self._classify_files(conn, record, current_files)
+        # A file left out of the listing keeps the rows it already has (it is not a deleted file)
+        left_out_keys = {self._key(p) for p in listing.kept}
+        classified["deleted"] = [
+            f for f in classified["deleted"] if self._record_keys[f] not in left_out_keys
+        ]
+        return classified
+
+    def _print_classification(self, current_files: list[str], classified: dict[str, list]) -> None:
+        """The file counts, once per sync (the fill and the rebase may classify again)."""
+        console.print("[dim]  📊 File classification:[/dim]")
+        console.print(f"[dim]     Current files on disk: {len(current_files)}[/dim]")
+        console.print(f"[dim]     Files in metadata: {self._records_seen}[/dim]")
+        if classified["deleted"]:
+            console.print("[yellow]  🗑️  Deleted files detected:[/yellow]")
+            for f in classified["deleted"]:
+                console.print(f"[yellow]     - {f}[/yellow]")
+        console.print(
+            f"  New: {len(classified['new'])} | "
+            f"Updated: {len(classified['updated'])} | "
+            f"Unchanged: {len(classified['unchanged'])} | "
+            f"Deleted: {len(classified['deleted'])}"
+        )
 
     def _prepare_dates(
         self,
@@ -1199,11 +1268,11 @@ class CSVLoader:
         rows would leave the table empty; None if the sync may proceed."""
         if not classified["deleted"]:
             return None
-        names = [os.path.basename(f) for f in classified["deleted"]]
-        marks = ", ".join("?" for _ in names)
+        keys = [self._record_keys.get(f) or self._key(f) for f in classified["deleted"]]
+        marks = ", ".join("?" for _ in keys)
         total = conn.execute(f"SELECT COUNT(*) FROM {target_table}").fetchone()[0]
         doomed = conn.execute(
-            f"SELECT COUNT(*) FROM {target_table} WHERE _dango_filename IN ({marks})", names
+            f"SELECT COUNT(*) FROM {target_table} WHERE _dango_file_path IN ({marks})", keys
         ).fetchone()[0]
         if total == 0 or doomed != total:
             return None
@@ -1244,9 +1313,12 @@ class CSVLoader:
                 status VARCHAR,
                 loaded_at TIMESTAMP,
                 error_message VARCHAR,
+                file_key VARCHAR,
                 PRIMARY KEY (source_name, file_path)
             )
         """)
+        # records made before 1.0.15: the key is filled by ``file_keys.fill_file_keys()``
+        conn.execute("ALTER TABLE _dango_file_metadata ADD COLUMN IF NOT EXISTS file_key VARCHAR")
 
     def _get_file_metadata(self, filepath: str) -> dict[str, Any]:
         """Get file size and modification time"""
@@ -1256,62 +1328,102 @@ class CSVLoader:
     def _classify_files(
         self, conn: duckdb.DuckDBPyConnection, source_name: str, current_files: list[str]
     ) -> dict[str, list]:
-        """Classify files into: new, updated, unchanged, deleted"""
-        # Get previously loaded files from metadata
-        prev_files = {}
+        """Classify files into: new, updated, unchanged, deleted (by key: ``file_keys.py``).
+
+        "deleted" lists the paths of live records whose key no listed file has. An unchanged file
+        whose record names another path (the project was copied or moved) is noted in
+        ``_moved_records`` so its record follows it.
+        """
         result = conn.execute(
             """
-            SELECT file_path, file_mtime, status, file_size
+            SELECT file_path, file_mtime, status, file_size, file_key
             FROM _dango_file_metadata
             WHERE source_name = ?
+            ORDER BY status = 'deleted', file_path
         """,
             [source_name],
         ).fetchall()
 
         # Files whose rows were removed (status 'deleted') count as not loaded,
         # so the same file returning (e.g. moved back, mtime unchanged) reloads.
-        reloadable = set()
-        for file_path, mtime, status, size in result:
-            prev_files[file_path] = (mtime, size)
-            if status == "deleted":
-                reloadable.add(file_path)
+        self._record_keys = {}
+        by_key: dict[str, tuple[str, datetime, int | None, str | None]] = {}
+        for file_path, mtime, status, size, key in result:
+            key = key or self._key(file_path)
+            self._record_keys[file_path] = key
+            by_key.setdefault(key, (file_path, mtime, size, status))  # a live record first
 
         new_files = []
         updated_files = []
         unchanged_files = []
-
+        self._moved_records = []
         for filepath in current_files:
             metadata = self._get_file_metadata(filepath)
-
-            if filepath not in prev_files or filepath in reloadable:
+            known = by_key.get(self._key(filepath))
+            if known is None or known[3] == "deleted":
                 new_files.append((filepath, metadata))
-            elif _file_changed(metadata, *prev_files[filepath]):
+            elif _file_changed(metadata, known[1], known[2]):
                 updated_files.append((filepath, metadata))
             else:
                 unchanged_files.append((filepath, metadata))
+                if known[0] != filepath:
+                    self._moved_records.append((filepath, self._key(filepath)))
 
         # Find deleted files: a record already marked deleted owns no rows and deletes none again
-        current_file_set = set(current_files)
-        deleted_files = [f for f in prev_files if f not in current_file_set and f not in reloadable]
+        current_keys = {self._key(f) for f in current_files}
+        deleted_files = [
+            path
+            for key, (path, _m, _s, status) in by_key.items()
+            if key not in current_keys and status != "deleted"
+        ]
 
-        # Debug logging
-        console.print("[dim]  📊 File classification:[/dim]")
-        console.print(f"[dim]     Current files on disk: {len(current_files)}[/dim]")
-        console.print(f"[dim]     Files in metadata: {len(prev_files)}[/dim]")
-        console.print(
-            f"[dim]     New: {len(new_files)}, Updated: {len(updated_files)}, Unchanged: {len(unchanged_files)}, Deleted: {len(deleted_files)}[/dim]"
-        )
-        if deleted_files:
-            console.print("[yellow]  🗑️  Deleted files detected:[/yellow]")
-            for f in deleted_files:
-                console.print(f"[yellow]     - {f}[/yellow]")
-
+        self._records_seen = len(result)  # printed once by _print_classification
         return {
             "new": new_files,
             "updated": updated_files,
             "unchanged": unchanged_files,
             "deleted": deleted_files,
         }
+
+    def _follow_moved_records(self, conn: duckdb.DuckDBPyConnection, record: str) -> None:
+        """Point the records of unchanged files at the paths they are listed at now (a copied or
+        moved project), in one transaction. Only the path changes: the key, and so the rows, stay.
+        A failure keeps the old paths, which is harmless (a later sync tries again)."""
+        if not self._moved_records:
+            return
+        try:
+            conn.execute("BEGIN TRANSACTION")
+            for filepath, key in self._moved_records:
+                # a deleted record at the new path owns no rows; a live one there is left alone
+                conn.execute(
+                    "DELETE FROM _dango_file_metadata WHERE source_name = ? AND file_path = ? "
+                    "AND status = 'deleted'",
+                    [record, filepath],
+                )
+                taken = conn.execute(
+                    "SELECT COUNT(*) FROM _dango_file_metadata WHERE source_name = ? "
+                    "AND file_path = ?",
+                    [record, filepath],
+                ).fetchone()[0]
+                if not taken:
+                    conn.execute(
+                        "UPDATE _dango_file_metadata SET file_path = ? WHERE source_name = ? "
+                        "AND file_key = ? AND status IS DISTINCT FROM 'deleted'",
+                        [filepath, record, key],
+                    )
+            conn.execute("COMMIT")
+        except Exception as error:
+            reraise_if_interrupt(error)
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+            console.print(
+                "  ⚠️  Could not point the file records at the files' new place "
+                f"({type(error).__name__}); the next sync tries again"
+            )
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.execute("ROLLBACK")
+            raise
 
     def _check_table_exists(self, conn: duckdb.DuckDBPyConnection, schema: str, table: str) -> bool:
         """Check if table exists (in any letter case: DuckDB names ignore case)"""
@@ -1944,7 +2056,8 @@ class CSVLoader:
                 '{filename_escaped}' AS _dango_filename,
                 TIMESTAMP '{metadata["mtime"].strftime("%Y-%m-%d %H:%M:%S")}' AS _dango_file_mtime,
                 CURRENT_TIMESTAMP AS _dango_loaded_at,
-                false AS _dango_deleted
+                false AS _dango_deleted,
+                '{self._sql_quote(self._key(filepath))}' AS _dango_file_path
             FROM """
         # only this connection's temp copy: a same-named warehouse table is temp_leftovers' to judge
         conn.execute(f"DROP TABLE IF EXISTS temp.main.{temp_table}")
@@ -2069,19 +2182,8 @@ class CSVLoader:
                     conn, replaces, target_table, record_as or source_name, filepath
                 )
                 conn.execute(insert_sql)
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO _dango_file_metadata
-                    (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at)
-                    VALUES (?, ?, ?, ?, ?, 'loaded', CURRENT_TIMESTAMP)
-                """,
-                    [
-                        record_as or source_name,
-                        filepath,
-                        metadata["size"],
-                        metadata["mtime"],
-                        row_count,
-                    ],
+                self._write_record(
+                    conn, record_as or source_name, filepath, metadata, row_count, "loaded"
                 )
                 conn.execute("COMMIT")
             except BaseException:
@@ -2179,15 +2281,12 @@ class CSVLoader:
             conn.execute("BEGIN TRANSACTION")
 
             try:
-                # A moved file's old paths go first: the delete below is by name
+                # A moved file's old paths go first, then this file's own rows (by its key)
                 record = record_as or source_name
                 self._drop_replaced(conn, replaces, target_table, record, filepath)
-
-                # Delete old data: by name, only when no other live record owns the name
-                own = {filepath}.__contains__
-                if not may_delete_rows(source_records(conn, record), filename, own):
-                    raise RowsNotOwned()
-                conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
+                conn.execute(
+                    f"DELETE FROM {target_table} WHERE _dango_file_path = ?", [self._key(filepath)]
+                )
 
                 # Insert new data (with NULL padding for missing columns)
                 insert_sql, missing_cols = self._build_insert_select(conn, temp_table, target_table)
@@ -2199,19 +2298,8 @@ class CSVLoader:
                 conn.execute(insert_sql)
 
                 # Update metadata
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO _dango_file_metadata
-                    (source_name, file_path, file_size, file_mtime, rows_loaded, status, loaded_at)
-                    VALUES (?, ?, ?, ?, ?, 'updated', CURRENT_TIMESTAMP)
-                """,
-                    [
-                        record_as or source_name,
-                        filepath,
-                        metadata["size"],
-                        metadata["mtime"],
-                        row_count,
-                    ],
+                self._write_record(
+                    conn, record_as or source_name, filepath, metadata, row_count, "updated"
                 )
 
                 conn.execute("COMMIT")
@@ -2244,11 +2332,45 @@ class CSVLoader:
         loading: str,
     ) -> None:
         """Inside the load transaction of *loading*: remove the rows and records of a moved file's
-        old paths (the name's rows may go when every live record of it is one of these paths)."""
-        owners = [*(replaces or []), loading]
+        old paths (each by its own key)."""
         for old_path in replaces or []:
-            if not self._delete_file_data(conn, old_path, target_table, record, owners):
+            if not self._delete_file_data(conn, old_path, target_table, record):
                 raise RuntimeError("could not remove the rows of the file's earlier location")
+
+    def _write_record(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        record: str,
+        filepath: str,
+        metadata: dict[str, Any],
+        rows: int,
+        status: str,
+    ) -> None:
+        """Write *filepath*'s record, the one record of its key, in the caller's transaction.
+
+        A record of the same key (a ``deleted`` one) or of the same path (the same file under the
+        key of an earlier source folder) is replaced. A live record of the path with another key
+        still owns rows: its rows were not removed with it, so the load fails and keeps them.
+        """
+        key = self._key(filepath)
+        owner = conn.execute(
+            "SELECT COUNT(*) FROM _dango_file_metadata WHERE source_name = ? AND file_path = ? "
+            "AND file_key IS DISTINCT FROM ? AND status IS DISTINCT FROM 'deleted'",
+            [record, filepath, key],
+        ).fetchone()[0]
+        if owner:
+            raise RuntimeError("an earlier record of this file still owns rows")
+        conn.execute(
+            "DELETE FROM _dango_file_metadata WHERE source_name = ? "
+            "AND (file_key = ? OR file_path = ?)",
+            [record, key, filepath],
+        )
+        conn.execute(
+            "INSERT INTO _dango_file_metadata (source_name, file_path, file_size, file_mtime, "
+            "rows_loaded, status, loaded_at, file_key) VALUES (?, ?, ?, ?, ?, ?, "
+            "CURRENT_TIMESTAMP, ?)",
+            [record, filepath, metadata["size"], metadata["mtime"], rows, status, key],
+        )
 
     def _remove_gone_file(
         self,
@@ -2319,24 +2441,18 @@ class CSVLoader:
         filepath: str,
         target_table: str,
         source_name: str,
-        owners: Collection[str] = (),
     ) -> bool:
-        """Remove a file's rows (by file name) and mark its record deleted.
+        """Remove a recorded file's rows (by its key) and mark its record deleted.
 
         Runs inside the caller's transaction (``_remove_gone_file``, ``_drop_replaced``): on a
-        failure it prints the reason and returns False, and the caller rolls back. The rows go only
-        when every live record of the name is *filepath* or one of *owners* (``may_delete_rows``):
-        a record already marked deleted, or a name another live record has, keeps them.
+        failure it prints the reason and returns False, and the caller rolls back. A key is one
+        file's: the rows of another file, of the same name or not, are never touched.
         """
         filename = os.path.basename(filepath)
+        key = self._record_keys.get(filepath) or self._key(filepath)
 
         try:
-            own = {filepath, *owners}
-            if not may_delete_rows(source_records(conn, source_name), filename, own.__contains__):
-                console.print(f"    ❌ Not deleting {escape(filename)}: another file owns its rows")
-                self._delete_problem = "another file recorded as loaded has the same name"
-                return False
-            conn.execute(f"DELETE FROM {target_table} WHERE _dango_filename = ?", [filename])
+            conn.execute(f"DELETE FROM {target_table} WHERE _dango_file_path = ?", [key])
 
             self._mark_deleted(conn, filepath, source_name)
 
@@ -2348,6 +2464,30 @@ class CSVLoader:
             console.print(f"    ❌ Failed to delete {filename}: {self._printable_error(e)}")
             self._delete_problem = self._delete_problem_text(e)
             return False
+
+
+def _same_file(one: str, other: str) -> bool:
+    """True when two paths reach one file (a case-only rename on a case-insensitive volume)."""
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return False
+
+
+def _still_there(
+    listed: set[str], listing: FileListing, directory: Path, setting: Path, path: str
+) -> bool:
+    """True when the file of a recorded *path* is still in the source folder (listed or not).
+
+    A record of a project copied or moved before 1.0.15 names the old project's file: its place
+    in this folder is its path below the relative ``directory`` setting (``file_keys``).
+    """
+    if path in listed or path in listing.kept or path in listing.duplicates:
+        return True
+    if _inside(path, directory):
+        return os.path.lexists(path)
+    guessed = below_setting(path, setting)
+    return guessed is not None and os.path.lexists(os.path.join(directory, *guessed.split("/")))
 
 
 def _inside(path: str, directory: Path) -> bool:
