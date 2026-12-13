@@ -72,7 +72,7 @@ def patched(self, conn, temp_table, target_table):
     name = conn.execute(f"SELECT _dango_filename FROM {temp_table} LIMIT 1").fetchone()[0]
     if name == "big.csv":
         # DuckDB's default threads, as in a person's load: after the interrupt, DuckDB's worker
-        # threads must stop too, or the cleanup statement waits for them (seen on Windows)
+        # threads must stop too, or the cleanup statement waits for them (seen on Windows and macOS)
 
         def announce():
             # called by DuckDB once, from inside the running query: the marker means the query runs
