@@ -46,6 +46,10 @@ BUSY_PATTERN = "/srv/dang[o]|dango-backu[p]|dango-restor[e]|dango-compos[e]"
 QUIET_POLLS = 5
 #: At most 2 hours of waiting for a step that never seems to end; then the site is started.
 MAX_POLLS = 480
+#: A restore's staging directories (``backup.restore_from_archive``), as a shell glob: its copy
+#: commands hold a shared ``flock`` on theirs while they run.  The brackets keep the guard's own
+#: command line from matching BUSY_PATTERN.
+STAGING_PATTERN = "/srv/dang[o]/.restor[e]/dango-restor[e]-staging-*"
 
 #: The guard writes ``<FIRED_DIR>/<GUARD_PREFIX>-fired-<run id>`` just before it starts the site
 #: (tmpfs: a reboot clears it).
@@ -121,12 +125,59 @@ def fired_path(run_id: str) -> str:
     return f"{FIRED_DIR}/{GUARD_PREFIX}-fired-{run_id}"
 
 
+#: Exit status of :func:`copy_busy_cmd` while a restore copy holds its staging directory.
+COPY_BUSY_EXIT = 75
+
+
+def copy_busy_cmd(pattern: str) -> str:
+    """Shell command: exit :data:`COPY_BUSY_EXIT` at once if a copy holds a directory matching
+    *pattern*, 0 if none does (without waiting).  For a command that would start the site
+    (``dango remote repair``) and must not do so beside a restore copy still running."""
+    return (
+        f'for d in {pattern}; do [ -d "$d" ] || continue; '
+        f'flock -x -n 8 8<"$d" || exit {COPY_BUSY_EXIT}; done; exit 0'
+    )
+
+
+def restore_copy_refusal(ssh: SSHManager) -> str | None:
+    """Why the site must not be started now (a restore copy holds staging), else ``None``.
+
+    For ``dango remote repair``: a restore whose client stopped waiting leaves the site stopped
+    until its copy ends, since writes made earlier go to files about to be replaced.  The check does
+    not wait; a check that cannot run refuses too.
+    """
+    result = ssh.exec_command(copy_busy_cmd(STAGING_PATTERN), timeout=30)
+    if result.exit_code == 0:
+        return None
+    if result.exit_code == COPY_BUSY_EXIT:
+        return (
+            "A restore is still copying files on the server. Nothing was changed: starting the "
+            "site now could lose writes. Run this again once the copy has ended (if the restore "
+            "left its restart guard armed, the server starts the site by itself then)."
+        )
+    return (
+        "Could not check for a restore still copying files on the server "
+        f"(exit {result.exit_code}: {result.stderr.strip()}). Nothing was changed."
+    )
+
+
+def copy_wait_cmd(pattern: str) -> str:
+    """Shell text that waits until no copy holds its lock on a directory matching *pattern*.
+
+    No time limit: a restore copy still running past the busy-loop's cap would otherwise have the
+    site started beside files it is still replacing.  A directory nobody holds (a leftover) passes
+    at once; the lock is let go as soon as it is taken.
+    """
+    return f'for d in {pattern}; do [ -d "$d" ] && flock -x 8 8<"$d"; done;'
+
+
 def guard_script(marker: str) -> str:
     """The script the timer runs (no single quotes: it is passed single-quoted to systemd-run).
 
     A restore's sync-lock holder (``restore_source_locks``, every process of it has DANGO-LOCKS in
     its command line) does not count: it only waits, and lives as long as a paused client's
-    connection. A copy it waits for still counts.
+    connection. A copy it waits for still counts.  Before the start, it also waits for any restore
+    copy that still holds its lock on staging, past the cap (``copy_wait_cmd``).
     """
     return (
         f"n=0; q=0; while [ $n -lt {MAX_POLLS} ]; do "
@@ -135,6 +186,7 @@ def guard_script(marker: str) -> str:
         "if [ $b = 1 ]; then q=0; "
         f"else q=$((q+1)); [ $q -ge {QUIET_POLLS} ] && break; fi; "
         "n=$((n+1)); sleep 15; done; "
+        f"{copy_wait_cmd(STAGING_PATTERN)} "
         f": > {marker}; systemctl start dango-web"
     )
 
@@ -235,6 +287,11 @@ class ServiceGuard:
             self._run(f"systemctl stop '{previous}.timer' '{previous}.service' 2>/dev/null; true")
         if not armed:
             self._active = False
+
+    @property
+    def armed(self) -> bool:
+        """True while a guard unit of this run is armed (it will start the site if left)."""
+        return self._active and self._unit is not None
 
     def disarm(self) -> None:
         """Stop every guard unit and drop this run's marker (once the client started the site)."""

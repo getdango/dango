@@ -114,7 +114,6 @@ def generate_dbt_profiles_yml(
                     "path": "/srv/dango/project/data/warehouse.duckdb",
                     "schema": "main",
                     "threads": threads,
-                    "extensions": ["httpfs", "parquet"],
                     "settings": {
                         "memory_limit": memory_limit,
                         "threads": threads,

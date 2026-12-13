@@ -342,6 +342,28 @@ def apply_dlt_telemetry_env(project_root: Path | None = None) -> None:
         os.environ[_DLT_ENV_WRITTEN_MARKER] = value
 
 
+def refresh_dlt_telemetry(project_root: Path | None = None) -> None:
+    """Apply the current dlt telemetry state to a long-running process before it runs dlt again.
+
+    dlt starts its usage statistics once per process and keeps sending them after the user
+    turns them off. A process that runs syncs in-process for a long time (the MCP server)
+    calls this before each sync: it writes the env value (`apply_dlt_telemetry_env`) and,
+    when telemetry is now off and dlt already started it, stops dlt's tracker. dlt then
+    starts it again from the current configuration (off) the next time it would send.
+    Turning telemetry back on needs no action here. Never raises.
+    """
+    try:
+        apply_dlt_telemetry_env(project_root)
+        if get_dlt_telemetry_state(project_root):
+            return
+        from dlt.common.runtime import telemetry as dlt_telemetry
+
+        if dlt_telemetry.is_telemetry_started():
+            dlt_telemetry.stop_telemetry()
+    except Exception:  # noqa: BLE001 - telemetry handling must never break a sync
+        pass
+
+
 def set_dlt_telemetry_state(enabled: bool) -> None:
     """Write dlt's opt-out state to ~/.dango/config.yml under the dlt_telemetry key.
 

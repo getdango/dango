@@ -16,6 +16,7 @@ from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import format_structured_error
 
 from .comment_backup import CommentCopyError
+from .dropped_keys import known_project_data, known_sources_data, unknown_keys_dropped_from
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
 from .models import (
     CloudConfig,
@@ -147,22 +148,32 @@ class ConfigLoader:
         """
         return config_transaction(self.project_root)
 
-    def save_yaml(self, data: dict[str, Any], file_path: Path) -> None:
+    def save_yaml(
+        self, data: dict[str, Any], file_path: Path, *, dropped_keys: list[str] | None = None
+    ) -> None:
         """
         Save dict as YAML file atomically.
 
         Written by ``write_config_text``: a uniquely named temp file and an atomic rename under
         the config lock, so two writers never share a temp file and a failed write never damages
-        the file. A file whose comments the rewrite would drop is copied first.
+        the file. A file whose comments the rewrite would drop is copied first, and so is one
+        whose settings *dropped_keys* names.
 
         Args:
             data: Data to save
             file_path: Output file path
+            dropped_keys: Settings of the file this save drops (see ``dropped_keys.py``)
         """
         try:
             text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
             # Replaces a read-only file too, as this method always has
-            write_config_text(self.project_root, file_path, text, allow_read_only=True)
+            write_config_text(
+                self.project_root,
+                file_path,
+                text,
+                allow_read_only=True,
+                dropped_keys=dropped_keys,
+            )
         except CommentCopyError:
             raise
         except Exception as e:
@@ -330,12 +341,19 @@ class ConfigLoader:
             data["auth"] = existing_auth
         if existing_api:
             data["api"] = existing_api
-        self.save_yaml(data, self.project_file)
+        self._save_keeping_unknown(data, self.project_file, known_project_data)
 
     def save_sources_config(self, sources: SourcesConfig) -> None:
         """Save sources config to sources.yml"""
         data = sources.model_dump(mode="json", exclude_none=True)
-        self.save_yaml(data, self.sources_file)
+        self._save_keeping_unknown(data, self.sources_file, known_sources_data)
+
+    def _save_keeping_unknown(self, data: dict[str, Any], file_path: Path, read_known: Any) -> None:
+        """``save_yaml``, with a copy of the file first when the save drops settings Dango does not
+        know (A14: the wizard and other model-based saves rewrite the whole file)."""
+        with self.config_lock():
+            dropped = unknown_keys_dropped_from(file_path, read_known, data)
+            self.save_yaml(data, file_path, dropped_keys=dropped)
 
     def save_config(self, config: DangoConfig) -> None:
         """Save complete configuration"""
@@ -355,7 +373,7 @@ class ConfigLoader:
         default_api = ApiConfig().model_dump(mode="json", exclude_none=False)
         if api_data != default_api:
             data["api"] = api_data
-        self.save_yaml(data, self.project_file)
+        self._save_keeping_unknown(data, self.project_file, known_project_data)
 
         # Save sources separately
         self.save_sources_config(config.sources)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from dango.ingestion.waiting_packages import job_has_rows
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
@@ -22,11 +23,18 @@ logger = get_logger(__name__)
 __all__ = ["put_back_resource_state", "unreloaded_resource_state", "unreloaded_rows_refusal"]
 
 
+def _may_hold_rows(job: Any) -> bool:
+    """False only for a job file known to hold no row (an empty replace or append job)."""
+    return job_has_rows(job.file_path, job.job_file_info.file_format) is not False
+
+
 def _waiting_resources(pipeline: Any) -> set[tuple[str, str]]:
     """(dlt source, resource) with rows in a package that was extracted or normalized, not loaded.
 
-    Rows of a nested table come with rows of its root table, which records the resource. A package
-    that cannot be read is left out: a full refresh is also how a broken pipeline folder is repaired.
+    Rows of a nested table come with rows of its root table, which records the resource. A job
+    known to hold no row is left out: discarding it loses nothing (an empty replace job would only
+    empty the table). A package that cannot be read is left out: a full refresh is also how a
+    broken pipeline folder is repaired.
     """
     waiting: set[tuple[str, str]] = set()
     stores = (
@@ -47,7 +55,7 @@ def _waiting_resources(pipeline: Any) -> set[tuple[str, str]]:
                     for job in jobs:
                         table = job.job_file_info.table_name
                         name = schema.tables.get(table, {}).get("resource")
-                        if name and not table.startswith("_dlt"):
+                        if name and not table.startswith("_dlt") and _may_hold_rows(job):
                             waiting.add((schema.name, name))
             except Exception as exc:
                 logger.debug("pending_package_unreadable", error_type=type(exc).__name__)

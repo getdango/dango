@@ -17,6 +17,7 @@ import posixpath
 from collections.abc import Sequence
 
 from dango.platform.cloud import runner_persistence as persistence
+from dango.platform.cloud import runner_procs
 from dango.platform.cloud.runner_scripts import (
     FORBIDDEN_GROUPS,
     NB_USER,
@@ -234,10 +235,13 @@ def quiesce_script(
     Permissions are re-applied only while no runner can race them.  A runner could otherwise
     start fresh processes outside ``dango-web`` (cron, ``at``, a lingering systemd user), so the
     crontab, ``at`` jobs and lingering are cleared first and again after the kill; user units and
-    autostart entries in the runner homes are removed once nothing runs.  Then every process of
-    both runner users is killed (``pkill -KILL -u``) until ``pgrep -u`` finds none; exits 8
-    when one survives or ``dango-web`` is still active after its stop.  Users that do not
-    exist yet are skipped.
+    autostart entries in the runner homes are removed once nothing runs.  Then the processes of
+    both runner users are killed until none is left; exits 8 when one survives or ``dango-web``
+    is still active after its stop.  Another container's process that runs under the same uid
+    number (host user namespace, its own PID namespace or root) is neither killed nor waited
+    for; anything that cannot be told apart counts (``runner_procs``).  Users that do not exist yet, and an account of
+    that name setup did not create (``runner_scripts.runner_account_check``; setup refuses it, so
+    no code runs as it), are skipped: their processes, jobs and home are left alone.
     """
     lines = ["set -u"]
     if stop_web:
@@ -248,12 +252,13 @@ def quiesce_script(
         )
     lines.append(persistence.cleanup_before_kill(paths))
     lines += [
+        runner_procs.functions(),
         f"for u in {' '.join(RUNNER_USERS)}; do",
-        '  getent passwd "$u" >/dev/null 2>&1 || continue',
+        persistence.RUNNER_ACCOUNT_OR_SKIP,
         "  n=0",
-        '  while pgrep -u "$u" >/dev/null 2>&1; do',
+        '  while [ -n "$(runner_pids "$u")" ]; do',
         '    [ "$n" -lt 25 ] || { echo "processes of $u are still running" >&2; exit 8; }',
-        '    pkill -KILL -u "$u" >/dev/null 2>&1 || true',
+        '    kill_runner "$u"',
         "    n=$((n+1)); sleep 0.2",
         "  done",
         "done",
@@ -332,6 +337,26 @@ def hardlink_protection_check(sysctl_file: str = "/proc/sys/fs/protected_hardlin
     )
 
 
+def subordinate_ids_check(etc: str = "/etc") -> list[str]:
+    """Verify loop lines (``$u`` set, ``fail`` defined): the runner has no subordinate id range.
+
+    A range line names its owner by login name or by uid number; both are checked.
+
+    ``users_script`` creates the runners without one and removes any they have; a range would
+    let runner code (with ``newuidmap``) run under ids no runner rule covers.
+    """
+    files = " ".join(q(f"{etc}/{name}") for name in ("subuid", "subgid"))
+    return [
+        '  i=$(id -u "$u" 2>/dev/null) || i=',
+        f"  for f in {files}; do",
+        '    if grep -q "^$u:" "$f" 2>/dev/null'
+        ' || { [ -n "$i" ] && grep -q "^$i:" "$f" 2>/dev/null; }; then',
+        '      fail "$u has subordinate ids in $f"',
+        "    fi",
+        "  done",
+    ]
+
+
 def verify_script(project: str | None = None, srv_dir: str = SRV_DIR) -> str:
     """Root-side checks that isolation works; prints each failure and exits 1 if any.
 
@@ -342,6 +367,7 @@ def verify_script(project: str | None = None, srv_dir: str = SRV_DIR) -> str:
     5. the container uids can still read ``data`` (other bits ``r-x``);
     6. ``setfacl`` works on the project filesystem;
     7. a runner cannot persist code: ``crontab``/``at`` refused, no lingering, no user units;
+       and it has no subordinate uid/gid range (``/etc/subuid``, ``/etc/subgid``);
     8. ``fs.protected_hardlinks`` is 1 (root chowns trees the service users can write).
     """
     proj = project if project is not None else project_dir(srv_dir)
@@ -377,6 +403,7 @@ def verify_script(project: str | None = None, srv_dir: str = SRV_DIR) -> str:
                 f'    [ "$v" -ge {UID_MIN} ] && [ "$v" -lt {UID_MAX} ] || fail "$u id $v out of range"',
                 "  done",
                 '  [ "$(getent group "$(id -g "$u")" | cut -d: -f1)" = "$u" ] || fail "$u group id is shared"',
+                *subordinate_ids_check(),
                 "done",
                 "for i in 61000 61001; do",
                 '  [ -z "$(getent group "$i")" ] || fail "group id $i is in use on the host"',

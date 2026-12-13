@@ -130,7 +130,7 @@ class TestDisable:
         ssh = IsoSSH()
         invoke(ssh, ["disable", "--yes"])
         quiesce = next(c for c in ssh.commands if "runner-step:quiesce" in c)
-        assert "pkill -KILL" in quiesce
+        assert 'kill_runner "$u"' in quiesce
         assert "systemctl stop dango-web" not in quiesce
 
     def test_already_disabled_changes_nothing_but_sweeps_runner_processes(self) -> None:
