@@ -6,6 +6,7 @@ own `.dlt/pipelines`, or in an operator's DLT_DATA_DIR. dlt's machine-wide folde
 
 from __future__ import annotations
 
+import json
 import tarfile
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,11 @@ def _project(tmp_path: Path, sources_yml: str) -> Path:
     return project
 
 
+def _made_in(folder: Path) -> str:
+    """A ``state.json`` that says dlt created the pipeline in *folder*."""
+    return json.dumps({"_local": {"initial_cwd": str(folder)}})
+
+
 def _own_state(project: Path) -> Path:
     """The project's own pipelines folder with its pipeline `mine` (the default place)."""
     own = project / ".dlt" / "pipelines"
@@ -87,16 +93,36 @@ def test_local_restore_honours_dlt_data_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _pipelines(tmp_path, monkeypatch)
+    project = _project(tmp_path, _SOURCES.format(name="mine"))
     custom = tmp_path / "custom" / "pipelines" / "mine"
     custom.mkdir(parents=True)
-    (custom / "state.json").write_text("custom")
+    (custom / "state.json").write_text(_made_in(project))
     monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "custom"))
-    project = _project(tmp_path, _SOURCES.format(name="mine"))
     result = _restore(tmp_path, project, _SOURCES.format(name="mine"))
     assert result.exit_code == 0, result.output
     assert not custom.exists()
     assert len(list((tmp_path / "custom" / "pipelines").glob("mine.pre-restore-*"))) == 1
     assert (tmp_path / "home" / ".dlt" / "pipelines" / "mine" / "state.json").exists()
+
+
+@pytest.mark.unit
+def test_a_shared_dlt_data_dir_keeps_another_projects_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: a folder of the same name that another project created is not moved aside."""
+    _pipelines(tmp_path, monkeypatch)
+    project = _project(tmp_path, _SOURCES.format(name="mine"))
+    other = tmp_path / "other"
+    other.mkdir()
+    shared = tmp_path / "shared" / "pipelines"
+    (shared / "mine").mkdir(parents=True)
+    (shared / "mine" / "state.json").write_text(_made_in(other))
+    monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "shared"))
+    result = _restore(tmp_path, project, _SOURCES.format(name="mine"))
+    assert result.exit_code == 0, result.output
+    assert (shared / "mine" / "state.json").read_text() == _made_in(other)
+    assert not list(shared.glob("mine.pre-restore-*"))
+    assert "created in another project folder" in " ".join(result.output.split())
 
 
 @pytest.mark.unit

@@ -47,6 +47,8 @@ def set_aside_pipeline_state(
     names: list[str],
     extra_root: Path | None = None,
     journal: list[tuple[Path, Path]] | None = None,
+    project_root: Path | None = None,
+    kept_foreign: list[Path] | None = None,
 ) -> list[Path]:
     """Move the local dlt state of pipelines *names* aside, next to themselves.
 
@@ -63,8 +65,20 @@ def set_aside_pipeline_state(
     service keeps its state in the project's ``.dlt/pipelines``, whatever the caller's
     environment).  Each ``(old, new)`` pair is added to *journal* before its rename, so a caller
     interrupted here can still tell what moved.  Returns the new locations.
+
+    A folder under a root outside the project (an operator's ``DLT_DATA_DIR`` shared by several
+    projects) is moved only when `owns_pipeline_dir` proves it is this project's (*project_root*,
+    by default the project *extra_root* belongs to); another project's is left in place and added
+    to *kept_foreign*: moving it would make that project's next sync start over.
     """
-    from dango.ingestion.pipeline_home import machine_pipelines_dir, operator_data_dir
+    from dango.ingestion.pipeline_home import (
+        machine_pipelines_dir,
+        operator_data_dir,
+        owns_pipeline_dir,
+    )
+
+    if project_root is None and extra_root is not None:
+        project_root = extra_root.parent.parent
 
     roots = [machine_pipelines_dir()] if operator_data_dir() else []
     if extra_root is not None and extra_root not in roots:
@@ -77,6 +91,12 @@ def set_aside_pipeline_state(
                 continue
             live = root / name
             if not (live.exists() or live.is_symlink()):
+                continue
+            if root != extra_root and not (
+                project_root is not None and owns_pipeline_dir(live, project_root)
+            ):
+                if kept_foreign is not None:
+                    kept_foreign.append(live)
                 continue
             kept = root / f"{name}.pre-restore-{stamp}"
             n = 0

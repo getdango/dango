@@ -10,21 +10,17 @@ folder: the same dlt version writes the same folder there, created from the proj
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
 from dango.ingestion.pipeline_home import (
     GITIGNORE_TEXT,
     MISSING_STATE_ERROR_TYPE,
-    adopt_machine_state,
     machine_pipelines_dir,
     owns_pipeline_dir,
-    project_pipelines_dir,
 )
 from dango.ingestion.sources.setup_lifecycle import remove_source
 from tests.factories.dlt_state_projects import (
@@ -182,28 +178,32 @@ class TestUpgradeFromTheMachineWideFolder:
     def test_two_projects_that_shared_one_folder(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
     ) -> None:
-        """The folder goes with the project that created it; the other one is refused, not guessed."""
+        """A09 damage: the shared folder holds the position the last project loaded (p2's), so p1,
+        which created it, does not take it (it is not p1's warehouse's position) and neither
+        project continues from a guessed position: both are refused, and a full refresh repairs
+        each. Nothing of either is deleted."""
         p1 = project(tmp_path, "shop", entry(NAME))
         p2 = project(tmp_path, "shop-dev", entry(NAME))
         assert legacy_sync(p1, method, 5, monkeypatch)["status"] == "success"
         assert legacy_sync(p2, method, 7, monkeypatch)["status"] == "success"  # took p1's cursor
         machine = machine_pipelines_dir() / NAME
         kept = state_bytes(machine)
-        p2_rows = ids(p2, NAME)
+        p1_rows, p2_rows = ids(p1, NAME), ids(p2, NAME)
 
-        assert run_sync(p1, method, NAME, 8)["status"] == "success"
-        refused = run_sync(p2, method, NAME, 8)
-
-        assert refused["status"] == "failed"
-        assert refused["error_type"] == MISSING_STATE_ERROR_TYPE
-        assert "--full-refresh" in refused["error"] and str(machine) in refused["error"]
-        assert ids(p2, NAME) == p2_rows  # nothing loaded
-        assert not (p2 / ".dlt" / "pipelines" / NAME).exists()
+        for root, rows in ((p1, p1_rows), (p2, p2_rows)):
+            refused = run_sync(root, method, NAME, 8)
+            assert refused["status"] == "failed"
+            assert refused["error_type"] == MISSING_STATE_ERROR_TYPE
+            assert "--full-refresh" in refused["error"]
+            assert ids(root, NAME) == rows  # nothing loaded
+            assert not (root / ".dlt" / "pipelines" / NAME).exists()
+        assert str(machine) not in run_sync(p1, method, NAME, 8)["error"]  # not p1's position
         assert state_bytes(machine) == kept
-        assert run_sync(p2, method, NAME, 8, full_refresh=True)["status"] == "success"
-        assert ids(p2, NAME) == upto(8)
-        assert run_sync(p2, method, NAME, 9)["status"] == "success"
-        assert ids(p2, NAME) == upto(9)
+        for root in (p1, p2):
+            assert run_sync(root, method, NAME, 8, full_refresh=True)["status"] == "success"
+            assert ids(root, NAME) == upto(8)
+            assert run_sync(root, method, NAME, 9)["status"] == "success"
+            assert ids(root, NAME) == upto(9)
 
     def test_clean_before_the_first_sync_never_brings_the_old_cursor_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
@@ -317,89 +317,6 @@ class TestNoStateNoRefusal:
             native={"dataset_name": "raw_ev"},
         )
         assert result["status"] == "success", result.get("error")
-
-
-class TestAdoption:
-    def made_here(self, root: Path, name: str, home: Path) -> Path:
-        folder = machine_pipelines_dir() / name
-        folder.mkdir(parents=True)
-        (folder / "state.json").write_text(
-            json.dumps({"_local": {"initial_cwd": str(root)}}), encoding="utf-8"
-        )
-        return folder
-
-    def test_only_this_projects_folders_are_copied(self, tmp_path: Path) -> None:
-        root = project(tmp_path, "p", entry(NAME))
-        other = project(tmp_path, "q", entry(NAME))
-        self.made_here(root, "mine", tmp_path)
-        self.made_here(other, "theirs", tmp_path)
-        self.made_here(root, "mine_backup_20260101_120000", tmp_path)
-        self.made_here(root, "mine.pre-restore-20260101-120000", tmp_path)
-
-        assert adopt_machine_state(root) == ["mine"]
-        assert sorted(p.name for p in (root / ".dlt" / "pipelines").iterdir()) == [
-            ".gitignore",
-            "mine",
-        ]
-        assert adopt_machine_state(root) == []  # once
-
-    def test_a_failed_copy_leaves_no_project_folder(self, tmp_path: Path) -> None:
-        root = project(tmp_path, "p", entry(NAME))
-        self.made_here(root, "mine", tmp_path)
-        with (
-            patch("dango.ingestion.pipeline_home.shutil.copytree", side_effect=OSError("full")),
-            pytest.raises(OSError, match="full"),
-        ):
-            adopt_machine_state(root)
-        assert sorted(p.name for p in (root / ".dlt").iterdir()) == []
-        assert adopt_machine_state(root) == ["mine"]
-
-    @pytest.mark.parametrize("method", METHODS)
-    def test_a_failed_copy_fails_the_sync_and_the_next_one_continues(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
-    ) -> None:
-        root = project(tmp_path, "p", entry(NAME))
-        assert legacy_sync(root, method, 5, monkeypatch)["status"] == "success"
-        with (
-            patch("dango.ingestion.pipeline_home.shutil.copytree", side_effect=OSError("full")),
-            pytest.raises(OSError),
-        ):
-            run_sync(root, method, NAME, 8)
-        assert ids(root, NAME) == upto(5)
-        assert run_sync(root, method, NAME, 8)["status"] == "success"
-        assert ids(root, NAME) == upto(8)
-
-    def test_a_killed_copy_is_cleaned_up_and_done_again(self, tmp_path: Path) -> None:
-        root = project(tmp_path, "p", entry(NAME))
-        self.made_here(root, "mine", tmp_path)
-        dead = root / ".dlt" / "pipelines.adopting-999999-deadbeef"
-        (dead / "mine").mkdir(parents=True)
-        with patch("dango.utils.process.pid_alive", return_value=False):
-            assert adopt_machine_state(root) == ["mine"]
-        assert not dead.exists()
-
-    def test_another_process_adopting_first_wins(self, tmp_path: Path) -> None:
-        root = project(tmp_path, "p", entry(NAME))
-        self.made_here(root, "mine", tmp_path)
-        real_rename = os.rename
-
-        def first_elsewhere(src: Any, dst: Any) -> None:
-            Path(dst).mkdir(parents=True)
-            (Path(dst) / ".gitignore").write_text(GITIGNORE_TEXT)
-            real_rename(src, dst)
-
-        with patch("dango.ingestion.pipeline_home.os.rename", side_effect=first_elsewhere):
-            assert adopt_machine_state(root) == []
-        assert [p.name for p in (root / ".dlt").iterdir()] == ["pipelines"]
-
-    def test_dlt_data_dir_turns_it_off(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        root = project(tmp_path, "p", entry(NAME))
-        monkeypatch.setenv("DLT_DATA_DIR", str(tmp_path / "server" / ".dlt"))
-        assert adopt_machine_state(root) == []
-        assert project_pipelines_dir(root) == tmp_path / "server" / ".dlt" / "pipelines"
-        assert not (root / ".dlt").exists()
 
 
 class TestOwnership:

@@ -184,11 +184,17 @@ def reset_state_for_restored_warehouse(
     extra_root = project_root / ".dlt" / "pipelines"  # the project's own (and the server's)
     moved: list[Path] = list(already_moved or [])
     failed: list[tuple[str, Exception]] = []
+    foreign: list[Path] = []
     for name in sorted(set(live_pipelines + (restored or []))):
         try:
-            moved += set_aside_pipeline_state([name], extra_root)
+            moved += set_aside_pipeline_state([name], extra_root, kept_foreign=foreign)
         except Exception as exc:
             failed.append((name, exc))
+    for other in sorted(set(foreign)):
+        console.print(
+            f"[yellow]Note:[/yellow] Kept {escape(str(other))}: it was created in another project "
+            "folder, so it is not this project's sync state."
+        )
     for kept in moved:
         console.print(
             f"[yellow]Note:[/yellow] Live dlt pipeline state moved to {escape(str(kept))}"
@@ -253,10 +259,8 @@ class RestoreState:
     def begin(self) -> None:
         """Before the first file of a restore that brings back the warehouse (raises OSError).
 
-        Makes the project's ``.dlt/pipelines`` first (copying its 1.0.14 state in, once), so the
-        state moved aside below is the one a later sync would use, and no stale machine-wide copy
-        is taken in after the restore.
-        """
+        Makes ``.dlt/pipelines`` first (with this project's current 1.0.14 positions), so the
+        state moved aside below is the one a later sync would use."""
         if not self.on_server:
             adopt_machine_state(self.project_root)
         write_marker(self.project_root, self.archive_path, self.pipelines)

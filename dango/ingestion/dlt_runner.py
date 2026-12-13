@@ -56,6 +56,7 @@ from dango.ingestion.interrupts import (
     reraise_if_interrupt,
     sigterm_as_interrupt,
 )
+from dango.ingestion.missing_state import missing_state_refusal
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
     unreloaded_resource_state,
@@ -70,7 +71,6 @@ from dango.ingestion.pipeline_home import (
     MISSING_STATE_ERROR_TYPE,
     adopt_machine_state,
     machine_pipelines_dir,
-    missing_state_refusal,
     owns_pipeline_dir,
     project_pipelines_dir,
 )

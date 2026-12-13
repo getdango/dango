@@ -5,17 +5,19 @@ Where a project keeps its dlt pipeline folders (saved sync positions, waiting lo
 ``DLT_DATA_DIR`` (the cloud server sets ``<project>/.dlt``) still decides instead.
 
 Dango 1.0.14 and earlier kept these folders in dlt's machine-wide folder (``~/.dlt/pipelines``).
-The first time a project needs its own folder, `adopt_machine_state()` copies there every
-machine-wide pipeline folder whose ``state.json`` says it was created in this project folder
-(`made_by_project()`), into a temporary folder that is renamed into place in one step: a kill
-leaves either no project folder (the next run copies again) or the whole copy. The machine-wide
-folders are never changed or deleted (another project, or Dango 1.0.14 after a downgrade, may use
-them). Once ``<project>/.dlt/pipelines`` exists nothing is copied again, so a folder removed later
-(``dango db clean``, a restore) is never brought back from a stale machine-wide copy.
+Whenever a project's own folder is missing, `adopt_machine_state()` creates it with copies of the
+machine-wide pipeline folders that are this project's current position: the ``state.json`` says
+the folder was created in this project folder (`made_by_project()`) AND its state is the newest one
+this warehouse recorded for the pipeline (`_is_current()`; a newer state with a waiting package, a
+failed load's, counts too). A folder left behind by an upgrade, a downgrade or an earlier project at
+the same path fails that check and is not copied, so the sync starts fresh (no data) or is refused
+(`missing_state_refusal()`). The copies are gathered in a temporary folder that is renamed into
+place in one step: a kill leaves either no project folder (the next run copies again) or the whole
+copy. The machine-wide folders are never changed or deleted (another project, or Dango 1.0.14
+after a downgrade, may use them).
 
-`missing_state_refusal()` stops a sync that would start from nothing while the warehouse already
-holds the source's data (a copied or moved project, a position made by another project folder,
-a deleted folder): it would load rows already there a second time. Dango never guesses a position.
+`missing_state.missing_state_refusal()` stops a sync that would start from nothing while the
+warehouse already holds the source's data. Dango never guesses a position.
 
 Local code: Windows, macOS, Linux, and cloud servers.
 """
@@ -35,10 +37,10 @@ logger = get_logger(__name__)
 
 __all__ = [
     "MISSING_STATE_ERROR_TYPE",
+    "position_of_this_warehouse",
     "adopt_machine_state",
     "machine_pipelines_dir",
     "made_by_project",
-    "missing_state_refusal",
     "operator_data_dir",
     "owns_pipeline_dir",
     "project_pipelines_dir",
@@ -142,6 +144,111 @@ def _copy_checked(source: Path, target: Path) -> None:
         raise OSError(f"the saved state of '{source.name}' changed while it was copied")
 
 
+def _read_state(folder: Path) -> dict[str, Any] | None:
+    """The pipeline folder's ``state.json`` as a dict, or None (missing, unreadable, not a dict)."""
+    try:
+        state = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _schema_in(con: Any, dataset: str) -> str | None:
+    """The warehouse schema dlt writes *dataset* as (case ignored; dlt's snake_case naming)."""
+    from dlt.common.normalizers.naming.snake_case import NamingConvention
+
+    wanted = {dataset.casefold(), NamingConvention().normalize_identifier(dataset).casefold()}
+    for (schema,) in con.execute("SELECT schema_name FROM information_schema.schemata").fetchall():
+        if str(schema).casefold() in wanted:
+            return str(schema)
+    return None
+
+
+def _newest_position(con: Any, dataset: str, pipeline_name: str) -> tuple[int, str] | None:
+    """``(version, version_hash)`` of the newest state of *pipeline_name* this warehouse loaded.
+
+    The same row dlt itself restores state from (``_dlt_pipeline_state`` joined to a completed
+    ``_dlt_loads`` row, newest load first); None when the dataset or its state tables are missing.
+    Raises on any other warehouse error.
+    """
+    schema = _schema_in(con, dataset)
+    if schema is None:
+        return None
+    tables = {
+        str(r[0])
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = ?", [schema]
+        ).fetchall()
+    }
+    if not {"_dlt_pipeline_state", "_dlt_loads"} <= tables:
+        return None
+    quoted = '"' + schema.replace('"', '""') + '"'
+    row = con.execute(
+        f"SELECT s.version, s.version_hash FROM {quoted}._dlt_pipeline_state AS s "  # nosec B608
+        f"JOIN {quoted}._dlt_loads AS l ON l.load_id = s._dlt_load_id "
+        "WHERE s.pipeline_name = ? AND l.status = 0 ORDER BY l.load_id DESC LIMIT 1",
+        [pipeline_name],
+    ).fetchone()
+    return (int(row[0]), str(row[1])) if row else None
+
+
+def _has_waiting_package(folder: Path) -> bool:
+    """True when the pipeline folder holds an extracted or normalized package not loaded yet."""
+    for waiting in (folder / "normalize" / "extracted", folder / "load" / "normalized"):
+        try:
+            if any(waiting.iterdir()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_current(con: Any, folder: Path) -> bool:
+    """True when *folder*'s state is this warehouse's position of the pipeline.
+
+    Its ``_version_hash`` is the newest one the warehouse loaded, or its version is newer and it
+    holds a waiting package (a load that failed after the extract: its rows are in that package).
+    A folder an upgrade, a downgrade or an earlier project at the same path left behind fails. A
+    warehouse with no state of the pipeline (empty, cleaned, a new project) matches nothing.
+    """
+    state = _read_state(folder)
+    if state is None:
+        return False
+    dataset = state.get("dataset_name")
+    version, version_hash = state.get("_state_version"), state.get("_version_hash")
+    if not isinstance(dataset, str) or not dataset or not isinstance(version, int):
+        return False
+    newest = _newest_position(con, dataset, folder.name)
+    if newest is None:
+        return False
+    if version_hash == newest[1]:
+        return True
+    return version > newest[0] and _has_waiting_package(folder)
+
+
+def _warehouse(project_root: Path) -> Any:
+    """A read-only connection to the project's warehouse (None when there is no warehouse file).
+
+    Raises ``OSError`` when it exists but cannot be opened.
+    """
+    path = Path(project_root) / "data" / "warehouse.duckdb"
+    if not path.exists():
+        return None
+    try:
+        import duckdb
+
+        return duckdb.connect(str(path), read_only=True)
+    except Exception as exc:
+        raise OSError(_UNREADABLE) from exc
+
+
+_UNREADABLE = (
+    "the warehouse could not be read to check which saved sync positions in the machine-wide "
+    "dlt folder are this project's current ones, so none was copied. Run the sync again when no "
+    "other sync or tool is writing the warehouse."
+)
+
+
 def _remove_dead_copies(dot_dlt: Path) -> None:
     """Remove the temporary copies a killed run left (their process is gone). Best effort."""
     from dango.utils.process import pid_alive
@@ -166,24 +273,52 @@ def _ensure_gitignore(folder: Path) -> None:
         logger.debug("pipelines_gitignore_not_written", error_type=type(exc).__name__)
 
 
-def adopt_machine_state(project_root: Path) -> list[str]:
-    """Create ``<project>/.dlt/pipelines`` once, with copies of this project's 1.0.14 folders.
+def _current_machine_folders(project_root: Path, target: Path) -> list[Path]:
+    """The machine-wide folders made in this project folder that hold this warehouse's position.
 
-    Returns the names copied (empty when the folder already exists, ``DLT_DATA_DIR`` is set, or
-    nothing in the machine-wide folder was made here). Only folders whose ``state.json`` names this
-    project folder are copied, each checked against its original; they are gathered in
+    Raises ``OSError`` when the warehouse cannot be read while there is a folder to check.
+    """
+    machine = machine_pipelines_dir()
+    if not machine.is_dir() or _inside(machine, target) or _inside(target, machine):
+        return []
+    candidates = [
+        entry
+        for entry in sorted(machine.iterdir(), key=lambda p: p.name)
+        if _adoptable(entry) and made_by_project(entry, project_root)
+    ]
+    if not candidates:
+        return []
+    con = _warehouse(project_root)
+    if con is None:
+        return []  # no warehouse: nothing to continue from, the sync starts fresh
+    try:
+        return [entry for entry in candidates if _is_current(con, entry)]
+    except Exception as exc:
+        raise OSError(_UNREADABLE) from exc
+    finally:
+        con.close()
+
+
+def adopt_machine_state(project_root: Path) -> list[str]:
+    """Create ``<project>/.dlt/pipelines`` when missing, with copies of this project's positions.
+
+    Returns the names copied (empty when the folder already exists, ``DLT_DATA_DIR`` is set, or no
+    machine-wide folder is this project's current position, `_current_machine_folders()`). The
+    copies, each checked against its original, are gathered in
     ``.dlt/pipelines.adopting-<pid>-<token>`` and renamed into place in one step. Raises
-    ``OSError`` when the copy fails: the project folder is then still absent (nothing half-made),
-    and the caller must not sync, or the run would start from no state.
+    ``OSError`` when the copy fails or the warehouse cannot be read: the project folder is then
+    still absent (nothing half-made), and the caller must not sync, or the run would start from no
+    state. Temporary copies a killed run left are removed once their process is gone.
     """
     if operator_data_dir():
         return []
     target = project_pipelines_dir(project_root)
+    dot_dlt = target.parent
     if target.is_dir():
+        _remove_dead_copies(dot_dlt)
         _ensure_gitignore(target)
         return []
-    machine = machine_pipelines_dir()
-    dot_dlt = target.parent
+    current = _current_machine_folders(project_root, target)
     dot_dlt.mkdir(parents=True, exist_ok=True)
     _remove_dead_copies(dot_dlt)
     temp = dot_dlt / f"{_ADOPTING}{os.getpid()}-{secrets.token_hex(4)}"
@@ -193,11 +328,9 @@ def adopt_machine_state(project_root: Path) -> list[str]:
         # First, so that not even a half-made copy can be committed to git
         (temp / ".gitignore").write_text(GITIGNORE_TEXT, encoding="utf-8", newline="\n")
         os.chmod(temp, 0o700)
-        if machine.is_dir() and not _inside(machine, target) and not _inside(target, machine):
-            for entry in sorted(machine.iterdir(), key=lambda p: p.name):
-                if _adoptable(entry) and made_by_project(entry, project_root):
-                    _copy_checked(entry, temp / entry.name)
-                    copied.append(entry.name)
+        for entry in current:
+            _copy_checked(entry, temp / entry.name)
+            copied.append(entry.name)
         try:
             os.rename(temp, target)
         except OSError:
@@ -214,133 +347,17 @@ def adopt_machine_state(project_root: Path) -> list[str]:
     return copied
 
 
-def _replace_only(source: Any, uses_replace_mode: bool) -> bool:
-    """True when every selected resource of the dlt *source* replaces its table (no cursor to lose)."""
-    from dango.ingestion.empty_guard import (
-        mixes_replace_with_append_or_merge,
-        resource_dispositions,
-    )
-
-    if not uses_replace_mode or mixes_replace_with_append_or_merge(source):
-        return False
-    dispositions = resource_dispositions(source)
-    return bool(dispositions) and all(d in ("replace", "untouched") for d in dispositions.values())
-
-
-def _holds_data(
-    duckdb_path: Path, schemas: list[str], pipeline_name: str, shared: bool
-) -> bool | None:
-    """Whether the warehouse holds this pipeline's data (None: it could not be read).
-
-    A schema only this source writes counts when it has any base table not named ``_dlt_*``; a
-    schema another source writes too counts only when its ``_dlt_pipeline_state`` names the
-    pipeline (case ignored).
-    """
-    if not duckdb_path.exists():
-        return False
-    from dango.ingestion.pipeline_cleanup import pipeline_names_in_state_table
-
+def position_of_this_warehouse(project_root: Path, folder: Path) -> bool:
+    """True when *folder* holds this warehouse's newest position of the pipeline (False: unknown)."""
     try:
-        import duckdb
-
-        con = duckdb.connect(str(duckdb_path), read_only=True)
-    except Exception:
-        return None
-    try:
-        present = {
-            str(row[0]).casefold()
-            for row in con.execute(
-                "SELECT DISTINCT table_schema FROM information_schema.tables"
-            ).fetchall()
-        }
-        wanted = pipeline_name.casefold()
-        for schema in (s for s in schemas if s in present):
-            if wanted in {n.casefold() for n in pipeline_names_in_state_table(con, schema)}:
-                return True
-            if shared:
-                continue
-            row = con.execute(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE lower(table_schema) = ? "
-                "AND table_type = 'BASE TABLE' AND NOT starts_with(table_name, '_dlt_')",
-                [schema],
-            ).fetchone()
-            if row and row[0]:
-                return True
+        con = _warehouse(project_root)
+    except OSError:
         return False
+    if con is None:
+        return False
+    try:
+        return _is_current(con, folder)
     except Exception:
-        return None
+        return False
     finally:
         con.close()
-
-
-def missing_state_refusal(
-    project_root: Path,
-    source_config: Any,
-    pipeline_name: str,
-    duckdb_path: Path,
-    source: Any,
-    uses_replace_mode: bool,
-) -> str | None:
-    """Why a plain sync must not start *pipeline_name* from no saved state, or None.
-
-    None when ``DLT_DATA_DIR`` is set (the operator's folder, as before), the folder exists, every
-    selected resource replaces its table, a restore set the folder aside (``<name>.pre-restore-*``:
-    the restore's own duplicate-rows warning applies), or the warehouse holds none of this
-    source's data. Otherwise the text names the way out (``--full-refresh``) and, when a
-    machine-wide folder of that name exists, how to bring it in by hand.
-    """
-    from dango.config.loader import ConfigLoader
-    from dango.config.source_datasets import schemas_of
-
-    if operator_data_dir():
-        return None
-    pipelines = project_pipelines_dir(project_root)
-    folder = pipelines / pipeline_name
-    if folder.exists() or _replace_only(source, uses_replace_mode):
-        return None
-    if any(p.name.startswith(f"{pipeline_name}.pre-restore-") for p in _entries(pipelines)):
-        return None
-    schemas = schemas_of(source_config)
-    try:
-        others = [
-            s
-            for s in ConfigLoader(project_root).load_sources_config().sources
-            if s.name != source_config.name
-        ]
-    except Exception:
-        others = []
-    shared = any(set(schemas_of(s)) & set(schemas) for s in others)
-    held = _holds_data(duckdb_path, schemas, pipeline_name, shared)
-    if held is False:
-        return None
-    name = source_config.name
-    if held is None:
-        return (
-            f"'{name}' was not synced: this project has no saved sync position for it "
-            f"({folder}), and the warehouse could not be read to check whether it already holds "
-            f"its data. Run the sync again when no other sync or tool is writing the warehouse."
-        )
-    text = (
-        f"'{name}' was not synced: the warehouse already holds its data ({schemas[0]}), but this "
-        f"project has no saved sync position for it ({folder}). A sync now would start from the "
-        f"beginning and could load rows that are already there a second time. This happens when "
-        f"the project folder was copied or moved, when the position was made by another project "
-        f"folder (before Dango 1.0.15 every project on this computer kept it in "
-        f"{machine_pipelines_dir()}), or when it was deleted. To reload '{name}' from the start, "
-        f"replacing its tables: dango sync {name} --full-refresh (rows the source no longer "
-        f"returns are lost)."
-    )
-    machine = machine_pipelines_dir() / pipeline_name
-    if machine.is_dir():
-        text += (
-            f" If {machine} is this project's own position (made before the folder was moved), "
-            f"copy that folder to {folder} and sync again."
-        )
-    return text
-
-
-def _entries(folder: Path) -> list[Path]:
-    try:
-        return list(folder.iterdir())
-    except OSError:
-        return []
