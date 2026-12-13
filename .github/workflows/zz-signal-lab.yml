@@ -1,5 +1,4 @@
-# TEMPORARY (M7 lab, not to be merged): copies of the real-signal test file spread through a
-# Windows test shard, so each copy runs on a worker after other files, as in CI.
+# TEMPORARY (M7 lab, not to be merged): Windows checks of Ctrl+C during a DuckDB load.
 name: signal-lab
 
 on:
@@ -10,7 +9,7 @@ jobs:
   lab:
     name: signal lab in shard ${{ matrix.shard }} (${{ matrix.copy }})
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -22,28 +21,55 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -c constraints.txt -e ".[dev]" py-spy
-      - name: interrupt then cleanup, multi-threaded DuckDB (product check)
+      - run: pip install -c constraints.txt -e ".[dev]"
+      - name: interrupt then cleanup, 4 DuckDB threads, without (0) and with (1) Dango's handler
         shell: bash
         run: |
-          for t in 1 4; do for i in 1 2 3; do
-            d=$(mktemp -d); echo "threads=$t run=$i"; python -u .github/lab_interrupt_cleanup.py $t 0 30000000000 "$d"
+          for p in 0 1; do for i in 1 2 3; do
+            d=$(mktemp -d); echo "product=$p run=$i"
+            python -u .github/lab_interrupt_cleanup.py 4 $p 30000000000 "$d" || echo "exit $?"
           done; done
-      - name: shard with copies
+      - name: final test repeated alone
+        shell: bash
+        env:
+          DANGO_LOG_LEVEL: ERROR
+        run: |
+          for i in $(seq 1 15); do
+            python -m pytest tests/unit/test_file_source_real_signal.py -q -n 4 -p no:cacheprovider \
+              --tb=short --basetemp="$RUNNER_TEMP/alone$i" > alone.log 2>&1 || true
+            echo "round $i: $(tail -1 alone.log)"
+            grep -q -E '^FAILED' alone.log && sed -n '/= FAILURES =/,/short test summary/p' alone.log
+          done
+          echo ALONE DONE
+      - name: shard with copies of the final test
         shell: bash
         env:
           DANGO_LOG_LEVEL: ERROR
         run: |
           python .github/lab_make_copies.py ${{ matrix.shard }} 20 | tr -d '\r' > files.txt
-          head -3 files.txt
           python -m pytest $(cat files.txt) -q -m "not egress" -n 4 --dist loadfile \
             --no-loadscope-reorder -p no:cacheprovider --tb=short -o faulthandler_timeout=600 \
             > run.log 2>&1 || true
           echo "RESULT: $(tail -1 run.log)"
-          head -20 run.log
           echo "COPY FAILURES: $(grep -c -E '^FAILED tests/unit/test_zzcopy' run.log)"
           grep -E "^(FAILED|ERROR) " run.log | cut -c1-220 || true
           if grep -q -E '^FAILED tests/unit/test_zzcopy' run.log; then
             sed -n '/= FAILURES =/,/short test summary/p' run.log
           fi
+          rm -f tests/unit/test_zzcopy_real_signal_*.py
           echo LAB DONE
+      - name: positive control, the final test without the fix (must fail)
+        if: matrix.copy == 'a'
+        shell: bash
+        env:
+          DANGO_LOG_LEVEL: ERROR
+        run: |
+          sed -i 's/^    _stop_running_statements()$/    pass  # MUTANT/' dango/ingestion/interrupts.py
+          git diff --stat
+          for i in 1 2; do
+            python -m pytest tests/unit/test_file_source_real_signal.py -q -n 4 -p no:cacheprovider \
+              --tb=short --basetemp="$RUNNER_TEMP/mutant$i" > mutant.log 2>&1 || true
+            echo "mutant round $i: $(tail -1 mutant.log)"
+            [ $i = 1 ] && sed -n '/= FAILURES =/,/short test summary/p' mutant.log | head -150
+          done
+          echo MUTANT DONE

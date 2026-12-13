@@ -17,29 +17,6 @@ from tests.sharding import _estimate, assign_shards  # noqa: E402
 shard, copies = int(sys.argv[1]), int(sys.argv[2])
 real = Path("tests/unit/test_file_source_real_signal.py")
 text = real.read_text(encoding="utf-8")
-for old, new in [
-    (
-        "[(signal.SIGINT, True), (signal.SIGTERM, True), (signal.SIGINT, False)]",
-        "[(signal.SIGINT, True), (signal.SIGINT, False)]",
-    ),
-    (
-        "        except subprocess.TimeoutExpired:\n            proc.kill()\n",
-        "        except subprocess.TimeoutExpired:\n"
-        "            _d = subprocess.run(['py-spy', 'dump', '--native', '--locals', '--pid',"
-        " str(proc.pid)], capture_output=True, text=True, timeout=120)\n"
-        "            lines.append('\\nPY-SPY DUMP rc=%s\\n%s\\n%s' % (_d.returncode, _d.stdout,"
-        " _d.stderr))\n"
-        "            proc.kill()\n",
-    ),
-    (
-        "                press_ctrl_c(proc)  # Ctrl+C, on Windows too\n",
-        "                press_ctrl_c(proc)  # Ctrl+C, on Windows too\n"
-        "                lines.append('[press at %.3f]\\n' % time.monotonic())\n",
-    ),
-]:
-    assert text.count(old) == 1, old
-    text = text.replace(old, new)
-
 counts: dict[str, int] = defaultdict(int)
 for path in sorted(Path("tests/unit").rglob("test_*.py")):
     if "zz" in path.name:
