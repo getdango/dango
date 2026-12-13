@@ -347,7 +347,9 @@ class TestMoreEscapedMessages:
             )
         assert result.exit_code == 1, result.output
         assert "Invalid YAML" in result.output
-        assert "[/data]" in result.output
+        # the bad line is no longer quoted (it can hold a secret); its position is
+        assert "[/data]" not in result.output
+        assert "line 2" in result.output
         assert "Changes NOT saved" in result.output
 
     def test_start_version_mismatch_with_markup(self, tmp_path: Path) -> None:
