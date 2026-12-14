@@ -92,7 +92,9 @@ def saved_dataset(project_root: Path, pipeline_name: str) -> tuple[str | None, f
     return configured, _schema_tables(folder)
 
 
-def saved_incremental_tables(pipeline_name: str, schema_name: str | None = None) -> frozenset[str]:
+def saved_incremental_tables(
+    project_root: Path, pipeline_name: str, schema_name: str | None = None
+) -> frozenset[str]:
     """Top-level tables (case-folded) of the dlt source *schema_name* (None: every schema of the
     folder) whose plain sync would load only part of the rows: an `scd2` table (a plain sync never
     re-creates its earlier versions), or an append/merge table whose resource has a saved position
@@ -100,7 +102,7 @@ def saved_incremental_tables(pipeline_name: str, schema_name: str | None = None)
     position (it re-extracts every row each run), are not listed. Empty when unreadable."""
     if not pipeline_name or Path(pipeline_name).name != pipeline_name:
         return frozenset()
-    folder = _pipelines_dir() / pipeline_name
+    folder = _pipelines_dir(project_root) / pipeline_name
     try:
         saved = json.loads((folder / "state.json").read_text(encoding="utf-8")).get("sources")
     except Exception:

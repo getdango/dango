@@ -94,7 +94,7 @@ def moved_source_refusal(
         )
     )
     # A replace-only source reloads every row into the new dataset: nothing is left behind
-    incremental = tables & saved_incremental_tables(pipeline_name, schema_name)
+    incremental = tables & saved_incremental_tables(project_root, pipeline_name, schema_name)
     if not incremental:
         return None
     if not warehouse().exists():

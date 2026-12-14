@@ -129,6 +129,13 @@ class TestAnUnsharedDatasetMove:
         ok(sync(root, b_own, {"events": store}, incremental=True))
         assert rows(root, "b_own") == {"events": [*THEIRS, 105, 106]}
 
+    def test_the_saved_state_is_read_from_the_project_folder(self, tmp_path: Path) -> None:
+        root, b_own, store = self._moved(tmp_path, incremental=True)
+        assert (root / ".dlt" / "pipelines" / "b" / "state.json").is_file()
+        assert dataset_writers.saved_incremental_tables(root, "b", "ev") == {"events"}
+        assert dataset_writers.saved_incremental_tables(root, "b", "other") == frozenset()
+        assert error_of(sync(root, b_own, {"events": store}, incremental=True), "b")
+
     def test_setting_the_dataset_back_clears_it(self, tmp_path: Path) -> None:
         root, b_own, store = self._moved(tmp_path, incremental=True)
         assert error_of(sync(root, b_own, {"events": store}, incremental=True), "b")
@@ -216,7 +223,7 @@ class TestAnUnsharedDatasetMove:
         root, b_own, _ = self._moved(tmp_path, incremental=True)
         c = source_of(NATIVE, "c", "alone")
         c.dlt_native.pipeline_name = "b"
-        args = (root, "b", "b", dataset_writers.saved_dataset("b"), "b_own")
+        args = (root, "b", "b", dataset_writers.saved_dataset(root, "b"), "b_own")
         assert moved_source_refusal(*args, [b_own], lambda: root / "data" / "warehouse.duckdb")
         assert (
             moved_source_refusal(*args, [b_own, c], lambda: root / "data" / "warehouse.duckdb")
