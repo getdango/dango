@@ -3,6 +3,8 @@
 A failure after a committed load, for sources that keep state beside their resources' state
 (``dlt.current.source_state()``). For a built-in connector the old state is restored when that state
 changed during a run that loads a replace table; a `dlt_native` source always restores it, as before.
+A restore after committed rows that a re-read would store twice stops plain syncs (N7); these tests
+take the stop away (the way on without a full refresh) to show which state was kept.
 Real dlt + DuckDB, both sync methods; zendesk and pipedrive run against canned HTTP replies.
 """
 
@@ -22,7 +24,7 @@ from dango.ingestion.dlt_sources.pipedrive import pipedrive_source
 from dango.ingestion.dlt_sources.zendesk import zendesk_support
 from dango.ingestion.dlt_sources.zendesk.helpers.credentials import ZendeskCredentialsToken
 from tests.factories.connector_contract import FakeHttp
-from tests.factories.empty_guard_runs import METHODS, ids, sync
+from tests.factories.empty_guard_runs import METHODS, ids, sync, take_stop
 
 pytestmark = pytest.mark.unit
 
@@ -120,12 +122,14 @@ class TestStateBesideTheResources:
         assert run(runner, method, source(3, key=key))["status"] == "success"
         run_then_fail(runner, method, source(5, key=key))
 
+        take_stop(runner, NAME)
         assert run(runner, method, source(7, key=key))["status"] == "success"
         assert ids(runner, NAME, "batch") == [4, 5, 6, 7]  # the failed run's rows are not skipped
 
     def test_changed_on_a_first_ever_sync_restores(self, tmp_path: Path, method: str) -> None:
         runner = DltPipelineRunner(tmp_path)
         run_then_fail(runner, method, source(3))
+        take_stop(runner, NAME)
         assert run(runner, method, source(5))["status"] == "success"
         assert ids(runner, NAME, "batch") == [1, 2, 3, 4, 5]
 
@@ -134,6 +138,8 @@ class TestStateBesideTheResources:
         assert run(runner, method, source(3, table="append"))["status"] == "success"
         run_then_fail(runner, method, source(5, table="append"))
 
+        if method == "native":
+            take_stop(runner, NAME)
         assert run(runner, method, source(6, table="append"))["status"] == "success"
         again = [4, 5] if method == "native" else []  # a user's own source restores as before
         assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, 6, *again])
@@ -144,6 +150,8 @@ class TestStateBesideTheResources:
         assert run(runner, method, constant_state(3))["status"] == "success"
         run_then_fail(runner, method, constant_state(5))
 
+        if method == "native":
+            take_stop(runner, NAME)
         assert run(runner, method, constant_state(6))["status"] == "success"
         again = [4, 5] if method == "native" else []
         assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, 6, *again])
@@ -151,6 +159,8 @@ class TestStateBesideTheResources:
     def test_none_at_all_on_a_first_ever_sync_is_kept(self, tmp_path: Path, method: str) -> None:
         runner = DltPipelineRunner(tmp_path)
         run_then_fail(runner, method, no_state_beside(3))
+        if method == "native":
+            take_stop(runner, NAME)
         assert run(runner, method, no_state_beside(5))["status"] == "success"
         again = [1, 2, 3] if method == "native" else []
         assert ids(runner, NAME, "events") == sorted([1, 2, 3, 4, 5, *again])
@@ -267,6 +277,8 @@ def test_bundled_connectors(
         run_then_fail(runner, method, connector())
         out = " ".join(capsys.readouterr().out.split())
         assert ("Keeping pipeline state" in out) is not restored
+        if restored and duplicates_on_restore:  # append rows read again: plain syncs stop (N7)
+            take_stop(runner, NAME)
         upstream.update(rows=6)
         assert run(runner, method, connector())["status"] == "success"
 

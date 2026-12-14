@@ -74,8 +74,10 @@ def _is_write(call: ast.Call) -> str | None:
     if (owner, func.attr) in _FILE_CALLS:
         return f"file:{func.attr}"
     if func.attr in ("unlink", "rename") or (func.attr == "replace" and len(call.args) == 1):
-        if func.attr == "replace" and isinstance(func.value, ast.Constant):
-            return None  # str.replace on a literal
+        if func.attr == "replace" and (
+            isinstance(func.value, ast.Constant) or owner == "dataclasses"
+        ):
+            return None  # str.replace on a literal, or dataclasses.replace
         return f"file:{func.attr}"
     if func.attr in _DLT_STEPS and "pipeline" in ast.unparse(func.value).lower():
         return f"step:{func.attr}"

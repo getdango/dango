@@ -4,6 +4,7 @@ Generic runner for all dlt verified sources + custom CSV/REST API sources.
 """
 
 import contextlib
+import dataclasses
 import importlib
 import logging as _logging
 import os
@@ -33,7 +34,11 @@ from dango.config.models import (
 from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schemas
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError
 from dango.ingestion import aborted_load
-from dango.ingestion.aborted_load import ABORTED_LOAD_ERROR_TYPE, aborted_packages
+from dango.ingestion.aborted_load import (
+    ABORTED_LOAD_ERROR_TYPE,
+    CommittedWrites,
+    aborted_packages,
+)
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.dataset_writers import saved_dataset
@@ -1868,6 +1873,7 @@ class DltPipelineRunner:
         waiting_before = _listed(pipeline)  # only for when dlt cannot say this run's ids
         # User code: always restore as before. Also drops an earlier source's RunLoad.
         self._run_load = None
+        self._run_writes = CommittedWrites()  # what this run's loads commit (N7)
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
@@ -1954,7 +1960,7 @@ class DltPipelineRunner:
                 and not allow_empty_replace
             ):
                 # Restore pipeline state so next sync retries correctly
-                self._restore_dlt_state(state_backup)
+                self._put_back_state(pipeline, pipeline_name, source_name, state_backup, this_run)
                 error_msg = redacted_error_text(
                     self.project_root,
                     zero_rows_message(
@@ -1993,7 +1999,9 @@ class DltPipelineRunner:
                             if post_count == 0:
                                 truncated_tables.append((table_name, pre_count))
                     if truncated_tables:
-                        self._restore_dlt_state(state_backup)
+                        self._put_back_state(
+                            pipeline, pipeline_name, source_name, state_backup, this_run
+                        )
                         error_msg = redacted_error_text(
                             self.project_root, truncate_message(source_name, truncated_tables)
                         )
@@ -2632,6 +2640,7 @@ class DltPipelineRunner:
         shipped = source_type != SourceType.REST_API
         # RunLoad is told this run's packages by load id (`normalized`), not by a listing
         self._run_load = RunLoad(source, frozenset(), pipeline, shipped=shipped)
+        self._run_writes = CommittedWrites()  # what this run's loads commit (N7)
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
@@ -2720,10 +2729,9 @@ class DltPipelineRunner:
             ):
                 # Restore the state so the next sync retries, unless the load is committed:
                 # re-reading committed rows would append them a second time.
-                if not self._keep_state_for_new_package(
-                    pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
-                ):
-                    self._restore_dlt_state(state_backup)
+                ids = _ids_or_listing(made, pipeline, waiting_before)
+                if not self._keep_state_for_new_package(pipeline, state_backup, ids):
+                    self._put_back_state(pipeline, source_name, source_name, state_backup, ids)
                 error_msg = redacted_error_text(
                     self.project_root,
                     zero_rows_message(
@@ -2763,10 +2771,11 @@ class DltPipelineRunner:
                             if post_count == 0:
                                 truncated_tables.append((table_name, pre_count))
                     if truncated_tables:
-                        if not self._keep_state_for_new_package(
-                            pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
-                        ):
-                            self._restore_dlt_state(state_backup)
+                        ids = _ids_or_listing(made, pipeline, waiting_before)
+                        if not self._keep_state_for_new_package(pipeline, state_backup, ids):
+                            self._put_back_state(
+                                pipeline, source_name, source_name, state_backup, ids
+                            )
                         error_msg = redacted_error_text(
                             self.project_root, truncate_message(source_name, truncated_tables)
                         )
@@ -3918,6 +3927,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
                             load_info = pipeline.load()
                         if (run_load := getattr(self, "_run_load", None)) is not None:
                             run_load.loaded(load_info)
+                        if (writes := getattr(self, "_run_writes", None)) is not None:
+                            writes.loaded(load_info)
                         _prune_loaded_packages(pipeline)
                         if not load_info.has_failed_jobs:
                             # Merge tables of the warning whose rows are not stored twice leave it
@@ -4871,17 +4882,34 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         "aborted_load_marker_not_saved: %s", type(e).__name__
                     )
         restored = False
+        moves = False  # the put-back changes a saved position (read before it removes the backup)
         if (
             not self._keep_state_for_new_package(
                 pipeline, backup_dir, this_run, aborted=bool(aborted)
             )
             and backup_dir
         ):
-            console.print(restoring_text)
-            restored = self._restore_dlt_state(backup_dir)
+            if aborted:  # the worst-case stop above is on disk while the state goes back
+                moves = self._put_back_moves_positions(backup_dir, pipeline_name)
+                console.print(restoring_text)
+                restored = self._restore_dlt_state(backup_dir)
+            else:
+                restored = self._put_back_state(
+                    pipeline,
+                    pipeline_name,
+                    source_name,
+                    backup_dir,
+                    this_run,
+                    errors,
+                    restoring_text,
+                )
         if not aborted:
             return
         record = aborted_load.assess(aborted, this_run, state_put_back=restored)
+        writes = getattr(self, "_run_writes", None)
+        if restored and moves and writes is not None:
+            # committed packages of this run beside the aborted one are read again too (N7)
+            record = aborted_load.combine(record, writes.record(pipeline, this_run, errors))
         if record is None:
             # The old state is back and that is exact: the stop goes
             aborted_load.clear_marker(folder)
@@ -4905,6 +4933,80 @@ Need help? Visit: https://github.com/getdango/dango/issues
             f"{escape(source_name)} --full-refresh` (fix the cause first): a plain sync would "
             f"store rows twice or miss them.[/yellow]"
         )
+
+    def _put_back_state(
+        self,
+        pipeline: Any,
+        pipeline_name: str,
+        source_name: str,
+        backup_dir: Path | None,
+        this_run: frozenset[str] | None,
+        errors: tuple[BaseException | None, ...] = (),
+        restoring_text: str | None = None,
+    ) -> bool:
+        """Put the state from before this run back (``_restore_dlt_state``) after a failure.
+
+        When this run's load committed rows that a plain sync would then read again and store a
+        second time (tables that add rows; ``CommittedWrites``), the stop on plain syncs
+        (``aborted_load.py``, N7) is written first, so a kill in the put-back leaves it. A failed
+        put-back keeps it (either state may be saved); a stop that cannot be written is said and
+        the state goes back as before. Returns what ``_restore_dlt_state`` returns.
+        """
+        writes = getattr(self, "_run_writes", None)
+        record = (
+            writes.record(pipeline, this_run, errors)
+            if writes is not None
+            and backup_dir is not None
+            and backup_dir.exists()
+            and self._put_back_moves_positions(backup_dir, pipeline_name)
+            else None
+        )
+        folder = self._pipeline_dir(pipeline_name)
+        if record is not None:
+            try:
+                aborted_load.write_marker(folder, record)
+            except Exception as e:
+                console.print(
+                    f"  [yellow]⚠️  This sync failed after its load was written, and the record "
+                    f"that stops plain syncs of '{escape(source_name)}' could not be saved "
+                    f"({self._rich_err(e)}). Run `dango sync {escape(source_name)} --full-refresh` "
+                    f"before the next plain sync: it would store rows a second time.[/yellow]"
+                )
+                record = None
+        if restoring_text:
+            console.print(restoring_text)
+        restored = self._restore_dlt_state(backup_dir)
+        if record is None:
+            return restored
+        if not restored:
+            with contextlib.suppress(Exception):  # the stop written above stays either way
+                aborted_load.write_marker(folder, dataclasses.replace(record, reread=False))
+        console.print(
+            f"  [yellow]⚠️  This sync failed after its load was written to the warehouse. Plain "
+            f"syncs of '{escape(source_name)}' are stopped until `dango sync "
+            f"{escape(source_name)} --full-refresh`: a plain sync would store rows of this load a "
+            f"second time.[/yellow]"
+        )
+        return restored
+
+    def _put_back_moves_positions(self, backup_dir: Path, pipeline_name: str) -> bool:
+        """Whether putting *backup_dir* back changes a saved position (dlt state ``sources``).
+
+        False only when both can be read and are equal: the next plain sync then reads exactly
+        what it would read with the new state (an append table without a cursor gets its full copy
+        either way), so the put-back stores nothing twice (N7). Anything unreadable: True.
+        """
+        import json
+
+        try:
+            before, now = (
+                json.loads((folder / "state.json").read_text(encoding="utf-8")).get("sources")
+                for folder in (backup_dir, self._pipeline_dir(pipeline_name))
+            )
+        except Exception as exc:
+            _logging.getLogger(__name__).debug("pipeline_state_unreadable: %s", type(exc).__name__)
+            return True
+        return bool(before != now)
 
     def _restore_dlt_state(self, backup_dir: Path | None) -> bool:
         """

@@ -118,3 +118,15 @@ def extract_setup_fails_once() -> Any:
         return real(*args, **kwargs)
 
     return patch.object(module, "Extract", factory)
+
+
+def take_stop(runner, pipeline_name) -> None:
+    """Delete the stop on plain syncs (``dango_aborted_load.json``), which must be there: the way
+    on without a full refresh that its refusal names (B05, and N7 after a put-back that follows a
+    committed load). The tests that call it check which state was kept by what the next sync loads.
+    """
+    from dango.ingestion.aborted_load import MARKER
+
+    marker = runner._pipeline_dir(pipeline_name) / MARKER
+    assert marker.is_file(), f"no stop on plain syncs at {marker}"
+    marker.unlink()

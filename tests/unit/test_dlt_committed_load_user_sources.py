@@ -2,7 +2,9 @@
 
 Sources whose tables are defined by the user (`dlt_native` code and `rest_api` settings): after a
 failure past a committed load they always restore the old state, as before. Only built-in connectors
-keep the new one. Real dlt + DuckDB.
+keep the new one. When that restore follows committed rows that a re-read would store twice, plain
+syncs are stopped (N7, test_aborted_load_after_commit.py); these tests take the stop away (the way
+on without a full refresh) to show which state was kept. Real dlt + DuckDB.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import dango.ingestion.dlt_runner as runner_module
 from dango.config.models import DataSource, SourceType
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.connector_contract import FakeHttp
-from tests.factories.empty_guard_runs import ids, sync
+from tests.factories.empty_guard_runs import ids, sync, take_stop
 
 pytestmark = pytest.mark.unit
 
@@ -110,6 +112,7 @@ def test_native_source_that_can_remove_rows_restores(tmp_path: Path, shape: str)
     with failing_after_the_load(), pytest.raises(RuntimeError, match="post"):
         sync(runner, "native", NAME, windowed(5, shape))
 
+    take_stop(runner, NAME)
     assert sync(runner, "native", NAME, windowed(7, shape))["status"] == "success"
     assert current(runner, shape) == [4, 5, 6, 7]
     assert ids(runner, NAME, "events") == [1, 2, 3, 4, 4, 5, 5, 6, 7]  # as before
@@ -139,6 +142,8 @@ def test_only_user_defined_sources_restore_beside_a_plain_replace_table(
     assert sync(runner, run_as, NAME, plain(3))["status"] == "success"
     with failing_after_the_load(), pytest.raises(RuntimeError, match="post"):
         sync(runner, run_as, NAME, plain(5))
+    if method == "native":
+        take_stop(runner, NAME)
     assert sync(runner, run_as, NAME, plain(6))["status"] == "success"
 
     again = [4, 5] if method == "native" else []
@@ -167,6 +172,7 @@ def test_native_source_that_only_appends_restores(tmp_path: Path, earlier: str |
     with failing_after_the_load(), pytest.raises(RuntimeError, match="post"):
         sync(runner, "native", NAME, appending(5))
 
+    take_stop(runner, NAME)
     assert sync(runner, "native", NAME, appending(6))["status"] == "success"
     assert ids(runner, NAME, "events") == [1, 2, 3, 4, 4, 5, 5, 6]
 
@@ -208,6 +214,8 @@ def test_rest_api_settings_are_user_defined(tmp_path: Path, disposition: str) ->
         upstream["rows"] = 5
         with failing_after_the_load(), pytest.raises(RuntimeError, match="post"):
             run()
+        if disposition == "append":  # a merge key rewrites the rows read again: no stop
+            take_stop(runner, NAME)
         upstream["rows"] = 7
         assert run()["status"] == "success"
 
@@ -258,6 +266,7 @@ def test_rest_api_restores_when_the_check_after_the_load_fails(tmp_path: Path) -
         upstream["rows"] = 5
         with patch.object(runner_module, "_connect_with_lock_retry", connect):
             assert run()["status"] == "failed"
+        take_stop(runner, NAME)
         upstream["rows"] = 6
         assert run()["status"] == "success"
 
