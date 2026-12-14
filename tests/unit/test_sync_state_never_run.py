@@ -139,3 +139,69 @@ def test_a_restore_that_set_aside_only_a_never_run_folder_does_not_exempt_the_sy
     refused = run_sync(root, method, NAME, 8)
     assert refused["error_type"] == MISSING_STATE_ERROR_TYPE
     assert ids(root, NAME) == upto(5)
+
+
+def no_state_source(shape: str, n: int) -> Any:
+    """A source whose dlt state holds nothing (no cursor): append, scd2, a replace table beside an
+    append one (mixed), or replace only."""
+    scd2 = {"disposition": "merge", "strategy": "scd2"}
+    disposition: Any = {"append": "append", "mixed": "append", "scd2": scd2}.get(shape, "replace")
+
+    @dlt.resource(name="events", write_disposition=disposition, primary_key="id")
+    def events() -> Any:
+        yield from ({"id": i, "v": n} for i in range(1, n + 1))
+
+    @dlt.resource(name="dims", write_disposition="replace")
+    def dims() -> Any:
+        yield from ({"id": i} for i in range(1, n + 1))
+
+    @dlt.source(name=NAME)
+    def src() -> Any:
+        yield events
+        if shape == "mixed":
+            yield dims
+
+    return src()
+
+
+@pytest.mark.parametrize("shape", ["append", "scd2", "mixed"])
+@pytest.mark.parametrize("method", METHODS)
+def test_the_full_refresh_the_refusal_names_lets_a_source_without_state_sync_again(
+    tmp_path: Path, method: str, shape: str
+) -> None:
+    """Review r4 Q1: no cursor, so nothing is staged; the refresh must still save a position."""
+    import shutil
+
+    root = project(tmp_path, "p", entry(NAME))
+
+    def run(n: int, **kw: Any) -> dict[str, Any]:
+        return sync_source(DltPipelineRunner(root), method, NAME, no_state_source(shape, n), **kw)
+
+    assert run(3)["status"] == "success"
+    shutil.rmtree(root / ".dlt" / "pipelines" / NAME)  # a project moved without its .dlt
+    assert run(3)["error_type"] == MISSING_STATE_ERROR_TYPE
+
+    assert run(3, full_refresh=True)["status"] == "success"
+    assert state_of(root, NAME)["_state_version"] > 0
+    result = run(4)
+    assert result["status"] == "success", result.get("error")
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_a_replace_only_source_without_state_is_never_refused(tmp_path: Path, method: str) -> None:
+    """No position needed: each sync replaces its table, so it never enters the refusal."""
+    import shutil
+
+    root = project(tmp_path, "p", entry(NAME))
+
+    def run(n: int, **kw: Any) -> dict[str, Any]:
+        return sync_source(
+            DltPipelineRunner(root), method, NAME, no_state_source("replace", n), **kw
+        )
+
+    assert run(3)["status"] == "success"
+    shutil.rmtree(root / ".dlt" / "pipelines" / NAME)
+    assert run(4)["status"] == "success"
+    assert run(5, full_refresh=True)["status"] == "success"
+    assert run(6)["status"] == "success"
+    assert ids(root, NAME) == upto(6)
