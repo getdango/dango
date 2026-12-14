@@ -241,6 +241,30 @@ def test_a_foreign_key_to_the_table_refuses_and_changes_nothing(kind, uploads, r
     assert sorted(_tables(runner)) == sorted([NAME, "notes"])
 
 
+def test_a_view_in_place_of_the_table_is_named_and_nothing_is_changed(kind, uploads, runner):
+    """V3-5: the swap fails on a view named like the table; say so, change and drop nothing."""
+    src = _seed(kind, uploads, runner)
+    _sql(
+        runner,
+        f"CREATE TABLE {SCHEMA}.real_copy AS SELECT * FROM {LIVE}",
+        f"DROP TABLE {LIVE}",
+        f"CREATE VIEW {LIVE} AS SELECT * FROM {SCHEMA}.real_copy",
+    )
+    before = _metadata(runner)
+    _change_b(uploads)
+
+    result = _full(runner, src)
+
+    assert result["status"] == "failed"
+    assert f"A view named {LIVE} is in the way" in result["error"]
+    assert "Nothing was changed" in result["error"]
+    assert "Dango never drops it for you" in result["error"]
+    assert "CatalogException" not in result["error"]
+    assert _ids(runner) == ORIGINAL  # the view still reads
+    assert _metadata(runner) == before
+    assert sorted(_tables(runner)) == sorted([NAME, "real_copy"])
+
+
 @pytest.mark.parametrize(
     "leftover", ["sales_pre_refresh_backup", "sales_second_pre_refresh_backup"]
 )

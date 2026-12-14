@@ -306,6 +306,23 @@ class TestStaleFoldersNeverComeBack:
         assert str(machine_pipelines_dir() / NAME) not in refused["error"]  # M1: stale, no hint
         assert ids(root, NAME) == upto(12)  # nothing loaded twice
 
+    def test_the_refusal_names_a_restore_among_the_causes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+    ) -> None:
+        """V3-4: a restore sets the position aside; the refusal must list it as a cause."""
+        import shutil
+
+        root = project(tmp_path, "p", entry(NAME))
+        assert run_sync(root, method, NAME, 6)["status"] == "success"
+        shutil.rmtree(root / ".dlt" / "pipelines")
+
+        refused = run_sync(root, method, NAME, 8)
+
+        assert refused["error_type"] == MISSING_STATE_ERROR_TYPE
+        assert "when a restore set it aside" in refused["error"]
+        assert "the project folder was copied or moved" in refused["error"]
+        assert f"dango sync {NAME} --full-refresh" in refused["error"]
+
     def test_a_project_made_again_at_the_same_path_loads_its_whole_history(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
     ) -> None:

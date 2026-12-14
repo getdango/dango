@@ -185,7 +185,8 @@ def missing_state_refusal(
         f"beginning and could load rows that are already there a second time. This happens when "
         f"the project folder was copied or moved, when the position was made by another project "
         f"folder (before Dango 1.0.15 every project on this computer kept it in "
-        f"{machine_pipelines_dir()}), or when it was deleted. To reload '{name}' from the start, "
+        f"{machine_pipelines_dir()}), or when it was deleted, or when a restore set it aside (a restore always does, since "
+        f"that position may be newer than the restored warehouse). To reload '{name}' from the start, "
         f"replacing its tables: dango sync {name} --full-refresh (rows the source no longer "
         f"returns are lost)."
     )

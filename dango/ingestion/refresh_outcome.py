@@ -264,6 +264,15 @@ def _swap_refused_reason(
     except Exception as lookup_error:
         reraise_if_interrupt(lookup_error)
         referring = []
+    try:
+        other = conn.execute(
+            "SELECT table_type FROM information_schema.tables WHERE lower(table_schema) = "
+            "lower(?) AND lower(table_name) = lower(?) AND table_type <> 'BASE TABLE'",
+            [schema, name],
+        ).fetchall()
+    except Exception as lookup_error:
+        reraise_if_interrupt(lookup_error)
+        other = []
     steps = []
     for (table,) in referring:
         copy = f"{table}_without_key"
@@ -273,7 +282,16 @@ def _swap_refused_reason(
             f"only once that copy is made, DROP TABLE {_named(table)}; then ALTER TABLE "
             f"{_named(copy)} RENAME TO {quote_identifier(table)}."
         )
-    if steps:
+    if other:
+        kind = str(other[0][0]).lower()
+        how = (
+            f"A {kind} named {schema}.{name} is in the way: the refresh replaces a table, and "
+            f"this is not one. Nothing was changed. Put the original table back, or, after "
+            f"checking that nothing needs the {kind}, drop it yourself "
+            f"(DROP VIEW {_named(name)} for a view) in a DuckDB client on "
+            f"data/warehouse.duckdb, then run the refresh again. Dango never drops it for you."
+        )
+    elif steps:
         how = (
             "Use a DuckDB client, or the duckdb Python package installed with Dango, on "
             "data/warehouse.duckdb. " + " ".join(steps) + " Then run the refresh again."
