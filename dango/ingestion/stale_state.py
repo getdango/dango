@@ -14,9 +14,12 @@ completed ``_dlt_loads`` row (`pipeline_home._newest_position()`, the rule adopt
 `check_saved_position()` costs two ``stat`` calls and one listing of ``.dlt`` in the common case;
 the warehouse is read only when the machine-wide ``state.json`` is newer than the project's. Then:
 the project folder is kept when it is current (or holds a waiting package of a newer state); the
-machine-wide one is copied in when it is current (the old project folder is kept, not deleted);
-otherwise the sync is refused with the way out (``--full-refresh``), unless every selected resource
-replaces its table or merges on a key, or the warehouse holds no position of the pipeline.
+machine-wide one is copied in when it is current and usable (a real folder whose ``state.json``
+is a readable regular file naming this project folder; the old project folder is kept, not
+deleted); otherwise the sync is refused with the way out (``--full-refresh``), also when the
+machine-wide folder cannot be used (another project's, a link, unreadable), unless every selected
+resource replaces its table or merges on a key, or the warehouse holds no position of the pipeline.
+A copy that fails is a refusal that says so.
 
 The copy is made in ``.dlt/pipelines.replacing-<pid>-<token>`` (``new/<name>``, checked against its
 original), the old folder is renamed to ``old/<name>`` beside it, the copy is renamed into place and
@@ -65,7 +68,8 @@ STALE_STATE_ERROR_TYPE = "sync_state_stale"
 _REPLACING = "pipelines.replacing-"
 _REPLACED = "pipelines.replaced-"
 
-#: A ``state.json`` larger than this is not read (taken as unknown, never as current).
+#: A machine-wide ``state.json`` larger than this is not read (never copied in). The project's own
+#: is read whatever its size: dlt reads it for the sync anyway.
 MAX_STATE_BYTES = 64 * 1024 * 1024
 
 
@@ -89,12 +93,12 @@ def _changed_after(machine_state: Path, project_state: Path) -> bool:
         return False
 
 
-def _state(folder: Path) -> dict[str, Any] | None:
-    """*folder*'s ``state.json`` when it is a plain file of a sane size holding a JSON object."""
+def _state(folder: Path, limit: int | None = None) -> dict[str, Any] | None:
+    """*folder*'s ``state.json`` when it is a regular file (at most *limit* bytes) holding a dict."""
     path = folder / "state.json"
     try:
         info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STATE_BYTES:
+        if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
             return None
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -137,9 +141,14 @@ def _newer_with_package(
     )
 
 
-def _verdict(con: Any, folder: Path, machine: Path, name: str) -> str:
-    """``keep``, ``machine`` (copy it in), ``neither`` (refuse) or ``unknown`` (no position)."""
-    mine, theirs = _state(folder), _state(machine)
+def _verdict(con: Any, folder: Path, machine: Path | None, name: str) -> str:
+    """``keep``, ``machine`` (copy it in), ``neither`` (refuse) or ``unknown`` (no position).
+
+    *machine* is None when the machine-wide folder cannot be used (a link, unreadable, or made in
+    another project folder): it is never copied in, but the project folder is still checked.
+    """
+    mine = _state(folder)
+    theirs = _state(machine, MAX_STATE_BYTES) if machine is not None else None
     my_newest, their_newest = _newest_of(con, mine, name), _newest_of(con, theirs, name)
     if _is_newest(mine, my_newest):
         return "keep"
@@ -262,14 +271,41 @@ def _unreadable_text(name: str, folder: Path, machine: Path) -> str:
     )
 
 
-def _neither_text(name: str, folder: Path, machine: Path) -> str:
+def _neither_text(name: str, folder: Path, machine: Path, usable: bool) -> str:
+    if usable:
+        what = (
+            f"neither this project's saved sync position ({folder}) nor the one in {machine}, "
+            f"which was changed after it (Dango before 1.0.15 keeps its positions there, for "
+            f"example after a downgrade), is the position the warehouse last loaded. Continuing "
+            f"from either"
+        )
+    else:
+        what = (
+            f"this project's saved sync position ({folder}) is not the one the warehouse last "
+            f"loaded, and {machine}, which was changed after it (Dango before 1.0.15 keeps its "
+            f"positions there, for example after a downgrade), cannot be used in its place: it "
+            f"was made in another project folder, is a link, or cannot be read. Continuing from "
+            f"this project's position"
+        )
     return (
-        f"'{name}' was not synced: neither this project's saved sync position ({folder}) nor the "
-        f"one in {machine}, which was changed after it (Dango before 1.0.15 keeps its positions "
-        f"there, for example after a downgrade), is the position the warehouse last loaded. "
-        f"Continuing from either could load rows a second time or skip rows. To reload '{name}' "
-        f"from the start, replacing its tables: dango sync {name} --full-refresh (rows the "
-        f"source no longer returns are lost)."
+        f"'{name}' was not synced: {what} could load rows a second time or skip rows. To reload "
+        f"'{name}' from the start, replacing its tables: dango sync {name} --full-refresh (rows "
+        f"the source no longer returns are lost)."
+    )
+
+
+def _copy_failed_text(name: str, folder: Path, machine: Path, exc: OSError) -> str:
+    reason = exc.strerror or type(exc).__name__
+    if (folder / "state.json").is_file():
+        done = "nothing was changed. Run the sync again."
+    else:
+        done = (
+            f"this project's older position is kept beside it in {folder.parent.parent} "
+            f"(pipelines.replacing-*), and the next sync finishes the copy. Run the sync again."
+        )
+    return (
+        f"'{name}' was not synced: the saved sync position the warehouse last loaded is in "
+        f"{machine}, and it could not be copied into .dlt/pipelines ({reason}); {done}"
     )
 
 
@@ -294,7 +330,8 @@ def check_saved_position(
     Returns an empty `StaleCheck` in the common case (no machine-wide folder, or one not changed
     after the project's). *safe_without_state* (every selected resource replaces its table or
     merges on a key) is asked only when the warehouse would be read: then no position can load a
-    row twice and nothing is checked. Raises ``OSError`` when a needed copy fails (nothing changed).
+    row twice and nothing is checked. A copy that fails is a refusal saying so (nothing changed, or
+    the next sync finishes it).
     """
     from dango.utils.safe_names import contained_child
 
@@ -314,13 +351,14 @@ def check_saved_position(
         if placed:
             return StaleCheck(note=_replaced_text(source_name, machine, None))
         return StaleCheck()
-    if not _adoptable(machine) or _inside(machine, pipelines) or _inside(pipelines, machine):
-        return StaleCheck()
-    theirs = _state(machine)
-    if theirs is None or not _made_in(theirs, project_root):
-        return StaleCheck()  # another project's (A09) or unreadable: never continued from
+    if _inside(machine, pipelines) or _inside(pipelines, machine):
+        return StaleCheck()  # one folder (an unusual dlt data dir): nothing to compare
     if safe_without_state():
         return StaleCheck()
+    # Only copying it in needs a usable machine-wide folder: the project folder is checked anyway,
+    # since the gate has just shown it may be older than what the warehouse holds
+    theirs = _state(machine, MAX_STATE_BYTES) if _adoptable(machine) else None
+    usable = theirs is not None and _made_in(theirs, project_root)
     try:
         con = _warehouse(project_root)
     except OSError:
@@ -328,15 +366,18 @@ def check_saved_position(
     if con is None:
         return StaleCheck()  # no warehouse: nothing to load twice
     try:
-        verdict = _verdict(con, folder, machine, pipeline_name)
+        verdict = _verdict(con, folder, machine if usable else None, pipeline_name)
     except Exception:
         return StaleCheck(refusal=_unreadable_text(source_name, folder, machine))
     finally:
         con.close()
-    logger.info("stale_state_checked", pipeline=pipeline_name, verdict=verdict)
+    logger.info("stale_state_checked", pipeline=pipeline_name, verdict=verdict, usable=usable)
     if verdict == "neither":
-        return StaleCheck(refusal=_neither_text(source_name, folder, machine))
+        return StaleCheck(refusal=_neither_text(source_name, folder, machine, usable))
     if verdict != "machine":
         return StaleCheck()
-    kept = _replace(machine, folder, pipeline_name)
+    try:
+        kept = _replace(machine, folder, pipeline_name)
+    except OSError as exc:
+        return StaleCheck(refusal=_copy_failed_text(source_name, folder, machine, exc))
     return StaleCheck(note=_replaced_text(source_name, machine, kept))

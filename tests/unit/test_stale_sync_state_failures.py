@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -21,10 +23,13 @@ from unittest.mock import patch
 import pytest
 
 from tests.factories.dlt_state_projects import (
+    entry,
     ids,
     isolate_home,
+    project,
     run_sync,
 )
+from tests.factories.empty_guard_runs import METHODS
 from tests.factories.stale_state_runs import (
     AFTER_DOWNGRADE,
     NAME,
@@ -32,6 +37,7 @@ from tests.factories.stale_state_runs import (
     check,
     downgraded,
     kept_old_folders,
+    legacy_sync,
     machine_folder,
     project_folder,
     upto,
@@ -82,13 +88,16 @@ class TestFailuresAndKills:
     ) -> None:
         root = downgraded(tmp_path, "native")
         copy_patch, rename_patch = self._injected(kind, step)
-        expected = OSError if kind == "error" else KeyboardInterrupt
         with copy_patch, rename_patch:
-            if step == ("rename", 3) and kind == "error":
-                assert check(root).refusal is None  # the kept name is best effort: copy in place
-            else:
-                with pytest.raises(expected):
+            if kind == "interrupt":
+                with pytest.raises(KeyboardInterrupt):
                     check(root)
+            elif step == ("rename", 3):
+                assert check(root).refusal is None  # the kept name is best effort: copy in place
+            else:  # L1: said in plain words, not a raw OSError under API troubleshooting
+                refusal = check(root).refusal
+                assert refusal is not None and "could not be copied" in refusal
+                assert "nothing was changed. Run the sync again." in refusal
         assert (project_folder(root) / "state.json").is_file()  # never left without one
         assert ids(root, NAME) == AFTER_DOWNGRADE
         result = run_sync(root, "native", NAME, 12)
@@ -117,8 +126,9 @@ class TestFailuresAndKills:
                 raise PermissionError("locked")
             real_rename(src, dst)
 
-        with patch.object(st.os, "rename", side_effect=locked), pytest.raises(PermissionError):
-            check(root)
+        with patch.object(st.os, "rename", side_effect=locked):
+            refusal = check(root).refusal
+        assert refusal is not None and "the next sync finishes the copy" in refusal
         assert not project_folder(root).exists()
         with patch("dango.ingestion.stale_state._dead", return_value=True):
             result = run_sync(root, "native", NAME, 12)
@@ -159,23 +169,97 @@ class TestFailuresAndKills:
         assert len(kept_old_folders(root)) <= 1
 
 
+SPOILED = ["not json", "[]", "{}", "cwd a number", "_local null", "huge", "link", "mode 000"]
+SPOILED += ["linked folder", "another project's"]
+
+
+@contextmanager
+def spoiled_machine_folder(variant: str, root: Path, tmp_path: Path) -> Iterator[None]:
+    """dlt's machine-wide folder of NAME made unusable, its state.json newer than the project's."""
+    state = machine_folder() / "state.json"
+    texts = {
+        "not json": "not json",
+        "[]": "[]",
+        "{}": "{}",
+        "cwd a number": '{"_local": {"initial_cwd": 5}}',
+        "_local null": '{"_local": null}',
+    }
+    if variant in texts:
+        state.write_text(texts[variant], encoding="utf-8")
+    elif variant == "another project's":
+        other = tmp_path / "other"
+        other.mkdir()
+        data = json.loads(state.read_text(encoding="utf-8"))
+        data["_local"]["initial_cwd"] = str(other)
+        state.write_text(json.dumps(data), encoding="utf-8")
+    elif variant in ("link", "mode 000", "linked folder") and sys.platform == "win32":
+        pytest.skip("POSIX links and modes")
+    elif variant == "link":
+        real = tmp_path / "real-state.json"
+        shutil.copy2(state, real)
+        state.unlink()
+        state.symlink_to(real)
+        os.utime(real)
+    elif variant == "mode 000":
+        os.utime(state)
+        state.chmod(0)
+    elif variant == "linked folder":
+        moved = tmp_path / "elsewhere"
+        machine_folder().rename(moved)
+        machine_folder().symlink_to(moved)
+        os.utime(moved / "state.json")
+    else:
+        os.utime(state)
+    try:
+        with patch(
+            "dango.ingestion.stale_state.MAX_STATE_BYTES", 10 if variant == "huge" else 1 << 26
+        ):
+            yield
+    finally:
+        if variant == "mode 000":
+            state.chmod(0o600)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("variant", SPOILED)
+class TestUnusableMachineFolder:
+    """M1 (PR-938-r1): only copying in needs a usable machine-wide folder. When it changed after
+    the project's and cannot be used, the project folder is still checked against the warehouse."""
+
+    def test_a_stale_project_folder_is_refused_and_a_full_refresh_recovers(
+        self, tmp_path: Path, variant: str, method: str
+    ) -> None:
+        root = downgraded(tmp_path, method)
+        with spoiled_machine_folder(variant, root, tmp_path):
+            refused = run_sync(root, method, NAME, 12)
+        assert refused["status"] == "failed"
+        assert refused["error_type"] == "sync_state_stale"
+        assert f"dango sync {NAME} --full-refresh" in refused["error"]
+        assert ids(root, NAME) == AFTER_DOWNGRADE  # nothing loaded twice
+        assert kept_old_folders(root) == []  # never copied in
+        assert run_sync(root, method, NAME, 12, full_refresh=True)["status"] == "success"
+        assert ids(root, NAME) == upto(12)
+
+    def test_a_current_project_folder_is_not_refused(
+        self, tmp_path: Path, variant: str, method: str
+    ) -> None:
+        root = project(tmp_path, "p", entry(NAME))
+        assert legacy_sync(root, method, 5)["status"] == "success"
+        assert run_sync(root, method, NAME, 8)["status"] == "success"
+        with spoiled_machine_folder(variant, root, tmp_path):
+            result = run_sync(root, method, NAME, 10)
+        assert result["status"] == "success", result.get("error")
+        assert ids(root, NAME) == upto(10)
+        assert kept_old_folders(root) == []
+
+
 class TestOddFiles:
-    """Files read back that are garbage, huge, links, unreadable, older or hand-made: the user is
+    """Other files read back (hand-made, garbage project state, odd work folders): the user is
     never trapped (the sync runs as before, or is refused with a way out that works)."""
 
     def _machine_state(self, text: str) -> None:
         state = machine_folder() / "state.json"
         state.write_text(text, encoding="utf-8")
-
-    @pytest.mark.parametrize(
-        "text",
-        ["not json", "[]", "{}", '{"_local": {"initial_cwd": 5}}', '{"_local": null}'],
-    )
-    def test_garbage_machine_state_is_never_continued_from(self, tmp_path: Path, text: str) -> None:
-        root = downgraded(tmp_path, "native")
-        self._machine_state(text)
-        assert check(root) == type(check(root))()  # as before this fix: the project folder
-        assert kept_old_folders(root) == []
 
     def test_a_hand_made_machine_state_naming_this_project_is_refused_not_continued(
         self, tmp_path: Path
@@ -188,38 +272,6 @@ class TestOddFiles:
         assert kept_old_folders(root) == []
         assert run_sync(root, "native", NAME, 12, full_refresh=True)["status"] == "success"
         assert ids(root, NAME) == upto(12)
-
-    def test_a_huge_machine_state_is_not_read(self, tmp_path: Path) -> None:
-        root = downgraded(tmp_path, "native")
-        with patch("dango.ingestion.stale_state.MAX_STATE_BYTES", 10):
-            assert check(root) == type(check(root))()
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX links and modes")
-    def test_a_linked_or_unreadable_machine_state_is_not_read(self, tmp_path: Path) -> None:
-        root = downgraded(tmp_path, "native")
-        state = machine_folder() / "state.json"
-        real = tmp_path / "real-state.json"
-        shutil.copy2(state, real)
-        state.unlink()
-        state.symlink_to(real)
-        os.utime(state, follow_symlinks=True)
-        assert check(root) == type(check(root))()
-        state.unlink()
-        shutil.copy2(real, state)
-        os.utime(state)
-        state.chmod(0)
-        try:
-            assert check(root) == type(check(root))()
-        finally:
-            state.chmod(0o600)
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX links")
-    def test_a_linked_machine_folder_is_not_used(self, tmp_path: Path) -> None:
-        root = downgraded(tmp_path, "native")
-        moved = tmp_path / "elsewhere"
-        machine_folder().rename(moved)
-        machine_folder().symlink_to(moved)
-        assert check(root) == type(check(root))()
 
     def test_a_garbage_project_state_is_replaced_by_the_current_one(self, tmp_path: Path) -> None:
         root = downgraded(tmp_path, "native")

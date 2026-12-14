@@ -105,6 +105,29 @@ class TestReupgradeAfterDowngrade:
         assert run_sync(root, method, NAME, 16)["status"] == "success"
         assert ids(root, NAME) == upto(16)
 
+    def test_a_downgrade_through_another_projects_folder_is_refused(
+        self, tmp_path: Path, method: str
+    ) -> None:
+        """M1 (PR-938-r1): A09 plus a downgrade. 1.0.14 syncs this project through a machine-wide
+        folder another project made; it cannot be copied in, but this project's folder is stale."""
+        other = project(tmp_path, "q", entry(NAME))
+        assert legacy_sync(other, method, 5)["status"] == "success"  # q makes the folder
+        root = project(tmp_path, "p", entry(NAME))
+        assert run_sync(root, method, NAME, 5)["status"] == "success"  # p on 1.0.15 from the start
+        assert run_sync(root, method, NAME, 8)["status"] == "success"
+        assert legacy_sync(root, method, 10)["status"] == "success"  # downgrade: from q's 5
+        assert ids(root, NAME) == AFTER_DOWNGRADE
+
+        refused = run_sync(root, method, NAME, 12)
+        assert refused["status"] == "failed"
+        assert refused["error_type"] == "sync_state_stale"
+        assert "cannot be used in its place" in refused["error"]
+        assert ids(root, NAME) == AFTER_DOWNGRADE  # base and the first head loaded 9..10 again
+        assert kept_old_folders(root) == []
+        assert run_sync(root, method, NAME, 12, full_refresh=True)["status"] == "success"
+        assert run_sync(root, method, NAME, 14)["status"] == "success"
+        assert ids(root, NAME) == upto(14)
+
     def test_an_unreadable_warehouse_refuses_and_the_next_run_continues(
         self, tmp_path: Path, method: str
     ) -> None:
