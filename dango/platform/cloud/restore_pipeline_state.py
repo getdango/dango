@@ -178,7 +178,8 @@ def restore_marker_cmd(project_dir: str, archive: str, safety: str | None) -> st
     project file changes; a failure stops the restore with nothing changed.
     """
     marker = _marker_path(project_dir)
-    content = json.dumps({"archive": archive, "safety": safety, "pipelines": [], "server": True})
+    record = {"archive": str(archive), "safety": str(safety) if safety else None}
+    content = json.dumps({**record, "pipelines": [], "server": True})
     script = (
         'umask 022 && mkdir -p "$1" && t=$(mktemp "$2.XXXXXX") && '
         '{ printf "%s" "$3" > "$t" && mv -f "$t" "$2"; } || { rm -f "$t"; exit 1; }'
