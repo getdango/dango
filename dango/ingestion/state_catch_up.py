@@ -47,7 +47,11 @@ def _waiting_package_states(pipeline: Any) -> list[tuple[str, dict[str, Any]]]:
         pipeline._get_normalize_storage().extracted_packages,
     )
     for storage in storages:
-        for load_id in storage.list_packages():
+        try:
+            load_ids = storage.list_packages()
+        except FileNotFoundError:  # dlt makes the folder with the first package of that kind
+            continue
+        for load_id in load_ids:
             try:
                 doc = storage.get_load_package_state(load_id).get("pipeline_state")
             except Exception as exc:  # one unreadable package: the others still count

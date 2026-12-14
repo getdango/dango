@@ -109,6 +109,61 @@ def test_failed_state_save_then_retry_loads_rows_once(
 
 
 @pytest.mark.parametrize("method", METHODS)
+def test_ctrl_c_between_commit_and_state_save_loads_rows_once(
+    tmp_path: Path, method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project(tmp_path, method)
+    fired: list[str] = []
+
+    def save(self: Pipeline, state: Any) -> None:
+        if not fired and self.list_extracted_load_packages():
+            fired.append(self.pipeline_name)
+            raise KeyboardInterrupt
+        REAL_SAVE(self, state)
+
+    monkeypatch.setattr(Pipeline, "_save_state", save)
+    try:
+        result: Any = _sync(project, method)
+    except KeyboardInterrupt:
+        result = {"status": "interrupted"}
+    assert fired, "positive control: Ctrl+C must arrive after the commit"
+    assert result["status"] == "interrupted"
+    monkeypatch.setattr(Pipeline, "_save_state", REAL_SAVE)
+
+    assert _sync(project, method)["status"] == "success"
+
+    assert scenarios.read(project)["log"] == LOG_ONCE
+    assert scenarios.read(project)["events"] == EVENTS
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_state_save_that_keeps_failing_never_extracts_twice(
+    tmp_path: Path, method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No retry extracts again while ``state.json`` is behind its committed package."""
+    project = _project(tmp_path, method)
+
+    def locked_after_commit(self: Pipeline, state: Any) -> None:
+        if self.list_extracted_load_packages():
+            raise PermissionError(13, "state.json is locked")
+        REAL_SAVE(self, state)
+
+    monkeypatch.setattr(Pipeline, "_save_state", locked_after_commit)
+    try:
+        result: Any = _sync(project, method)
+    except OSError:
+        result = {"status": "failed"}
+    assert result["status"] == "failed"
+    assert len(_waiting(project)) == 1, "one package only: no attempt extracted again"
+    monkeypatch.setattr(Pipeline, "_save_state", REAL_SAVE)
+
+    assert _sync(project, method)["status"] == "success"
+
+    assert scenarios.read(project)["log"] == LOG_ONCE
+    assert scenarios.read(project)["events"] == EVENTS
+
+
+@pytest.mark.parametrize("method", METHODS)
 def test_kill_between_commit_and_state_save_loads_rows_once(tmp_path: Path, method: str) -> None:
     project = _project(tmp_path, method)
     env = {**os.environ, **fc.QUIET_ENV, **fc.project_env(project), "PYTHONUTF8": "1"}
@@ -196,6 +251,33 @@ def test_state_that_cannot_be_caught_up_stops_before_extracting(
     monkeypatch.setattr(Pipeline, "_save_state", REAL_SAVE)
     assert _sync(project, method)["status"] == "success"
     assert scenarios.read(project)["log"] == LOG_ONCE
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_newest_of_two_waiting_packages_sets_the_position(
+    tmp_path: Path, method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed load's package (state kept) waits, then the next run's save fails after its commit."""
+    project = _project(tmp_path, method)
+    real_load = Pipeline.load
+
+    def failing_load(self: Pipeline, *args: Any, **kwargs: Any) -> Any:
+        raise OSError(5, "the warehouse cannot be written")
+
+    monkeypatch.setattr(Pipeline, "load", failing_load)
+    _sync_with_failed_load(project, method)
+    monkeypatch.setattr(Pipeline, "load", real_load)
+    assert len(_waiting(project)) == 1
+    fired: list[str] = []
+    _fail_save_once(monkeypatch, fired)
+    more = {**scenarios.NOW, "log": list(range(1, 11))}
+
+    with fc.in_project(project):
+        result = scenarios.sync(project, method, more, scenarios.INCREMENTAL)
+
+    assert fired, "positive control: the save after the commit must fail"
+    assert result["status"] == "success"
+    assert scenarios.read(project)["log"] == Counter((i, f"l{i}") for i in range(1, 11))
 
 
 @pytest.mark.parametrize("method", METHODS)
