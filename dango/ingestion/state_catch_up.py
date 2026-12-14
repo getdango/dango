@@ -82,11 +82,11 @@ def _newer_state(pipeline: Any) -> tuple[str, dict[str, Any]] | None:
     load_id, doc = max(docs, key=lambda item: item[1]["version"])
     if doc["version"] <= local.get("_state_version", 0):
         return None
-    state = decompress_state(doc["state"])
-    state = migrate_pipeline_state(
+    stored = decompress_state(doc["state"])
+    state: Any = migrate_pipeline_state(
         pipeline.pipeline_name,
-        state,
-        state["_state_engine_version"],
+        stored,
+        stored["_state_engine_version"],
         PIPELINE_STATE_ENGINE_VERSION,
     )
     if state.get("_state_version") != doc["version"]:
