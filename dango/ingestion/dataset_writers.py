@@ -93,13 +93,14 @@ def saved_dataset(project_root: Path, pipeline_name: str) -> tuple[str | None, f
 
 
 def saved_incremental_tables(
-    project_root: Path, pipeline_name: str, schema_name: str | None = None
+    project_root: Path, pipeline_name: str, schema_name: str | None = None, shared: bool = False
 ) -> frozenset[str]:
     """Top-level tables (case-folded) of the dlt source *schema_name* (None: every schema of the
-    folder) whose plain sync would load only part of the rows: an `scd2` table (a plain sync never
-    re-creates its earlier versions), or an append/merge table whose resource has a saved position
-    in the local state (a cursor). A `replace` table, and an append/merge table without a saved
-    position (it re-extracts every row each run), are not listed. Empty when unreadable."""
+    folder) that a plain sync of a moved source would not fully reload: a table that is not
+    `replace`, when *shared* (the old dataset is shared: its rows there are the only copy, saved
+    position or not); otherwise an `scd2` table, or an append/merge table of a schema with any saved
+    state in state.json (a cursor of the resource, the parent resource or the source: a source
+    without saved state re-extracts every row each run). Empty when unreadable."""
     if not pipeline_name or Path(pipeline_name).name != pipeline_name:
         return frozenset()
     folder = _pipelines_dir(project_root) / pipeline_name
@@ -118,14 +119,13 @@ def saved_incremental_tables(
         name = str(schema.get("name") or path.name.removesuffix(".schema.json"))
         if schema_name is not None and name != schema_name:
             continue
-        resources = (sources.get(name) or {}).get("resources") or {}
+        has_state = bool(sources.get(name))
         for table_name, table in listed.items():
             if str(table_name).startswith("_dlt") or not isinstance(table, dict):
                 continue
             if table.get("parent") or table.get("write_disposition") in (None, "replace", "skip"):
                 continue
-            scd2 = table.get("x-merge-strategy") == "scd2"
-            if scd2 or resources.get(str(table.get("resource") or table_name)):
+            if shared or has_state or table.get("x-merge-strategy") == "scd2":
                 found.add(str(table_name).casefold())
     return frozenset(found)
 

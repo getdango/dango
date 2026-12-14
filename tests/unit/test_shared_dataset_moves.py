@@ -231,6 +231,108 @@ class TestAnUnsharedDatasetMove:
         )
 
 
+def test_a_cursorless_table_in_a_shared_old_dataset_is_still_refused(tmp_path: Path) -> None:
+    """Shared: its old rows are the only copy, whether or not it saved a position (base rule)."""
+    root, a, b = pair(tmp_path)
+    ok(sync(root, a, {"events": MINE}))
+    ok(sync(root, b, {"events": THEIRS}))
+    project(tmp_path, "p", entry_of(NATIVE, "a", "shared"), entry_of(NATIVE, "b", "b_own"))
+
+    summary = sync(root, source_of(NATIVE, "b", "b_own"), {"events": THEIRS})
+
+    assert "which source 'a' also loads into, still holds its table(s) events" in error_of(
+        summary, "b"
+    )
+
+
+def _shape(kind: str, store: list[int]) -> Any:
+    """b's dlt source with its position kept in an unusual place (the position decides what loads)."""
+    import dlt
+
+    if kind == "source_state":
+
+        @dlt.resource(name="events", write_disposition="append")
+        def events_a() -> Any:
+            state = dlt.current.source_state()
+            last = state.get("last", 0)
+            yield from [{"id": i} for i in store if i > last]
+            state["last"] = max(store)
+
+        @dlt.source(name="ev")
+        def src_a() -> Any:
+            return events_a
+
+        return src_a()
+    if kind == "parent_cursor":
+
+        @dlt.resource(name="listing", selected=False)
+        def listing(c: Any = dlt.sources.incremental("id", initial_value=0)) -> Any:
+            yield from [{"id": i} for i in store]
+
+        @dlt.transformer(data_from=listing, name="events", write_disposition="append")
+        def events_b(item: Any) -> Any:
+            yield {"id": item["id"]}
+
+        @dlt.source(name="ev")
+        def src_b() -> Any:
+            return listing, events_b
+
+        return src_b()
+
+    @dlt.resource(name="events", write_disposition="append")  # a bare resource, no source
+    def events_c(c: Any = dlt.sources.incremental("id", initial_value=0)) -> Any:
+        yield from [{"id": i} for i in store]
+
+    return events_c
+
+
+SHAPES = ["source_state", "parent_cursor", "bare_resource"]
+
+
+@pytest.mark.parametrize("kind", SHAPES)
+class TestPositionsKeptInUnusualPlaces:
+    """PR-926 r2 B1/B2: the position is not under `resources.<table>` of the schema."""
+
+    def _sync(self, root: Path, name: str, dataset: str, kind: str, store: list[int], **kw: Any):
+        b = source_of(NATIVE, name, dataset)
+        return sync(root, b, {"events": []}, custom={name: lambda: _shape(kind, store)}, **kw)
+
+    def test_unshared_old_dataset(self, tmp_path: Path, kind: str) -> None:
+        root = project(tmp_path, "p", entry_of(NATIVE, "b", "old"))
+        store = [1, 2, 3, 4]
+        ok(self._sync(root, "b", "old", kind, store))
+        project(tmp_path, "p", entry_of(NATIVE, "b", "b_new"))
+        store.append(5)
+
+        summary = self._sync(root, "b", "b_new", kind, store)
+
+        assert "still holds its table(s) events" in error_of(summary, "b")
+        assert "b_new" not in tables_by_schema(root)
+        ok(self._sync(root, "b", "b_new", kind, store, full_refresh=True))
+        assert rows(root, "b_new") == {"events": [1, 2, 3, 4, 5]}
+        if kind == "bare_resource":
+            return  # a bare resource's plain sync after a full refresh repeats a row (out of scope)
+        store.append(6)
+        ok(self._sync(root, "b", "b_new", kind, store))
+        assert rows(root, "b_new") == {"events": [1, 2, 3, 4, 5, 6]}
+
+    def test_shared_old_dataset(self, tmp_path: Path, kind: str) -> None:
+        root, a, _ = pair(tmp_path)
+        store = [1, 2, 3, 4]
+        ok(self._sync(root, "b", "shared", kind, store))
+        ok(sync(root, a, {"events": [100, 101]}))
+        project(tmp_path, "p", entry_of(NATIVE, "a", "shared"), entry_of(NATIVE, "b", "b_new"))
+        store.append(5)
+
+        summary = self._sync(root, "b", "b_new", kind, store)
+
+        assert "which source 'a' also loads into, still holds its table(s) events" in error_of(
+            summary, "b"
+        )
+        assert sync(root, a, {"events": [100]}, full_refresh=True)["failed_count"] == 1
+        assert [1, 2, 3, 4] == [i for i in rows(root, "shared")["events"] if i < 100]
+
+
 class TestAMovedProjectFolder:
     """F2: dlt records the folder a pipeline was made in once; moving the project keeps the rule."""
 

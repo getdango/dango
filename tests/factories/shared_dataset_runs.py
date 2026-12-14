@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import importlib as _real_importlib
 import types
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -78,16 +78,19 @@ def sync_tables(
     tags: bool = False,
     disposition: Any = "append",
     incremental: bool = False,
+    custom: Mapping[str, Callable[[], Any]] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """`run_sync` of *sources*; dlt source `n` loads the ids `contents[n][table]` into each table.
 
     With `tags`, every table also gets the nested table `<table>__tags`. Every table is written
     with *disposition* (`merge`: primary key `id`); with *incremental*, from a saved position (the
-    cursor is the id).
+    cursor is the id). *custom* builds the dlt source of a named source itself.
     """
 
     def make(fixture_name: str) -> Any:
+        if custom and fixture_name in custom:
+            return custom[fixture_name]()
         key = disposition == "merge"
         return source(
             *[

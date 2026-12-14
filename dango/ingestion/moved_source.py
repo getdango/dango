@@ -93,8 +93,12 @@ def moved_source_refusal(
             [name for other in everyone if (name := pipeline_name_of(other))],
         )
     )
-    # A replace-only source reloads every row into the new dataset: nothing is left behind
-    incremental = tables & saved_incremental_tables(project_root, pipeline_name, schema_name)
+    # A replace-only source reloads every row into the new dataset: nothing is left behind. In a
+    # shared dataset the old rows are the only copy, so any non-replace table counts; otherwise
+    # a table counts when the source saved a position
+    incremental = tables & saved_incremental_tables(
+        project_root, pipeline_name, schema_name, shared
+    )
     if not incremental:
         return None
     if not warehouse().exists():

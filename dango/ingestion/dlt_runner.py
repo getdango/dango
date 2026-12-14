@@ -707,12 +707,20 @@ class DltPipelineRunner:
             dlt_dataset_name(dataset_name),
             self.sources_of_this_sync,
             lambda: self.duckdb_path,
-            getattr(source, "name", None),
+            self._dlt_schema_name(source),
         )
         if refusal is None:
             return None
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    @staticmethod
+    def _dlt_schema_name(source: Any) -> str | None:
+        """The dlt schema a source loads into; None for a bare resource (dlt names that schema
+        after the pipeline, not the resource)."""
+        from dlt.extract.source import DltSource
+
+        return source.schema.name if isinstance(source, DltSource) else None
 
     def _note_shared_pipeline(self, source_name: str) -> None:
         """Print the `dango validate` warning when another source shares this pipeline (no refusal)."""
