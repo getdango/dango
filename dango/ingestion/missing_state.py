@@ -26,7 +26,7 @@ from dango.ingestion.pipeline_home import (
     project_pipelines_dir,
 )
 
-__all__ = ["missing_state_refusal", "restart_after_restore_note"]
+__all__ = ["missing_state_refusal", "restart_after_restore_note", "safe_without_state"]
 
 
 def _has_position(folder: Path) -> bool:
@@ -75,7 +75,7 @@ def _merge_with_key(resource: Any) -> bool:
     return any(c.get("primary_key") or c.get("merge_key") for c in columns.values())
 
 
-def _safe_without_state(source: Any, uses_replace_mode: bool) -> bool:
+def safe_without_state(source: Any, uses_replace_mode: bool) -> bool:
     """True when starting from no saved position cannot load a row twice: every selected resource
     replaces its table (`_replace_only`) or merges on a key (`_merge_with_key`)."""
     from dango.ingestion.empty_guard import disposition_name
@@ -161,7 +161,7 @@ def missing_state_refusal(
         return None
     pipelines = project_pipelines_dir(project_root)
     folder = pipelines / pipeline_name
-    if _has_position(folder) or _safe_without_state(source, uses_replace_mode):
+    if _has_position(folder) or safe_without_state(source, uses_replace_mode):
         return None
     if any(
         p.name.startswith(f"{pipeline_name}.pre-restore-") and _has_position(p)
@@ -264,7 +264,7 @@ def restart_after_restore_note(
         if _has_position(pipelines / pipeline_name):
             return None
         kept = _set_aside_by_restore(pipelines, pipeline_name)
-        if kept is None or _safe_without_state(source, uses_replace_mode):
+        if kept is None or safe_without_state(source, uses_replace_mode):
             return None
         if not _warehouse_holds(project_root, source_config, pipeline_name, duckdb_path):
             return None
