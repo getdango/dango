@@ -61,7 +61,11 @@ from dango.ingestion.interrupts import (
     sigterm_as_interrupt,
     stop_with_interrupts,
 )
-from dango.ingestion.missing_state import missing_state_refusal, restart_after_restore_note
+from dango.ingestion.missing_state import (
+    missing_state_refusal,
+    restart_after_restore_note,
+    safe_without_state,
+)
 from dango.ingestion.moved_source import moved_source_refusal
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
@@ -104,6 +108,7 @@ from dango.ingestion.staging_cleanup import (
     staged_refresh_content_refusal,
     staging_collision_refusals,
 )
+from dango.ingestion.stale_state import STALE_STATE_ERROR_TYPE, check_saved_position
 from dango.ingestion.state_catch_up import StateNotCaughtUp, catch_up_state
 from dango.ingestion.status_codes import has_status_code
 from dango.ingestion.table_indexes import replace_table
@@ -810,6 +815,52 @@ class DltPipelineRunner:
             "source": source_config.name,
             "error": refusal,
             "error_type": MISSING_STATE_ERROR_TYPE,
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
+
+    def _stale_state_refusal(
+        self,
+        source_name: str,
+        pipeline_name: str,
+        source: Any,
+        uses_replace_mode: bool,
+        full_refresh: bool,
+    ) -> dict[str, Any] | None:
+        """Failed result when the saved position may be older than the warehouse's (V3-1).
+
+        When Dango 1.0.14 (after a downgrade) synced from the machine-wide folder after this
+        project's own position was saved, the warehouse decides which one is current
+        (``stale_state.py``): the machine-wide one is copied in, or the sync is refused. A full
+        refresh needs no position. Raises ``OSError`` when the copy fails (nothing changed).
+        """
+        if full_refresh:
+            return None
+        check = check_saved_position(
+            self.project_root,
+            source_name,
+            pipeline_name,
+            lambda: safe_without_state(source, uses_replace_mode),
+        )
+        if check.note:
+            console.print(f"  [yellow]⚠️  {self._rich_err(check.note)}[/yellow]")
+            from dango.utils.activity_log import log_activity
+
+            with contextlib.suppress(Exception):  # the printed note stands on its own
+                log_activity(
+                    project_root=self.project_root,
+                    level="warning",
+                    source=source_name,
+                    message=check.note,
+                )
+        if check.refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(check.refusal)}[/red]")
+        return {
+            "status": "failed",
+            "source": source_name,
+            "error": check.refusal,
+            "error_type": STALE_STATE_ERROR_TYPE,
             "rows_loaded": 0,
             "uses_replace_mode": uses_replace_mode,
         }
@@ -1724,7 +1775,9 @@ class DltPipelineRunner:
             # Create pipeline with DuckDB destination, in this project's pipelines dir
             pipeline_name = config.pipeline_name or source_name
             pipelines_dir = self._project_pipelines_dir()
-            refused_state = self._missing_state_refusal(
+            refused_state = self._stale_state_refusal(
+                source_name, pipeline_name, source, uses_replace_mode, full_refresh
+            ) or self._missing_state_refusal(
                 source_config, pipeline_name, source, uses_replace_mode, full_refresh
             )
             if refused_state is not None:
@@ -2483,7 +2536,9 @@ class DltPipelineRunner:
 
             # Create pipeline with DuckDB destination, in this project's pipelines dir
             pipelines_dir = self._project_pipelines_dir()
-            refused_state = self._missing_state_refusal(
+            refused_state = self._stale_state_refusal(
+                source_name, source_name, source, uses_replace_mode, full_refresh
+            ) or self._missing_state_refusal(
                 source_config, source_name, source, uses_replace_mode, full_refresh
             )
             if refused_state is not None:
