@@ -38,6 +38,7 @@ __all__ = [
     "loaded_writers",
     "local_writers",
     "saved_dataset",
+    "saved_incremental_tables",
 ]
 
 # `_backup_dlt_state()` copies state.json and schemas/ into `<pipeline>_backup_<stamp>`
@@ -86,6 +87,25 @@ def saved_dataset(pipeline_name: str) -> tuple[str | None, frozenset[str]]:
     if not isinstance(configured, str) or not configured:
         return None, frozenset()
     return configured, _schema_tables(folder)
+
+
+def saved_incremental_tables(pipeline_name: str) -> frozenset[str]:
+    """Top-level tables (case-folded) its local schema lists that load only new rows on a plain sync
+    (write disposition other than `replace`: append, merge, scd2). Empty when unreadable."""
+    if not pipeline_name or Path(pipeline_name).name != pipeline_name:
+        return frozenset()
+    found: set[str] = set()
+    for path in sorted((_pipelines_dir() / pipeline_name / "schemas").glob("*.schema.json")):
+        try:
+            listed = json.loads(path.read_text(encoding="utf-8")).get("tables") or {}
+        except Exception:
+            continue
+        for name, table in listed.items():
+            if str(name).startswith("_dlt") or not isinstance(table, dict) or table.get("parent"):
+                continue
+            if table.get("write_disposition") not in (None, "replace", "skip"):
+                found.add(str(name).casefold())
+    return frozenset(found)
 
 
 def _local_writer(

@@ -19,6 +19,7 @@ import pytest
 from dango.config.loader import ConfigLoader
 from dango.ingestion import dataset_writers
 from dango.ingestion.dataset_writers import load_tables
+from dango.ingestion.moved_source import moved_source_refusal
 from tests.factories.custom_dataset_projects import tables_by_schema
 from tests.factories.dlt_state_projects import isolate_home, project
 from tests.factories.full_refresh_runs import entry_of, error_of, source_of
@@ -88,22 +89,110 @@ class TestASourceThatMovedAndSyncsPlainly:
         assert rows(root, "shared") == {"events": [*MINE, *THEIRS]}
         assert "raw_a" not in tables_by_schema(root)
 
-    def test_a_move_out_of_a_dataset_nobody_else_uses_is_not_refused(self, tmp_path: Path) -> None:
-        root = project(tmp_path, "p", entry_of(NATIVE, "b", "alone"))
-        ok(sync(root, source_of(NATIVE, "b", "alone"), {"events": THEIRS}, incremental=True))
-        project(tmp_path, "p", entry_of(NATIVE, "b", "b_own"))
-
-        ok(
-            sync(
-                root, source_of(NATIVE, "b", "b_own"), {"events": [*THEIRS, 105]}, incremental=True
-            )
-        )
-
     def test_a_source_that_stays_is_not_refused(self, tmp_path: Path) -> None:
         root, a, b = pair(tmp_path)
         ok(sync(root, b, {"events": THEIRS}, incremental=True))
         ok(sync(root, b, {"events": [*THEIRS, 105]}, incremental=True))
         assert rows(root, "shared") == {"events": [*THEIRS, 105]}
+
+
+class TestAnUnsharedDatasetMove:
+    """OOS-1 of PR-919: moving an incremental source out of a dataset nobody else uses must not
+    silently leave the new dataset without its history."""
+
+    def _moved(self, tmp_path: Path, to: str = "b_own", **kw: Any) -> tuple[Path, Any, list[int]]:
+        root = project(tmp_path, "p", entry_of(NATIVE, "b", "alone"))
+        store = list(THEIRS)
+        ok(sync(root, source_of(NATIVE, "b", "alone"), {"events": store}, **kw))
+        project(tmp_path, "p", entry_of(NATIVE, "b", to))
+        return root, source_of(NATIVE, "b", to), store
+
+    def test_an_incremental_source_is_refused_until_it_is_fully_refreshed(
+        self, tmp_path: Path
+    ) -> None:
+        root, b_own, store = self._moved(tmp_path, incremental=True)
+        store.append(105)
+
+        for _ in range(2):  # a refusal changes nothing
+            summary = sync(root, b_own, {"events": store}, incremental=True)
+            assert error_of(summary, "b") == (
+                "Source 'b' was not synced: its dataset_name changed from alone to b_own, and "
+                "alone still holds its table(s) events. A plain sync continues from the saved "
+                "position and would load only new rows into b_own, which would then lack the "
+                "rows loaded so far. Nothing was loaded. Run `dango sync b --full-refresh` "
+                "first: it loads all of its rows into b_own (or set dataset_name back to alone)."
+            )
+        assert "b_own" not in tables_by_schema(root)
+
+        ok(sync(root, b_own, {"events": store}, incremental=True, full_refresh=True))
+        store.append(106)
+        ok(sync(root, b_own, {"events": store}, incremental=True))
+        assert rows(root, "b_own") == {"events": [*THEIRS, 105, 106]}
+
+    def test_setting_the_dataset_back_clears_it(self, tmp_path: Path) -> None:
+        root, b_own, store = self._moved(tmp_path, incremental=True)
+        assert error_of(sync(root, b_own, {"events": store}, incremental=True), "b")
+        project(tmp_path, "p", entry_of(NATIVE, "b", "alone"))
+        ok(sync(root, source_of(NATIVE, "b", "alone"), {"events": [*store, 105]}, incremental=True))
+        assert rows(root, "alone") == {"events": [*THEIRS, 105]}
+
+    def test_the_registry_method_checks_it_too(self, tmp_path: Path) -> None:
+        root = project(tmp_path, "p", entry_of(NATIVE, "a", "alone"))
+        ok(sync(root, source_of(NATIVE, "a", "alone"), {"events": MINE}, incremental=True))
+        project(tmp_path, "p", entry_of("registry", "a"))
+
+        summary = sync(root, source_of("registry", "a"), {"events": MINE}, incremental=True)
+
+        assert error_of(summary, "a").startswith(
+            "Source 'a' was not synced: its dataset_name changed from alone to raw_a, and alone "
+            "still holds its table(s) events."
+        )
+
+    def test_a_replace_only_source_is_not_refused_and_reloads_everything(
+        self, tmp_path: Path
+    ) -> None:
+        root, b_own, store = self._moved(tmp_path, disposition="replace")
+        ok(sync(root, b_own, {"events": store}, disposition="replace"))
+        assert rows(root, "b_own") == {"events": THEIRS}
+
+    def test_a_replace_only_source_leaving_a_shared_dataset_is_not_refused(
+        self, tmp_path: Path
+    ) -> None:
+        root, a, b = pair(tmp_path)
+        ok(sync(root, b, {"events": THEIRS}, disposition="replace"))
+        project(tmp_path, "p", entry_of(NATIVE, "a", "shared"), entry_of(NATIVE, "b", "b_own"))
+        ok(sync(root, source_of(NATIVE, "b", "b_own"), {"events": THEIRS}, disposition="replace"))
+        assert rows(root, "b_own") == {"events": THEIRS}
+
+    def test_a_first_sync_is_not_refused(self, tmp_path: Path) -> None:
+        root = project(tmp_path, "p", entry_of(NATIVE, "b", "b_own"))
+        ok(sync(root, source_of(NATIVE, "b", "b_own"), {"events": THEIRS}, incremental=True))
+
+    def test_a_case_only_change_is_not_refused(self, tmp_path: Path) -> None:
+        root, b_own, store = self._moved(tmp_path, to="ALONE", incremental=True)
+        store.append(105)
+        ok(sync(root, b_own, {"events": store}, incremental=True))
+
+    def test_an_old_dataset_without_its_tables_is_not_refused(self, tmp_path: Path) -> None:
+        import duckdb
+
+        root, b_own, store = self._moved(tmp_path, incremental=True)
+        conn = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
+        conn.execute("DROP SCHEMA alone CASCADE")
+        conn.close()
+        ok(sync(root, b_own, {"events": store}, incremental=True))
+
+    def test_sources_sharing_a_pipeline_name_are_not_refused(self, tmp_path: Path) -> None:
+        # c shares the pipeline name `b` and loads into `alone`: the saved state is c's too
+        root, b_own, _ = self._moved(tmp_path, incremental=True)
+        c = source_of(NATIVE, "c", "alone")
+        c.dlt_native.pipeline_name = "b"
+        args = (root, "b", "b", dataset_writers.saved_dataset("b"), "b_own")
+        assert moved_source_refusal(*args, [b_own], lambda: root / "data" / "warehouse.duckdb")
+        assert (
+            moved_source_refusal(*args, [b_own, c], lambda: root / "data" / "warehouse.duckdb")
+            is None
+        )
 
 
 class TestAMovedProjectFolder:
