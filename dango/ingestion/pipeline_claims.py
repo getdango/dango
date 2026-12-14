@@ -9,7 +9,8 @@ own staging pipeline (`<pipeline>_fullrefresh_staging`, deleted before and after
 source's pipeline, or whose folder holds another pipeline's state. Both compare names with case
 ignored (one folder on macOS and Windows) and count configured sources (enabled or not) and the
 sources of this sync; an unreadable `sources.yml` refuses. `shared_pipeline_notes()` is the
-`dango validate` warning a plain sync of such a source prints (it refuses nothing). Local code:
+`dango validate` warning a plain sync of such a source prints (it refuses nothing).
+`other_pipeline_users()` names the other sources on a pipeline (the aborted-load refusal). Local code:
 Windows, macOS and Linux.
 """
 
@@ -27,7 +28,12 @@ from dango.logging import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ["shared_pipeline_notes", "shared_pipeline_refusal", "staging_pipeline_refusal"]
+__all__ = [
+    "other_pipeline_users",
+    "shared_pipeline_notes",
+    "shared_pipeline_refusal",
+    "staging_pipeline_refusal",
+]
 
 
 def _users_of(
@@ -47,6 +53,14 @@ def _users_of(
             if s.name != source_name and (pipeline_name_of(s) or "").casefold() == wanted
         }
     )
+
+
+def other_pipeline_users(
+    project_root: Path, source_name: str, pipeline_name: str, given: Iterable[DataSource]
+) -> list[str]:
+    """The other sources whose dlt pipeline is *pipeline_name* (empty when sources.yml cannot be
+    read: the full refresh then says that itself)."""
+    return _users_of(project_root, source_name, pipeline_name, given) or []
 
 
 def _quoted(names: list[str]) -> str:

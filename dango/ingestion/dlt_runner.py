@@ -69,6 +69,7 @@ from dango.ingestion.pending_refresh import (
     unreloaded_rows_refusal,
 )
 from dango.ingestion.pipeline_claims import (
+    other_pipeline_users,
     shared_pipeline_notes,
     shared_pipeline_refusal,
     staging_pipeline_refusal,
@@ -815,7 +816,13 @@ class DltPipelineRunner:
     ) -> dict[str, Any] | None:
         """Failed result when an earlier load of *pipeline_name* was aborted after part of it was
         written (``aborted_load.py``): a plain sync would store rows twice or skip them (B05)."""
-        text = aborted_load.refusal_text(source_name, self._pipeline_dir(pipeline_name))
+        folder = self._pipeline_dir(pipeline_name)
+        if aborted_load.read_marker(folder) is None:
+            return None
+        others = other_pipeline_users(
+            self.project_root, source_name, pipeline_name, self.sources_of_this_sync
+        )
+        text = aborted_load.refusal_text(source_name, folder, others)
         if text is None:
             return None
         error = redacted_error_text(self.project_root, text)
@@ -4737,34 +4744,26 @@ Need help? Visit: https://github.com/getdango/dango/issues
         """After a run that raised: keep or put back the state, and record an aborted load (B05).
 
         When the load aborted a package after part of it was written, no state is right for a plain
-        sync (``aborted_load.py``), so the stop is written first: a kill after it leaves the stop,
-        never a silent re-read or skip. A stop that cannot be written is said, and the state is
-        then handled as before.
+        sync (``aborted_load.py``). The worst-case stop (the new state kept), written when the load
+        raised, stays on disk while the state is handled; only then is it rewritten with what was
+        done, or removed when the old state really went back and that is exact. A kill, an
+        interrupt or a put-back that fails in between leaves the worst-case stop, never a silent
+        re-read or skip. A stop that cannot be written is said.
         """
         aborted = aborted_packages(*errors)
-        record = None
         folder = self._pipeline_dir(pipeline_name)
-        if aborted:
-            put_back = (
-                self._keep_state_reason(pipeline, this_run, aborted=True) is None
-                and backup_dir is not None
-            )
-            record = aborted_load.assess(aborted, this_run, state_put_back=put_back)
-            if record is None:
-                # Putting the old state back is exact: the stop written when the load raised goes
-                aborted_load.clear_marker(folder)
-        if record is not None:
-            try:
-                aborted_load.write_marker(folder, record)
-            except Exception as e:
-                console.print(
-                    f"  [yellow]⚠️  Part of this load was written before another part failed for "
-                    f"good, and the record that stops plain syncs of '{escape(source_name)}' "
-                    f"could not be saved ({self._rich_err(e)}). Run `dango sync "
-                    f"{escape(source_name)} --full-refresh` before the next plain sync: it would "
-                    f"store rows twice or miss them.[/yellow]"
-                )
-                record = None
+        if aborted and aborted_load.read_marker(folder) is None:
+            # The write when the load raised failed: try the worst case once more before the
+            # state is touched (a failure is said below, when the final record is written).
+            worst = aborted_load.assess(aborted, None, state_put_back=False)
+            if worst is not None:
+                try:
+                    aborted_load.write_marker(folder, worst)
+                except Exception as e:
+                    _logging.getLogger(__name__).warning(
+                        "aborted_load_marker_not_saved: %s", type(e).__name__
+                    )
+        restored = False
         if (
             not self._keep_state_for_new_package(
                 pipeline, backup_dir, this_run, aborted=bool(aborted)
@@ -4772,27 +4771,50 @@ Need help? Visit: https://github.com/getdango/dango/issues
             and backup_dir
         ):
             console.print(restoring_text)
-            self._restore_dlt_state(backup_dir)
-        if record is not None:
-            console.print(
-                f"  [yellow]⚠️  Part of this load was written before another part failed for "
-                f"good. Plain syncs of '{escape(source_name)}' are stopped until `dango sync "
-                f"{escape(source_name)} --full-refresh` (fix the cause first): a plain sync would "
-                f"store rows twice or miss them.[/yellow]"
-            )
+            restored = self._restore_dlt_state(backup_dir)
+        if not aborted:
+            return
+        record = aborted_load.assess(aborted, this_run, state_put_back=restored)
+        if record is None:
+            # The old state is back and that is exact: the stop goes
+            aborted_load.clear_marker(folder)
+            return
+        try:
+            aborted_load.write_marker(folder, record)
+        except Exception as e:
+            # A worst-case stop written earlier stays (it may only overstate the cost of deleting it)
+            if aborted_load.read_marker(folder) is None:
+                console.print(
+                    f"  [yellow]⚠️  Part of this load was written before another part failed for "
+                    f"good, and the record that stops plain syncs of '{escape(source_name)}' "
+                    f"could not be saved ({self._rich_err(e)}). Run `dango sync "
+                    f"{escape(source_name)} --full-refresh` before the next plain sync: it would "
+                    f"store rows twice or miss them.[/yellow]"
+                )
+                return
+        console.print(
+            f"  [yellow]⚠️  Part of this load was written before another part failed for "
+            f"good. Plain syncs of '{escape(source_name)}' are stopped until `dango sync "
+            f"{escape(source_name)} --full-refresh` (fix the cause first): a plain sync would "
+            f"store rows twice or miss them.[/yellow]"
+        )
 
-    def _restore_dlt_state(self, backup_dir: Path | None):
+    def _restore_dlt_state(self, backup_dir: Path | None) -> bool:
         """
         Restore dlt pipeline state from backup.
 
         Args:
             backup_dir: Path to backup directory (from _backup_dlt_state)
+
+        Returns:
+            True when the backup's ``state.json`` and ``schemas/`` were put back; False when there
+            was nothing to restore or the put-back failed (said in the output, backup kept).
         """
         import shutil
 
         if not backup_dir or not backup_dir.exists():
             console.print("  [dim]ℹ️  No state backup to restore[/dim]")
-            return
+            return False
 
         # Backup dirs are named {pipeline_name}_backup_{YYYYMMDD}_{HHMMSS} (see
         # _backup_dlt_state). The fixed-format suffix is stripped from the END, so a
@@ -4804,7 +4826,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             console.print(
                 f"  [yellow]⚠️  Not a Dango state backup, nothing restored: {backup_dir}[/yellow]"
             )
-            return
+            return False
         pipeline_name = named.group(1)
 
         # Determine original state location
@@ -4826,14 +4848,19 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 else:
                     shutil.copy2(entry, target)
             console.print("  [green]✓ State restored from backup[/green]")
-
-            # Clean up backup
-            shutil.rmtree(backup_dir)
-            console.print("  [dim]✓ Backup cleaned up[/dim]")
-
         except Exception as e:
             console.print(f"  [yellow]⚠️  Could not restore state: {self._rich_err(e)}[/yellow]")
             console.print(f"  [dim]Backup preserved at: {backup_dir}[/dim]")
+            return False
+
+        try:
+            shutil.rmtree(backup_dir)
+            console.print("  [dim]✓ Backup cleaned up[/dim]")
+        except Exception as e:
+            console.print(
+                f"  [yellow]⚠️  Could not remove the state backup: {self._rich_err(e)}[/yellow]"
+            )
+        return True
 
     def _cleanup_state_backup(self, backup_dir: Path | None):
         """

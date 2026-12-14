@@ -10,6 +10,8 @@ DuckDB, both sync methods.
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import PropertyMock, patch
@@ -290,6 +292,65 @@ def test_an_error_after_the_abort_still_says_what_was_done(tmp_path: Path, metho
     assert record["reread"] is True and record["doubled"] == ["a"]
 
 
+class _Killed(BaseException):
+    """Stands in for a hard kill: no handler of the runner catches it, so nothing after it runs."""
+
+
+@pytest.mark.parametrize("first_write", ["saved", "lost"])
+@pytest.mark.parametrize("method", METHODS)
+def test_a_kill_before_the_position_is_put_back_leaves_the_stop(
+    tmp_path: Path, method: str, first_write: str
+) -> None:
+    """The exact case (only a merge table with a key was committed): the stop may go only once the
+    old position is back. Killed before the put-back, the new position stays, past b's rows. When
+    the write as the load raised was lost, the failure handling writes it before the put-back."""
+    project = _prepared(tmp_path, method, a_merge=True)
+    with (
+        patch.object(DltPipelineRunner, "_restore_dlt_state", side_effect=_Killed),
+        (
+            patch("dango.ingestion.dlt_runner._note_aborted_load")
+            if first_write == "lost"
+            else nullcontext()
+        ),
+        pytest.raises(_Killed),
+    ):
+        _sync(project, method, 5, bad=True, a_merge=True)
+    record = json.loads(_marker(project).read_text(encoding="utf-8"))
+    assert record["reread"] is False and "b" in record["missing"]
+    assert _sync(project, method, 6, a_merge=True)["error_type"] == ABORTED_LOAD_ERROR_TYPE
+    assert _sync(project, method, 6, a_merge=True, full_refresh=True)["status"] == "success"
+    assert _ids(project, "a") == list(range(1, 7))
+    assert _ids(project, "b") == list(range(1, 7))
+
+
+@pytest.mark.parametrize("a_merge", [True, False], ids=["exact", "doubled"])
+@pytest.mark.parametrize("method", METHODS)
+def test_a_put_back_that_fails_keeps_a_true_stop(
+    tmp_path: Path, method: str, a_merge: bool
+) -> None:
+    """The put-back fails (a held state.json on Windows): the new position stays, so the stop stays
+    and says so (rows missing), in the exact case too."""
+    import shutil
+
+    project = _prepared(tmp_path, method, a_merge=a_merge)
+    real = DltPipelineRunner._after_failed_run
+
+    def held_state(self: DltPipelineRunner, *args: Any, **kwargs: Any) -> None:
+        with patch.object(shutil, "copy2", side_effect=PermissionError("state.json is in use")):
+            real(self, *args, **kwargs)
+
+    with patch.object(DltPipelineRunner, "_after_failed_run", held_state):
+        _failing_sync(project, method, 5, a_merge=a_merge)
+    record = json.loads(_marker(project).read_text(encoding="utf-8"))
+    assert record["reread"] is False and "b" in record["missing"]
+    result = _sync(project, method, 6, a_merge=a_merge)
+    assert result["error_type"] == ABORTED_LOAD_ERROR_TYPE
+    assert "may then stay missing" in " ".join(result["error"].split())
+    assert _sync(project, method, 6, a_merge=a_merge, full_refresh=True)["status"] == "success"
+    assert _ids(project, "a") == list(range(1, 7))
+    assert _ids(project, "b") == list(range(1, 7))
+
+
 # --- what is recorded -------------------------------------------------------------------------
 
 
@@ -361,3 +422,17 @@ def test_an_unreadable_record_still_refuses(tmp_path: Path) -> None:
     text = aborted_load.refusal_text("ev", tmp_path)
     assert text is not None and "cannot be read" in text and "--full-refresh" in text
     assert aborted_load.refusal_text("ev", tmp_path / "none") is None
+
+
+def test_the_way_on_without_a_refresh_names_the_tables_it_doubles(tmp_path: Path) -> None:
+    """Deleting the marker after a put-back: the text names the tables that then hold rows twice."""
+    record = AbortedLoad(load_ids=("1.5",), doubled=("a", "c"), missing=("b",), reread=True)
+    aborted_load.write_marker(tmp_path, record)
+    text = " ".join((aborted_load.refusal_text("ev", tmp_path) or "").split())
+    assert "; tables a, c then hold the rows of load 1.5 twice (no row is missing)." in text
+    aborted_load.write_marker(tmp_path, replace(record, doubled=("a",)))
+    text = " ".join((aborted_load.refusal_text("ev", tmp_path) or "").split())
+    assert "; table a then holds the rows of load 1.5 twice" in text
+    aborted_load.write_marker(tmp_path, replace(record, reread=False))
+    text = " ".join((aborted_load.refusal_text("ev", tmp_path) or "").split())
+    assert "the rows that did not load may then stay missing" in text

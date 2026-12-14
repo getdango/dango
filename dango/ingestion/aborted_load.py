@@ -8,13 +8,16 @@ it. No saved position is then right for a plain sync. The position from before t
 committed rows again, so tables that add rows each sync (append, or merge without a key) store them
 twice, once more on every failing retry. The new position skips the rows that did not load. So a
 sync whose load aborted a package writes a marker (``MARKER``, in the pipeline's folder) as soon as
-dlt's load raises (before the lock is released, so a kill or Ctrl+C after it leaves the stop), says
-there what the runner then did with the state, and every later plain sync of that pipeline is refused until a successful
+dlt's load raises, with the worst case (the new position kept), before the lock is released, so a
+kill or Ctrl+C after it leaves the stop. Only after the runner has kept or put back the position is
+the marker rewritten with what it did (or removed, see below), so a kill, Ctrl+C or failed put-back
+in between leaves the worst-case stop. Every later plain sync of that pipeline (of every source that
+uses it) is refused until a successful
 ``--full-refresh`` (which reloads every table and removes the marker) or until the user deletes the
 marker to go on anyway (the message says what that costs).
 
-No marker is written when putting the old position back is exact: every aborted package is this
-run's, the old position is put back, and no table that adds rows had any job committed. The next
+No marker is kept when putting the old position back is exact: every aborted package is this
+run's, the old position was put back (the put-back succeeded), and no table that adds rows had any job committed. The next
 sync then reads the same rows again and rewrites the same keys (merge with a key, replace, scd2).
 
 - `aborted_packages()`: the packages dlt aborted in a failed load, from the error (dlt's
@@ -212,13 +215,18 @@ def _listed(names: list[str]) -> str:
     return ", ".join(names) if names else "(not known)"
 
 
-def refusal_text(source_name: str, pipeline_dir: Path) -> str | None:
-    """Why a plain sync of *source_name* is refused, or None when no aborted load is recorded."""
+def refusal_text(
+    source_name: str, pipeline_dir: Path, shared_with: list[str] | None = None
+) -> str | None:
+    """Why a plain sync of *source_name* is refused, or None when no aborted load is recorded.
+
+    *shared_with*: the other sources that use the same dlt pipeline (one folder, one marker). Their
+    full refresh is refused while they share it, so the text then names the ways on that work.
+    """
     content = read_marker(pipeline_dir)
     if content is None:
         return None
     marker = pipeline_dir / MARKER
-    refresh = f"`dango sync {source_name} --full-refresh`"
     load_ids = _names(content.get("load_ids"))
     doubled = _names(content.get("doubled"))
     missing = _names(content.get("missing"))
@@ -231,15 +239,41 @@ def refusal_text(source_name: str, pipeline_dir: Path) -> str | None:
                 f" Tables holding rows it wrote that a plain sync would add a second time: "
                 f"{_listed(doubled)} (those rows have _dlt_load_id {_listed(load_ids)})."
             )
-    if content and content.get("reread") is True:
-        anyway = "they then get those rows twice"
+    if content and content.get("reread") is True and doubled:
+        tables = "table" if len(doubled) == 1 else "tables"
+        verb = "holds" if len(doubled) == 1 else "hold"
+        anyway = (
+            f"{tables} {_listed(doubled)} then {verb} the rows of load {_listed(load_ids)} twice "
+            "(no row is missing)"
+        )
+    elif content and content.get("reread") is True:
+        anyway = f"the rows of load {_listed(load_ids)} may then be stored twice"
     else:
         anyway = "the rows that did not load may then stay missing, and rows may be stored twice"
-    return (
+    stopped = (
         f"Plain syncs of '{source_name}' are stopped: an earlier sync's load failed for good after "
         f"part of it was written to the warehouse, and dlt does not retry it. {what} Fix the cause "
-        f"of that failure (see the source's sync history), then run {refresh}: it reloads the "
-        f"source's tables, which repairs them, and plain syncs run again (rows the source no "
-        f"longer returns are lost). To run plain syncs without a full refresh instead, delete "
-        f"{marker}; {anyway}."
+        f"of that failure (see the source's sync history)"
+    )
+    lost = "rows the source no longer returns are lost"
+    if shared_with:
+        names = [source_name, *shared_with]
+        quoted = ", ".join(f"'{n}'" for n in shared_with)
+        others = f"source {quoted} uses" if len(shared_with) == 1 else f"sources {quoted} use"
+        listed = ", ".join(f"'{n}'" for n in names)
+        return (
+            f"{stopped}. The stop is in the folder of dlt pipeline '{pipeline_dir.name}', which "
+            f"{others} too, so it stops those as well, and a full refresh is refused while sources "
+            f"share a pipeline. Two ways on: give each source its own pipeline_name (`dango "
+            f"validate` explains how), then run `dango sync <source> --full-refresh` for each of "
+            f"{listed}, the one that keeps the pipeline name '{pipeline_dir.name}' first: that "
+            f"reloads their tables, which repairs them, and plain syncs run again ({lost}); or "
+            f"delete {marker}, which lets plain syncs of all of them run again without a refresh; "
+            f"{anyway}."
+        )
+    refresh = f"`dango sync {source_name} --full-refresh`"
+    return (
+        f"{stopped}, then run {refresh}: it reloads the source's tables, which repairs them, and "
+        f"plain syncs run again ({lost}). To run plain syncs without a full refresh instead, "
+        f"delete {marker}; {anyway}."
     )
