@@ -159,7 +159,10 @@ class TestFailuresAndKills:
             os._exit(0)
             """
         )
-        done = subprocess.run([sys.executable, "-c", probe], cwd=root, timeout=120, check=False)
+        utf8 = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}  # Windows cp1252
+        done = subprocess.run(
+            [sys.executable, "-c", probe], cwd=root, timeout=120, check=False, env=utf8
+        )
         assert done.returncode == 9
         assert ids(root, NAME) == AFTER_DOWNGRADE
         result = run_sync(root, "native", NAME, 12)

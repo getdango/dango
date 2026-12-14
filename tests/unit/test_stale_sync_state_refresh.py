@@ -198,7 +198,10 @@ class TestTheRecord:
             os._exit(0)
             """
         )
-        done = subprocess.run([sys.executable, "-c", probe], cwd=root, timeout=300, check=False)
+        utf8 = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}  # Windows cp1252
+        done = subprocess.run(
+            [sys.executable, "-c", probe], cwd=root, timeout=300, check=False, env=utf8
+        )
         assert done.returncode == 9
         assert not os.path.lexists(project_folder(root) / RECORD)  # a .tmp left counts for nothing
         assert legacy_sync(other, "native", 9)["status"] == "success"
