@@ -4247,8 +4247,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
             )
 
             # Where the refreshed data ends (cursor, boundary row hashes): read before the swap, so a
-            # failure here leaves the destination untouched. The real pipeline adopts it after the swap.
-            staged_state = staged_source_state(staging_pipeline)
+            # failure here leaves the destination untouched. The real pipeline adopts it after the swap,
+            # under the keys its own next sync reads (a bare resource's differs: N6).
+            staged_state = staged_source_state(staging_pipeline, pipeline)
 
             # Extract load statistics BEFORE cleanup -- _extract_load_stats queries
             # row counts from the staging dataset, which the swap+cleanup below removes.
