@@ -1209,7 +1209,14 @@ def _restore_from_spaces(
     )
     from dango.platform.cloud.restore_pipeline_state import (
         DUPLICATE_ROWS_WARNING,
+        clear_restore_marker_cmd,
+        marker_left_warning,
+        marker_write_failed,
+        parse_marker_answer,
         put_back_pipeline_state_cmd,
+        read_marker_cmd,
+        restore_marker_cmd,
+        rollback_target,
         set_aside_pipeline_state_cmd,
     )
 
@@ -1244,6 +1251,7 @@ def _restore_from_spaces(
     copies_started = False
     has_warehouse = False
     nothing_stopped = False
+    earlier: dict[str, Any] | None = None  # an earlier unfinished restore's marker
     try:
         try:
             _stop_services()
@@ -1273,6 +1281,19 @@ def _restore_from_spaces(
 
         # The old notebooks/ is renamed into a directory no runner can reach, not deleted.
         kept_dir = _private_restore_dir("dango-restore-kept", service_write=True)
+        # Before the first project file changes: syncs are refused until the last step is done.
+        # This path takes no safety backup: an earlier unfinished restore's one stays named.
+        try:
+            earlier = parse_marker_answer(
+                _run_builder_script(read_marker_cmd(str(PROJECT_DIR)), step="restore_files")
+            )
+        except CloudProvisioningError:
+            earlier = None
+        marker = restore_marker_cmd(str(PROJECT_DIR), key, rollback_target(earlier, None))
+        try:
+            _run_builder_script(marker, step="restore_files")
+        except CloudProvisioningError as marker_exc:
+            raise CloudProvisioningError(marker_write_failed(marker_exc)) from marker_exc
         # Project files are written as the service user, which owns the project tree.
         copies_started = True
         _run_builder_script(
@@ -1379,6 +1400,10 @@ def _restore_from_spaces(
         for note in runner_reapply.reapply_local():
             print(f"  Warning: {note}", file=sys.stderr)
             warnings.append(note)
+        try:
+            _run_builder_script(clear_restore_marker_cmd(str(PROJECT_DIR)), step="restore_files")
+        except CloudProvisioningError:
+            warnings.append(marker_left_warning(str(PROJECT_DIR)))
     except Exception as exc:
         if copies_started:
             # A failed copy leaves a partial, root-owned restore; give it back to
@@ -1399,7 +1424,10 @@ def _restore_from_spaces(
                 not (staging / WAREHOUSE_FILE).exists()
                 or any((PROJECT_DIR / ".dlt").glob(f"pipelines.pre-restore-{stamp}*"))
             )
-            raise RestoreFailedError(exc, None, duplicates=state_moved) from exc
+            # No safety backup here: the one an earlier unfinished restore recorded is named.
+            raise RestoreFailedError(
+                exc, rollback_target(earlier, None), duplicates=state_moved, syncs_refused=True
+            ) from exc
         raise
     finally:
         for leftover in (staging, private_dir, kept_dir):

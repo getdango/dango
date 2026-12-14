@@ -76,6 +76,10 @@ BEFORE_FILES = {
 }
 
 
+#: The restore's last step; its marker is removed right after it.
+_LAST_STEP = ("fix_ownership", "done")
+
+
 def _server_with_manifest() -> FakeServer:
     server = _server()
     server.manifests[ARCHIVE.replace(".tar.gz", ".json")] = '{"backup_type": "pre-deploy"}'
@@ -103,6 +107,9 @@ def test_killed_at_boundary_then_restore_again(event: tuple[str, str]) -> None:
         assert server.live_data == "live", "live data changed before the restore step"
     else:
         assert server.live_data == "restored"
+    # N5: from the first file copy to the last step, server syncs are refused
+    unfinished = event not in BEFORE_FILES and EVENTS.index(event) <= EVENTS.index(_LAST_STEP)
+    assert server.restore_unfinished == unfinished
 
     result = _restore(server)
     assert result.services_restarted
@@ -111,6 +118,7 @@ def test_killed_at_boundary_then_restore_again(event: tuple[str, str]) -> None:
     assert server.web_active
     assert server.staging == set()
     assert ARCHIVE in server.complete_archives()
+    assert not server.restore_unfinished, "a completed restore left server syncs refused"
 
 
 @pytest.mark.parametrize(

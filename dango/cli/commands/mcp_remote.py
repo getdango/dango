@@ -93,13 +93,19 @@ def _run(fn: Any) -> dict[str, Any] | list[Any]:
 @mcp.tool()
 def remote_status() -> dict[str, Any]:
     """Show the deployed server's health: resources, services, DuckDB size, versions,
-    last syncs, last deployment and backup (read-only, over SSH)."""
+    last syncs, last deployment and backup (read-only, over SSH). ``restore_unfinished``
+    is set when a server restore did not finish (syncs there are refused until one does)."""
 
     def go(ssh: Any, cfg: Any, _root: Path) -> dict[str, Any]:
         """Operation body run over the connected SSH session."""
+        from dango.platform.cloud.backup import PROJECT_DIR
+        from dango.platform.cloud.restore_pipeline_state import server_restore_notice
         from dango.platform.cloud.server_status import collect_server_status
 
         status = _json_safe(dataclasses.asdict(collect_server_status(ssh, cfg)))
+        notice = server_restore_notice(ssh, PROJECT_DIR)
+        if notice:
+            status["restore_unfinished"] = _safe(notice)
         return _redact_obj(status)  # type: ignore[no-any-return]
 
     return _run(go)  # type: ignore[return-value]
