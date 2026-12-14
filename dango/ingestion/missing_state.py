@@ -4,12 +4,15 @@ Whether a plain sync may start a dlt pipeline from no saved position. With no st
 loads the source from the beginning, which writes rows already in the warehouse a second time (an
 append table) when the warehouse already holds the source's data: a project copied or moved without
 its ``.dlt/pipelines``, a position another project folder made (Dango 1.0.14 kept every project's in
-one machine-wide folder), or a deleted folder. `missing_state_refusal()` refuses such a sync with the
-way out; Dango never guesses a position. Read-only. Local code: Windows, macOS, Linux.
+one machine-wide folder), or a deleted folder. A folder that holds only dlt's never-run state
+(``_state_version`` 0) counts as none (`_has_position()`): a full refresh makes it before it
+extracts, and leaves it when it fails or is refused. `missing_state_refusal()` refuses such a sync
+with the way out; Dango never guesses a position. Read-only. Local code: Windows, macOS, Linux.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +24,22 @@ from dango.ingestion.pipeline_home import (
 )
 
 __all__ = ["missing_state_refusal"]
+
+
+def _has_position(folder: Path) -> bool:
+    """True when *folder*'s ``state.json`` is a state dlt saved after an extract.
+
+    False when it is missing or unreadable, or is dlt's never-run state (``_state_version`` 0):
+    what ``dlt.pipeline()`` writes before any extract, which a full refresh that failed or was
+    refused leaves behind. Continuing from it would start from nothing. (``_local.first_run`` is
+    not used: it stays true after a staged full refresh, whose state was saved by the staging run.)
+    """
+    try:
+        state = json.loads((folder / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    version = state.get("_state_version") if isinstance(state, dict) else None
+    return isinstance(version, int) and not isinstance(version, bool) and version > 0
 
 
 def _replace_only(source: Any, uses_replace_mode: bool) -> bool:
@@ -126,8 +145,9 @@ def missing_state_refusal(
 ) -> str | None:
     """Why a plain sync must not start *pipeline_name* from no saved state, or None.
 
-    None when ``DLT_DATA_DIR`` is set (the operator's folder, as before), the folder exists, every
-    selected resource replaces its table or merges on a key, a restore set the folder aside (``<name>.pre-restore-*``:
+    None when ``DLT_DATA_DIR`` is set (the operator's folder, as before), the folder holds a saved
+    position (`_has_position()`; a folder with dlt's never-run state does not), every
+    selected resource replaces its table or merges on a key, a restore set a folder with a position aside (``<name>.pre-restore-*``:
     the restore's own duplicate-rows warning applies), or the warehouse holds none of this
     source's data. Otherwise the text names the way out (``--full-refresh``) and, only when a
     machine-wide folder of that name holds this warehouse's newest position, how to copy it in.
@@ -139,10 +159,13 @@ def missing_state_refusal(
         return None
     pipelines = project_pipelines_dir(project_root)
     folder = pipelines / pipeline_name
-    if folder.exists() or _safe_without_state(source, uses_replace_mode):
+    if _has_position(folder) or _safe_without_state(source, uses_replace_mode):
         return None
-    if any(p.name.startswith(f"{pipeline_name}.pre-restore-") for p in _entries(pipelines)):
-        return None
+    if any(
+        p.name.startswith(f"{pipeline_name}.pre-restore-") and _has_position(p)
+        for p in _entries(pipelines)
+    ):
+        return None  # a restore set a real position aside: its duplicate-rows warning applies
     schemas = schemas_of(source_config)
     try:
         others = [
@@ -179,7 +202,8 @@ def missing_state_refusal(
         # or another project's, and following the hint would load rows twice or skip rows.
         text += (
             f" {machine} holds the position this warehouse last loaded; to continue from it "
-            f"instead, copy that folder to {folder} and sync again. If another project folder "
+            f"instead, copy that folder to {folder} (in place of anything there) and sync again. "
+            f"If another project folder "
             f"also synced with it before Dango 1.0.15, rows this project never got stay missing "
             f"that way; the full refresh above brings them back."
         )
