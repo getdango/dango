@@ -9,7 +9,9 @@ key (the Dango function it came from, plus what it does). Then the run is repeat
 each point and each failure: an exception, an interrupt (Ctrl+C arrives on the main thread) or a hard
 kill (``hard_kill``: no ``finally``, no ``except``, as with SIGKILL). The failure happens just before
 the point runs. In "persistent" mode the exception comes back at every later occurrence of that key,
-so a retry cannot get past it.
+so a retry cannot get past it. In "terminal" mode a warehouse statement fails with an error DuckDB
+raises for a row a table refuses (a constraint): dlt fails that load job for good and aborts its
+package, after other jobs of the package may have committed (B05).
 """
 
 from __future__ import annotations
@@ -38,6 +40,9 @@ EXCEPTION, INTERRUPT, KILL = "exception", "interrupt", "kill"
 #: The exception again at every later occurrence of the same key: an error that does not go away on
 #: a retry (a full disk, a read-only file, a row the table refuses), not a one-time glitch.
 PERSISTENT = "persistent"
+#: A warehouse statement fails as a refused row does (``duckdb.ConstraintException``): inside a dlt
+#: load job, dlt fails the job terminally and aborts the package. Other points fail as EXCEPTION.
+TERMINAL = "terminal"
 MODES = (EXCEPTION, INTERRUPT)
 KILL_EXIT_CODE = 137
 
@@ -68,6 +73,10 @@ class InjectedFailure(OSError):
 
 class InjectedDuckDBFailure(duckdb.IOException):
     """The injected exception for a warehouse statement (what DuckDB raises for an I/O error)."""
+
+
+class InjectedTerminalFailure(duckdb.ConstraintException):
+    """The injected exception in "terminal" mode (what DuckDB raises for a row a table refuses)."""
 
 
 @dataclass(frozen=True)
@@ -115,6 +124,8 @@ class Injector:
             # Ctrl+C reaches the main thread; the worker's statement goes on
             _thread.interrupt_main()
             return
+        if self.mode == TERMINAL and kind == "sql":
+            raise InjectedTerminalFailure(point.label())
         raise error(point.label())
 
 
@@ -412,6 +423,14 @@ def kill_points(points: list[Point]) -> list[Point]:
         seen.add(point.key)
         chosen.append(point)
     return chosen
+
+
+def load_job_statements(points: list[Point]) -> list[Point]:
+    """The statements dlt's load jobs run in its worker threads, each batch and first statement.
+
+    A terminal failure there fails that job for good, and dlt aborts the package (TERMINAL).
+    """
+    return [p for p in first_and_batch_occurrences(points) if p.site.startswith("dlt-worker:")]
 
 
 def first_occurrences(points: list[Point]) -> list[Point]:

@@ -47,12 +47,14 @@ PARTIAL_TEXT = (
 def aborted_partial_text(source_name: str | None = None) -> str:
     """The partial-load advice when dlt aborted the package (a job failed terminally).
 
-    Nothing finishes that load: the runner put the position from before the sync back (keeping
-    the new one would skip the failed table's rows), so the rows the load already wrote can be
-    loaded again (B05). Worded to stay true once a later sync is refused instead of loading them
-    twice: it does not promise what the next sync does.
+    Nothing finishes that load, and no saved position is right for a plain sync afterwards: the
+    old one stores the rows the load wrote a second time, the new one skips the rows that failed.
+    The runner then stops plain syncs of the source until a full refresh (B05,
+    ``ingestion/aborted_load.py``). The text is stored in history, so it does not depend on
+    whether that stop was saved: it says when Dango stops plain syncs and what the full refresh
+    does.
     """
-    again = f"syncing '{source_name}' again" if source_name else "the next sync"
+    source = f"'{source_name}'" if source_name else "the source"
     refresh = (
         f"`dango sync {source_name} --full-refresh`"
         if source_name
@@ -60,13 +62,11 @@ def aborted_partial_text(source_name: str | None = None) -> str:
     )
     return (
         "Part of this load was written to the warehouse before another part failed for good, and "
-        "dlt does not retry it. Dango put back the saved position from before this sync so the "
-        "rows that failed are not skipped. That means the rows this load did write can be loaded "
-        "a second time: tables that add rows each sync (append) may then hold them twice. Fix "
-        f"the cause above before {again} (pause its schedule until then). The rows this load "
-        "wrote carry the load_id named above (column _dlt_load_id). If the source can still "
-        f"return its full history, {refresh} reloads every table cleanly instead (rows it no "
-        "longer returns are lost)."
+        "dlt does not retry it. The rows it wrote carry the load_id named above (column "
+        f"_dlt_load_id). Fix the cause above before the next sync of {source}. If a plain sync "
+        "would then store those rows twice or skip the rows that failed, Dango stops plain syncs "
+        f"of {source} and says why; {refresh} then reloads every table and lets plain syncs run "
+        "again (rows the source no longer returns are lost)."
     )
 
 

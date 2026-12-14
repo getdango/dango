@@ -1,8 +1,8 @@
 """tests/unit/test_aborted_partial_load_text.py
 
 B05: a load where one table's job fails terminally after another table's rows were committed. dlt
-aborts the package (it is never retried), Dango puts back the position from before the sync so the
-failed table's rows are not skipped, and the next sync loads the committed rows again. The failure
+aborts the package (it is never retried), and no saved position is right for a plain sync, so Dango
+stops plain syncs of the source until `--full-refresh` (`ingestion/aborted_load.py`). The failure
 text must say that, not "Run the same command again to finish it". Real dlt pipelines against a
 local DuckDB; the terminal failure is a CHECK constraint DuckDB enforces at load time.
 """
@@ -18,6 +18,7 @@ import pytest
 from dlt.load.exceptions import LoadClientJobFailed
 from dlt.pipeline.exceptions import PipelineStepFailed
 
+from dango.ingestion.aborted_load import ABORTED_LOAD_ERROR_TYPE
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from dango.utils.dlt_error_text import PARTIAL_TEXT, rewrite_dlt_advice
 from tests.factories.empty_guard_runs import METHODS, sync
@@ -87,7 +88,7 @@ def _failed_run(tmp_path: Path, method: str) -> tuple[DltPipelineRunner, Pipelin
 
 
 @pytest.mark.parametrize("method", METHODS)
-def test_an_aborted_partial_load_says_the_next_sync_loads_written_rows_again(
+def test_an_aborted_partial_load_says_plain_syncs_stop_until_a_full_refresh(
     tmp_path: Path, method: str
 ) -> None:
     runner, error = _failed_run(tmp_path, method)
@@ -96,22 +97,23 @@ def test_an_aborted_partial_load_says_the_next_sync_loads_written_rows_again(
 
     assert _OLD_ADVICE not in text
     assert "failed for good" in text
-    assert "the rows this load did write can be loaded a second time" in text
-    assert "append) may then hold them twice" in text
-    assert "Fix the cause above before syncing 'ev' again" in text
-    assert "`dango sync ev --full-refresh`" in text
+    assert "carry the load_id named above (column _dlt_load_id)" in text
+    assert "Fix the cause above before the next sync of 'ev'." in text
+    assert "Dango stops plain syncs of 'ev' and says why" in text
+    assert "`dango sync ev --full-refresh` then reloads every table" in text
     assert "Constraint Error" in text  # the cause stays
 
 
 @pytest.mark.parametrize("method", METHODS)
 def test_what_the_text_says_happens(tmp_path: Path, method: str) -> None:
-    """Pins today's behaviour behind the text: the next sync loads the committed rows again.
-
-    The B05 fix (a separate task) changes this, and then this test; the text stays true.
-    """
+    """The behaviour behind the text: the next plain sync is stopped (it would load table a's
+    committed rows again), and the full refresh the text names reloads it exactly."""
     runner, _error = _failed_run(tmp_path, method)
-    assert sync(runner, method, "ev", _source(6))["status"] == "success"
-    assert _ids(runner) == [1, 2, 3, 4, 4, 5, 5, 6]
+    refused = sync(runner, method, "ev", _source(6))
+    assert refused["status"] == "failed" and refused["error_type"] == ABORTED_LOAD_ERROR_TYPE
+    assert _ids(runner) == [1, 2, 3, 4, 5]
+    assert sync(runner, method, "ev", _source(6), full_refresh=True)["status"] == "success"
+    assert _ids(runner) == [1, 2, 3, 4, 5, 6]
 
 
 def test_a_partial_load_that_dlt_keeps_still_says_to_run_it_again() -> None:
@@ -135,14 +137,17 @@ def test_dlt_still_words_an_aborted_package_this_way() -> None:
 def test_without_a_source_name_the_command_has_a_placeholder() -> None:
     error = LoadClientJobFailed("123.4", "b.abc.insert_values.gz", "boom", RuntimeError("boom"))
     text = f"{error}\nWARNING: package `123.4` is partially loaded. Data in destination ..."
-    assert "`dango sync <source> --full-refresh`" in rewrite_dlt_advice(text)
+    rewritten = rewrite_dlt_advice(text)
+    assert "`dango sync <source> --full-refresh`" in rewritten
+    assert "before the next sync of the source." in rewritten
+    assert "Dango stops plain syncs of the source" in rewritten
 
 
 def test_a_failed_staged_refresh_never_gets_the_aborted_text() -> None:
-    """``kept=False``: the staged refresh discards its staging pipeline and restores no
-    position, so "Dango put back the saved position" would be false there."""
+    """``kept=False``: the staged refresh discards its staging pipeline and swaps nothing in, so
+    the aborted-load text (a stop on plain syncs) does not apply there."""
     error = LoadClientJobFailed("123.4", "b.abc.insert_values.gz", "boom", RuntimeError("boom"))
     text = f"{error}\nWARNING: package `123.4` is partially loaded. Data in destination ..."
     rewritten = rewrite_dlt_advice(text, "ev", kept=False)
-    assert "put back the saved position" not in rewritten
+    assert "Dango stops plain syncs" not in rewritten
     assert "failed for good" not in rewritten
