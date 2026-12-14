@@ -877,6 +877,14 @@ tests:
     - test_keepalive_prints_while_the_command_runs_and_keeps_its_exit_status
     - test_services_start_only_once_a_copy_the_client_gave_up_on_has_ended
     - test_the_spaces_restore_copies_have_no_time_cap
+    tests/unit/test_server_restore_marker.py:
+    - test_a_client_killed_after_the_file_copy_leaves_server_syncs_refused
+    - test_a_completed_restore_removes_its_marker
+    - test_a_completed_spaces_restore_removes_its_marker
+    - test_a_marker_that_cannot_be_written_stops_the_restore_before_anything_changes
+    - test_a_restore_that_fails_mid_copy_keeps_the_marker_and_says_syncs_are_refused
+    - test_a_spaces_restore_that_fails_mid_copy_keeps_the_marker
+    - test_the_marker_is_written_before_the_first_project_file_changes
     tests/unit/test_server_restore_vs_sync.py:
     - test_a_connection_dropped_between_steps_releases_the_locks
     - test_a_connection_dropped_during_the_copy_keeps_the_locks_until_the_copy_ends
