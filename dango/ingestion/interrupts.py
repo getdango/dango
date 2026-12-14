@@ -14,8 +14,10 @@ from __future__ import annotations
 import signal
 import sys
 import threading
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import duckdb
 from dlt.pipeline.exceptions import PipelineStepFailed
@@ -77,7 +79,35 @@ def reraise_current_if_interrupt() -> None:
         reraise_if_interrupt(error)
 
 
+# Warehouse write connections opened on the main thread (`_connect_with_lock_retry`). A Ctrl+C
+# reaches Python while DuckDB runs a statement, but DuckDB's own worker threads go on with it:
+# the next statement on that connection (a ROLLBACK, a DROP of a temp table, close()) then waits
+# until they have finished the whole interrupted statement (seen on Windows and macOS), and no Python signal
+# handler runs meanwhile, so a second Ctrl+C does not help. Telling DuckDB to stop first ends it.
+_stoppable: weakref.WeakSet[duckdb.DuckDBPyConnection] = weakref.WeakSet()
+
+
+def stop_with_interrupts(conn: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+    """Have an interrupt under :func:`sigterm_as_interrupt` also stop *conn*'s statement.
+
+    Only a connection opened on the main thread is kept (signal handlers run there); the set holds
+    it weakly, so a closed or dropped connection needs no unregistering. Returns *conn*.
+    """
+    if threading.current_thread() is threading.main_thread():
+        _stoppable.add(conn)
+    return conn
+
+
+def _stop_running_statements() -> None:
+    for conn in list(_stoppable):
+        try:
+            conn.interrupt()  # sets DuckDB's flag; also fine when nothing runs or it is closed
+        except Exception:
+            pass
+
+
 def _raise_keyboard_interrupt(signum: int, frame: object) -> None:
+    _stop_running_statements()
     raise KeyboardInterrupt
 
 
@@ -86,19 +116,25 @@ def sigterm_as_interrupt() -> Iterator[None]:
     """Make SIGTERM raise ``KeyboardInterrupt`` while the block runs, like Ctrl+C does.
 
     Without it a SIGTERM (stop, cancel, shutdown) ends the process on the spot and no cleanup
-    runs. Only the default disposition is replaced: a handler somebody else installed stays, and
-    off the main thread (where ``signal.signal`` is not allowed) nothing changes. On Windows a
-    SIGTERM sent to a process ends it without running a handler, so this has no effect there.
+    runs. Both SIGTERM and Ctrl+C (SIGINT) then also stop the DuckDB statement running on a
+    connection given to :func:`stop_with_interrupts`, before ``KeyboardInterrupt`` is raised.
+    Only the default dispositions are replaced (SIGTERM's ``SIG_DFL``, SIGINT's
+    ``default_int_handler``): a handler somebody else installed stays, and off the main thread
+    (where ``signal.signal`` is not allowed) nothing changes. On Windows a SIGTERM sent to a
+    process ends it without running a handler; Ctrl+C there runs the SIGINT handler.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = signal.getsignal(signal.SIGTERM)
-    if previous != signal.SIG_DFL:
-        yield
-        return
-    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    replaced: dict[int, Any] = {}
+    if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+        replaced[signal.SIGTERM] = signal.SIG_DFL
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        replaced[signal.SIGINT] = signal.default_int_handler
+    for signum in replaced:
+        signal.signal(signum, _raise_keyboard_interrupt)
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, previous in replaced.items():
+            signal.signal(signum, previous)
