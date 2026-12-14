@@ -21,6 +21,15 @@ machine-wide folder cannot be used (another project's, a link, unreadable), unle
 resource replaces its table or merges on a key, or the warehouse holds no position of the pipeline.
 A copy that fails is a refusal that says so.
 
+A staged ``--full-refresh`` writes no state row into the warehouse, so after it the project's
+position is not one the warehouse loaded until the next plain sync. The refresh therefore records,
+in the pipeline's own folder (``dango_full_refresh.json``: it goes with the folder when a restore
+moves it aside, a copy of the project takes it along), the ``_version_hash`` it saved and the
+warehouse's newest load of the dataset (`forget_full_refresh()` before the swap,
+`warehouse_mark()`, `record_full_refresh()` after the save). The project folder counts as current
+while it still holds that state and the warehouse loaded nothing after it; any other value (a link,
+garbage, another state or load) counts for nothing, so the check is the same as without a record.
+
 The copy is made in ``.dlt/pipelines.replacing-<pid>-<token>`` (``new/<name>``, checked against its
 original), the old folder is renamed to ``old/<name>`` beside it, the copy is renamed into place and
 the work folder is renamed to ``.dlt/pipelines.replaced-<stamp>-<token>`` (the kept old folder). An
@@ -52,16 +61,26 @@ from dango.ingestion.pipeline_home import (
     _has_waiting_package,
     _inside,
     _newest_position,
+    _schema_in,
     _warehouse,
     machine_pipelines_dir,
     operator_data_dir,
     project_pipelines_dir,
 )
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 
 logger = get_logger(__name__)
 
-__all__ = ["STALE_STATE_ERROR_TYPE", "StaleCheck", "check_saved_position"]
+__all__ = [
+    "FULL_REFRESH_RECORD",
+    "STALE_STATE_ERROR_TYPE",
+    "StaleCheck",
+    "check_saved_position",
+    "forget_full_refresh",
+    "record_full_refresh",
+    "warehouse_mark",
+]
 
 STALE_STATE_ERROR_TYPE = "sync_state_stale"
 
@@ -71,6 +90,10 @@ _REPLACED = "pipelines.replaced-"
 #: A machine-wide ``state.json`` larger than this is not read (never copied in). The project's own
 #: is read whatever its size: dlt reads it for the sync anyway.
 MAX_STATE_BYTES = 64 * 1024 * 1024
+
+#: In the pipeline's own folder: what the last staged full refresh saved (see the module docstring).
+FULL_REFRESH_RECORD = "dango_full_refresh.json"
+_MAX_RECORD_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -95,7 +118,11 @@ def _changed_after(machine_state: Path, project_state: Path) -> bool:
 
 def _state(folder: Path, limit: int | None = None) -> dict[str, Any] | None:
     """*folder*'s ``state.json`` when it is a regular file (at most *limit* bytes) holding a dict."""
-    path = folder / "state.json"
+    return _json_dict(folder / "state.json", limit)
+
+
+def _json_dict(path: Path, limit: int | None) -> dict[str, Any] | None:
+    """*path* when it is a regular file (never a link; at most *limit* bytes) holding a dict."""
     try:
         info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
@@ -141,6 +168,75 @@ def _newer_with_package(
     )
 
 
+def _newest_load(con: Any, dataset: str) -> str | None:
+    """The newest ``load_id`` in *dataset*'s ``_dlt_loads`` (any status); None when it has none.
+
+    Raises on a warehouse error.
+    """
+    schema = _schema_in(con, dataset)
+    if schema is None:
+        return None
+    found = con.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema = ? AND table_name = ?",
+        [schema, "_dlt_loads"],
+    ).fetchone()
+    if found is None:
+        return None
+    quoted = '"' + schema.replace('"', '""') + '"'
+    row = con.execute(
+        f"SELECT load_id FROM {quoted}._dlt_loads ORDER BY load_id DESC LIMIT 1"  # nosec B608
+    ).fetchone()
+    return str(row[0]) if row else None
+
+
+def warehouse_mark(con: Any, dataset: str) -> dict[str, Any] | None:
+    """What a staged full refresh records of the warehouse, read before its swap (it adds no
+    load): ``{"load": newest load id or None}``, or None when it cannot be read. Never raises."""
+    try:
+        return {"load": _newest_load(con, dataset)}
+    except Exception:
+        logger.warning("full_refresh_mark_unreadable", dataset=dataset, exc_info=True)
+        return None
+
+
+def forget_full_refresh(folder: Path) -> None:
+    """Remove *folder*'s full-refresh record (a link is removed, never followed). Best effort:
+    called before a refresh swaps, so a refresh that then fails to save never leaves an older
+    record beside the state it did not replace."""
+    with contextlib.suppress(OSError):
+        os.unlink(folder / FULL_REFRESH_RECORD)
+
+
+def record_full_refresh(folder: Path, mark: dict[str, Any] | None) -> None:
+    """Record that a staged full refresh saved *folder*'s current state (*mark*: `warehouse_mark()`
+    from before its swap; nothing is recorded without one). Never raises: without a record the
+    check only works as it did before (one more refresh may be asked for)."""
+    state = _state(folder)
+    version_hash = state.get("_version_hash") if state else None
+    if mark is None or not isinstance(version_hash, str) or not version_hash:
+        return
+    forget_full_refresh(folder)  # a link placed meanwhile is replaced, not written through
+    try:
+        write_text_atomic(folder / FULL_REFRESH_RECORD, json.dumps({"state": version_hash, **mark}))
+    except OSError:
+        logger.warning("full_refresh_record_not_written", folder=str(folder), exc_info=True)
+
+
+def _refreshed_and_untouched(con: Any, folder: Path, mine: dict[str, Any] | None) -> bool:
+    """True when a staged full refresh saved *mine* (the record names its ``_version_hash``) and
+    the warehouse has loaded nothing after it (its newest load is still the recorded one)."""
+    record = _json_dict(folder / FULL_REFRESH_RECORD, _MAX_RECORD_BYTES)
+    if record is None or mine is None or "load" not in record:
+        return False
+    recorded, load = record.get("state"), record["load"]
+    dataset = mine.get("dataset_name")
+    if not isinstance(recorded, str) or recorded != mine.get("_version_hash"):
+        return False
+    if (load is not None and not isinstance(load, str)) or not isinstance(dataset, str):
+        return False
+    return bool(dataset) and _newest_load(con, dataset) == load
+
+
 def _verdict(con: Any, folder: Path, machine: Path | None, name: str) -> str:
     """``keep``, ``machine`` (copy it in), ``neither`` (refuse) or ``unknown`` (no position).
 
@@ -150,8 +246,8 @@ def _verdict(con: Any, folder: Path, machine: Path | None, name: str) -> str:
     mine = _state(folder)
     theirs = _state(machine, MAX_STATE_BYTES) if machine is not None else None
     my_newest, their_newest = _newest_of(con, mine, name), _newest_of(con, theirs, name)
-    if _is_newest(mine, my_newest):
-        return "keep"
+    if _is_newest(mine, my_newest) or _refreshed_and_untouched(con, folder, mine):
+        return "keep"  # the record before the machine-wide one: a refresh wrote no state row
     if _is_newest(theirs, their_newest):
         return "machine"  # checked before the waiting-package rule: versions of two lines differ
     if _newer_with_package(mine, my_newest, folder):
@@ -267,7 +363,8 @@ def _unreadable_text(name: str, folder: Path, machine: Path) -> str:
         f"'{name}' was not synced: its saved sync position ({folder}) may be out of date, because "
         f"{machine} was changed after it (Dango before 1.0.15 keeps its positions there, for "
         f"example after a downgrade), and the warehouse could not be read to check which one it "
-        f"last loaded. Run the sync again when no other sync or tool is writing the warehouse."
+        f"last loaded, usually because another sync, a dbt run or a tool is writing it. This is "
+        f"temporary and nothing was changed: run the sync again once that has finished."
     )
 
 

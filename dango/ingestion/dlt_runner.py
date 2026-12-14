@@ -108,7 +108,13 @@ from dango.ingestion.staging_cleanup import (
     staged_refresh_content_refusal,
     staging_collision_refusals,
 )
-from dango.ingestion.stale_state import STALE_STATE_ERROR_TYPE, check_saved_position
+from dango.ingestion.stale_state import (
+    STALE_STATE_ERROR_TYPE,
+    check_saved_position,
+    forget_full_refresh,
+    record_full_refresh,
+    warehouse_mark,
+)
 from dango.ingestion.state_catch_up import StateNotCaughtUp, catch_up_state
 from dango.ingestion.status_codes import has_status_code
 from dango.ingestion.table_indexes import replace_table
@@ -4463,6 +4469,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
             # live: BEGIN TRANSACTION / COMMIT / ROLLBACK around this loop restores
             # every table to its exact pre-swap state on a mid-loop failure.
             console.print("  🔄 Swapping staged data into destination...")
+            # V3-1 (N1): this swap writes no state row, so the position saved below is recorded
+            # with the warehouse's newest load (`stale_state`); an older record goes first
+            forget_full_refresh(self._pipeline_dir(pipeline_name))
             db = _connect_with_lock_retry(
                 self.duckdb_path,
                 source_name,
@@ -4470,6 +4479,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 project_root=self.project_root,
             )
             try:
+                mark = warehouse_mark(db, dataset_name)  # no load can follow: this writes alone
                 db.execute("BEGIN TRANSACTION")
                 try:
                     # One of them may have been written while the staging load ran
@@ -4512,6 +4522,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
             if adopted:
                 # The tables are reloaded and the position matches them: plain syncs may run again
                 self._clear_aborted_load(pipeline_name, source_name)
+                if pipeline is not None:
+                    record_full_refresh(self._pipeline_dir(pipeline_name), mark)
 
             # Packages an earlier failed load left in the REAL pipeline
             # describe data this refresh just replaced, and the next plain sync would load them
