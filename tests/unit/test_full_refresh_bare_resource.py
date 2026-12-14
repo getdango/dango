@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import dlt
 import pytest
@@ -88,6 +89,21 @@ class TestBareResource:
         assert cursor(saved_sources(), NAME) == 5
         run(runner, method, events(6))
         assert table_ids(runner, "events") == upto(6)
+
+    def test_a_refresh_after_a_failed_load(self, tmp_path: Any, method: str) -> None:
+        """The failed load leaves a package with a newer state waiting; the refresh drops it, and the
+        next plain sync neither loads it nor moves its position back up to it."""
+        runner = DltPipelineRunner(tmp_path)
+        run(runner, method, events(4))
+        with (
+            patch.object(DltPipelineRunner, "_load_with_lock", side_effect=RuntimeError("lf")),
+            pytest.raises(RuntimeError, match="lf"),
+        ):
+            sync(runner, method, NAME, events(6))
+        run(runner, method, events(7), full_refresh=True)
+        assert cursor(saved_sources(), NAME) == 7
+        run(runner, method, events(8))
+        assert table_ids(runner, "events") == upto(8)
 
     def test_two_refreshes_in_a_row(self, tmp_path: Any, method: str) -> None:
         runner = DltPipelineRunner(tmp_path)
