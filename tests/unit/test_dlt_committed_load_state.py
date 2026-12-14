@@ -23,6 +23,7 @@ from dlt.destinations.insert_job_client import InsertValuesLoadJob
 import dango.ingestion.dlt_runner as runner_module
 from dango.config.models import DataSource, SourceType
 from dango.exceptions import SyncTimeoutError
+from dango.ingestion.aborted_load import ABORTED_LOAD_ERROR_TYPE, MARKER
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.empty_guard_runs import METHODS, ids, sync
@@ -261,7 +262,12 @@ class TestNotProvablyCommittedStillRestores:
     def test_one_job_fails_terminally_while_another_commits(
         self, tmp_path: Any, method: str
     ) -> None:
-        """Keeping the new state would skip the failed table's rows for good."""
+        """Keeping the new state would skip the failed table's rows for good.
+
+        dlt aborted the package after the events rows committed, so plain syncs are stopped
+        (B05, test_aborted_partial_load.py); deleting the stop, the way on it names without a full
+        refresh, reads the failed rows again.
+        """
         runner = seeded(tmp_path, method, extra=("other",))
         execute(runner, f'CREATE UNIQUE INDEX ux ON "raw_{NAME}"."other"(u)')
         with pytest.raises(Exception, match="failed terminally"):
@@ -269,6 +275,9 @@ class TestNotProvablyCommittedStillRestores:
         assert (cursor(), cursor("other")) == (3, 3)
 
         execute(runner, f"DROP INDEX raw_{NAME}.ux")
+        stopped = run(runner, method, source(5, extra=("other",)))
+        assert stopped["error_type"] == ABORTED_LOAD_ERROR_TYPE
+        (runner._pipeline_dir(NAME) / MARKER).unlink()
         assert run(runner, method, source(5, extra=("other",)))["status"] == "success"
         assert events(runner, "other") == upto(5)
 

@@ -255,6 +255,39 @@ def test_a_stop_that_cannot_be_saved_is_said(
     assert not _marker(project).exists()
     out = " ".join(capsys.readouterr().out.split())
     assert "could not be saved" in out and "dango sync ev --full-refresh" in out
+    assert "are stopped until" not in out  # nothing stops them: the record was not saved
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_no_state_backup_records_the_rows_as_missing(tmp_path: Path, method: str) -> None:
+    """Without a state backup nothing is put back, so the new state stays, past b's rows: recorded
+    even when the committed table rewrites its keys (a merge with a key)."""
+    project = _prepared(tmp_path, method, a_merge=True)
+    with patch.object(DltPipelineRunner, "_backup_dlt_state", return_value=None):
+        _failing_sync(project, method, 5, a_merge=True)
+    record = json.loads(_marker(project).read_text(encoding="utf-8"))
+    # a's merge step may not have run either (dlt runs it after the package's jobs)
+    assert record["reread"] is False and "b" in record["missing"] and record["doubled"] == []
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_an_error_after_the_abort_still_says_what_was_done(tmp_path: Path, method: str) -> None:
+    """Another error after dlt's (Metabase does not start again): dlt's is found in its context,
+    and the stop says the old position was put back."""
+    project = _prepared(tmp_path, method)
+    with (
+        patch(
+            "dango.platform.common.metabase_lifecycle.stop_metabase_for_writes", return_value=True
+        ),
+        patch(
+            "dango.platform.common.metabase_lifecycle.start_metabase_after_writes",
+            side_effect=RuntimeError("docker gone"),
+        ),
+        pytest.raises(RuntimeError, match="docker gone"),
+    ):
+        _sync(project, method, 5, bad=True)
+    record = json.loads(_marker(project).read_text(encoding="utf-8"))
+    assert record["reread"] is True and record["doubled"] == ["a"]
 
 
 # --- what is recorded -------------------------------------------------------------------------
