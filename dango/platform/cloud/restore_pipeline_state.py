@@ -1,14 +1,18 @@
 """dango/platform/cloud/restore_pipeline_state.py
 
 What a restore does about dlt's local pipeline state: reset it (local restore, and the server's
-shell steps) and warn (all restores).
+shell steps) and warn (all restores). Also the server's unfinished-restore marker: written before a
+server restore changes the first project file, removed after its last step, read by every sync
+(refused while it exists) and by ``dango remote status``.
 """
 
 from __future__ import annotations
 
+import json
 import shlex
 import time
 from pathlib import Path
+from typing import Any
 
 from dango.platform.cloud.backup_restore import AS_SERVICE_USER, PIPELINE_STATE_DIR, WAREHOUSE_FILE
 
@@ -157,3 +161,72 @@ def pipeline_state_moved_cmd(staging: str, project_dir: str, stamp: str) -> str:
         f' for k in {kept} {kept}-*; do if [ -e "$k" ] || [ -L "$k" ]; then exit 0; fi; done;'
         " exit 1"
     )
+
+
+def _marker_path(project_dir: str) -> str:
+    from dango.utils.restore_marker import MARKER
+
+    return f"{project_dir}/{MARKER}"
+
+
+def restore_marker_cmd(project_dir: str, archive: str, safety: str | None) -> str:
+    """Server shell step writing the unfinished-restore marker (``"server": true``).
+
+    Written as the service user (who owns the project tree, so root never writes through a link
+    planted there), to a temporary file renamed into place: a full disk or a kill leaves either
+    no marker or the whole one. Run it after the services are stopped and before the first
+    project file changes; a failure stops the restore with nothing changed.
+    """
+    marker = _marker_path(project_dir)
+    content = json.dumps({"archive": archive, "safety": safety, "pipelines": [], "server": True})
+    script = (
+        'umask 022 && mkdir -p "$1" && t=$(mktemp "$2.XXXXXX") && '
+        '{ printf "%s" "$3" > "$t" && mv -f "$t" "$2"; } || { rm -f "$t"; exit 1; }'
+    )
+    state_dir = marker.rsplit("/", 1)[0]
+    return (
+        f"{AS_SERVICE_USER} sh -c {shlex.quote(script)} sh "
+        f"{shlex.quote(state_dir)} {shlex.quote(marker)} {shlex.quote(content)}"
+    )
+
+
+def clear_restore_marker_cmd(project_dir: str) -> str:
+    """Server shell step removing the marker, after the restore's last step succeeded."""
+    return f"{AS_SERVICE_USER} rm -f {shlex.quote(_marker_path(project_dir))}"
+
+
+def marker_left_warning(project_dir: str) -> str:
+    """Warning of a restore that completed but could not remove its marker."""
+    return (
+        "The restore completed, but its unfinished-restore marker could not be removed, so syncs "
+        f"on the server are refused until it is deleted: {_marker_path(project_dir)}"
+    )
+
+
+def server_restore_notice(ssh: Any, project_dir: str) -> str | None:
+    """What an unfinished server restore means (``None`` when its marker is not there).
+
+    Read over SSH as the service user. The answer counts only when it starts with
+    :data:`_MARKER_FOUND` (the marker exists); a marker that cannot be read or parsed still counts.
+    """
+    from dango.utils.restore_marker import server_restore_text
+
+    path = _marker_path(project_dir)
+    marker = shlex.quote(path)
+    result = ssh.exec_command(
+        f"if [ -e {marker} ] || [ -L {marker} ]; then echo {_MARKER_FOUND};"
+        f" {AS_SERVICE_USER} cat {marker}; fi"
+    )
+    stdout = result.stdout if isinstance(result.stdout, str) else ""
+    found, _, text = stdout.partition("\n")
+    if found.strip() != _MARKER_FOUND:
+        return None
+    try:
+        content = json.loads(text)
+    except ValueError:
+        content = {}
+    return server_restore_text(content if isinstance(content, dict) else {}, path)
+
+
+#: First line of :func:`server_restore_notice`'s answer when the marker exists.
+_MARKER_FOUND = "DANGO-RESTORE-UNFINISHED"

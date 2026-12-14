@@ -4,8 +4,11 @@ The marker of a local restore that has not finished: while it exists, no source 
 
 ``dango backup restore`` writes it before it changes anything in a project whose warehouse it
 replaces, and removes it once the warehouse and dlt's sync state agree again.  A restore that is
-killed cannot clean up, so the marker stays and the next sync is refused.  Local code: runs on
-Windows, macOS and Linux.
+killed cannot clean up, so the marker stays and the next sync is refused.  A server restore
+(``dango remote rollback``, ``dango remote backup restore``, migrate) writes the same file with
+``"server": true`` before its first project file changes and removes it after its last step
+(``platform/cloud/restore_pipeline_state.restore_marker_cmd``); the refusal then names the
+commands run from the user's computer.  Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -60,6 +63,8 @@ def unfinished_restore_refusal(project_root: Path) -> str | None:
     content = read_marker(project_root)
     if content is None:
         return None
+    if content.get("server") is True:
+        return server_restore_text(content, str(project_root / MARKER))
     archive = content.get("archive")
     if isinstance(archive, str) and archive:
         # A Windows path cannot contain '"', so double quotes are always enough there.
@@ -75,4 +80,24 @@ def unfinished_restore_refusal(project_root: Path) -> str | None:
         "before the unfinished restore. If no backup is left, delete "
         f"{MARKER} to sync anyway; rows loaded since the backup may then be missing or loaded "
         "twice."
+    )
+
+
+def server_restore_text(content: dict[str, Any], marker_path: str) -> str:
+    """What a server marker's *content* means: why syncs there are refused and the way out."""
+    archive = content.get("archive")
+    safety = content.get("safety")
+    source = f" (from {archive})" if isinstance(archive, str) and archive else ""
+    back = (
+        f", or put the server back as it was before it: `dango remote rollback --backup {safety}`"
+        if isinstance(safety, str) and safety
+        else ""
+    )
+    return (
+        f"A restore of this server{source} did not finish, so the warehouse, the saved sync "
+        "positions, the uploaded files and the dashboards may not match, and a sync could skip, "
+        "duplicate or remove rows. Syncs on the server are refused until a restore completes. "
+        f"From your computer, run that restore again{back}. To sync anyway, delete "
+        f"{marker_path} on the server; rows loaded since the backup may then be missing or "
+        "loaded twice."
     )
