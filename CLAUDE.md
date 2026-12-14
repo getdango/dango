@@ -337,6 +337,17 @@ Imports flow downward only. Same-level imports are allowed if non-circular. See 
 
 DuckDB allows only one writer process at a time. All write operations are serialized through `DbtLock` in `utils/dbt_lock.py` (file-based lock at `.dango/state/dbt.lock`). Concurrent reads during writes are allowed. See `ARCHITECTURE.md` §5.
 
+### Live-Data Safety Rule
+
+Never change live data until its replacement is ready. Build the new copy beside the old one, check it, then swap. A failure or kill at any step must leave the old data intact and either finish the swap or refuse the next sync with a documented recovery.
+
+Before marking such a change ready:
+
+- Kill or interrupt the code at every step of the new write sequence and show rows exact afterwards.
+- Try odd or hostile values for every file the code reads back (garbage, huge, symlink, unreadable, older format, hand-made) so the user is never trapped.
+- Run the shared-state cases (two sources sharing a pipeline_name or dataset, upgrade from 1.0.14, restore, undo, catch-up, staged refresh).
+- Make every user-facing sentence true in both the local and the server (`DLT_DATA_DIR`) layout.
+
 ### Monolithic Files
 
 These files exceed 500 lines (counts are approximate; `scripts/doc_counts.py` prints current values, and a test fails if one drifts more than 10%). One has planned refactoring; the rest are exempt (stable MVP code).
