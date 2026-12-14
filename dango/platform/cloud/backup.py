@@ -64,8 +64,11 @@ from dango.platform.cloud.compose_helper import (
 )
 from dango.platform.cloud.restore_pipeline_state import (
     DUPLICATE_ROWS_WARNING,
+    clear_restore_marker_cmd,
+    marker_left_warning,
     pipeline_state_moved_cmd,
     put_back_pipeline_state_cmd,
+    restore_marker_cmd,
     set_aside_pipeline_state_cmd,
 )
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
@@ -507,7 +510,8 @@ class RestoreFailedError(CloudProvisioningError):
     before), or when that cannot be known, the duplicate-rows warning.  *still_running*: the
     client stopped waiting for a server command that may still be running, so the site was left
     stopped (*guard_armed*: the restart guard will start it); *waited*: it waited for such a
-    command to end before it started the site.
+    command to end before it started the site. *syncs_refused*: the restore's unfinished-restore
+    marker stays on the server, so its syncs are refused until a restore completes.
     """
 
     def __init__(
@@ -520,6 +524,7 @@ class RestoreFailedError(CloudProvisioningError):
         still_running: bool = False,
         waited: bool = False,
         guard_armed: bool = True,
+        syncs_refused: bool = False,
     ) -> None:
         self.safety_path = safety_path
         lead = str(cause).strip() or type(cause).__name__
@@ -557,6 +562,11 @@ class RestoreFailedError(CloudProvisioningError):
             notes.append(
                 "The dlt sync state is moved aside when the warehouse is replaced. "
                 f"{DUPLICATE_ROWS_WARNING}"
+            )
+        if syncs_refused:
+            notes.append(
+                "Syncs on the server are refused until a restore completes (run this restore "
+                "again, or roll back as above); `dango remote status` shows this."
             )
         super().__init__(" ".join(notes))
 
@@ -1298,6 +1308,13 @@ def restore_from_archive(
                     )
             # The old notebooks/ is renamed into a directory no runner can reach, not deleted.
             kept_dir = make_private_dir(ssh, "dango-restore-kept", service_write=True)
+            # Before the first project file changes: syncs are refused until the last step is
+            # done, so a client that dies part-way never leaves a half-restored site syncing.
+            _run_checked(
+                ssh,
+                restore_marker_cmd(PROJECT_DIR, archive_path, safety_path),
+                step="restore_files",
+            )
             # Project files are written as the service user, which owns the project tree.
             copies_started = True
             _run_checked(ssh, hand_staging_to_service_user_cmd(staging), step="restore_files")
@@ -1387,6 +1404,8 @@ def restore_from_archive(
 
             runner_reapply.reapply(ssh, warnings)
             _notify(on_progress, "fix_ownership", "done")
+            if not ssh.exec_command(clear_restore_marker_cmd(PROJECT_DIR)).success:
+                warnings.append(marker_left_warning(PROJECT_DIR))
         except BaseException as exc:
             # Only a step that answered (an exit status) is over on the server; after a timeout,
             # a lost connection or Ctrl-C its command may still be running there.
@@ -1426,6 +1445,7 @@ def restore_from_archive(
                     still_running=leave_stopped,
                     waited=waited and not leave_stopped,
                     guard_armed=guard.armed,
+                    syncs_refused=True,  # its marker was written before the first copy
                 )
                 if isinstance(exc, Exception):
                     raise failure from exc

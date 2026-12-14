@@ -107,6 +107,7 @@ def remote_status(ctx: click.Context) -> None:
     from dango.cli.commands import backup_notices
     from dango.exceptions import CloudSSHError
     from dango.platform.cloud.provisioning import SIZE_TIERS
+    from dango.platform.cloud.restore_pipeline_state import server_restore_notice
     from dango.platform.cloud.server_status import (
         check_latest_pypi_version,
         client_version_warning,
@@ -139,6 +140,7 @@ def remote_status(ctx: click.Context) -> None:
             s.name == "dango-web" and s.status in ("inactive", "failed") for s in status.services
         )
         work_pending = site_stopped and guard_pending(ssh)
+        restore_notice = server_restore_notice(ssh, REMOTE_PROJECT_DIR)
     except CloudSSHError as exc:
         console.print(f"[red]Error:[/red] Could not read server status: {escape(str(exc))}")
         raise SystemExit(1) from exc
@@ -194,6 +196,8 @@ def remote_status(ctx: click.Context) -> None:
             )
         else:
             console.print("Start it with: dango remote repair")
+    if restore_notice:
+        console.print(f"[red]Restore not finished:[/red] {escape(restore_notice)}")
 
     # --- Resources ---
     resource_lines = []
