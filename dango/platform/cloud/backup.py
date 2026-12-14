@@ -72,6 +72,7 @@ from dango.platform.cloud.restore_pipeline_state import (
     pipeline_state_moved_cmd,
     put_back_pipeline_state_cmd,
     restore_marker_cmd,
+    rollback_advice,
     rollback_target,
     set_aside_pipeline_state_cmd,
 )
@@ -499,17 +500,16 @@ def _restore_stopped(
     *,
     partly_applied: bool,
     syncs_refused: bool = False,
+    latest: str | None = None,
 ) -> ServiceGuardFiredError:
     """The stop error of a restore, naming its safety backup (plain `rollback` never picks one).
 
     *syncs_refused*: it stopped after its unfinished-restore marker was written, which stays.
+    *latest*: this run's own safety backup (see `restore_marker.rollback_advice`).
     """
     extra = exc.extra
     if safety_path:
-        extra = (
-            f"{extra} Your data from before the restore is kept in {safety_path}; "
-            f"`dango remote rollback --backup {safety_path}` puts it back."
-        ).strip()
+        extra = f"{extra} {rollback_advice(safety_path, latest)}".strip()
     if syncs_refused:
         extra = f"{extra} {SYNCS_REFUSED_NOTE}".strip()
     return ServiceGuardFiredError(extra, partly_applied=partly_applied or exc.partly_applied)
@@ -538,6 +538,7 @@ class RestoreFailedError(CloudProvisioningError):
         waited: bool = False,
         guard_armed: bool = True,
         syncs_refused: bool = False,
+        latest: str | None = None,
     ) -> None:
         self.safety_path = safety_path
         lead = str(cause).strip() or type(cause).__name__
@@ -547,10 +548,7 @@ class RestoreFailedError(CloudProvisioningError):
             + (", so it is only partly applied." if partly_applied else "; some may be restored."),
         ]
         if safety_path:
-            notes.append(
-                f"Your data from before the restore is kept in {safety_path}; "
-                f"`dango remote rollback --backup {safety_path}` puts it back."
-            )
+            notes.append(rollback_advice(safety_path, latest))
         else:
             notes.append("No safety backup was made before this restore.")
         if still_running:
@@ -1281,7 +1279,9 @@ def restore_from_archive(
             guard.disarm()  # only once the services were started here
         _remove_leftovers(ssh, [staging])
         if isinstance(exc, ServiceGuardFiredError):
-            raise _restore_stopped(exc, safety_path, partly_applied=False) from None
+            raise _restore_stopped(
+                exc, safety_path, partly_applied=False, latest=this_safety
+            ) from None
         raise
 
     # Every copy command holds a shared lock on staging while it runs, so a copy the client stopped
@@ -1450,7 +1450,11 @@ def restore_from_archive(
                     _logger.warning("runner_permissions_not_reapplied", detail=note)
             if isinstance(exc, ServiceGuardFiredError):
                 raise _restore_stopped(
-                    exc, safety_path, partly_applied=files_copied, syncs_refused=copies_started
+                    exc,
+                    safety_path,
+                    partly_applied=files_copied,
+                    syncs_refused=copies_started,
+                    latest=this_safety,
                 ) from None
             if copies_started:
                 # Files may have changed: say how to get back, and what the moved dlt state means.
@@ -1466,6 +1470,7 @@ def restore_from_archive(
                     waited=waited and not leave_stopped,
                     guard_armed=guard.armed,
                     syncs_refused=True,  # its marker was written before the first copy
+                    latest=this_safety,
                 )
                 if isinstance(exc, Exception):
                     raise failure from exc

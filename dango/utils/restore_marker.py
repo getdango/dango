@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import tempfile
 from pathlib import Path
@@ -86,21 +87,75 @@ def unfinished_restore_refusal(project_root: Path) -> str | None:
     )
 
 
+_BACKUP_PATH = re.compile(r"/[A-Za-z0-9._/-]*/backups/[A-Za-z0-9._/-]+\.tar\.gz")
+
+
+def backup_path_ok(path: object) -> bool:
+    """True for a path that may be printed inside a command: an absolute ``…/backups/….tar.gz``
+    of plain characters, no ``..``. A server marker is written on the server, so its values are
+    data, never trusted as commands."""
+    return (
+        isinstance(path, str) and bool(_BACKUP_PATH.fullmatch(path)) and ".." not in path.split("/")
+    )
+
+
+def _as_data(value: str) -> str:
+    """*value* shown as data: quoted, control characters escaped."""
+    return shlex.quote(value.encode("unicode_escape").decode("ascii"))
+
+
+def rollback_advice(safety: str | None, latest: str | None = None) -> str:
+    """The way back after a failed or stopped server restore.
+
+    *safety* is named as a command only when :func:`backup_path_ok`; any other value is shown
+    quoted, as data. *latest* (this run's own backup, when an earlier unfinished restore's is
+    named) is offered for the case where that earlier restore did complete and only its marker
+    was left.
+    """
+    if not safety:
+        return ""
+    if not backup_path_ok(safety):
+        return (
+            "The restore marker names an unexpected backup path, shown here only as data: "
+            f"{_as_data(safety)}. List the backups with `dango remote backup list`."
+        )
+    q = shlex.quote(safety)
+    text = (
+        f"Your data from before the restore is kept in {q}; "
+        f"`dango remote rollback --backup {q}` puts it back."
+    )
+    if latest and latest != safety and backup_path_ok(latest):
+        ql = shlex.quote(latest)
+        text += (
+            f" That is the backup from before an earlier restore that did not finish; this "
+            f"run's own, {ql}, holds the server as that restore left it. If that restore did "
+            f"complete (only its marker was left), use {ql} instead."
+        )
+    return text
+
+
 def server_restore_text(content: dict[str, Any], marker_path: str) -> str:
     """What a server marker's *content* means: why syncs there are refused and the way out."""
     archive = content.get("archive")
     safety = content.get("safety")
-    source = f" (from {archive})" if isinstance(archive, str) and archive else ""
-    back = (
-        f", or put the server back as it was before it: `dango remote rollback --backup {safety}`"
-        if isinstance(safety, str) and safety
-        else ""
-    )
+    source = f" (from {_as_data(archive)})" if isinstance(archive, str) and archive else ""
+    back = ""
+    if backup_path_ok(safety):
+        back = (
+            ", or put the server back as it was before it: "
+            f"`dango remote rollback --backup {shlex.quote(str(safety))}`"
+        )
+    unexpected = ""
+    if isinstance(safety, str) and safety and not backup_path_ok(safety):
+        unexpected = (
+            " The marker names an unexpected backup path, shown here only as data: "
+            f"{_as_data(safety)}."
+        )
     return (
         f"A restore of this server{source} did not finish, so the warehouse, the saved sync "
         "positions, the uploaded files and the dashboards may not match, and a sync could skip, "
         "duplicate or remove rows. Syncs on the server are refused until a restore completes. "
-        f"From your computer, run that restore again{back}. To sync anyway, delete "
+        f"From your computer, run that restore again{back}.{unexpected} To sync anyway, delete "
         f"{marker_path} on the server; rows loaded since the backup may then be missing or "
         "loaded twice."
     )

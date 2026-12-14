@@ -1251,6 +1251,7 @@ def _restore_from_spaces(
     copies_started = False
     has_warehouse = False
     nothing_stopped = False
+    earlier: dict[str, Any] | None = None  # an earlier unfinished restore's marker
     try:
         try:
             _stop_services()
@@ -1423,7 +1424,10 @@ def _restore_from_spaces(
                 not (staging / WAREHOUSE_FILE).exists()
                 or any((PROJECT_DIR / ".dlt").glob(f"pipelines.pre-restore-{stamp}*"))
             )
-            raise RestoreFailedError(exc, None, duplicates=state_moved, syncs_refused=True) from exc
+            # No safety backup here: the one an earlier unfinished restore recorded is named.
+            raise RestoreFailedError(
+                exc, rollback_target(earlier, None), duplicates=state_moved, syncs_refused=True
+            ) from exc
         raise
     finally:
         for leftover in (staging, private_dir, kept_dir):

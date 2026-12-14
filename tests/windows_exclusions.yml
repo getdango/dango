@@ -881,17 +881,22 @@ tests:
     - test_a_client_killed_after_the_file_copy_leaves_server_syncs_refused
     - test_a_completed_restore_removes_its_marker
     - test_a_completed_spaces_restore_removes_its_marker
-    - test_a_first_restore_names_its_own_safety_backup
-    - test_a_marker_that_cannot_be_written_says_so_and_that_nothing_changed
     - test_a_marker_that_cannot_be_written_stops_the_restore_before_anything_changes
+    - test_a_restore_that_fails_mid_copy_keeps_the_marker_and_says_syncs_are_refused
+    - test_a_spaces_restore_that_fails_mid_copy_keeps_the_marker
+    - test_the_marker_is_written_before_the_first_project_file_changes
+    tests/unit/test_server_restore_marker_review.py:
+    - test_a_first_restore_names_its_own_safety_backup
+    - test_a_guard_stop_before_the_safety_backup_names_the_earlier_one
+    - test_a_hostile_earlier_backup_path_is_not_carried_into_the_next_restore
+    - test_a_marker_read_that_raises_does_not_stop_the_restore
+    - test_a_marker_that_cannot_be_written_says_so_and_that_nothing_changed
     - test_a_marker_write_that_fails_leaves_no_marker_and_no_temporary_file
     - test_a_restore_stopped_by_the_guard_after_its_copy_says_syncs_are_refused
     - test_a_restore_stopped_by_the_guard_before_its_copy_does_not
-    - test_a_restore_that_fails_mid_copy_keeps_the_marker_and_says_syncs_are_refused
     - test_a_second_failed_restore_keeps_naming_the_backup_from_before_the_first
     - test_a_spaces_restore_after_an_unfinished_one_keeps_its_safety_backup
-    - test_a_spaces_restore_that_fails_mid_copy_keeps_the_marker
-    - test_the_marker_is_written_before_the_first_project_file_changes
+    - test_a_spaces_restore_after_an_unfinished_one_names_its_backup_in_the_error
     tests/unit/test_server_restore_vs_sync.py:
     - test_a_connection_dropped_between_steps_releases_the_locks
     - test_a_connection_dropped_during_the_copy_keeps_the_locks_until_the_copy_ends

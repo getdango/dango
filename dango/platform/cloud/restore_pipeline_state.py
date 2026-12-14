@@ -203,6 +203,21 @@ def clear_restore_marker_cmd(project_dir: str) -> str:
     return f"{AS_SERVICE_USER} rm -f {shlex.quote(_marker_path(project_dir))}"
 
 
+def backup_path_ok(path: object) -> bool:
+    """True for a path that may be printed inside a command: an absolute ``…/backups/….tar.gz``
+    of plain characters. The marker is written on the server, so its value is not trusted."""
+    from dango.utils.restore_marker import backup_path_ok as ok
+
+    return ok(path)
+
+
+def rollback_advice(safety: str | None, latest: str | None = None) -> str:
+    """The way back a failed or stopped restore names (see `restore_marker.rollback_advice`)."""
+    from dango.utils.restore_marker import rollback_advice as advice
+
+    return advice(safety, latest)
+
+
 def rollback_target(earlier: dict[str, Any] | None, this_run: str | None) -> str | None:
     """The safety backup a restore's way out names (M1 of the #933 review).
 
@@ -212,7 +227,7 @@ def rollback_target(earlier: dict[str, Any] | None, this_run: str | None) -> str
     run's.
     """
     first = (earlier or {}).get("safety")
-    return first if isinstance(first, str) and first else this_run
+    return first if backup_path_ok(first) else this_run
 
 
 def marker_write_failed(error: BaseException) -> str:
