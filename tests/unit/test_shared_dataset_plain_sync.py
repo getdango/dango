@@ -83,7 +83,7 @@ def refused_plain(dataset: str, who: str, advice: str, tables: str = "events") -
 REMOVED_B = "the pipeline 'b', which no configured source uses (for example a removed source)"
 
 
-def unclaimed(can_move: bool) -> str:
+def unclaimed(can_move: bool, root: Path) -> str:
     keep = (
         "To keep them where they are, give 'a' a dataset_name of its own, then run "
         "`dango sync a --full-refresh` so its history is loaded there. Otherwise copy"
@@ -92,7 +92,7 @@ def unclaimed(can_move: bool) -> str:
     )
     return (
         f"{keep} the rows you want to keep into another schema, then delete the folder "
-        f"{pipelines_dir() / 'b'} (only that pipeline's saved state: its rows stay in the "
+        f"{pipelines_dir(root) / 'b'} (only that pipeline's saved state: its rows stay in the "
         "warehouse) and run this again. If that pipeline was an earlier name of 'a', its rows are "
         "its own: delete the folder and run this again."
     )
@@ -105,7 +105,7 @@ class TestAReplaceLoadIntoAnotherSourcesTable:
         dataset = shared_by(method)
         ok(sync(root, b, {"events": THEIRS}))
         ok(sync(root, a, {"mine": [7]}, disposition="replace"))  # a has saved state to put back
-        state = (pipelines_dir() / "a" / "state.json").read_bytes()
+        state = (pipelines_dir(root) / "a" / "state.json").read_bytes()
 
         summary = sync(root, a, {"events": MINE, "mine": [8]}, disposition="replace")
 
@@ -116,8 +116,8 @@ class TestAReplaceLoadIntoAnotherSourcesTable:
         )
         assert error_of(summary, "a") == refused_plain(dataset, "source 'b'", advice)
         assert rows(root, dataset) == {"events": THEIRS, "mine": [7]}
-        assert (pipelines_dir() / "a" / "state.json").read_bytes() == state
-        assert not list((pipelines_dir() / "a").glob("normalize/**/*.insert_values*"))
+        assert (pipelines_dir(root) / "a" / "state.json").read_bytes() == state
+        assert not list((pipelines_dir(root) / "a").glob("normalize/**/*.insert_values*"))
 
     def test_the_other_source_is_refused_too(self, tmp_path: Path) -> None:
         root, a, b = pair(tmp_path)
@@ -232,7 +232,7 @@ class TestARemovedSourcesRows:
         summary = sync(root, a, {"events": MINE}, disposition="replace")
 
         assert error_of(summary, "a") == refused_plain(
-            dataset, REMOVED_B, unclaimed(method == NATIVE)
+            dataset, REMOVED_B, unclaimed(method == NATIVE, root)
         )
         assert rows(root, dataset) == {"events": THEIRS}
 
@@ -251,7 +251,7 @@ class TestARemovedSourcesRows:
         assert error_of(summary, "a") == (
             f"Source 'a' was not fully refreshed: {REMOVED_B} loaded rows into the table(s) "
             f"events of the dataset {dataset}. A full refresh drops or empties them and reloads "
-            f"the rows of 'a' only. No data was dropped or loaded. {unclaimed(method == NATIVE)}"
+            f"the rows of 'a' only. No data was dropped or loaded. {unclaimed(method == NATIVE, root)}"
         )
         assert rows(root, dataset) == {"events": MINE + THEIRS}
 
@@ -262,7 +262,7 @@ class TestARemovedSourcesRows:
         ok(sync(root, b, {"orders": THEIRS}))
         ok(sync(root, a, {"events": MINE}))
         remove_b(tmp_path)
-        shutil.rmtree(pipelines_dir() / "a")  # a now counts every table there as its own
+        shutil.rmtree(pipelines_dir(root) / "a")  # a now counts every table there as its own
 
         summary = sync(root, a, {"events": MINE}, full_refresh=True, allow_empty_replace=True)
 
@@ -288,7 +288,7 @@ class TestARemovedSourcesRows:
         remove_b(tmp_path)
         assert sync(root, a, {"events": MINE}, full_refresh=True)["failed_count"] == 1
 
-        shutil.rmtree(pipelines_dir() / "b")  # the advice's last step
+        shutil.rmtree(pipelines_dir(root) / "b")  # the advice's last step
 
         ok(sync(root, a, {"events": [1, 2, 3, 4]}, full_refresh=True))
         assert rows(root, "shared") == {"events": [1, 2, 3, 4]}
@@ -331,9 +331,9 @@ class TestWhichPipelinesCount:
 
     def test_not_another_projects_pipeline_or_a_state_backup(self, tmp_path: Path) -> None:
         root = self._b_loaded(tmp_path)
-        backup = pipelines_dir() / "b_backup_20260101_000000"
-        shutil.copytree(pipelines_dir() / "b", backup)
-        state = pipelines_dir() / "b" / "state.json"
+        backup = pipelines_dir(root) / "b_backup_20260101_000000"
+        shutil.copytree(pipelines_dir(root) / "b", backup)
+        state = pipelines_dir(root) / "b" / "state.json"
         data = json.loads(state.read_text(encoding="utf-8"))
         data["_local"]["initial_cwd"] = str(tmp_path)  # made in another folder
         state.write_text(json.dumps(data), encoding="utf-8")

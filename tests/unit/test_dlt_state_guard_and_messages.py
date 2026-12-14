@@ -28,6 +28,7 @@ from tests.factories.dlt_state_projects import (
     plant_orphan_state,
     project,
     run_sync,
+    share_machine_folder,
     write_sources,
 )
 from tests.factories.empty_guard_runs import METHODS
@@ -40,7 +41,10 @@ KEPT_LINE = "Kept the local sync state for 'ev': it was created in another folde
 
 @pytest.fixture(autouse=True)
 def _throwaway_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """One state folder shared by every project (an operator's DLT_DATA_DIR, as 1.0.14 locally):
+    the only layout where another project's folder can be reached at all."""
     isolate_home(monkeypatch, tmp_path / "home")
+    share_machine_folder(monkeypatch, tmp_path / "home")
 
 
 def upto(n: int) -> list[int]:

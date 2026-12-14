@@ -3,6 +3,7 @@
 Generic runner for all dlt verified sources + custom CSV/REST API sources.
 """
 
+import contextlib
 import importlib
 import logging as _logging
 import os
@@ -10,7 +11,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -58,6 +59,7 @@ from dango.ingestion.interrupts import (
     sigterm_as_interrupt,
     stop_with_interrupts,
 )
+from dango.ingestion.missing_state import missing_state_refusal
 from dango.ingestion.moved_source import moved_source_refusal
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
@@ -68,6 +70,13 @@ from dango.ingestion.pipeline_claims import (
     shared_pipeline_notes,
     shared_pipeline_refusal,
     staging_pipeline_refusal,
+)
+from dango.ingestion.pipeline_home import (
+    MISSING_STATE_ERROR_TYPE,
+    adopt_machine_state,
+    machine_pipelines_dir,
+    owns_pipeline_dir,
+    project_pipelines_dir,
 )
 from dango.ingestion.possible_duplicates import (
     WarningNotSaved,
@@ -367,11 +376,14 @@ def _warehouse_destination(duckdb_path: Path) -> Any:
     )
 
 
-def _dlt_pipelines_dir() -> Path:
-    """Directory dlt keeps pipeline working dirs in (honours ``DLT_DATA_DIR``)."""
-    from dlt.common.pipeline import get_dlt_pipelines_dir
+def _dlt_pipelines_dir(project_root: Path) -> Path:
+    """Where the pipeline folders of *project_root* live: ``<project>/.dlt/pipelines``.
 
-    return Path(get_dlt_pipelines_dir())
+    An operator's ``DLT_DATA_DIR`` wins (the server sets ``<project>/.dlt``); see
+    `pipeline_home.py`. Every ``dlt.pipeline()`` of a sync passes this as ``pipelines_dir``. The
+    project is required: dlt's machine-wide folder is never this project's (1.0.14 kept it there).
+    """
+    return project_pipelines_dir(project_root)
 
 
 def _waiting_storages(pipeline: Any) -> tuple[Any, Any]:
@@ -458,12 +470,13 @@ def _backup_stamp() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
-def _checked_pipeline_dir(pipeline_name: str) -> Path:
-    """Working dir of *pipeline_name*; ``ValueError`` if it is not a single path component."""
+def _checked_pipeline_dir(pipeline_name: str, project_root: Path) -> Path:
+    """Working dir of *pipeline_name* (in *project_root*'s pipelines dir); ``ValueError`` if it is
+    not a single path component."""
     from dango.utils.safe_names import contained_child, reject_backup_shaped_name
 
     reject_backup_shaped_name(pipeline_name, "pipeline name")
-    return contained_child(_dlt_pipelines_dir(), pipeline_name, "pipeline name")
+    return contained_child(_dlt_pipelines_dir(project_root), pipeline_name, "pipeline name")
 
 
 def _package_sort_key(package_dir: Path) -> tuple[float, str]:
@@ -689,7 +702,7 @@ class DltPipelineRunner:
             self.project_root,
             source_name,
             pipeline_name,
-            saved_dataset(pipeline_name),
+            saved_dataset(self.project_root, pipeline_name),
             dlt_dataset_name(dataset_name),
             self.sources_of_this_sync,
             lambda: self.duckdb_path,
@@ -705,6 +718,83 @@ class DltPipelineRunner:
             self.project_root, source_name, self.sources_of_this_sync
         ):
             console.print(f"  [yellow]⚠️  {escape(note)}[/yellow]")
+
+    def _project_pipelines_dir(self) -> Path:
+        """This project's pipelines dir, made the first time with copies of its 1.0.14 folders.
+
+        Raises ``OSError`` when that copy fails (then nothing may sync: it would start from no state).
+        """
+        copied = adopt_machine_state(self.project_root)
+        if copied:
+            console.print(
+                f"  [dim]Copied this project's saved sync state ({escape(', '.join(copied))}) "
+                f"from {escape(str(machine_pipelines_dir()))} into .dlt/pipelines; the old "
+                f"folders are left as they were and no longer used by this project[/dim]"
+            )
+        return _dlt_pipelines_dir(self.project_root)
+
+    @contextlib.contextmanager
+    def _in_project_root(self) -> Iterator[None]:
+        """Run the block in the project root: dlt records it as the creator of a new pipeline folder."""
+        original_cwd = os.getcwd()
+        os.chdir(self.project_root)
+        try:
+            yield
+        finally:
+            os.chdir(original_cwd)
+
+    def _pipeline_dir(self, pipeline_name: str) -> Path:
+        """Working dir of *pipeline_name* in this project (``ValueError``: unsafe name)."""
+        return _checked_pipeline_dir(pipeline_name, self.project_root)
+
+    def _missing_state_refusal(
+        self,
+        source_config: DataSource,
+        pipeline_name: str,
+        source: Any,
+        uses_replace_mode: bool,
+        full_refresh: bool,
+    ) -> dict[str, Any] | None:
+        """Failed result when a plain sync would start from no saved state beside existing data."""
+        if full_refresh:
+            return None
+        refusal = missing_state_refusal(
+            self.project_root,
+            source_config,
+            pipeline_name,
+            self.duckdb_path,
+            source,
+            uses_replace_mode,
+        )
+        if refusal is None:
+            return None
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {
+            "status": "failed",
+            "source": source_config.name,
+            "error": refusal,
+            "error_type": MISSING_STATE_ERROR_TYPE,
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
+
+    def _foreign_state_refusal(self, source_name: str, pipeline_name: str) -> dict[str, Any] | None:
+        """Failed result when a full refresh would delete or rewrite another project's state folder.
+
+        Only possible with an operator's ``DLT_DATA_DIR`` outside the project: a folder in the
+        project's own pipelines dir is always this project's.
+        """
+        folder = self._pipeline_dir(pipeline_name)
+        if not folder.exists() or owns_pipeline_dir(folder, self.project_root):
+            return None
+        refusal = (
+            f"Source '{source_name}' was not fully refreshed: its saved sync state ({folder}) was "
+            f"not created in this project folder, so Dango does not delete or rewrite it. Use a "
+            f"DLT_DATA_DIR of this project's own (for example {self.project_root / '.dlt'}), or "
+            f"remove that folder yourself if no other project uses it."
+        )
+        console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+        return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
 
     def _load_credentials(self):
         """
@@ -1542,9 +1632,16 @@ class DltPipelineRunner:
             # Determine dataset name (use custom or default to raw_{source_name})
             dataset_name = config.dataset_name or f"raw_{source_name}"
 
-            # Create pipeline with DuckDB destination
+            # Create pipeline with DuckDB destination, in this project's pipelines dir
             pipeline_name = config.pipeline_name or source_name
-            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
+            pipelines_dir = self._project_pipelines_dir()
+            refused_state = self._missing_state_refusal(
+                source_config, pipeline_name, source, uses_replace_mode, full_refresh
+            )
+            if refused_state is not None:
+                return refused_state
+            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing.
+            # After the adoption above, so a 1.0.14 position's dataset is read too
             if not full_refresh and (
                 refused := self._moved_source_refusal(source_name, pipeline_name, dataset_name)
             ):
@@ -1553,6 +1650,7 @@ class DltPipelineRunner:
                 pipeline_name=pipeline_name,
                 destination=_warehouse_destination(self.duckdb_path),
                 dataset_name=dataset_name,
+                pipelines_dir=str(pipelines_dir),
             )
         finally:
             # Always restore original working directory
@@ -1562,6 +1660,7 @@ class DltPipelineRunner:
         # any of a pipeline another source shares
         if full_refresh and (
             refused := self._shared_pipeline_refusal(source_name, pipeline_name)
+            or self._foreign_state_refusal(source_name, pipeline_name)
             or self._unreloaded_refusal(pipeline, source, source_name)
         ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
@@ -1581,11 +1680,13 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
         if finished:
-            pipeline = dlt.pipeline(
-                pipeline_name=pipeline_name,
-                destination=_warehouse_destination(self.duckdb_path),
-                dataset_name=dataset_name,
-            )
+            with self._in_project_root():
+                pipeline = dlt.pipeline(
+                    pipeline_name=pipeline_name,
+                    destination=_warehouse_destination(self.duckdb_path),
+                    dataset_name=dataset_name,
+                    pipelines_dir=str(pipelines_dir),
+                )
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
@@ -1648,11 +1749,13 @@ class DltPipelineRunner:
                 # (confirmed via live testing on a scratch project). A fresh
                 # dlt.pipeline() call bootstraps a clean directory exactly like it
                 # would for a pipeline_name that has never been synced before.
-                pipeline = dlt.pipeline(
-                    pipeline_name=pipeline_name,
-                    destination=_warehouse_destination(self.duckdb_path),
-                    dataset_name=dataset_name,
-                )
+                with self._in_project_root():  # so its folder names this project
+                    pipeline = dlt.pipeline(
+                        pipeline_name=pipeline_name,
+                        destination=_warehouse_destination(self.duckdb_path),
+                        dataset_name=dataset_name,
+                        pipelines_dir=str(pipelines_dir),
+                    )
                 try:
                     put_back_resource_state(pipeline, kept_state)
                 except Exception:
@@ -1994,7 +2097,7 @@ class DltPipelineRunner:
         the pipeline object again after a finished one. Folders without ``undo.json`` stay.
         """
         finished = False
-        for backup in interrupted_undos(_checked_pipeline_dir(pipeline_name).parent, pipeline_name):
+        for backup in interrupted_undos(self._pipeline_dir(pipeline_name).parent, pipeline_name):
             console.print(
                 f"  [dim]Finishing an undo an earlier sync did not complete ({backup.name})[/dim]"
             )
@@ -2278,8 +2381,15 @@ class DltPipelineRunner:
             # Single-resource sources → raw (simple governance)
             dataset_name = self._get_dataset_name(source_config, source_type, metadata)
 
-            # Create pipeline with DuckDB destination
-            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
+            # Create pipeline with DuckDB destination, in this project's pipelines dir
+            pipelines_dir = self._project_pipelines_dir()
+            refused_state = self._missing_state_refusal(
+                source_config, source_name, source, uses_replace_mode, full_refresh
+            )
+            if refused_state is not None:
+                return refused_state
+            # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing.
+            # After the adoption above, so a 1.0.14 position's dataset is read too
             if not full_refresh and (
                 refused := self._moved_source_refusal(source_name, source_name, dataset_name)
             ):
@@ -2288,6 +2398,7 @@ class DltPipelineRunner:
                 pipeline_name=source_name,
                 destination=_warehouse_destination(self.duckdb_path),
                 dataset_name=dataset_name,
+                pipelines_dir=str(pipelines_dir),
             )
         finally:
             # Always restore original working directory
@@ -2297,6 +2408,7 @@ class DltPipelineRunner:
         # any of a pipeline another source shares (the pipeline is named after the source)
         if full_refresh and (
             refused := self._shared_pipeline_refusal(source_name, source_name)
+            or self._foreign_state_refusal(source_name, source_name)
             or self._unreloaded_refusal(pipeline, source, source_name)
         ):
             return {**refused, "uses_replace_mode": uses_replace_mode}
@@ -2316,11 +2428,13 @@ class DltPipelineRunner:
                 "uses_replace_mode": uses_replace_mode,
             }
         if finished:
-            pipeline = dlt.pipeline(
-                pipeline_name=source_name,
-                destination=_warehouse_destination(self.duckdb_path),
-                dataset_name=dataset_name,
-            )
+            with self._in_project_root():
+                pipeline = dlt.pipeline(
+                    pipeline_name=source_name,
+                    destination=_warehouse_destination(self.duckdb_path),
+                    dataset_name=dataset_name,
+                    pipelines_dir=str(pipelines_dir),
+                )
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)
@@ -2386,11 +2500,13 @@ class DltPipelineRunner:
                 # (confirmed via live testing on a scratch project). A fresh
                 # dlt.pipeline() call bootstraps a clean directory exactly like it
                 # would for a pipeline_name that has never been synced before.
-                pipeline = dlt.pipeline(
-                    pipeline_name=source_name,
-                    destination=_warehouse_destination(self.duckdb_path),
-                    dataset_name=dataset_name,
-                )
+                with self._in_project_root():  # so its folder names this project
+                    pipeline = dlt.pipeline(
+                        pipeline_name=source_name,
+                        destination=_warehouse_destination(self.duckdb_path),
+                        dataset_name=dataset_name,
+                        pipelines_dir=str(pipelines_dir),
+                    )
                 try:
                     put_back_resource_state(pipeline, kept_state)
                 except Exception:
@@ -4026,11 +4142,14 @@ Need help? Visit: https://github.com/getdango/dango/issues
         _enable_load_package_cleanup()
         # dlt's defaults here: this pipeline loads into its own schema, and the swap below
         # moves the tables into the live schema in one transaction
-        staging_pipeline = dlt.pipeline(
-            pipeline_name=staging_pipeline_name,
-            destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
-            dataset_name=staging_dataset_name,
-        )
+        # Made from the project root, like the real pipeline, so its folder names this project
+        with self._in_project_root():
+            staging_pipeline = dlt.pipeline(
+                pipeline_name=staging_pipeline_name,
+                destination=dlt.destinations.duckdb(credentials=str(self.duckdb_path)),
+                dataset_name=staging_dataset_name,
+                pipelines_dir=str(_dlt_pipelines_dir(self.project_root)),
+            )
 
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
@@ -4247,6 +4366,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
         self, source_name: str, schemas: list[str], staging_pipeline: str
     ) -> str | None:
         """Why the staged full refresh must not use (and drop) *schemas* and *staging_pipeline*."""
+        folder = self._pipeline_dir(staging_pipeline)
         refusal = staged_refresh_claim_refusal(
             self.project_root, source_name, schemas, self.sources_of_this_sync
         ) or staging_pipeline_refusal(
@@ -4254,11 +4374,20 @@ Need help? Visit: https://github.com/getdango/dango/issues
             source_name,
             staging_pipeline,
             schemas[0],
-            _checked_pipeline_dir(staging_pipeline),
+            folder,
             self.sources_of_this_sync,
         )
         if refusal is not None:
             return refusal
+        if folder.exists() and not owns_pipeline_dir(folder, self.project_root):
+            # Only with an operator's DLT_DATA_DIR outside the project: another project with a
+            # source of this name has a staging folder of the same name and dataset
+            return (
+                f"Source '{source_name}' was not fully refreshed: the staging pipeline folder "
+                f"{folder} was not created in this project folder, so Dango does not delete it. "
+                f"Remove it yourself if no other project is refreshing '{source_name}', or use a "
+                f"DLT_DATA_DIR of this project's own."
+            )
         db = _connect_with_lock_retry(
             self.duckdb_path,
             source_name,
@@ -4314,7 +4443,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
         """
         Backup dlt pipeline state before running.
 
-        dlt stores state in <DLT_DATA_DIR or ~/.dlt>/pipelines/{pipeline_name}/. Only
+        dlt stores state in this project's pipelines dir (`_dlt_pipelines_dir`). Only
         state.json and schemas/ are copied (no extracted/loaded row data), mode 0700.
 
         Args:
@@ -4325,7 +4454,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
         """
         import shutil
 
-        pipeline_state_dir = _checked_pipeline_dir(pipeline_name)
+        pipeline_state_dir = self._pipeline_dir(pipeline_name)
 
         if not pipeline_state_dir.exists():
             # No state to backup (first run)
@@ -4375,13 +4504,14 @@ Need help? Visit: https://github.com/getdango/dango/issues
         replaced. ``strict=False`` is for cleanup after a run: it only warns.
 
         pipeline_name must be a single path component (checked by
-        ``_checked_pipeline_dir``; ``ValueError`` otherwise). See
+        ``_checked_pipeline_dir``; ``ValueError`` otherwise). Callers prove first that the
+        folder is this project's (`_foreign_state_refusal`, `_staged_refresh_refusal`). See
         _backup_dlt_state above, which performs filesystem operations
         (shutil.copytree) on this exact path with these exact inputs.
         """
         import shutil
 
-        pipeline_state_dir = _checked_pipeline_dir(pipeline_name)
+        pipeline_state_dir = self._pipeline_dir(pipeline_name)
 
         if not pipeline_state_dir.exists():
             return

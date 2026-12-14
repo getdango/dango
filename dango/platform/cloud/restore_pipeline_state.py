@@ -47,12 +47,16 @@ def set_aside_pipeline_state(
     names: list[str],
     extra_root: Path | None = None,
     journal: list[tuple[Path, Path]] | None = None,
+    project_root: Path | None = None,
+    kept_foreign: list[Path] | None = None,
 ) -> list[Path]:
     """Move the local dlt state of pipelines *names* aside, next to themselves.
 
-    dlt keeps it in ``<DLT_DATA_DIR or ~>/.dlt/pipelines/<name>``, a directory shared by
-    every project on the machine, so only these pipelines are touched (links are renamed,
-    never followed).  A restored warehouse older than that state would otherwise never
+    Dango keeps it in the project's ``.dlt/pipelines/<name>`` (pass that as *extra_root*); with
+    ``DLT_DATA_DIR`` set, in ``$DLT_DATA_DIR/pipelines/<name>`` too, which may be shared by other
+    projects, so only these pipelines are touched (links are renamed, never followed). dlt's
+    machine-wide folder, where Dango 1.0.14 kept state, is never touched without ``DLT_DATA_DIR``:
+    it is no longer this project's.  A restored warehouse older than that state would otherwise never
     reload the rows loaded in between.  Dango does not rebuild the state from the
     warehouse, so the next sync starts from the beginning and append-type sources can load
     duplicate rows (:data:`DUPLICATE_ROWS_WARNING`).  The target is
@@ -61,10 +65,22 @@ def set_aside_pipeline_state(
     service keeps its state in the project's ``.dlt/pipelines``, whatever the caller's
     environment).  Each ``(old, new)`` pair is added to *journal* before its rename, so a caller
     interrupted here can still tell what moved.  Returns the new locations.
-    """
-    from dango.ingestion.dlt_runner import _dlt_pipelines_dir
 
-    roots = [_dlt_pipelines_dir()]
+    A folder under a root outside the project (an operator's ``DLT_DATA_DIR`` shared by several
+    projects) is moved only when `owns_pipeline_dir` proves it is this project's (*project_root*,
+    by default the project *extra_root* belongs to); another project's is left in place and added
+    to *kept_foreign*: moving it would make that project's next sync start over.
+    """
+    from dango.ingestion.pipeline_home import (
+        machine_pipelines_dir,
+        operator_data_dir,
+        owns_pipeline_dir,
+    )
+
+    if project_root is None and extra_root is not None:
+        project_root = extra_root.parent.parent
+
+    roots = [machine_pipelines_dir()] if operator_data_dir() else []
     if extra_root is not None and extra_root not in roots:
         roots.append(extra_root)
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -75,6 +91,12 @@ def set_aside_pipeline_state(
                 continue
             live = root / name
             if not (live.exists() or live.is_symlink()):
+                continue
+            if root != extra_root and not (
+                project_root is not None and owns_pipeline_dir(live, project_root)
+            ):
+                if kept_foreign is not None:
+                    kept_foreign.append(live)
                 continue
             kept = root / f"{name}.pre-restore-{stamp}"
             n = 0

@@ -55,10 +55,12 @@ class Writer:
     tables: frozenset[str]  # case-folded, dlt's own `_dlt_*` tables left out
 
 
-def _pipelines_dir() -> Path:
-    from dlt.common.pipeline import get_dlt_pipelines_dir
+def _pipelines_dir(project_root: Path) -> Path:
+    """This project's pipeline folders (`pipeline_home.project_pipelines_dir`), never dlt's
+    machine-wide folder: 1.0.14's copies there are stale or another project's."""
+    from dango.ingestion.pipeline_home import project_pipelines_dir
 
-    return Path(get_dlt_pipelines_dir())
+    return project_pipelines_dir(project_root)
 
 
 def _schema_tables(folder: Path) -> frozenset[str]:
@@ -73,12 +75,13 @@ def _schema_tables(folder: Path) -> frozenset[str]:
     return frozenset(tables)
 
 
-def saved_dataset(pipeline_name: str) -> tuple[str | None, frozenset[str]]:
-    """The dataset the local state of *pipeline_name* names (None: none or unreadable), and the
-    tables its local schema lists. Read it before `dlt.pipeline()`, which may rewrite the state."""
+def saved_dataset(project_root: Path, pipeline_name: str) -> tuple[str | None, frozenset[str]]:
+    """The dataset the local state of *pipeline_name* in *project_root* names (None: none or
+    unreadable), and the tables its local schema lists. Read it before `dlt.pipeline()`, which may
+    rewrite the state, and after `pipeline_home.adopt_machine_state()`."""
     if not pipeline_name or Path(pipeline_name).name != pipeline_name:
         return None, frozenset()
-    folder = _pipelines_dir() / pipeline_name
+    folder = _pipelines_dir(project_root) / pipeline_name
     try:
         configured = json.loads((folder / "state.json").read_text(encoding="utf-8"))["dataset_name"]
     except Exception:
@@ -122,7 +125,7 @@ def local_writers(
     skip = {name.casefold() for name in own if name}
     configured_names = {name.casefold() for name in configured if name}
     try:
-        folders = sorted(_pipelines_dir().iterdir())
+        folders = sorted(_pipelines_dir(project_root).iterdir())
     except OSError:
         return []
     found = []

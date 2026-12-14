@@ -57,7 +57,7 @@ def test_orphaned_sources_lose_their_pipeline_dir_and_configured_ones_keep_their
 
     result = db_clean(root, monkeypatch)
     assert result.exit_code == 0, result.output
-    assert pipeline_dirs() == ["kept"]
+    assert pipeline_dirs(root) == ["kept"]
     assert result.output.count("Cleared the local sync state") == 1
 
     assert run_sync(root, "native", "kept", 8)["status"] == "success"
@@ -71,7 +71,7 @@ def test_the_pipeline_name_override_is_found_in_the_warehouse_state(
     run_sync(root, "native", "a", 5, native={"pipeline_name": "custom"})
     orphan(root, "a")
     db_clean(root, monkeypatch)
-    assert pipeline_dirs() == []
+    assert pipeline_dirs(root) == []
 
 
 def test_a_pipeline_name_a_configured_source_still_uses_stays(
@@ -84,7 +84,7 @@ def test_a_pipeline_name_a_configured_source_still_uses_stays(
         run_sync(root, "native", name, 5, native={"pipeline_name": "shared"})
     orphan(root, "a")
     db_clean(root, monkeypatch)
-    assert pipeline_dirs() == ["shared"]
+    assert pipeline_dirs(root) == ["shared"]
     assert run_sync(root, "native", "b", 8, native={"pipeline_name": "shared"})["status"] == (
         "success"
     )
@@ -97,7 +97,7 @@ def test_nothing_is_dropped_when_no_raw_table_is_orphaned(
     root = project(tmp_path, "p1", entry("kept"))
     run_sync(root, "native", "kept", 5)
     assert db_clean(root, monkeypatch).exit_code == 0
-    assert pipeline_dirs() == ["kept"]
+    assert pipeline_dirs(root) == ["kept"]
 
 
 def test_a_removed_source_whose_pipeline_dir_is_already_gone_is_fine(
@@ -108,7 +108,7 @@ def test_a_removed_source_whose_pipeline_dir_is_already_gone_is_fine(
     remove_source(root, "gone", force=True)
     import shutil
 
-    shutil.rmtree(pipelines_dir() / "gone")
+    shutil.rmtree(pipelines_dir(root) / "gone")
     result = db_clean(root, monkeypatch)
     assert result.exit_code == 0, result.output
     assert "Cleared the local sync state" not in result.output
@@ -120,7 +120,7 @@ def test_a_name_that_leaves_the_pipelines_dir_is_never_followed(
     """The names come from the warehouse state table: a hostile one must not reach another folder."""
     root = project(tmp_path, "p1", entry("kept"))
     run_sync(root, "native", "kept", 5)
-    outside = pipelines_dir().parent / "outside"
+    outside = pipelines_dir(root).parent / "outside"
     outside.mkdir(parents=True)
     (outside / "state.json").write_text("{}", encoding="utf-8")
     con = duckdb.connect(str(root / "data" / "warehouse.duckdb"))
@@ -148,7 +148,7 @@ def test_a_failed_removal_of_the_dir_does_not_fail_the_clean(
     with patch("shutil.rmtree", side_effect=OSError("busy")):
         result = db_clean(root, monkeypatch)
     assert result.exit_code == 0, result.output
-    assert pipeline_dirs() == ["gone"]
+    assert pipeline_dirs(root) == ["gone"]
 
 
 def test_the_server_pipelines_dir_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -305,7 +305,7 @@ class TestSourceInspectStateCommand:
         mock_config = _make_config([src])
 
         if cache_exists:
-            cache_dir = fake_home / ".dlt" / "pipelines" / "test_src"
+            cache_dir = tmp_path / ".dlt" / "pipelines" / "test_src"  # the project's own
             cache_dir.mkdir(parents=True)
 
         # No warehouse at all — we only care about the local-cache report here.

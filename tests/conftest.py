@@ -162,6 +162,20 @@ def _isolate_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.
 
 
 @pytest.fixture
+def machine_wide_dlt_state(monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep dlt state in one folder under the test's HOME (``DLT_DATA_DIR``), as 1.0.14 did locally.
+
+    For tests of runner behaviour that does not depend on where the state lives and that read it
+    with ``dlt.attach(name)``. Each project's own ``.dlt/pipelines`` (the default) is covered by
+    ``test_per_project_sync_state.py`` and the failure-injection suites. Request it after any fixture
+    that changes HOME.
+    """
+    data_dir = Path(os.environ["HOME"]) / ".dlt"
+    monkeypatch.setenv("DLT_DATA_DIR", str(data_dir))
+    return data_dir
+
+
+@pytest.fixture
 def fresh_dlt_runtime(monkeypatch: pytest.MonkeyPatch):
     """Give a test the dlt runtime of a fresh process: no run context, telemetry not started.
 

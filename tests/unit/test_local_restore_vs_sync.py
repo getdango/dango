@@ -63,8 +63,8 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _untouched(project: Path) -> None:
     assert rows(project) == list(range(1, NEWER + 1))
     assert (project / "notebooks" / "a.py").read_text(encoding="utf-8") == "newer"
-    assert (pipelines_dir() / NAME / "state.json").is_file()
-    assert not list(pipelines_dir().glob(f"{NAME}.pre-restore-*"))
+    assert (pipelines_dir(project) / NAME / "state.json").is_file()
+    assert not list(pipelines_dir(project).glob(f"{NAME}.pre-restore-*"))
     assert not (project / MARKER).exists()
     assert not list((project / ".dango" / "backups").glob("*"))
 
@@ -108,7 +108,7 @@ def test_a_restore_during_a_sync_changes_nothing_and_no_row_is_skipped(project: 
     assert (project / "notebooks" / "a.py").read_text(encoding="utf-8") == "newer"
     assert not (project / MARKER).exists()
     assert not list((project / ".dango" / "backups").glob("*"))
-    assert not list(pipelines_dir().glob(f"{NAME}.pre-restore-*"))
+    assert not list(pipelines_dir(project).glob(f"{NAME}.pre-restore-*"))
     assert summary["success_sources"] == [NAME], summary
     assert rows(project) == list(range(1, NEWER + 4))
     assert sync(project, NEWER + 3)["status"] == "success"

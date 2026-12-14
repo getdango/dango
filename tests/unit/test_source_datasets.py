@@ -117,7 +117,7 @@ def test_source_remove_keeps_the_sync_state_while_data_sits_in_a_rewritten_schem
 
     remove_source(root, "b", force=True)
 
-    assert pipeline_dirs() == ["b"]
+    assert pipeline_dirs(root) == ["b"]
 
 
 def test_the_table_mapping_gives_a_shared_schema_to_every_table_when_one_source_lists_none() -> (
