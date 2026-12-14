@@ -134,6 +134,7 @@ class FakeServer:
     fire_before: Callable[[str], bool] | None = None
     metabase_volume: str = ""  # host path of the Metabase volume ("" = none found)
     metabase_data: str = "live"  # "restored" once a restore copied the backup's H2 into it
+    restore_unfinished: bool = False  # the unfinished-restore marker (N5) is on the server
     dbt_runs: int = 0  # dbt run commands that ran (each writes the warehouse)
     _counter: int = 0
     _order: list[str] = field(default_factory=list)
@@ -194,6 +195,9 @@ class FakeServer:
         for pattern in self.fail_patterns:
             if pattern in cmd:
                 return self._fail("injected failure")
+        if "restore_incomplete.json" in cmd:  # the unfinished-restore marker's write or removal
+            self.restore_unfinished = "rm -f" not in cmd or "mktemp" in cmd
+            return self._ok()
         guarded = re.match(r"if \[ -e \S*-fired-(\w+) \]; then echo (\S+); exit \d+; fi; ", cmd)
         if guarded:  # the marker check inside the same command as the change it guards
             if guarded.group(1) in self.fired:
