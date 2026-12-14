@@ -694,6 +694,7 @@ class DltPipelineRunner:
         source_name: str,
         pipeline_name: str,
         dataset_name: str,
+        source: Any = None,
     ) -> dict[str, Any] | None:
         """Failed result when a plain sync would leave a moved source's history in a shared dataset.
 
@@ -707,11 +708,20 @@ class DltPipelineRunner:
             dlt_dataset_name(dataset_name),
             self.sources_of_this_sync,
             lambda: self.duckdb_path,
+            self._dlt_schema_name(source),
         )
         if refusal is None:
             return None
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
+
+    @staticmethod
+    def _dlt_schema_name(source: Any) -> str | None:
+        """The dlt schema a source loads into; None for a bare resource (dlt names that schema
+        after the pipeline, not the resource)."""
+        from dlt.extract.source import DltSource
+
+        return source.schema.name if isinstance(source, DltSource) else None
 
     def _note_shared_pipeline(self, source_name: str) -> None:
         """Print the `dango validate` warning when another source shares this pipeline (no refusal)."""
@@ -1644,7 +1654,9 @@ class DltPipelineRunner:
             # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing.
             # After the adoption above, so a 1.0.14 position's dataset is read too
             if not full_refresh and (
-                refused := self._moved_source_refusal(source_name, pipeline_name, dataset_name)
+                refused := self._moved_source_refusal(
+                    source_name, pipeline_name, dataset_name, source
+                )
             ):
                 return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
@@ -2399,7 +2411,9 @@ class DltPipelineRunner:
             # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing.
             # After the adoption above, so a 1.0.14 position's dataset is read too
             if not full_refresh and (
-                refused := self._moved_source_refusal(source_name, source_name, dataset_name)
+                refused := self._moved_source_refusal(
+                    source_name, source_name, dataset_name, source
+                )
             ):
                 return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(

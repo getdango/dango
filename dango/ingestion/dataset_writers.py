@@ -38,6 +38,7 @@ __all__ = [
     "loaded_writers",
     "local_writers",
     "saved_dataset",
+    "saved_incremental_tables",
 ]
 
 # `_backup_dlt_state()` copies state.json and schemas/ into `<pipeline>_backup_<stamp>`
@@ -89,6 +90,44 @@ def saved_dataset(project_root: Path, pipeline_name: str) -> tuple[str | None, f
     if not isinstance(configured, str) or not configured:
         return None, frozenset()
     return configured, _schema_tables(folder)
+
+
+def saved_incremental_tables(
+    project_root: Path, pipeline_name: str, schema_name: str | None = None, shared: bool = False
+) -> frozenset[str]:
+    """Top-level tables (case-folded) of the dlt source *schema_name* (None: every schema of the
+    folder) that a plain sync of a moved source would not fully reload: a table that is not
+    `replace`, when *shared* (the old dataset is shared: its rows there are the only copy, saved
+    position or not); otherwise an `scd2` table, or an append/merge table of a schema with any saved
+    state in state.json (a cursor of the resource, the parent resource or the source: a source
+    without saved state re-extracts every row each run). Empty when unreadable."""
+    if not pipeline_name or Path(pipeline_name).name != pipeline_name:
+        return frozenset()
+    folder = _pipelines_dir(project_root) / pipeline_name
+    try:
+        saved = json.loads((folder / "state.json").read_text(encoding="utf-8")).get("sources")
+    except Exception:
+        saved = None
+    sources = saved if isinstance(saved, dict) else {}
+    found: set[str] = set()
+    for path in sorted((folder / "schemas").glob("*.schema.json")):
+        try:
+            schema = json.loads(path.read_text(encoding="utf-8"))
+            listed = schema.get("tables") or {}
+        except Exception:
+            continue
+        name = str(schema.get("name") or path.name.removesuffix(".schema.json"))
+        if schema_name is not None and name != schema_name:
+            continue
+        has_state = bool(sources.get(name))
+        for table_name, table in listed.items():
+            if str(table_name).startswith("_dlt") or not isinstance(table, dict):
+                continue
+            if table.get("parent") or table.get("write_disposition") in (None, "replace", "skip"):
+                continue
+            if shared or has_state or table.get("x-merge-strategy") == "scd2":
+                found.add(str(table_name).casefold())
+    return frozenset(found)
 
 
 def _local_writer(

@@ -4,7 +4,11 @@ A13: a source whose `dataset_name` changed keeps its saved position, so its next
 new rows into the new dataset, and the rows it loaded so far stay in the old one. When that old
 dataset is shared, a replace or full refresh of the other source would then remove them: the only
 copy of that history. `moved_source_refusal()` refuses that plain sync until the source's
-`--full-refresh` has loaded its history into the new dataset. Local code: runs on Windows, macOS and
+`--full-refresh` has loaded its history into the new dataset. The same holds when the old dataset
+is not shared (OOS-1 of PR-919): the new dataset would silently lack the history. A source with
+no table that continues from a saved position (replace tables, or append/merge without a cursor) is
+never refused: its plain sync reloads every row. Only the tables of the run's own dlt source schema
+count (`schema_name`): another source on the same pipeline name has its own. Local code: runs on Windows, macOS and
 Linux.
 """
 
@@ -18,9 +22,15 @@ import duckdb
 from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource
 from dango.config.source_datasets import dlt_dataset_name, pipeline_name_of, schemas_of
-from dango.ingestion.dataset_writers import Writer, loaded_writers, local_writers
+from dango.ingestion.dataset_writers import (
+    Writer,
+    loaded_writers,
+    local_writers,
+    saved_incremental_tables,
+)
 from dango.ingestion.interrupts import reraise_if_interrupt
 from dango.logging import get_logger
+from dango.validation import quote_identifier
 
 logger = get_logger(__name__)
 
@@ -35,6 +45,7 @@ def moved_source_refusal(
     dataset: str,
     given: Iterable[DataSource],
     warehouse: Callable[[], Path],
+    schema_name: str | None = None,
 ) -> str | None:
     """Why a plain sync of a source whose dataset changed must wait for its full refresh (None: it may).
 
@@ -74,9 +85,21 @@ def moved_source_refusal(
         }
     )
     own = (source_name, pipeline_name)
-    if not sharers and not local_writers(
-        project_root, old, own, [name for other in everyone if (name := pipeline_name_of(other))]
-    ):
+    shared = bool(sharers) or bool(
+        local_writers(
+            project_root,
+            old,
+            own,
+            [name for other in everyone if (name := pipeline_name_of(other))],
+        )
+    )
+    # A replace-only source reloads every row into the new dataset: nothing is left behind. In a
+    # shared dataset the old rows are the only copy, so any non-replace table counts; otherwise
+    # a table counts when the source saved a position
+    incremental = tables & saved_incremental_tables(
+        project_root, pipeline_name, schema_name, shared
+    )
+    if not incremental:
         return None
     if not warehouse().exists():
         return None
@@ -88,6 +111,17 @@ def moved_source_refusal(
             loaded, present = loaded_writers(
                 [mine], old, lambda sql, params: conn.execute(sql, params).fetchall()
             )
+            if schema_name is not None and "_dlt_version" in present:
+                # tables of the same names may be another source's: dlt records each schema it
+                # loaded into a dataset
+                table = f"{quote_identifier(old)}._dlt_version"
+                # identifier quoted by quote_identifier; the value is a parameter
+                sql = f"SELECT 1 FROM {table} WHERE schema_name = ? LIMIT 1"  # nosec B608
+                theirs = not conn.execute(sql, [schema_name]).fetchall()
+                if theirs:
+                    return None
+            if not shared:
+                loaded = [mine]  # no sharer: the tables alone are the evidence
         finally:
             conn.close()
     except Exception as exc:
@@ -99,9 +133,17 @@ def moved_source_refusal(
             f"`dango sync {source_name} --full-refresh`, or sync again once the warehouse can be "
             "read."
         )
-    kept = sorted(tables & present)
+    kept = sorted(incremental & present)
     if not loaded or not kept:
         return None
+    if not shared:
+        return (
+            f"{start}its dataset_name changed from {old} to {dataset}, and {old} still holds its "
+            f"table(s) {', '.join(kept)}. A plain sync continues from the saved position and would "
+            f"load only new rows into {dataset}, which would then lack the rows loaded so far. "
+            f"Nothing was loaded. Run `dango sync {source_name} --full-refresh` first: it loads "
+            f"all of its rows into {dataset} (or set dataset_name back to {old})."
+        )
     who = " and ".join(f"source '{name}'" for name in sharers) or "another pipeline"
     return (
         f"{start}its dataset_name changed from {old} to {dataset}, and {old}, which {who} also "
