@@ -143,7 +143,8 @@ SCENARIOS: dict[str, Scenario] = {
             "dlt-staged-full-refresh", "dlt", MIXED, NOW_REFRESH, whole=True, full_refresh=True
         ),
         dlt_scenario("native-replace-full-refresh", "native", REPLACE_ONLY, NOW, full_refresh=True),
-        # a load job failing for good (TERMINAL): the next plain sync may be refused (B05)
+        # a load job failing for good (TERMINAL), or a dlt_native sync failing after its load
+        # committed (EXCEPTION): the next plain sync may be refused (B05, N7)
         dlt_scenario("dlt-plain-sync-recovering", "dlt", MIXED, NOW, recover=True),
         dlt_scenario("native-plain-sync-recovering", "native", MIXED, NOW, recover=True),
         dlt_scenario("dlt-incremental-recovering", "dlt", INCREMENTAL, NOW, recover=True),

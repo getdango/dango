@@ -20,9 +20,20 @@ No marker is kept when putting the old position back is exact: every aborted pac
 run's, the old position was put back (the put-back succeeded), and no table that adds rows had any job committed. The next
 sync then reads the same rows again and rewrites the same keys (merge with a key, replace, scd2).
 
+The same stop is left when a sync's load committed and a later step failed, and the position from
+before the sync was put back because keeping the new one is not known to be safe (N7: `dlt_native`
+and `rest_api` sources, whose code or settings decide how tables are written, and a built-in
+connector with a replace table whose position may carry over). A plain sync would read the committed
+rows again and store them twice in tables that add rows. `CommittedWrites` notes what each load of
+a run committed; the runner writes its record (``after_commit``) before it puts the state back, so a
+kill in the put-back leaves the stop. When no committed table adds rows, the re-read is exact and
+nothing is recorded.
+
 - `aborted_packages()`: the packages dlt aborted in a failed load, from the error (dlt's
   ``PipelineStepFailed`` of the load step carries them, also when another error followed it).
 - `assess()`: what to record, or None.
+- `CommittedWrites`: what a run's loads committed; `record()` says what to record (N7).
+- `combine()`: one record of an aborted load and of committed packages put back beside it.
 - `write_marker()`, `read_marker()`, `clear_marker()`, `refusal_text()`.
 
 Local code: Windows, macOS, Linux.
@@ -47,9 +58,11 @@ __all__ = [
     "ABORTED_LOAD_ERROR_TYPE",
     "MARKER",
     "AbortedLoad",
+    "CommittedWrites",
     "aborted_packages",
     "assess",
     "clear_marker",
+    "combine",
     "read_marker",
     "refusal_text",
     "write_marker",
@@ -70,6 +83,7 @@ class AbortedLoad:
     doubled: tuple[str, ...]  # committed tables a re-read adds to again (append, merge without key)
     missing: tuple[str, ...]  # tables some of whose rows did not load
     reread: bool  # the old position was put back: a plain sync reads the missing rows again
+    after_commit: bool = False  # N7: committed loads put back, nothing missing (not aborted)
 
 
 def _load_failures(error: BaseException | None) -> Iterable[Any]:
@@ -169,6 +183,116 @@ def assess(
     )
 
 
+def _committed_doubled(package: Any) -> frozenset[str]:
+    """Tables of *package*'s committed jobs that a re-read adds to again. Raises when unreadable."""
+    tables = package.schema.tables
+    return frozenset(
+        t for t in _tables(package, ("completed_jobs",)) if _adds_rows_again(tables, t)
+    )
+
+
+def _schema_doubled(package: Any) -> frozenset[str] | None:
+    """Every table of *package*'s schema that a re-read adds to again (its job list is gone)."""
+    try:
+        tables = package.schema.tables
+        return frozenset(
+            t for t in tables if not t.startswith("_dlt") and _adds_rows_again(tables, t)
+        )
+    except Exception as exc:
+        logger.debug("committed_package_unreadable: %s", type(exc).__name__)
+        return None
+
+
+class CommittedWrites:
+    """The packages one sync run's loads committed, and the tables of each that a re-read adds
+    to again (N7). Made before the run's first load; never raises.
+
+    A returned load is noted at once (``loaded()``): dlt deletes the job files of a committed package
+    (``LOAD__DELETE_COMPLETED_JOBS``) and an error raised after the load loses the returned info.
+    """
+
+    def __init__(self) -> None:
+        self._doubled: dict[str, frozenset[str] | None] = {}
+
+    def _note(self, packages: Iterable[Any]) -> None:
+        for package in packages:
+            if getattr(package, "state", None) != "loaded" or package.load_id in self._doubled:
+                continue
+            try:
+                self._doubled[package.load_id] = _committed_doubled(package)
+            except Exception as exc:
+                logger.debug("committed_package_unreadable: %s", type(exc).__name__)
+                self._doubled[package.load_id] = None
+
+    def loaded(self, load_info: Any) -> None:
+        """Note the packages a load that returned committed."""
+        try:
+            self._note(load_info.load_packages)
+        except Exception as exc:
+            logger.debug("load_info_unreadable: %s", type(exc).__name__)
+
+    def record(
+        self,
+        pipeline: Any,
+        this_run: frozenset[str] | None,
+        errors: tuple[BaseException | None, ...] = (),
+        *,
+        reread: bool = True,
+    ) -> AbortedLoad | None:
+        """What to record when the old position goes back after this run, or None (exact).
+
+        *this_run*: this sync's load ids (None: unknown, then every package its loads committed
+        counts). A committed package is one a load returned, one a failed load's error names as
+        loaded, or one ``loaded`` on disk; one whose tables cannot be read is recorded with the
+        tables a re-read may double "not known".
+        """
+        try:
+            for error in errors:
+                for failure in _load_failures(error):
+                    self._note(getattr(failure.step_info, "load_packages", None) or ())
+        except Exception as exc:
+            logger.debug("load_failure_unreadable: %s", type(exc).__name__)
+        ids = this_run if this_run is not None else frozenset(self._doubled)
+        doubled: set[str] = set()
+        named: list[str] = []
+        for load_id in sorted(ids):
+            if load_id in self._doubled:
+                tables = self._doubled[load_id]
+            else:
+                try:
+                    package = pipeline.get_load_package_info(load_id)
+                except Exception:
+                    continue  # no package of that id on disk: nothing of it was committed
+                if getattr(package, "state", None) != "loaded":
+                    continue  # waiting or aborted: not this record's (state kept, or B05)
+                tables = _schema_doubled(package)
+            if tables is None or tables:
+                named.append(load_id)
+                doubled |= tables or set()
+        if not named:
+            return None
+        return AbortedLoad(
+            load_ids=tuple(named),
+            doubled=tuple(sorted(doubled)),
+            missing=(),
+            reread=reread,
+            after_commit=True,
+        )
+
+
+def combine(first: AbortedLoad | None, second: AbortedLoad | None) -> AbortedLoad | None:
+    """One record of both (an aborted load and committed packages put back beside it)."""
+    if first is None or second is None:
+        return first or second
+    return AbortedLoad(
+        load_ids=tuple(sorted({*first.load_ids, *second.load_ids})),
+        doubled=tuple(sorted({*first.doubled, *second.doubled})),
+        missing=tuple(sorted({*first.missing, *second.missing})),
+        reread=first.reread and second.reread,
+        after_commit=first.after_commit and second.after_commit,
+    )
+
+
 def read_marker(pipeline_dir: Path) -> dict[str, Any] | None:
     """The marker's content; None without one, ``{}`` when it cannot be read."""
     path = pipeline_dir / MARKER
@@ -195,6 +319,7 @@ def write_marker(pipeline_dir: Path, record: AbortedLoad) -> None:
         "doubled": list(record.doubled),
         "missing": list(record.missing),
         "reread": record.reread,
+        "after_commit": record.after_commit,
     }
     write_text_atomic(pipeline_dir / MARKER, json.dumps(content, indent=2) + "\n")
 
@@ -220,6 +345,8 @@ def refusal_text(
 ) -> str | None:
     """Why a plain sync of *source_name* is refused, or None when no aborted load is recorded.
 
+    A record with ``after_commit`` (N7) is about committed loads put back: nothing is missing.
+
     *shared_with*: the other sources that use the same dlt pipeline (one folder, one marker). Their
     full refresh is refused while they share it, so the text then names the ways on that work.
     """
@@ -230,31 +357,51 @@ def refusal_text(
     load_ids = _names(content.get("load_ids"))
     doubled = _names(content.get("doubled"))
     missing = _names(content.get("missing"))
+    after_commit = bool(content) and content.get("after_commit") is True
+    reread = bool(content) and content.get("reread") is True
+    twice = f"(those rows have _dlt_load_id {_listed(load_ids)})"
     if not content:
         what = "The record of what it wrote cannot be read."
+    elif after_commit:
+        what = (
+            f"Load {_listed(load_ids)}: tables a plain sync would add its rows to a second time: "
+            f"{_listed(doubled)} {twice}."
+        )
     else:
         what = f"Load {_listed(load_ids)}: tables without all of its rows: {_listed(missing)}."
         if doubled:
             what += (
                 f" Tables holding rows it wrote that a plain sync would add a second time: "
-                f"{_listed(doubled)} (those rows have _dlt_load_id {_listed(load_ids)})."
+                f"{_listed(doubled)} {twice}."
             )
-    if content and content.get("reread") is True and doubled:
+    if reread and doubled:
         tables = "table" if len(doubled) == 1 else "tables"
         verb = "holds" if len(doubled) == 1 else "hold"
         anyway = (
             f"{tables} {_listed(doubled)} then {verb} the rows of load {_listed(load_ids)} twice "
             "(no row is missing)"
         )
-    elif content and content.get("reread") is True:
+    elif reread or after_commit:
         anyway = f"the rows of load {_listed(load_ids)} may then be stored twice"
     else:
         anyway = "the rows that did not load may then stay missing, and rows may be stored twice"
-    stopped = (
-        f"Plain syncs of '{source_name}' are stopped: an earlier sync's load failed for good after "
-        f"part of it was written to the warehouse, and dlt does not retry it. {what} Fix the cause "
-        f"of that failure (see the source's sync history)"
-    )
+    if after_commit:
+        put_back = (
+            "the position from before that sync was put back"
+            if reread
+            else "putting the position from before that sync back failed, so either may be saved"
+        )
+        stopped = (
+            f"Plain syncs of '{source_name}' are stopped: an earlier sync failed after its load "
+            f"was written to the warehouse, and {put_back} (keeping the new one is not known to be "
+            f"safe for this source). {what} See the source's sync history for that failure"
+        )
+    else:
+        stopped = (
+            f"Plain syncs of '{source_name}' are stopped: an earlier sync's load failed for good "
+            f"after part of it was written to the warehouse, and dlt does not retry it. {what} Fix "
+            f"the cause of that failure (see the source's sync history)"
+        )
     lost = "rows the source no longer returns are lost"
     if shared_with:
         names = [source_name, *shared_with]

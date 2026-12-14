@@ -2,7 +2,8 @@
 
 Once a load has committed, a later failure must not put the old incremental state back (the next sync
 would append the same rows again). That holds for built-in connectors (`dlt`); a `dlt_native` source
-restores the old state as before. Real dlt pipelines against a local DuckDB file, both sync methods.
+restores the old state as before, and then plain syncs are stopped (N7); these tests take the stop
+away (the way on without a full refresh) to show which state was kept. Real dlt pipelines against a local DuckDB file, both sync methods.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from dango.exceptions import SyncTimeoutError
 from dango.ingestion.aborted_load import ABORTED_LOAD_ERROR_TYPE, MARKER
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.dlt_runner import DltPipelineRunner
-from tests.factories.empty_guard_runs import METHODS, ids, sync
+from tests.factories.empty_guard_runs import METHODS, ids, sync, take_stop
 
 pytestmark = pytest.mark.unit
 
@@ -151,6 +152,7 @@ class TestFailureAfterCommit:
             self._assert_rows_arrive_once(runner, method, **kwargs)
             return
         assert cursor() == 3
+        take_stop(runner, NAME)
         assert run(runner, method, source(6, **kwargs))["status"] == "success"
         assert events(runner) == [1, 2, 3, 4, 4, 5, 5, 6]
 
@@ -187,6 +189,7 @@ class TestFailureAfterCommit:
         if method == "dlt":
             self._assert_rows_arrive_once(runner, method)
             return
+        take_stop(runner, NAME)
         assert run(runner, method, source(6))["status"] == "success"
         assert events(runner) == sorted([*upto(5), *upto(6)])
 
@@ -342,6 +345,7 @@ class TestNotProvablyCommittedStillRestores:
             run(runner, method, source(5, snap=disposition))
         assert cursor("snap") == 3
 
+        take_stop(runner, NAME)  # `events` holds committed rows a re-read adds again
         assert run(runner, method, source(6, snap=disposition))["status"] == "success"
         assert events(runner, "snap") == [4, 5, 6]
 
@@ -396,6 +400,8 @@ def test_replace_table_fed_by_an_incremental_parent(tmp_path: Any, exposed: bool
         run(runner, "dlt", fed_by_a_cursor(5, exposed))
     assert cursor() == 3
 
+    if exposed:  # the append parent's committed rows would be read again
+        take_stop(runner, NAME)
     assert run(runner, "dlt", fed_by_a_cursor(6, exposed))["status"] == "success"
     assert events(runner, "detail") == [4, 5, 6]
 
