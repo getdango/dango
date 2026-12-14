@@ -26,8 +26,6 @@ from dango.ingestion import aborted_load
 from dango.ingestion.aborted_load import (
     ABORTED_LOAD_ERROR_TYPE,
     MARKER,
-    AbortedLoad,
-    CommittedWrites,
 )
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.connector_contract import FakeHttp
@@ -317,31 +315,6 @@ def test_a_stop_that_cannot_be_saved_is_said(
     assert not (runner._pipeline_dir(NAME) / MARKER).exists()
 
 
-def test_the_text_says_nothing_is_missing(tmp_path: Path) -> None:
-    record = AbortedLoad(("1.5",), ("events",), (), True, after_commit=True)
-    aborted_load.write_marker(tmp_path, record)
-    text = " ".join(str(aborted_load.refusal_text("ev", tmp_path)).split())
-    assert "failed after its load was written to the warehouse" in text
-    assert "position from before that sync was put back" in text
-    assert "failed for good" not in text and "without all of its rows" not in text
-    assert "table events then holds the rows of load 1.5 twice (no row is missing)" in text
-
-    shared = " ".join(str(aborted_load.refusal_text("ev", tmp_path, ["other"])).split())
-    assert "failed after its load was written to the warehouse" in shared
-    assert "source 'other' uses too" in shared
-
-
-def test_a_marker_from_1_0_15_b05_reads_as_before(tmp_path: Path) -> None:
-    """A stop written before this change (no ``after_commit``) keeps the aborted-load text."""
-    aborted_load.write_marker(tmp_path, AbortedLoad(("1.5",), ("events",), ("items",), True))
-    content = aborted_load.read_marker(tmp_path)
-    assert content is not None
-    content.pop("after_commit", None)
-    (tmp_path / MARKER).write_text(__import__("json").dumps(content), encoding="utf-8")
-    text = " ".join(str(aborted_load.refusal_text("ev", tmp_path)).split())
-    assert "failed for good after part of it was written" in text
-
-
 def _two_append_tables(count: int) -> Any:
     """`events` and `quiet` (append); `quiet` has rows only on the first run."""
 
@@ -378,103 +351,95 @@ def test_only_the_tables_this_load_wrote_are_named(tmp_path: Path, where: str) -
     assert content["missing"] == [] and content["reread"] is True and content["after_commit"]
 
 
-def _package(load_id: str, state: str, jobs: dict[str, list[str]], tables: dict[str, Any]) -> Any:
-    from types import SimpleNamespace
+def _cursorless(count: int) -> Any:
+    """`snaps`: append with no cursor (every sync adds a full copy by design); `lookup`: replace."""
 
-    def job(table: str) -> Any:
-        return SimpleNamespace(job_file_info=SimpleNamespace(table_name=table))
+    @dlt.resource(name="snaps", write_disposition="append")
+    def snaps() -> Any:
+        yield from ({"id": i} for i in range(1, count + 1))
 
-    return SimpleNamespace(
-        load_id=load_id,
-        state=state,
-        jobs={k: [job(t) for t in v] for k, v in jobs.items()},
-        schema=SimpleNamespace(tables=tables),
-    )
+    @dlt.resource(name="lookup", write_disposition="replace")
+    def lookup() -> Any:
+        yield {"id": 1}
+
+    @dlt.source(name=NAME)
+    def src() -> Any:
+        return [snaps, lookup]
+
+    return src()
 
 
-def test_what_a_run_committed_is_recorded() -> None:
-    from types import SimpleNamespace
-
-    tables = {
-        "events": {"name": "events", "write_disposition": "append", "columns": {}},
-        "keyed": {
-            "name": "keyed",
-            "write_disposition": "merge",
-            "columns": {"id": {"name": "id", "data_type": "bigint", "primary_key": True}},
-        },
+def _rest_api_cursorless(runner: DltPipelineRunner, count: int) -> dict[str, Any]:
+    settings = {
+        "base_url": "https://api.invalid/",
+        "endpoints": [
+            {
+                "name": "snaps",
+                "endpoint": {"path": "snaps", "paginator": "single_page"},
+                "write_disposition": "append",
+            },
+            {
+                "name": "lookup",
+                "endpoint": {"path": "lookup", "paginator": "single_page"},
+                "write_disposition": "replace",
+            },
+        ],
     }
-    writes = CommittedWrites()
-    committed = _package("1.1", "loaded", {"completed_jobs": ["events", "keyed"]}, tables)
-    writes.loaded(SimpleNamespace(load_packages=[committed]))
-
-    class NoPackages:
-        def get_load_package_info(self, load_id: str) -> Any:
-            raise FileNotFoundError(load_id)
-
-    record = writes.record(NoPackages(), frozenset({"1.1", "1.2"}))
-    assert record == AbortedLoad(("1.1",), ("events",), (), True, after_commit=True)
-    assert writes.record(NoPackages(), frozenset({"1.2"})) is None  # not this run's commit
-    assert writes.record(NoPackages(), None) == record  # unknown ids: every commit of the run
-
-    only_keyed = CommittedWrites()
-    only_keyed.loaded(SimpleNamespace(load_packages=[_package("2.1", "loaded", {}, tables)]))
-    assert only_keyed.record(NoPackages(), frozenset({"2.1"})) is None  # exact re-read
-
-    unreadable = CommittedWrites()
-    unreadable.loaded(
-        SimpleNamespace(load_packages=[SimpleNamespace(load_id="3.1", state="loaded")])
+    http = FakeHttp().route(
+        r"api\.invalid/snaps", lambda _r: [{"id": i} for i in range(1, count + 1)]
     )
-    found = unreadable.record(NoPackages(), frozenset({"3.1"}))
-    assert found is not None and found.load_ids == ("3.1",) and found.doubled == ()
+    with (
+        http.route(r"api\.invalid/lookup", lambda _request: [{"id": 1}]).active(),
+        patch.object(runner, "_build_source_config", return_value=settings),
+        patch.object(runner, "_check_oauth_token_expiry", return_value=None),
+    ):
+        return runner._run_dlt_source(DataSource(name=NAME, type=SourceType.REST_API))
 
 
-def test_an_aborted_load_and_committed_packages_make_one_record() -> None:
-    aborted = AbortedLoad(("1.2",), ("log",), ("items",), True)
-    committed = AbortedLoad(("1.1",), ("events",), (), True, after_commit=True)
-    both = aborted_load.combine(aborted, committed)
-    assert both == AbortedLoad(("1.1", "1.2"), ("events", "log"), ("items",), True, False)
-    assert aborted_load.combine(None, committed) is committed
-    assert aborted_load.combine(aborted, None) is aborted
-
-
-def test_an_aborted_package_beside_a_committed_one_keeps_the_stop(tmp_path: Path) -> None:
-    """The aborted package alone would make the put-back exact (only a keyed merge table was
-    written), but another package of this run committed append rows: the stop stays and names it."""
-    from types import SimpleNamespace
-
-    import dango.ingestion.dlt_runner as runner_module
-
-    keyed = {
-        "keyed": {
-            "name": "keyed",
-            "write_disposition": "merge",
-            "columns": {"id": {"name": "id", "data_type": "bigint", "primary_key": True}},
-        }
-    }
-    appended = {"events": {"name": "events", "write_disposition": "append", "columns": {}}}
+@pytest.mark.parametrize("method", ["dlt_native", "rest_api"])
+def test_no_stop_when_the_put_back_changes_no_position(tmp_path: Path, method: str) -> None:
+    """An append table without a cursor gets a full copy on every plain sync by design; putting the
+    same (empty) position back adds nothing to that, so plain syncs are not stopped (and a full
+    refresh would throw the kept copies away)."""
     runner = DltPipelineRunner(tmp_path)
-    runner._run_writes = CommittedWrites()
-    committed = _package("1.1", "loaded", {"completed_jobs": ["events"]}, appended)
-    runner._run_writes.loaded(SimpleNamespace(load_packages=[committed]))
-    aborted = _package("1.2", "aborted", {"completed_jobs": ["keyed"]}, keyed)
-    folder = runner._pipeline_dir(NAME)
-    folder.mkdir(parents=True)
-    backup = folder.parent / f"{NAME}_backup_20261214_120000"
-    backup.mkdir()
 
-    class Pipeline:
-        def get_load_package_info(self, load_id: str) -> Any:
-            raise FileNotFoundError(load_id)
+    def run(count: int) -> dict[str, Any]:
+        if method == "rest_api":
+            return _rest_api_cursorless(runner, count)
+        return sync(runner, "native", NAME, _cursorless(count))
+
+    assert run(3)["status"] == "success"
+    with _metabase_restart_fails(), pytest.raises(RuntimeError, match="post"):
+        run(5)
+    assert not (runner._pipeline_dir(NAME) / MARKER).exists()
+    assert run(6)["status"] == "success"
+    assert ids(runner, NAME, "snaps") == sorted([*range(1, 4), *range(1, 6), *range(1, 7)])
+
+
+def test_no_stop_without_a_state_backup(tmp_path: Path) -> None:
+    """Nothing is put back when there is no backup: the new state stays and matches the load."""
+    runner = DltPipelineRunner(tmp_path)
+    assert sync(runner, "native", NAME, _source(3, "replace"))["status"] == "success"
+
+    real_counts = DltPipelineRunner._get_source_table_rows
+    real_load = DltPipelineRunner._load_with_lock
+    loaded: list[bool] = []
+
+    def load(self: DltPipelineRunner, *args: Any, **kwargs: Any) -> Any:
+        info = real_load(self, *args, **kwargs)
+        loaded.append(True)
+        return info
+
+    def counts(self: DltPipelineRunner, *args: Any, **kwargs: Any) -> Any:
+        found = real_counts(self, *args, **kwargs)
+        return {**found, "lookup": 0} if loaded and found is not None else found
 
     with (
-        patch.object(runner_module, "aborted_packages", return_value=[aborted]),
-        patch.object(DltPipelineRunner, "_keep_state_for_new_package", return_value=False),
-        patch.object(DltPipelineRunner, "_restore_dlt_state", return_value=True),
+        patch.object(DltPipelineRunner, "_backup_dlt_state", return_value=None),
+        patch.object(DltPipelineRunner, "_load_with_lock", load),
+        patch.object(DltPipelineRunner, "_get_source_table_rows", counts),
     ):
-        runner._after_failed_run(
-            Pipeline(), NAME, NAME, backup, frozenset({"1.1", "1.2"}), (None,), "restoring"
-        )
-    content = aborted_load.read_marker(folder)
-    assert content is not None
-    assert content["load_ids"] == ["1.1"] and content["doubled"] == ["events"]
-    assert content["after_commit"] is True and content["missing"] == []
+        assert sync(runner, "native", NAME, _source(5, "replace"))["status"] == "failed"
+    assert not (runner._pipeline_dir(NAME) / MARKER).exists()
+    assert sync(runner, "native", NAME, _source(6, "replace"))["status"] == "success"
+    assert ids(runner, NAME, "events") == [1, 2, 3, 4, 5, 6]

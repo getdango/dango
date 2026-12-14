@@ -4882,6 +4882,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                         "aborted_load_marker_not_saved: %s", type(e).__name__
                     )
         restored = False
+        moves = False  # the put-back changes a saved position (read before it removes the backup)
         if (
             not self._keep_state_for_new_package(
                 pipeline, backup_dir, this_run, aborted=bool(aborted)
@@ -4889,6 +4890,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             and backup_dir
         ):
             if aborted:  # the worst-case stop above is on disk while the state goes back
+                moves = self._put_back_moves_positions(backup_dir, pipeline_name)
                 console.print(restoring_text)
                 restored = self._restore_dlt_state(backup_dir)
             else:
@@ -4905,7 +4907,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             return
         record = aborted_load.assess(aborted, this_run, state_put_back=restored)
         writes = getattr(self, "_run_writes", None)
-        if restored and writes is not None:
+        if restored and moves and writes is not None:
             # committed packages of this run beside the aborted one are read again too (N7)
             record = aborted_load.combine(record, writes.record(pipeline, this_run, errors))
         if record is None:
@@ -4953,7 +4955,10 @@ Need help? Visit: https://github.com/getdango/dango/issues
         writes = getattr(self, "_run_writes", None)
         record = (
             writes.record(pipeline, this_run, errors)
-            if writes is not None and backup_dir is not None and backup_dir.exists()
+            if writes is not None
+            and backup_dir is not None
+            and backup_dir.exists()
+            and self._put_back_moves_positions(backup_dir, pipeline_name)
             else None
         )
         folder = self._pipeline_dir(pipeline_name)
@@ -4983,6 +4988,25 @@ Need help? Visit: https://github.com/getdango/dango/issues
             f"second time.[/yellow]"
         )
         return restored
+
+    def _put_back_moves_positions(self, backup_dir: Path, pipeline_name: str) -> bool:
+        """Whether putting *backup_dir* back changes a saved position (dlt state ``sources``).
+
+        False only when both can be read and are equal: the next plain sync then reads exactly
+        what it would read with the new state (an append table without a cursor gets its full copy
+        either way), so the put-back stores nothing twice (N7). Anything unreadable: True.
+        """
+        import json
+
+        try:
+            before, now = (
+                json.loads((folder / "state.json").read_text(encoding="utf-8")).get("sources")
+                for folder in (backup_dir, self._pipeline_dir(pipeline_name))
+            )
+        except Exception as exc:
+            _logging.getLogger(__name__).debug("pipeline_state_unreadable: %s", type(exc).__name__)
+            return True
+        return bool(before != now)
 
     def _restore_dlt_state(self, backup_dir: Path | None) -> bool:
         """
