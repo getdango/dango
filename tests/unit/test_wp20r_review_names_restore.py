@@ -19,7 +19,9 @@ _PIPELINES = "dango.ingestion.dlt_runner._dlt_pipelines_dir"
 
 
 def _runner() -> DltPipelineRunner:
-    return DltPipelineRunner.__new__(DltPipelineRunner)
+    runner = DltPipelineRunner.__new__(DltPipelineRunner)
+    runner.project_root = Path("project")  # unused: the tests patch _dlt_pipelines_dir
+    return runner
 
 
 def _state(pipelines: Path, name: str, cursor: str) -> Path:

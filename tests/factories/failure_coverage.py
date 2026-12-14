@@ -19,6 +19,7 @@ MODULES = (
     "dango/ingestion/file_refresh.py",
     "dango/ingestion/refresh_outcome.py",
     "dango/ingestion/dlt_runner.py",
+    "dango/ingestion/pipeline_home.py",
     "dango/ingestion/staging_cleanup.py",
     "dango/cli/commands/local_backup.py",
     "dango/cli/commands/local_backup_files.py",

@@ -96,7 +96,7 @@ class TestRemoveAloneKeepsTheCursorWhileDataRemains:
     def test_no_row_is_loaded_twice(self, tmp_path: Path, method: str) -> None:
         root = synced(tmp_path, method)
         remove_source(root, NAME, force=True)
-        assert NAME in pipeline_dirs()
+        assert NAME in pipeline_dirs(root)
         write_sources(root, entry(NAME))
 
         assert run_sync(root, method, NAME, 8)["status"] == "success"
@@ -115,7 +115,7 @@ class TestRemoveAloneKeepsTheCursorWhileDataRemains:
         root = synced(tmp_path, method)
         drop_schema(root, f"raw_{NAME}")
         remove_source(root, NAME, dry_run=True)
-        assert NAME in pipeline_dirs()
+        assert NAME in pipeline_dirs(root)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -125,7 +125,7 @@ class TestRemoveAfterTheDataIsGone:
         drop_schema(root, f"raw_{NAME}")
 
         result = remove_source(root, NAME, force=True)
-        assert NAME not in pipeline_dirs()
+        assert NAME not in pipeline_dirs(root)
         assert result.pipeline_state_cleared is True
         write_sources(root, entry(NAME))
         assert run_sync(root, method, NAME, 5)["status"] == "success"
@@ -135,7 +135,7 @@ class TestRemoveAfterTheDataIsGone:
         root = synced(tmp_path, method)
         (root / "data" / "warehouse.duckdb").unlink()
         remove_source(root, NAME, force=True)
-        assert NAME not in pipeline_dirs()
+        assert NAME not in pipeline_dirs(root)
 
 
 class TestWhatRemoveLeavesAlone:
@@ -143,7 +143,7 @@ class TestWhatRemoveLeavesAlone:
         root = synced(tmp_path, "native")
         with hold_warehouse(root / "data" / "warehouse.duckdb"):
             remove_source(root, NAME, force=True)
-        assert NAME in pipeline_dirs()
+        assert NAME in pipeline_dirs(root)
 
     def test_another_source_with_the_same_pipeline_name_keeps_it(self, tmp_path: Path) -> None:
         root = project(
@@ -154,14 +154,14 @@ class TestWhatRemoveLeavesAlone:
         )
         drop_schema(root, "raw_a")
         remove_source(root, "a", force=True)
-        assert "shared" in pipeline_dirs()
+        assert "shared" in pipeline_dirs(root)
 
     def test_the_override_name_is_the_dir_that_goes(self, tmp_path: Path) -> None:
         root = project(tmp_path, "p1", entry("a", pipeline_name="custom"))
         run_sync(root, "native", "a", 5, native={"pipeline_name": "custom"})
         drop_schema(root, "raw_a")
         remove_source(root, "a", force=True)
-        assert "custom" not in pipeline_dirs()
+        assert "custom" not in pipeline_dirs(root)
 
     def test_a_file_source_never_touches_a_same_named_pipeline(self, tmp_path: Path) -> None:
         other = project(tmp_path, "other", entry(NAME))
@@ -176,7 +176,7 @@ class TestWhatRemoveLeavesAlone:
             },
         )
         remove_source(root, NAME, force=True)
-        assert NAME in pipeline_dirs()
+        assert NAME in pipeline_dirs(other)
 
     def test_a_dir_that_cannot_be_removed_only_warns(self, tmp_path: Path) -> None:
         root = synced(tmp_path, "native")
@@ -184,7 +184,7 @@ class TestWhatRemoveLeavesAlone:
         with patch("shutil.rmtree", side_effect=OSError("busy")):
             result = remove_source(root, NAME, force=True)
         assert result.status == "removed"
-        assert NAME in pipeline_dirs()
+        assert NAME in pipeline_dirs(root)
 
     def test_the_server_pipelines_dir_wins(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -220,4 +220,4 @@ def test_the_cli_says_once_that_the_local_state_was_cleared(
         result: Any = CliRunner().invoke(cli, ["source", "remove", NAME, "--yes"])
     assert result.exit_code == 0, result.output
     assert result.output.count("Cleared the local sync state") == 1
-    assert NAME not in pipeline_dirs()
+    assert NAME not in pipeline_dirs(root)

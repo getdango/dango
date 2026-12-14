@@ -52,7 +52,7 @@ def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pat
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("DLT_DATA_DIR", raising=False)
     monkeypatch.delenv("DANGO_CLOUD_MODE", raising=False)
-    pipelines = home / ".dlt" / "pipelines"
+    pipelines = tmp_path / "project" / ".dlt" / "pipelines"  # the project's own (1.0.15)
     (pipelines / "mine").mkdir(parents=True)
     (pipelines / "mine" / "state.json").write_text("mine", encoding="utf-8")
     project = tmp_path / "project"

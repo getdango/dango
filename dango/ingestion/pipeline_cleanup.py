@@ -1,13 +1,12 @@
 """dango/ingestion/pipeline_cleanup.py
 
 Ends the local dlt pipeline state (incremental cursor, kept packages) of a source whose data is gone.
-Used by `dango source remove` and `dango db clean`. Local code: runs on Windows, macOS and Linux.
+Used by `dango source remove` and `dango db clean`. The folders are this project's own
+(`pipeline_home.py`). Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
 
-import json
-import os
 import shutil
 from collections.abc import Iterable
 from pathlib import Path
@@ -15,6 +14,7 @@ from typing import Any, NamedTuple
 
 from dango.config.models import DataSource
 from dango.config.source_datasets import dataset_name_of, pipeline_name_of, schemas_of
+from dango.ingestion.pipeline_home import adopt_machine_state, made_by_project, owns_pipeline_dir
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
@@ -89,30 +89,24 @@ class StateDrop(NamedTuple):
     error: str = ""
 
 
-def made_by_project(pipeline_dir: Path, project_root: Path) -> bool:
-    """True only when ``state.json`` says the directory was created in *project_root*.
+def _own_state_dir(pipeline_name: str, project_root: Path) -> Path:
+    """This project's folder of *pipeline_name* (``ValueError``: not a single path component).
 
-    dlt records the working directory of the process that created the pipeline in
-    ``_local.initial_cwd``; Dango creates its pipelines from the project root. The two folders are
-    compared with ``os.path.samefile`` (symlinks, case and trailing separators on macOS and Windows,
-    drive letters), which needs both to exist: a project folder that was moved or deleted since is
-    "not this one". A missing or unreadable file, or anything unexpected in it, is False.
+    First makes ``<project>/.dlt/pipelines`` (copying this project's 1.0.14 folders, once), so a
+    folder removed here is never brought back later from a stale machine-wide copy.
     """
-    try:
-        text = (pipeline_dir / "state.json").read_text(encoding="utf-8")
-        cwd = json.loads(text)["_local"]["initial_cwd"]
-        return isinstance(cwd, str) and bool(cwd) and os.path.samefile(cwd, project_root)
-    except Exception:
-        return False
+    from dango.ingestion.dlt_runner import _checked_pipeline_dir
+
+    path = _checked_pipeline_dir(pipeline_name, project_root)
+    adopt_machine_state(project_root)
+    return path
 
 
 def will_be_removed(pipeline_name: str, project_root: Path) -> bool:
     """True when ``drop_local_pipeline_state`` would remove the directory now."""
     try:
-        from dango.ingestion.dlt_runner import _checked_pipeline_dir
-
-        path = _checked_pipeline_dir(pipeline_name)
-        return path.is_dir() and made_by_project(path, project_root)
+        path = _own_state_dir(pipeline_name, project_root)
+        return path.is_dir() and owns_pipeline_dir(path, project_root)
     except Exception:
         return False
 
@@ -120,18 +114,17 @@ def will_be_removed(pipeline_name: str, project_root: Path) -> bool:
 def drop_local_pipeline_state(pipeline_name: str, project_root: Path) -> StateDrop:
     """Remove ``<pipelines dir>/<pipeline_name>`` (the local state of one pipeline).
 
-    Only that exact directory, only for a name that is a single path component, and only when it
-    was created in *project_root* (another project's cursor is never deleted: ``foreign``). Best
-    effort: never raises; ``failed`` carries the error type. ``DLT_DATA_DIR`` decides the pipelines
-    dir, as for every sync.
+    Only that exact directory, only for a name that is a single path component, and only when it is
+    this project's (`owns_pipeline_dir`: inside the project's own ``.dlt/pipelines``, or, in an
+    operator's ``DLT_DATA_DIR`` outside the project, created in *project_root*; another project's
+    cursor is never deleted: ``foreign``). Best effort: never raises; ``failed`` carries the error
+    type. The pipelines dir is the one every sync of this project uses.
     """
     try:
-        from dango.ingestion.dlt_runner import _checked_pipeline_dir
-
-        path = _checked_pipeline_dir(pipeline_name)
+        path = _own_state_dir(pipeline_name, project_root)
         if not path.is_dir():
             return StateDrop("absent")
-        if not made_by_project(path, project_root):
+        if not owns_pipeline_dir(path, project_root):
             return StateDrop("foreign")
         shutil.rmtree(path)
         return StateDrop("removed")

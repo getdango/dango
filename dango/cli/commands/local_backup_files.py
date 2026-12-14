@@ -17,6 +17,7 @@ import click
 from rich.markup import escape
 
 from dango.cli import console
+from dango.ingestion.pipeline_home import NOTHING_COPIED_FOR_RESTORE, adopt_for_restore
 from dango.platform.cloud.backup import (
     BACKUP_DIRS,
     BACKUP_FILES,
@@ -180,14 +181,20 @@ def reset_state_for_restored_warehouse(
             "[yellow]Warning:[/yellow] The restored sources.yml could not be loaded; "
             "resetting dlt state for the sources the project had before the restore."
         )
-    extra_root = project_root / ".dlt" / "pipelines" if on_server else None
+    extra_root = project_root / ".dlt" / "pipelines"  # the project's own (and the server's)
     moved: list[Path] = list(already_moved or [])
     failed: list[tuple[str, Exception]] = []
+    foreign: list[Path] = []
     for name in sorted(set(live_pipelines + (restored or []))):
         try:
-            moved += set_aside_pipeline_state([name], extra_root)
+            moved += set_aside_pipeline_state([name], extra_root, kept_foreign=foreign)
         except Exception as exc:
             failed.append((name, exc))
+    for other in sorted(set(foreign)):
+        console.print(
+            f"[yellow]Note:[/yellow] Kept {escape(str(other))}: it was created in another project "
+            "folder, so it is not this project's sync state."
+        )
     for kept in moved:
         console.print(
             f"[yellow]Note:[/yellow] Live dlt pipeline state moved to {escape(str(kept))}"
@@ -250,7 +257,12 @@ class RestoreState:
         return self.warehouse
 
     def begin(self) -> None:
-        """Before the first file of a restore that brings back the warehouse (raises OSError)."""
+        """Before the first file of a restore that brings back the warehouse (raises OSError).
+
+        Makes ``.dlt/pipelines`` first (this project's current 1.0.14 positions; none when the
+        warehouse being replaced cannot be read), so the state set aside is a later sync's."""
+        if not self.on_server and not adopt_for_restore(self.project_root):
+            console.print(f"[yellow]Note:[/yellow] {NOTHING_COPIED_FOR_RESTORE}")
         write_marker(self.project_root, self.archive_path, self.pipelines)
 
     def before_warehouse(self, sidecars: list[Path]) -> None:
@@ -259,7 +271,7 @@ class RestoreState:
         A pipeline that cannot be moved here is tried again, and reported, by :meth:`finish`.
         """
         self._wals += [p for p in sidecars if p.is_file() and p.stat().st_size > 0]
-        extra_root = self.project_root / ".dlt" / "pipelines" if self.on_server else None
+        extra_root = self.project_root / ".dlt" / "pipelines"
         for name in self.pipelines:
             with contextlib.suppress(Exception):
                 set_aside_pipeline_state([name], extra_root, self._moves)

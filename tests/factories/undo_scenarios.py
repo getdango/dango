@@ -65,12 +65,12 @@ def rows(project: Path) -> dict[str, list[int]]:
         con.close()
 
 
-def pipelines_dir() -> Path:
-    return dlt_runner._checked_pipeline_dir(NAME).parent
+def pipelines_dir(project: Path) -> Path:
+    return dlt_runner._checked_pipeline_dir(NAME, project).parent
 
 
-def backups() -> list[Path]:
-    return sorted(pipelines_dir().glob(f"{NAME}_backup_*"))
+def backups(project: Path) -> list[Path]:
+    return sorted(pipelines_dir(project).glob(f"{NAME}_backup_*"))
 
 
 def _arm_kill(where: str) -> Any:

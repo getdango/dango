@@ -29,6 +29,7 @@ from tests.unit import (
     test_failure_injection_file_kills,
     test_failure_injection_files,
     test_failure_injection_restore,
+    test_failure_injection_state_upgrade,
 )
 
 pytestmark = pytest.mark.unit
@@ -49,6 +50,7 @@ SUITES = (
     test_failure_injection_dlt_sync_persistent,
     test_failure_injection_dlt_refresh_persistent,
     test_failure_injection_restore,
+    test_failure_injection_state_upgrade,
 )
 
 #: Write sites the scenarios above do not reach, and why.
@@ -77,6 +79,10 @@ NOT_REACHED = {
         "sees runs without failures"
     ),
     "dango.ingestion.dlt_runner.run_sync": "copies dbt's run results file, which holds no rows",
+    "dango.ingestion.pipeline_home._remove_dead_copies": (
+        "removes only a temp copy a killed adoption left (never the project's or the machine-wide "
+        "folders); test_per_project_sync_state.py covers it, and the KILL cases leave such copies"
+    ),
     "dango.ingestion.staging_cleanup._drop_if_merge_staging": (
         "end of run_sync; drops only empty schemas or dlt's own merge staging"
     ),

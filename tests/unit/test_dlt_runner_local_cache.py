@@ -1,7 +1,7 @@
 """tests/unit/test_dlt_runner_local_cache.py
 
 Unit tests for 1.0.8-Q6: --full-refresh must clear the local dlt pipeline
-cache at ~/.dlt/pipelines/{pipeline_name}/, not just the destination DB
+cache at <project>/.dlt/pipelines/{pipeline_name}/ (1.0.15; ~/.dlt before), not just the destination DB
 schema.
 
 Split out of test_dlt_runner_full_refresh.py (which covers the pre-existing
@@ -47,10 +47,12 @@ class TestClearLocalPipelineCache:
     """Direct unit tests for the new _clear_local_pipeline_cache() helper
     (1.0.8-Q6), isolated from the surrounding sync flow."""
 
-    def _make_runner(self):
+    def _make_runner(self, project_root):
         from dango.ingestion.dlt_runner import DltPipelineRunner
 
-        return DltPipelineRunner.__new__(DltPipelineRunner)
+        runner = DltPipelineRunner.__new__(DltPipelineRunner)
+        runner.project_root = project_root  # its state lives in <project>/.dlt/pipelines
+        return runner
 
     def test_removes_existing_pipeline_dir(self, tmp_path, monkeypatch):
         fake_home = tmp_path / "home"
@@ -59,7 +61,7 @@ class TestClearLocalPipelineCache:
         (pipeline_dir / "state.json").write_text("{}")
         _patch_home(monkeypatch, fake_home)
 
-        runner = self._make_runner()
+        runner = self._make_runner(fake_home)
         runner._clear_local_pipeline_cache("my_pipeline")
 
         assert not pipeline_dir.exists()
@@ -69,7 +71,7 @@ class TestClearLocalPipelineCache:
         fake_home = tmp_path / "home"
         _patch_home(monkeypatch, fake_home)
 
-        runner = self._make_runner()
+        runner = self._make_runner(fake_home)
         # does-not-raise: nothing to clear
         assert runner._clear_local_pipeline_cache("never_synced_pipeline") is None
         assert not fake_home.exists() or list(fake_home.rglob("never_synced_pipeline")) == []
@@ -83,7 +85,7 @@ class TestClearLocalPipelineCache:
         pipeline_dir.mkdir(parents=True)
         _patch_home(monkeypatch, fake_home)
 
-        runner = self._make_runner()
+        runner = self._make_runner(fake_home)
         with patch("shutil.rmtree", side_effect=OSError("simulated: file in use")):
             runner._clear_local_pipeline_cache("locked_pipeline", strict=False)  # no raise
 
@@ -133,7 +135,7 @@ class TestFullRefreshClearsLocalPipelineCacheNative:
 
     def _make_stale_cache_dir(self, tmp_path, monkeypatch, pipeline_name="test_pipeline"):
         fake_home = tmp_path / "home"
-        pipeline_dir = fake_home / ".dlt" / "pipelines" / pipeline_name
+        pipeline_dir = tmp_path / ".dlt" / "pipelines" / pipeline_name  # the project's own
         pipeline_dir.mkdir(parents=True)
         (pipeline_dir / "state.json").write_text('{"cursor": "stale"}')
         _patch_home(monkeypatch, fake_home)
@@ -324,7 +326,7 @@ class TestFullRefreshClearsLocalPipelineCacheDltSource:
 
     def _make_stale_cache_dir(self, tmp_path, monkeypatch, source_name="test_source2"):
         fake_home = tmp_path / "home"
-        pipeline_dir = fake_home / ".dlt" / "pipelines" / source_name
+        pipeline_dir = tmp_path / ".dlt" / "pipelines" / source_name  # the project's own
         pipeline_dir.mkdir(parents=True)
         (pipeline_dir / "state.json").write_text('{"cursor": "stale"}')
         _patch_home(monkeypatch, fake_home)

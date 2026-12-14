@@ -8,6 +8,7 @@ Real dlt + DuckDB, both sync methods.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.dlt_state_projects import entry, named_source, pipelines_dir, project
 from tests.factories.empty_guard_runs import METHODS, ids, sync
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("machine_wide_dlt_state")]
 
 STAGING = "a_fullrefresh_staging"
 
@@ -97,12 +98,13 @@ def test_a_staging_folder_an_earlier_refresh_left_is_still_cleared(
     root = project(tmp_path, "p", a_entry(method))
     runner = DltPipelineRunner(root)
     assert sync(runner, method, "a", named_source("a", 3))["status"] == "success"
-    leftover = dlt.pipeline(
-        pipeline_name=STAGING,
-        destination=dlt.destinations.duckdb(credentials=str(tmp_path / "other.duckdb")),
-        dataset_name="raw_a_fullrefresh_staging",
-    )
-    leftover.extract(named_source("a", 2))
+    with contextlib.chdir(root):  # Dango makes its staging pipeline from the project root
+        leftover = dlt.pipeline(
+            pipeline_name=STAGING,
+            destination=dlt.destinations.duckdb(credentials=str(tmp_path / "other.duckdb")),
+            dataset_name="raw_a_fullrefresh_staging",
+        )
+        leftover.extract(named_source("a", 2))
     assert (pipelines_dir() / STAGING).exists()
 
     refreshed = sync(runner, method, "a", named_source("a", 5), full_refresh=True)
@@ -125,12 +127,13 @@ def test_a_staging_folder_1_0_14_left_under_the_configured_dataset_name_is_clear
     runner = DltPipelineRunner(root)
     synced = sync(runner, "native", "dash", named_source("dash", 3), native=dash)
     assert synced["status"] == "success"
-    leftover = dlt.pipeline(
-        pipeline_name="dash_fullrefresh_staging",
-        destination=dlt.destinations.duckdb(credentials=str(tmp_path / "other.duckdb")),
-        dataset_name="Raw-Dash_fullrefresh_staging",
-    )
-    leftover.extract(named_source("dash", 2))
+    with contextlib.chdir(root):  # 1.0.14 made it while the sync ran in the project root
+        leftover = dlt.pipeline(
+            pipeline_name="dash_fullrefresh_staging",
+            destination=dlt.destinations.duckdb(credentials=str(tmp_path / "other.duckdb")),
+            dataset_name="Raw-Dash_fullrefresh_staging",
+        )
+        leftover.extract(named_source("dash", 2))
     assert dataset_of_folder("dash_fullrefresh_staging") == "Raw-Dash_fullrefresh_staging"
 
     refreshed = sync(

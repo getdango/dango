@@ -51,7 +51,7 @@ def _refused(result: dict) -> None:
 def test_refused_run_undoes_itself_and_leaves_no_backup(project: Path, method: str) -> None:
     _prepared(project, method)
     _refused(ud.sync(project, method, ud.REFUSED))
-    assert ud.backups() == []
+    assert ud.backups(project) == []
     assert ud.sync(project, method, ud.GOOD)["status"] == "success"
     assert ud.rows(project) == FINAL
 
@@ -74,7 +74,7 @@ def test_marker_that_cannot_be_removed_stops_the_next_sync_without_restoring_aga
     _prepared(project, method)
     with patch.object(undo_run, "remove_marker", side_effect=PermissionError("locked")):
         _refused(ud.sync(project, method, ud.REFUSED))
-        (backup,) = ud.backups()
+        (backup,) = ud.backups(project)
         assert (backup / "undo.json").exists()
         calls: list[int] = []
         real_put = undo_run.put_back_state
@@ -89,14 +89,14 @@ def test_marker_that_cannot_be_removed_stops_the_next_sync_without_restoring_aga
     # The lock goes away: the next sync finishes the undo, then loads once
     assert ud.sync(project, method, ud.GOOD)["status"] == "success"
     assert ud.rows(project) == FINAL
-    assert ud.backups() == []
+    assert ud.backups(project) == []
 
 
 @pytest.mark.parametrize("method", ud.METHODS)
 def test_backup_folder_without_a_marker_is_left_alone(project: Path, method: str) -> None:
     """A 1.0.14 leftover, or one kept on purpose: never put back, never removed."""
     _prepared(project, method)
-    old = ud.pipelines_dir() / f"{ud.NAME}_backup_20200101_000000"
+    old = ud.pipelines_dir(project) / f"{ud.NAME}_backup_20200101_000000"
     old.mkdir()
     (old / "state.json").write_text('{"stale": true}', encoding="utf-8")
     assert ud.sync(project, method, ud.GOOD)["status"] == "success"
@@ -120,11 +120,11 @@ def test_kill_during_the_undo_is_finished_by_the_next_sync(
     with in_project(project):
         killed, status = _run_in_child(f"{ud.__name__}:{method}-{where}", project, point)
         assert killed, status
-        (backup,) = ud.backups()
+        (backup,) = ud.backups(project)
         assert (backup / "undo.json").exists()  # the undo was written down before the kill
         assert ud.sync(project, method, ud.GOOD)["status"] == "success"
         assert ud.rows(project) == FINAL
-        assert ud.backups() == []
+        assert ud.backups(project) == []
 
 
 @pytest.mark.parametrize("method", ud.METHODS)
@@ -171,11 +171,11 @@ def test_ctrl_c_during_the_undo_keeps_the_marker_and_the_next_sync_finishes_it(
         )
     with patcher:
         _interrupted(project, method)
-    (backup,) = ud.backups()
+    (backup,) = ud.backups(project)
     assert (backup / "undo.json").exists()
     assert ud.sync(project, method, ud.GOOD)["status"] == "success"
     assert ud.rows(project) == FINAL
-    assert ud.backups() == []
+    assert ud.backups(project) == []
 
 
 @pytest.mark.parametrize("method", ud.METHODS)
@@ -185,7 +185,7 @@ def test_a_package_that_cannot_be_deleted_is_kept_with_the_new_state_and_nothing
     _prepared(project, method)
     with patch.object(dlt_runner, "_drop_packages_of_this_run", return_value=False):
         _refused(ud.sync(project, method, ud.REFUSED))
-    assert ud.backups() == []  # no marker left to block anything
+    assert ud.backups(project) == []  # no marker left to block anything
     assert ud.sync(project, method, ud.GOOD)["status"] == "success"
     assert ud.rows(project) == FINAL
 
@@ -204,11 +204,11 @@ def test_a_delete_that_keeps_failing_does_not_block_the_next_sync_of_a_cut_short
 
     with patch.object(undo_run, "put_back_state", put_then_interrupt):
         _interrupted(project, method)
-    assert ud.backups()
+    assert ud.backups(project)
     with patch.object(dlt_runner, "_drop_packages_of_this_run", return_value=False):
         assert ud.sync(project, method, ud.GOOD)["status"] == "success"
     assert ud.rows(project) == FINAL
-    assert ud.backups() == []
+    assert ud.backups(project) == []
 
 
 @pytest.mark.parametrize("method", ud.METHODS)

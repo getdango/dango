@@ -21,7 +21,9 @@ _BAD_NAMES = ["../victim", "../../victim", "..", ".", "/abs/victim", "a/b", "a\\
 
 
 def _runner() -> DltPipelineRunner:
-    return DltPipelineRunner.__new__(DltPipelineRunner)
+    runner = DltPipelineRunner.__new__(DltPipelineRunner)
+    runner.project_root = Path("project")  # unused: the tests patch _dlt_pipelines_dir
+    return runner
 
 
 def _pipelines(tmp_path: Path) -> tuple[Path, Path]:

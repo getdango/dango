@@ -65,7 +65,7 @@ def test_the_dir_stays_when_the_state_table_could_not_be_dropped(
     monkeypatch.setattr(duckdb, "connect", connect)
     result = db_clean(root, monkeypatch)
     assert result.exit_code == 0, result.output
-    assert pipeline_dirs() == ["gone"]
+    assert pipeline_dirs(root) == ["gone"]
     assert "Cleared the local sync state" not in result.output
 
 
@@ -74,7 +74,7 @@ def test_a_name_shaped_like_a_state_backup_is_never_followed(
 ) -> None:
     root = project(tmp_path, "p1", entry("kept"))
     run_sync(root, "native", "kept", 5)
-    backup = pipelines_dir() / "kept_backup_20260101_120000"
+    backup = pipelines_dir(root) / "kept_backup_20260101_120000"
     backup.mkdir()
     # Created in this project folder, so only the name keeps it from being removed.
     state = {"_local": {"initial_cwd": str(root)}}
@@ -93,7 +93,7 @@ def test_a_source_with_its_own_dataset_keeps_its_cursor_while_that_dataset_has_d
     assert run_sync(root, "native", "b", 5, native=native)["status"] == "success"
 
     remove_source(root, "b", force=True)
-    assert pipeline_dirs() == ["b"]
+    assert pipeline_dirs(root) == ["b"]
 
     write_sources(root, entry("b", **native))
     assert run_sync(root, "native", "b", 8, native=native)["status"] == "success"

@@ -172,7 +172,8 @@ def test_restore_old_archive_layout_still_works(
     assert values == ["archive"]
     assert (project / "data" / "seeds" / "s.csv").exists()
     assert (project / "dbt" / "models" / "m.sql").read_text() == "select 'archive'\n"
-    assert not (project / ".dlt" / "pipelines").exists(), "dlt load copies restored"
+    # the restore makes the project's own pipelines folder (empty here), never from the archive
+    assert not (project / ".dlt" / "pipelines" / "src").exists(), "dlt load copies restored"
 
 
 def _with_auth(enabled: str) -> Callable[[Path], None]:

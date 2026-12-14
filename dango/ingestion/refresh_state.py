@@ -28,9 +28,12 @@ def adopt_staged_state(pipeline: Any, staged: dict[str, Any]) -> None:
     value, boundary row hashes and any other resource state); resources it did not extract (a
     narrowed run) and other schemas keep theirs. Source-level keys of the staged state replace the
     real ones. dlt saves the state file only when the state changed.
+
+    Runs with an empty *staged* too (a source with no cursor or resource state): the real pipeline
+    then still holds dlt's never-run state (``_state_version`` 0, no ``sources``), which
+    `missing_state` counts as no position, so every later plain sync would be refused. Adding
+    ``sources`` makes dlt save it as a state that ran.
     """
-    if not staged:
-        return
     with pipeline.managed_state() as state:
         sources = state.setdefault("sources", {})
         for schema_name, staged_source in staged.items():
