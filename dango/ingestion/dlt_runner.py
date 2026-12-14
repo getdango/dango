@@ -59,7 +59,7 @@ from dango.ingestion.interrupts import (
     sigterm_as_interrupt,
     stop_with_interrupts,
 )
-from dango.ingestion.missing_state import missing_state_refusal
+from dango.ingestion.missing_state import missing_state_refusal, restart_after_restore_note
 from dango.ingestion.moved_source import moved_source_refusal
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
@@ -778,6 +778,9 @@ class DltPipelineRunner:
             uses_replace_mode,
         )
         if refusal is None:
+            self._restart_after_restore_note(
+                source_config, pipeline_name, source, uses_replace_mode
+            )
             return None
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {
@@ -788,6 +791,34 @@ class DltPipelineRunner:
             "rows_loaded": 0,
             "uses_replace_mode": uses_replace_mode,
         }
+
+    def _restart_after_restore_note(
+        self, source_config: DataSource, pipeline_name: str, source: Any, uses_replace_mode: bool
+    ) -> None:
+        """Say so when this sync starts over because a restore set its position aside (B04).
+
+        Printed, and written to the activity log so a scheduled or web sync shows it too.
+        """
+        note = restart_after_restore_note(
+            self.project_root,
+            source_config,
+            pipeline_name,
+            self.duckdb_path,
+            source,
+            uses_replace_mode,
+        )
+        if note is None:
+            return
+        console.print(f"  [yellow]⚠️  {self._rich_err(note)}[/yellow]")
+        from dango.utils.activity_log import log_activity
+
+        with contextlib.suppress(Exception):  # the printed note stands on its own
+            log_activity(
+                project_root=self.project_root,
+                level="warning",
+                source=source_config.name,
+                message=note,
+            )
 
     def _foreign_state_refusal(self, source_name: str, pipeline_name: str) -> dict[str, Any] | None:
         """Failed result when a full refresh would delete or rewrite another project's state folder.
