@@ -48,10 +48,11 @@ def aborted_partial_text(source_name: str | None = None) -> str:
     """The partial-load advice when dlt aborted the package (a job failed terminally).
 
     Nothing finishes that load: the runner put the position from before the sync back (keeping
-    the new one would skip the failed table's rows), so the next sync extracts the same data again
-    and the tables the load already wrote get it twice, once more on every failing retry (B05).
+    the new one would skip the failed table's rows), so the rows the load already wrote can be
+    loaded again (B05). Worded to stay true once a later sync is refused instead of loading them
+    twice: it does not promise what the next sync does.
     """
-    sync = f" of '{source_name}'" if source_name else ""
+    again = f"syncing '{source_name}' again" if source_name else "the next sync"
     refresh = (
         f"`dango sync {source_name} --full-refresh`"
         if source_name
@@ -60,12 +61,12 @@ def aborted_partial_text(source_name: str | None = None) -> str:
     return (
         "Part of this load was written to the warehouse before another part failed for good, and "
         "dlt does not retry it. Dango put back the saved position from before this sync so the "
-        "rows that failed are not skipped: the next sync reads that data again, and tables that "
-        "add rows each sync (append) then hold the rows already written twice. Each failed retry "
-        f"adds another copy, so fix the cause above before the next sync{sync} (pause its "
-        "schedule until then). The rows this load wrote carry the load_id named above (column "
-        f"_dlt_load_id). If the source can still return its full history, {refresh} reloads "
-        "every table cleanly instead (rows it no longer returns are lost)."
+        "rows that failed are not skipped. That means the rows this load did write can be loaded "
+        "a second time: tables that add rows each sync (append) may then hold them twice. Fix "
+        f"the cause above before {again} (pause its schedule until then). The rows this load "
+        "wrote carry the load_id named above (column _dlt_load_id). If the source can still "
+        f"return its full history, {refresh} reloads every table cleanly instead (rows it no "
+        "longer returns are lost)."
     )
 
 

@@ -96,16 +96,19 @@ def test_an_aborted_partial_load_says_the_next_sync_loads_written_rows_again(
 
     assert _OLD_ADVICE not in text
     assert "failed for good" in text
-    assert "hold the rows already written twice" in text
-    assert "Each failed retry adds another copy" in text
-    assert "fix the cause above before the next sync of 'ev'" in text
+    assert "the rows this load did write can be loaded a second time" in text
+    assert "append) may then hold them twice" in text
+    assert "Fix the cause above before syncing 'ev' again" in text
     assert "`dango sync ev --full-refresh`" in text
     assert "Constraint Error" in text  # the cause stays
 
 
 @pytest.mark.parametrize("method", METHODS)
 def test_what_the_text_says_happens(tmp_path: Path, method: str) -> None:
-    """Pins the behaviour the text describes: the next sync loads the committed rows again."""
+    """Pins today's behaviour behind the text: the next sync loads the committed rows again.
+
+    The B05 fix (a separate task) changes this, and then this test; the text stays true.
+    """
     runner, _error = _failed_run(tmp_path, method)
     assert sync(runner, method, "ev", _source(6))["status"] == "success"
     assert _ids(runner) == [1, 2, 3, 4, 4, 5, 5, 6]
