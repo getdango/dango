@@ -68,9 +68,15 @@ def unreloaded_rows_refusal(pipeline: Any, source: Any, source_name: str) -> str
     Rows are this source's own only when they come from its own dlt source; a resource of the same
     name in another dlt source (a shared pipeline_name) is not reloaded by this refresh. Refuses
     only on what can be read: if dlt cannot say what is waiting, the refresh runs as before.
+    The text also covers a plain sync that keeps failing on those rows (N16): the full refresh
+    with the resource included replaces them, and a resource the source no longer defines is put
+    back for that one run; deleting the pipeline folder is named as no way past it (locally both
+    syncs are then refused; with an operator's ``DLT_DATA_DIR``, as on a server, the next sync
+    starts over and loads rows twice).
     """
     try:
         selected = set(source.selected_resources)
+        defined = set(source.resources)
         mine = source.schema.name
         waiting = [
             (origin, name)
@@ -91,10 +97,23 @@ def unreloaded_rows_refusal(pipeline: Any, source: Any, source_name: str) -> str
         f"{'does not reload and ' if own else ''}would discard. Nothing was changed."
     )
     if own:
+        names = ", ".join(own)
         message += (
             f" Run `dango sync {source_name}` without --full-refresh so they load, then run the "
-            f"full refresh again. A full refresh that includes {', '.join(own)} also works."
+            f"full refresh again. If that sync keeps failing on them, run the full refresh with "
+            f"{names} included instead: it reloads {names} from the start and replaces the "
+            "waiting rows."
         )
+        removed = [name for name in own if name not in defined]
+        if removed:
+            gone = ", ".join(removed)
+            message += (
+                f" {gone} {'is' if len(removed) == 1 else 'are'} no longer part of this source: "
+                "add it back for that one full refresh (you can remove it again afterwards). "
+                "Do not delete the pipeline folder instead: it is not a way past this. On "
+                "this computer the plain sync and the full refresh are then both refused; on "
+                "a server the next sync starts over and loads rows a second time."
+            )
     if others:
         # a shared pipeline_name: a sync of this source would load them into this source's schema
         message += (

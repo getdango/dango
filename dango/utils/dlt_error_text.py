@@ -18,6 +18,8 @@ import re
 # installed dlt still words it this way.
 _PENDING = re.compile(r"Pending packages are left in the pipeline[^\n]*")
 _PARTIAL = re.compile(r"WARNING: package `[^`\n]*` is partially loaded[^\n]*")
+#: dlt's ``LoadClientJobFailed`` text: a job failed terminally, so the package is never retried.
+_ABORTED = "The package is aborted and cannot be retried"
 
 
 def pending_advice(source_name: str | None = None, *, kept: bool = True) -> str:
@@ -40,6 +42,33 @@ PARTIAL_TEXT = (
     "Part of the previous load was written to the warehouse, so it may hold only part of that "
     "load's data. Run the same command again to finish it."
 )
+
+
+def aborted_partial_text(source_name: str | None = None) -> str:
+    """The partial-load advice when dlt aborted the package (a job failed terminally).
+
+    Nothing finishes that load, and no saved position is right for a plain sync afterwards: the
+    old one stores the rows the load wrote a second time, the new one skips the rows that failed.
+    The runner then stops plain syncs of the source until a full refresh (B05,
+    ``ingestion/aborted_load.py``). The text is stored in history, so it does not depend on
+    whether that stop was saved: it says when Dango stops plain syncs and what the full refresh
+    does.
+    """
+    source = f"'{source_name}'" if source_name else "the source"
+    refresh = (
+        f"`dango sync {source_name} --full-refresh`"
+        if source_name
+        else "`dango sync <source> --full-refresh`"
+    )
+    return (
+        "Part of this load was written to the warehouse before another part failed for good, and "
+        "dlt does not retry it. The rows it wrote carry the load_id named above (column "
+        f"_dlt_load_id). Fix the cause above before the next sync of {source}. If a plain sync "
+        "would then store those rows twice or skip the rows that failed, Dango stops plain syncs "
+        f"of {source} and says why; {refresh} then reloads every table and lets plain syncs run "
+        "again (rows the source no longer returns are lost)."
+    )
+
 
 # A failed staged full refresh: the swap never happened and the staging pipeline was cleared.
 STAGED_PENDING_TEXT = (
@@ -70,5 +99,7 @@ def rewrite_dlt_advice(text: str, source_name: str | None = None, *, kept: bool 
         return text
     advice = pending_advice(source_name, kept=kept)
     partial = PARTIAL_TEXT if kept else STAGED_PARTIAL_TEXT
+    if kept and _ABORTED in text:
+        partial = aborted_partial_text(source_name)
     text = _PENDING.sub(lambda _match: advice, text)
     return _PARTIAL.sub(lambda _match: partial, text)

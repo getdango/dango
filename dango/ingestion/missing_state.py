@@ -7,7 +7,10 @@ its ``.dlt/pipelines``, a position another project folder made (Dango 1.0.14 kep
 one machine-wide folder), or a deleted folder. A folder that holds only dlt's never-run state
 (``_state_version`` 0) counts as none (`_has_position()`): a full refresh makes it before it
 extracts, and leaves it when it fails or is refused. `missing_state_refusal()` refuses such a sync
-with the way out; Dango never guesses a position. Read-only. Local code: Windows, macOS, Linux.
+with the way out; Dango never guesses a position. A restore is the exception: it sets a position
+newer than the restored warehouse aside on purpose, and the sync starts over (its append tables may
+get rows twice); `restart_after_restore_note()` is what that sync says (B04). Read-only. Local
+code: Windows, macOS, Linux.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from dango.ingestion.pipeline_home import (
     project_pipelines_dir,
 )
 
-__all__ = ["missing_state_refusal"]
+__all__ = ["missing_state_refusal", "restart_after_restore_note"]
 
 
 def _has_position(folder: Path) -> bool:
@@ -152,7 +155,6 @@ def missing_state_refusal(
     source's data. Otherwise the text names the way out (``--full-refresh``) and, only when a
     machine-wide folder of that name holds this warehouse's newest position, how to copy it in.
     """
-    from dango.config.loader import ConfigLoader
     from dango.config.source_datasets import schemas_of
 
     if operator_data_dir():
@@ -167,16 +169,7 @@ def missing_state_refusal(
     ):
         return None  # a restore set a real position aside: its duplicate-rows warning applies
     schemas = schemas_of(source_config)
-    try:
-        others = [
-            s
-            for s in ConfigLoader(project_root).load_sources_config().sources
-            if s.name != source_config.name
-        ]
-    except Exception:
-        others = []
-    shared = any(set(schemas_of(s)) & set(schemas) for s in others)
-    held = _holds_data(duckdb_path, schemas, pipeline_name, shared)
+    held = _warehouse_holds(project_root, source_config, pipeline_name, duckdb_path)
     if held is False:
         return None
     name = source_config.name
@@ -208,6 +201,87 @@ def missing_state_refusal(
             f"that way; the full refresh above brings them back."
         )
     return text
+
+
+def _warehouse_holds(
+    project_root: Path, source_config: Any, pipeline_name: str, duckdb_path: Path
+) -> bool | None:
+    """`_holds_data` for *source_config*'s schemas (shared when another configured source writes
+    one of them too)."""
+    from dango.config.loader import ConfigLoader
+    from dango.config.source_datasets import schemas_of
+
+    schemas = schemas_of(source_config)
+    try:
+        others = [
+            s
+            for s in ConfigLoader(project_root).load_sources_config().sources
+            if s.name != source_config.name
+        ]
+    except Exception:
+        others = []
+    shared = any(set(schemas_of(s)) & set(schemas) for s in others)
+    return _holds_data(duckdb_path, schemas, pipeline_name, shared)
+
+
+def _set_aside_by_restore(pipelines: Path, pipeline_name: str) -> Path | None:
+    """A position a restore set aside for *pipeline_name*, or None.
+
+    A local restore renames ``<name>`` to ``<name>.pre-restore-<stamp>``; a server restore renames
+    the whole folder to ``pipelines.pre-restore-<stamp>``.
+    """
+    kept = [p for p in _entries(pipelines) if p.name.startswith(f"{pipeline_name}.pre-restore-")]
+    kept += [
+        p / pipeline_name
+        for p in _entries(pipelines.parent)
+        if p.name.startswith(f"{pipelines.name}.pre-restore-")
+    ]
+    found = sorted((p for p in kept if _has_position(p)), key=lambda p: p.name)
+    return found[-1] if found else None
+
+
+def restart_after_restore_note(
+    project_root: Path,
+    source_config: Any,
+    pipeline_name: str,
+    duckdb_path: Path,
+    source: Any,
+    uses_replace_mode: bool,
+) -> str | None:
+    """What a plain sync says when it starts over because a restore set its position aside (B04).
+
+    None unless: the folder has no position, a restore set one aside, a selected resource could
+    load a row twice from no position (not every one replaces its table or merges on a key), and
+    the restored warehouse holds this source's data. The sync is not refused (giving back the
+    newer position would skip the rows loaded since the backup); the note says what may be stored
+    twice and how to check. Never raises.
+    """
+    from dango.config.source_datasets import schemas_of
+
+    try:
+        pipelines = project_pipelines_dir(project_root)
+        if _has_position(pipelines / pipeline_name):
+            return None
+        kept = _set_aside_by_restore(pipelines, pipeline_name)
+        if kept is None or _safe_without_state(source, uses_replace_mode):
+            return None
+        if not _warehouse_holds(project_root, source_config, pipeline_name, duckdb_path):
+            return None
+        schema = schemas_of(source_config)[0]
+    except Exception:
+        return None
+    name = source_config.name
+    return (
+        f"Note: '{name}' is starting from the beginning: a restore set its saved sync position "
+        f"aside ({kept.parent.name + '/' if kept.name == pipeline_name else ''}{kept.name}); a "
+        "restore always does, since that position may be newer than the restored warehouse. "
+        "Tables that add rows each sync "
+        "(append) may now get rows the restored warehouse already holds a second time; nothing "
+        f"is deleted. To check after this sync: SELECT <key>, COUNT(*) FROM {schema}.<table> "
+        "GROUP BY <key> HAVING COUNT(*) > 1. If the source can still return its full history, "
+        f"`dango sync {name} --full-refresh` reloads it cleanly instead (rows it no longer "
+        "returns are lost)."
+    )
 
 
 def _entries(folder: Path) -> list[Path]:

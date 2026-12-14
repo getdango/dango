@@ -61,7 +61,7 @@ from dango.ingestion.interrupts import (
     sigterm_as_interrupt,
     stop_with_interrupts,
 )
-from dango.ingestion.missing_state import missing_state_refusal
+from dango.ingestion.missing_state import missing_state_refusal, restart_after_restore_note
 from dango.ingestion.moved_source import moved_source_refusal
 from dango.ingestion.pending_refresh import (
     put_back_resource_state,
@@ -800,6 +800,9 @@ class DltPipelineRunner:
             uses_replace_mode,
         )
         if refusal is None:
+            self._restart_after_restore_note(
+                source_config, pipeline_name, source, uses_replace_mode
+            )
             return None
         console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
         return {
@@ -835,6 +838,34 @@ class DltPipelineRunner:
             "rows_loaded": 0,
             "uses_replace_mode": uses_replace_mode,
         }
+
+    def _restart_after_restore_note(
+        self, source_config: DataSource, pipeline_name: str, source: Any, uses_replace_mode: bool
+    ) -> None:
+        """Say so when this sync starts over because a restore set its position aside (B04).
+
+        Printed, and written to the activity log so a scheduled or web sync shows it too.
+        """
+        note = restart_after_restore_note(
+            self.project_root,
+            source_config,
+            pipeline_name,
+            self.duckdb_path,
+            source,
+            uses_replace_mode,
+        )
+        if note is None:
+            return
+        console.print(f"  [yellow]⚠️  {self._rich_err(note)}[/yellow]")
+        from dango.utils.activity_log import log_activity
+
+        with contextlib.suppress(Exception):  # the printed note stands on its own
+            log_activity(
+                project_root=self.project_root,
+                level="warning",
+                source=source_config.name,
+                message=note,
+            )
 
     def _foreign_state_refusal(self, source_name: str, pipeline_name: str) -> dict[str, Any] | None:
         """Failed result when a full refresh would delete or rewrite another project's state folder.
@@ -4251,6 +4282,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 pipelines_dir=str(_dlt_pipelines_dir(self.project_root)),
             )
 
+        # Set once the swap committed (the live tables are the refreshed ones) and once the real
+        # pipeline's position matches them: a failure after the first must not say "never touched".
+        swapped = adopted = False
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
             self._run_extract_with_retry(staging_pipeline, source, max_retries=3)
@@ -4403,6 +4437,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                             # fail on a missing one.
                             db.execute(f'DELETE FROM "{dataset_name}"."{table_name}"')
                     db.execute("COMMIT")
+                    swapped = refused is None
                 except Exception:
                     db.execute("ROLLBACK")
                     raise
@@ -4418,7 +4453,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
             # tables). Only after the commit: a cursor ahead of tables that were not swapped would
             # leave rows unread. Nothing but this write sits between the commit and the state, so an
             # interrupt there is the only way to leave the new tables with the old cursor.
-            if self._adopt_staged_cursor(pipeline, staged_state, source_name):
+            adopted = self._adopt_staged_cursor(pipeline, staged_state, source_name)
+            if adopted:
                 # The tables are reloaded and the position matches them: plain syncs may run again
                 self._clear_aborted_load(pipeline_name, source_name)
 
@@ -4445,6 +4481,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
             return result
 
         except Exception as e:
+            if swapped:
+                _cleanup_staging(staging_pipeline)
+                return self._failed_after_swap(e, source_name, adopted, uses_replace_mode)
             # kept=False: the staging pipeline is cleared just below, so dlt's "pending packages
             # will be re-tried" does not apply; nothing was swapped in.
             console.print(
@@ -4464,6 +4503,64 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 "rows_loaded": 0,
                 "uses_replace_mode": uses_replace_mode,
             }
+        except BaseException:
+            if swapped and not adopted:  # Ctrl+C, or a starter's stop signal, in that window
+                console.print(
+                    f"  [yellow]⚠️  {escape(self._unsaved_position_text(source_name, stopped=True))}"
+                    "[/yellow]"
+                )
+            raise
+
+    @staticmethod
+    def _rerun_refresh_advice(source_name: str) -> str:
+        """The way out when the swap committed but the new position was not saved."""
+        return (
+            f"The refreshed data is in place. Run `dango sync {source_name} --full-refresh` "
+            "again before the next plain sync: until then a plain sync reads the rows added "
+            "since the previous sync again, and tables that add rows each sync (append) get "
+            "them twice."
+        )
+
+    @classmethod
+    def _unsaved_position_text(cls, source_name: str, *, stopped: bool = False) -> str:
+        """What a staged refresh whose swap committed, but whose position was not saved, means."""
+        lead = (
+            f"Stopped after the full refresh of '{source_name}' replaced its tables, before it "
+            "saved the new sync position."
+            if stopped
+            else f"The full refresh of '{source_name}' replaced its tables but could not save "
+            "the new sync position."
+        )
+        return f"{lead} {cls._rerun_refresh_advice(source_name)}"
+
+    def _failed_after_swap(
+        self, error: Exception, source_name: str, adopted: bool, uses_replace_mode: bool
+    ) -> dict[str, Any]:
+        """Failed result of a staged refresh that failed after its swap committed (B06).
+
+        The live tables are the refreshed ones, so the text never says they were not touched and
+        the result is not tagged as untouched (downstream models count as stale).
+        """
+        cause = redacted_error_text(self.project_root, error, source_name, kept=False)
+        if adopted:
+            error_msg = (
+                f"The full refresh of '{source_name}' replaced its tables and saved the new sync "
+                f"position, then failed: {cause}. The refreshed data is in place."
+            )
+        else:
+            error_msg = (
+                f"The full refresh of '{source_name}' replaced its tables, but then failed before "
+                f"it saved the new sync position: {cause}. "
+                + self._rerun_refresh_advice(source_name)
+            )
+        console.print(f"  ❌ {self._rich_err(error_msg)}")
+        return {
+            "status": "failed",
+            "source": source_name,
+            "error": error_msg,
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
 
     def _staged_refresh_refusal(
         self, source_name: str, schemas: list[str], staging_pipeline: str
@@ -4507,12 +4604,13 @@ Need help? Visit: https://github.com/getdango/dango/issues
     ) -> bool:
         """Make the real pipeline's incremental state equal the refreshed data's, after the swap.
 
-        A failure only warns: the swap is committed and cannot be undone, the old cursor is kept (a
-        later plain sync may load some rows twice, it never misses any) and the same refresh run
-        again repairs it. Returns True when the position was saved.
+        A failure only warns (printed, and written to the activity log so a scheduled or web sync
+        shows it too): the swap is committed and cannot be undone, the old cursor is kept (a later
+        plain sync may load some rows twice, it never misses any) and the same refresh run again
+        repairs it. Returns whether the position was saved.
         """
         if pipeline is None:
-            return False
+            return True
         try:
             adopt_staged_state(pipeline, staged_state)
         except Exception as e:
@@ -4522,6 +4620,15 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 f"last sync a second time. Run `dango sync {escape(source_name)} --full-refresh` "
                 f"again to repair this"
             )
+            from dango.utils.activity_log import log_activity
+
+            with contextlib.suppress(Exception):  # the warning above stands on its own
+                log_activity(
+                    project_root=self.project_root,
+                    level="warning",
+                    source=source_name,
+                    message=self._unsaved_position_text(source_name),
+                )
             return False
         return True
 

@@ -261,6 +261,31 @@ def test_a_stop_that_cannot_be_saved_is_said(
 
 
 @pytest.mark.parametrize("method", METHODS)
+def test_a_failed_rewrite_keeps_the_stop_on_disk(
+    tmp_path: Path, method: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The write as the load raised works, the rewrite after the put-back fails: the worst-case
+    stop stays and the next plain sync is refused."""
+    project = _prepared(tmp_path, method)
+    real = aborted_load.write_marker
+    calls: list[int] = []
+
+    def second_fails(folder: Path, record: AbortedLoad) -> None:
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("disk full")
+        real(folder, record)
+
+    with patch.object(aborted_load, "write_marker", side_effect=second_fails):
+        _failing_sync(project, method, 5)
+    assert len(calls) == 2
+    record = json.loads(_marker(project).read_text(encoding="utf-8"))
+    assert record["reread"] is False and record["doubled"] == ["a"]
+    assert "are stopped until" in " ".join(capsys.readouterr().out.split())
+    assert _sync(project, method, 6)["error_type"] == ABORTED_LOAD_ERROR_TYPE
+
+
+@pytest.mark.parametrize("method", METHODS)
 def test_no_state_backup_records_the_rows_as_missing(tmp_path: Path, method: str) -> None:
     """Without a state backup nothing is put back, so the new state stays, past b's rows: recorded
     even when the committed table rewrites its keys (a merge with a key)."""
