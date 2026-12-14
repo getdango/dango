@@ -121,7 +121,8 @@ class TestColumnSyncKeepsParallelDocs:
     def test_the_warehouse_lookup_runs_before_the_lock_is_taken(self, tmp_path: Path) -> None:
         _models_project(tmp_path)
         manager = SchemaManager(tmp_path, tmp_path / "x.duckdb")
-        second = SecondWriter(action=lambda: _take_the_lock(tmp_path))
+        # the lock is free here, so the writer finishes; wait for it, not for a guessed time
+        second = SecondWriter(action=lambda: _take_the_lock(tmp_path), wait=30)
         free_during_lookup: list[bool] = []
 
         def lookup(model: str, layer: str) -> list[dict[str, str]]:
@@ -200,7 +201,8 @@ class TestStagingEnrichmentKeepsParallelDocs:
         second = SecondWriter(
             action=lambda: model_docs.upsert_model_docs(
                 tmp_path, "staging", "stg_shopify__orders", description="agent"
-            )
+            ),
+            wait=30,
         )
         conn = _profiling_connection(["id"])
         real_execute = conn.execute
@@ -223,7 +225,8 @@ class TestStagingEnrichmentKeepsParallelDocs:
         import dango.utils.post_sync as post_sync
 
         _staging_file(tmp_path)
-        second = SecondWriter(action=lambda: _take_the_lock(tmp_path))
+        # the lock is free here, so the writer finishes; wait for it, not for a guessed time
+        second = SecondWriter(action=lambda: _take_the_lock(tmp_path), wait=30)
         free_during_query: list[bool] = []
         conn = _profiling_connection(["id"])
         real_execute = conn.execute
