@@ -101,6 +101,7 @@ from dango.ingestion.staging_cleanup import (
     staged_refresh_content_refusal,
     staging_collision_refusals,
 )
+from dango.ingestion.state_catch_up import StateNotCaughtUp, catch_up_state
 from dango.ingestion.status_codes import has_status_code
 from dango.ingestion.table_indexes import replace_table
 from dango.ingestion.undo_run import (
@@ -1688,6 +1689,13 @@ class DltPipelineRunner:
                     pipelines_dir=str(pipelines_dir),
                 )
 
+        # A waiting package newer than state.json (a failed save after dlt's commit, or a 1.0.14
+        # failed load) sets the position first, so the backup and the extract start from it
+        if not full_refresh and (
+            refused := self._state_behind_refusal(pipeline, source_name, uses_replace_mode)
+        ):
+            return refused
+
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(pipeline_name)
 
@@ -2435,6 +2443,13 @@ class DltPipelineRunner:
                     dataset_name=dataset_name,
                     pipelines_dir=str(pipelines_dir),
                 )
+
+        # A waiting package newer than state.json (a failed save after dlt's commit, or a 1.0.14
+        # failed load) sets the position first, so the backup and the extract start from it
+        if not full_refresh and (
+            refused := self._state_behind_refusal(pipeline, source_name, uses_replace_mode)
+        ):
+            return refused
 
         # Backup dlt state BEFORE drop (so backup captures pre-drop state)
         state_backup = self._backup_dlt_state(source_name)
@@ -3879,6 +3894,11 @@ Need help? Visit: https://github.com/getdango/dango/issues
         last_exception = None
 
         for attempt in range(1, max_retries + 1):
+            if attempt > 1:
+                # A failed attempt may have committed its package and then failed to save state.json:
+                # extracting again from the old position would load those rows twice. Raises
+                # StateNotCaughtUp (no retry) when the position cannot be moved up.
+                self._catch_up_state(pipeline)
             try:
                 console.print(f"  ⏳ Extracting data... (attempt {attempt}/{max_retries})")
                 # Suppress dlt paginator warnings that confuse users
@@ -4530,6 +4550,42 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     "close anything using that directory and run it again."
                 ) from e
             console.print(f"  ⚠️  Could not clear local pipeline cache: {self._rich_err(e)}")
+
+    @staticmethod
+    def _catch_up_state(pipeline: Any) -> None:
+        """Move ``state.json`` up to a waiting package's newer state (``state_catch_up.py``).
+
+        Raises ``StateNotCaughtUp`` when it is behind and cannot be written.
+        """
+        load_id = catch_up_state(pipeline)
+        if load_id is not None:
+            console.print(
+                f"  [dim]Saved position moved up to the data waiting to load ({load_id}), so "
+                "those rows are not extracted again[/dim]"
+            )
+
+    def _state_behind_refusal(
+        self, pipeline: Any, source_name: str, uses_replace_mode: bool
+    ) -> dict[str, Any] | None:
+        """Failed result when ``state.json`` is behind a waiting package and cannot be written."""
+        try:
+            self._catch_up_state(pipeline)
+        except StateNotCaughtUp as e:
+            error = redacted_error_text(
+                self.project_root,
+                f"Nothing was synced for '{source_name}': {e}. Syncing now would load rows "
+                "twice. Close whatever may use the pipeline folder (another sync, a virus "
+                "scanner, a backup tool) and run the sync again.",
+            )
+            console.print(f"  [red]❌ {self._rich_err(error)}[/red]")
+            return {
+                "status": "failed",
+                "source": source_name,
+                "error": error,
+                "rows_loaded": 0,
+                "uses_replace_mode": uses_replace_mode,
+            }
+        return None
 
     def _keep_state_for_new_package(
         self, pipeline: Any, backup_dir: Path | None, this_run: frozenset[str] | None
