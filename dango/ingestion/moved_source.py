@@ -5,8 +5,10 @@ new rows into the new dataset, and the rows it loaded so far stay in the old one
 dataset is shared, a replace or full refresh of the other source would then remove them: the only
 copy of that history. `moved_source_refusal()` refuses that plain sync until the source's
 `--full-refresh` has loaded its history into the new dataset. The same holds when the old dataset
-is not shared (OOS-1 of PR-919): the new dataset would silently lack the history. A source whose
-tables all replace is never refused: its plain sync reloads every row. Local code: runs on Windows, macOS and
+is not shared (OOS-1 of PR-919): the new dataset would silently lack the history. A source with
+no table that continues from a saved position (replace tables, or append/merge without a cursor) is
+never refused: its plain sync reloads every row. Only the tables of the run's own dlt source schema
+count (`schema_name`): another source on the same pipeline name has its own. Local code: runs on Windows, macOS and
 Linux.
 """
 
@@ -28,6 +30,7 @@ from dango.ingestion.dataset_writers import (
 )
 from dango.ingestion.interrupts import reraise_if_interrupt
 from dango.logging import get_logger
+from dango.validation import quote_identifier
 
 logger = get_logger(__name__)
 
@@ -42,6 +45,7 @@ def moved_source_refusal(
     dataset: str,
     given: Iterable[DataSource],
     warehouse: Callable[[], Path],
+    schema_name: str | None = None,
 ) -> str | None:
     """Why a plain sync of a source whose dataset changed must wait for its full refresh (None: it may).
 
@@ -90,7 +94,7 @@ def moved_source_refusal(
         )
     )
     # A replace-only source reloads every row into the new dataset: nothing is left behind
-    incremental = tables & saved_incremental_tables(pipeline_name)
+    incremental = tables & saved_incremental_tables(pipeline_name, schema_name)
     if not incremental:
         return None
     if not warehouse().exists():
@@ -103,6 +107,15 @@ def moved_source_refusal(
             loaded, present = loaded_writers(
                 [mine], old, lambda sql, params: conn.execute(sql, params).fetchall()
             )
+            if schema_name is not None and "_dlt_version" in present:
+                # tables of the same names may be another source's: dlt records each schema it
+                # loaded into a dataset
+                table = f"{quote_identifier(old)}._dlt_version"
+                # identifier quoted by quote_identifier; the value is a parameter
+                sql = f"SELECT 1 FROM {table} WHERE schema_name = ? LIMIT 1"  # nosec B608
+                theirs = not conn.execute(sql, [schema_name]).fetchall()
+                if theirs:
+                    return None
             if not shared:
                 loaded = [mine]  # no sharer: the tables alone are the evidence
         finally:

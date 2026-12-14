@@ -680,6 +680,7 @@ class DltPipelineRunner:
         source_name: str,
         pipeline_name: str,
         dataset_name: str,
+        source: Any = None,
     ) -> dict[str, Any] | None:
         """Failed result when a plain sync would leave a moved source's history in a shared dataset.
 
@@ -693,6 +694,7 @@ class DltPipelineRunner:
             dlt_dataset_name(dataset_name),
             self.sources_of_this_sync,
             lambda: self.duckdb_path,
+            getattr(source, "name", None),
         )
         if refusal is None:
             return None
@@ -1546,7 +1548,9 @@ class DltPipelineRunner:
             pipeline_name = config.pipeline_name or source_name
             # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
             if not full_refresh and (
-                refused := self._moved_source_refusal(source_name, pipeline_name, dataset_name)
+                refused := self._moved_source_refusal(
+                    source_name, pipeline_name, dataset_name, source
+                )
             ):
                 return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
@@ -2281,7 +2285,9 @@ class DltPipelineRunner:
             # Create pipeline with DuckDB destination
             # Before dlt.pipeline(), which rewrites the saved dataset: a refusal changes nothing
             if not full_refresh and (
-                refused := self._moved_source_refusal(source_name, source_name, dataset_name)
+                refused := self._moved_source_refusal(
+                    source_name, source_name, dataset_name, source
+                )
             ):
                 return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(

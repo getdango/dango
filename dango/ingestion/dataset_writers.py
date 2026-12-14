@@ -89,22 +89,39 @@ def saved_dataset(pipeline_name: str) -> tuple[str | None, frozenset[str]]:
     return configured, _schema_tables(folder)
 
 
-def saved_incremental_tables(pipeline_name: str) -> frozenset[str]:
-    """Top-level tables (case-folded) its local schema lists that load only new rows on a plain sync
-    (write disposition other than `replace`: append, merge, scd2). Empty when unreadable."""
+def saved_incremental_tables(pipeline_name: str, schema_name: str | None = None) -> frozenset[str]:
+    """Top-level tables (case-folded) of the dlt source *schema_name* (None: every schema of the
+    folder) whose plain sync would load only part of the rows: an `scd2` table (a plain sync never
+    re-creates its earlier versions), or an append/merge table whose resource has a saved position
+    in the local state (a cursor). A `replace` table, and an append/merge table without a saved
+    position (it re-extracts every row each run), are not listed. Empty when unreadable."""
     if not pipeline_name or Path(pipeline_name).name != pipeline_name:
         return frozenset()
+    folder = _pipelines_dir() / pipeline_name
+    try:
+        saved = json.loads((folder / "state.json").read_text(encoding="utf-8")).get("sources")
+    except Exception:
+        saved = None
+    sources = saved if isinstance(saved, dict) else {}
     found: set[str] = set()
-    for path in sorted((_pipelines_dir() / pipeline_name / "schemas").glob("*.schema.json")):
+    for path in sorted((folder / "schemas").glob("*.schema.json")):
         try:
-            listed = json.loads(path.read_text(encoding="utf-8")).get("tables") or {}
+            schema = json.loads(path.read_text(encoding="utf-8"))
+            listed = schema.get("tables") or {}
         except Exception:
             continue
-        for name, table in listed.items():
-            if str(name).startswith("_dlt") or not isinstance(table, dict) or table.get("parent"):
+        name = str(schema.get("name") or path.name.removesuffix(".schema.json"))
+        if schema_name is not None and name != schema_name:
+            continue
+        resources = (sources.get(name) or {}).get("resources") or {}
+        for table_name, table in listed.items():
+            if str(table_name).startswith("_dlt") or not isinstance(table, dict):
                 continue
-            if table.get("write_disposition") not in (None, "replace", "skip"):
-                found.add(str(name).casefold())
+            if table.get("parent") or table.get("write_disposition") in (None, "replace", "skip"):
+                continue
+            scd2 = table.get("x-merge-strategy") == "scd2"
+            if scd2 or resources.get(str(table.get("resource") or table_name)):
+                found.add(str(table_name).casefold())
     return frozenset(found)
 
 

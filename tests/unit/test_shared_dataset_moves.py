@@ -76,11 +76,11 @@ class TestASourceThatMovedAndSyncsPlainly:
     def test_the_registry_method_checks_it_too(self, tmp_path: Path) -> None:
         # `a` was a dlt_native source in `shared`; it is now a registry source (dataset raw_a)
         root, a, b = pair(tmp_path)
-        ok(sync(root, a, {"events": MINE}))
+        ok(sync(root, a, {"events": MINE}, incremental=True))
         ok(sync(root, b, {"events": THEIRS}))
         project(tmp_path, "p", entry_of("registry", "a"), entry_of(NATIVE, "b", "shared"))
 
-        summary = sync(root, source_of("registry", "a"), {"events": MINE})
+        summary = sync(root, source_of("registry", "a"), {"events": MINE}, incremental=True)
 
         assert error_of(summary, "a").startswith(
             "Source 'a' was not synced: its dataset_name changed from shared to raw_a, and "
@@ -163,6 +163,35 @@ class TestAnUnsharedDatasetMove:
         project(tmp_path, "p", entry_of(NATIVE, "a", "shared"), entry_of(NATIVE, "b", "b_own"))
         ok(sync(root, source_of(NATIVE, "b", "b_own"), {"events": THEIRS}, disposition="replace"))
         assert rows(root, "b_own") == {"events": THEIRS}
+
+    def test_a_merge_keyed_table_with_a_cursor_is_refused(self, tmp_path: Path) -> None:
+        root, b_own, store = self._moved(tmp_path, incremental=True, disposition="merge")
+        summary = sync(root, b_own, {"events": store}, incremental=True, disposition="merge")
+        assert "still holds its table(s) events" in error_of(summary, "b")
+
+    def test_an_scd2_table_is_refused(self, tmp_path: Path) -> None:
+        scd2 = {"disposition": "merge", "strategy": "scd2"}
+        root, b_own, store = self._moved(tmp_path, disposition=scd2)
+        summary = sync(root, b_own, {"events": store}, disposition=scd2)
+        assert "still holds its table(s) events" in error_of(summary, "b")
+
+    @pytest.mark.parametrize("disposition", ["append", "merge"])
+    def test_a_table_without_a_cursor_reloads_everything_and_is_not_refused(
+        self, tmp_path: Path, disposition: str
+    ) -> None:
+        root, b_own, store = self._moved(tmp_path, disposition=disposition)
+        ok(sync(root, b_own, {"events": store}, disposition=disposition))
+        assert rows(root, "b_own") == {"events": THEIRS}
+
+    def test_a_source_whose_only_load_was_a_staged_refresh_is_not_refused(
+        self, tmp_path: Path
+    ) -> None:
+        # accepted: its local schema lists no table yet (same root cause as A13 F3)
+        root = project(tmp_path, "p", entry_of(NATIVE, "b", "alone"))
+        b = source_of(NATIVE, "b", "alone")
+        ok(sync(root, b, {"events": THEIRS}, incremental=True, full_refresh=True))
+        project(tmp_path, "p", entry_of(NATIVE, "b", "b_own"))
+        ok(sync(root, source_of(NATIVE, "b", "b_own"), {"events": [*THEIRS, 5]}, incremental=True))
 
     def test_a_first_sync_is_not_refused(self, tmp_path: Path) -> None:
         root = project(tmp_path, "p", entry_of(NATIVE, "b", "b_own"))
