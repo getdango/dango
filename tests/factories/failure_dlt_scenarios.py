@@ -15,6 +15,7 @@ from typing import Any
 import dlt
 import duckdb
 
+from dango.ingestion.aborted_load import ABORTED_LOAD_ERROR_TYPE
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.empty_guard_runs import sync as sync_method
 from tests.factories.failure_cases import Scenario, Snapshot
@@ -96,20 +97,31 @@ def dlt_scenario(
     tables: tuple[str, ...],
     now: dict[str, Any],
     whole: bool = False,
+    recover: bool = False,
     **run_kwargs: Any,
 ) -> Scenario:
+    """With *recover*, a next sync refused because a load was aborted after part of it was written
+    (B05) is followed by the recovery that refusal names, ``--full-refresh``, as a user would."""
+
     def prepare(project: Path) -> None:
         assert sync(project, method, BEFORE, tables)["status"] == "success"
 
     def run(project: Path) -> Any:
         return sync(project, method, now, tables, **run_kwargs)
 
+    def follow(project: Path) -> Any:
+        result = sync(project, method, now, tables)
+        if recover and result.get("error_type") == ABORTED_LOAD_ERROR_TYPE:
+            result = sync(project, method, now, tables, full_refresh=True)
+            assert result["status"] == "success", result
+        return result
+
     return Scenario(
         name=name,
         prepare=prepare,
         run=run,
         read=read,
-        follow=lambda project: sync(project, method, now, tables),
+        follow=follow,
         whole=whole,
     )
 
@@ -131,5 +143,10 @@ SCENARIOS: dict[str, Scenario] = {
             "dlt-staged-full-refresh", "dlt", MIXED, NOW_REFRESH, whole=True, full_refresh=True
         ),
         dlt_scenario("native-replace-full-refresh", "native", REPLACE_ONLY, NOW, full_refresh=True),
+        # a load job failing for good (TERMINAL): the next plain sync may be refused (B05)
+        dlt_scenario("dlt-plain-sync-recovering", "dlt", MIXED, NOW, recover=True),
+        dlt_scenario("native-plain-sync-recovering", "native", MIXED, NOW, recover=True),
+        dlt_scenario("dlt-incremental-recovering", "dlt", INCREMENTAL, NOW, recover=True),
+        dlt_scenario("native-incremental-recovering", "native", INCREMENTAL, NOW, recover=True),
     )
 }

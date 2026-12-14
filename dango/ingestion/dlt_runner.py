@@ -32,6 +32,8 @@ from dango.config.models import (
 )
 from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schemas
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError
+from dango.ingestion import aborted_load
+from dango.ingestion.aborted_load import ABORTED_LOAD_ERROR_TYPE, aborted_packages
 from dango.ingestion.committed_load import RunLoad
 from dango.ingestion.csv_loader import CSVLoader, check_duplicate_filenames
 from dango.ingestion.dataset_writers import saved_dataset
@@ -447,6 +449,25 @@ def _listed(pipeline: Any) -> frozenset[str] | None:
         return None
 
 
+def _note_aborted_load(pipeline: Any, error: BaseException) -> None:
+    """Write the aborted-load stop as soon as dlt's load raises (``aborted_load.py``).
+
+    It says the new state is kept (the worst case) until the runner's failure handling says what it
+    did. Never raises: a stop that cannot be written here is tried again by that handling.
+    """
+    packages = aborted_packages(error)
+    if not packages:
+        return
+    record = aborted_load.assess(packages, None, state_put_back=False)
+    try:
+        if record is not None:
+            aborted_load.write_marker(Path(pipeline.working_dir), record)
+    except Exception as exc:
+        _logging.getLogger(__name__).warning(
+            "aborted_load_marker_not_saved: %s", type(exc).__name__
+        )
+
+
 def _ids_or_listing(
     made: RunLoadIds, pipeline: Any, waiting_before: frozenset[str] | None
 ) -> frozenset[str] | None:
@@ -785,6 +806,25 @@ class DltPipelineRunner:
             "source": source_config.name,
             "error": refusal,
             "error_type": MISSING_STATE_ERROR_TYPE,
+            "rows_loaded": 0,
+            "uses_replace_mode": uses_replace_mode,
+        }
+
+    def _aborted_load_refusal(
+        self, source_name: str, pipeline_name: str, uses_replace_mode: bool
+    ) -> dict[str, Any] | None:
+        """Failed result when an earlier load of *pipeline_name* was aborted after part of it was
+        written (``aborted_load.py``): a plain sync would store rows twice or skip them (B05)."""
+        text = aborted_load.refusal_text(source_name, self._pipeline_dir(pipeline_name))
+        if text is None:
+            return None
+        error = redacted_error_text(self.project_root, text)
+        console.print(f"  [red]❌ {self._rich_err(error)}[/red]")
+        return {
+            "status": "failed",
+            "source": source_name,
+            "error": error,
+            "error_type": ABORTED_LOAD_ERROR_TYPE,
             "rows_loaded": 0,
             "uses_replace_mode": uses_replace_mode,
         }
@@ -1657,6 +1697,7 @@ class DltPipelineRunner:
                 refused := self._moved_source_refusal(
                     source_name, pipeline_name, dataset_name, source
                 )
+                or self._aborted_load_refusal(source_name, pipeline_name, uses_replace_mode)
             ):
                 return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
@@ -1974,17 +2015,18 @@ class DltPipelineRunner:
                 refusal, pipeline, source_name, state_backup, this_run, uses_replace_mode
             )
 
-        except Exception:
+        except Exception as e:
             # A package this run extracted is still waiting: keep the state that matches it.
             # Otherwise restore the state as it was before the run.
-            if (
-                not self._keep_state_for_new_package(
-                    pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
-                )
-                and state_backup
-            ):
-                console.print("  ⚠️  Restoring pipeline state (failed load)")
-                self._restore_dlt_state(state_backup)
+            self._after_failed_run(
+                pipeline,
+                pipeline_name,
+                source_name,
+                state_backup,
+                _ids_or_listing(made, pipeline, waiting_before),
+                (e,),
+                "  ⚠️  Restoring pipeline state (failed load)",
+            )
             raise
 
     def _recount_under_lock(
@@ -2414,6 +2456,7 @@ class DltPipelineRunner:
                 refused := self._moved_source_refusal(
                     source_name, source_name, dataset_name, source
                 )
+                or self._aborted_load_refusal(source_name, source_name, uses_replace_mode)
             ):
                 return {**refused, "uses_replace_mode": uses_replace_mode}
             pipeline = dlt.pipeline(
@@ -2810,6 +2853,14 @@ class DltPipelineRunner:
             # Attempt partial sync: if we can identify the failing resource
             # and the source has multiple resources, retry without it
             failing_resource = self._identify_failing_resource(str(e))
+            retry_error: Exception | None = None
+            if failing_resource and aborted_packages(e):
+                # The new position is past the aborted rows: a retry that keeps it skips them
+                console.print(
+                    f"  [dim]Not retrying without '{escape(failing_resource)}': part of this "
+                    "load was aborted, and a retry would skip the rows that did not load[/dim]"
+                )
+                failing_resource = None
             if (
                 failing_resource
                 and hasattr(source, "resources")
@@ -2893,14 +2944,19 @@ class DltPipelineRunner:
                             this_run,
                             uses_replace_mode,
                         )
-                    except Exception:
+                    except Exception as retried:
                         console.print("  ❌ Partial sync also failed")
+                        retry_error = retried
 
-            if not self._keep_state_for_new_package(
-                pipeline, state_backup, _ids_or_listing(made, pipeline, waiting_before)
-            ):
-                console.print("  🔄 Restoring previous state...")
-                self._restore_dlt_state(state_backup)
+            self._after_failed_run(
+                pipeline,
+                source_name,
+                source_name,
+                state_backup,
+                _ids_or_listing(made, pipeline, waiting_before),
+                (e, retry_error),
+                "  🔄 Restoring previous state...",
+            )
             raise
 
     # Sources with complex credential objects that need restructuring.
@@ -3837,6 +3893,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
                             )
                         return load_info
                     except PipelineStepFailed as _exc:
+                        # First, before the lock is released: a kill or Ctrl+C from here on
+                        # leaves the stop on plain syncs, never a silent re-read or skip (B05)
+                        _note_aborted_load(pipeline, _exc)
                         # pipeline.load() always wraps step exceptions in
                         # PipelineStepFailed (see dlt's Pipeline.load()) — the
                         # underlying DestinationConnectionError never propagates
@@ -4352,7 +4411,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
             # tables). Only after the commit: a cursor ahead of tables that were not swapped would
             # leave rows unread. Nothing but this write sits between the commit and the state, so an
             # interrupt there is the only way to leave the new tables with the old cursor.
-            self._adopt_staged_cursor(pipeline, staged_state, source_name)
+            if self._adopt_staged_cursor(pipeline, staged_state, source_name):
+                # The tables are reloaded and the position matches them: plain syncs may run again
+                self._clear_aborted_load(pipeline_name, source_name)
 
             # Packages an earlier failed load left in the REAL pipeline
             # describe data this refresh just replaced, and the next plain sync would load them
@@ -4436,15 +4497,15 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
     def _adopt_staged_cursor(
         self, pipeline: Any, staged_state: dict[str, Any], source_name: str
-    ) -> None:
+    ) -> bool:
         """Make the real pipeline's incremental state equal the refreshed data's, after the swap.
 
         A failure only warns: the swap is committed and cannot be undone, the old cursor is kept (a
         later plain sync may load some rows twice, it never misses any) and the same refresh run
-        again repairs it.
+        again repairs it. Returns True when the position was saved.
         """
         if pipeline is None:
-            return
+            return False
         try:
             adopt_staged_state(pipeline, staged_state)
         except Exception as e:
@@ -4454,6 +4515,20 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 f"last sync a second time. Run `dango sync {escape(source_name)} --full-refresh` "
                 f"again to repair this"
             )
+            return False
+        return True
+
+    def _clear_aborted_load(self, pipeline_name: str, source_name: str) -> None:
+        """Remove the aborted-load stop of *pipeline_name* after a full refresh reloaded it."""
+        folder = self._pipeline_dir(pipeline_name)
+        had = os.path.lexists(folder / aborted_load.MARKER)
+        if not aborted_load.clear_marker(folder):
+            console.print(
+                f"  ⚠️  The stop on plain syncs of '{escape(source_name)}' (an earlier aborted "
+                f"load) could not be removed: delete {escape(str(folder / aborted_load.MARKER))}"
+            )
+        elif had:
+            console.print(f"  [dim]Plain syncs of '{escape(source_name)}' run again[/dim]")
 
     def _drop_stale_pending_packages(self, pipeline: Any) -> None:
         """Drop the real pipeline's pending (extracted or normalized, not loaded) packages.
@@ -4602,7 +4677,12 @@ Need help? Visit: https://github.com/getdango/dango/issues
         return None
 
     def _keep_state_for_new_package(
-        self, pipeline: Any, backup_dir: Path | None, this_run: frozenset[str] | None
+        self,
+        pipeline: Any,
+        backup_dir: Path | None,
+        this_run: frozenset[str] | None,
+        *,
+        aborted: bool = False,
     ) -> bool:
         """After a failed run: keep the pipeline state when it matches data that is kept or loaded.
 
@@ -4613,22 +4693,93 @@ Need help? Visit: https://github.com/getdango/dango/issues
         normalized is already committed (``RunLoad.committed``, built-in connectors only) and the
         failure came afterwards. The state is kept too when this run's packages are unknown
         (*this_run* None: dlt could not say them and listing failed too), since a package of this
-        run may wait. The backup is not needed then and is removed. Returns False, with nothing
+        run may wait, unless the load *aborted* a package (see ``_keep_state_reason``). The backup is not needed then and is removed. Returns False, with nothing
         changed, otherwise (no package of this run waits and nothing is known committed): the caller
         then restores the backup.
         """
-        run_load = getattr(self, "_run_load", None)
-        if this_run is None:
-            reason = "dlt cannot say which waiting data is this run's, so it is kept with it"
-        elif _still_waiting(pipeline, this_run):
-            reason = "it matches the extracted data, which is kept for the next run"
-        elif run_load is not None and run_load.committed(pipeline):
-            reason = "the data was already loaded into the warehouse"
-        else:
+        reason = self._keep_state_reason(pipeline, this_run, aborted=aborted)
+        if reason is None:
             return False
         console.print(f"  [dim]Keeping pipeline state: {reason}[/dim]")
         self._cleanup_state_backup(backup_dir)
         return True
+
+    def _keep_state_reason(
+        self, pipeline: Any, this_run: frozenset[str] | None, *, aborted: bool = False
+    ) -> str | None:
+        """Why the new state stays after a failed run (``_keep_state_for_new_package``), or None.
+
+        Reads only. With *aborted* (the load aborted a package) unknown ids put the old state back:
+        keeping the new one would skip the aborted rows for good, and a package of this run that
+        still waits brings the state back up to its own at the next sync (``state_catch_up``).
+        """
+        run_load = getattr(self, "_run_load", None)
+        if this_run is None:
+            if aborted:
+                return None
+            return "dlt cannot say which waiting data is this run's, so it is kept with it"
+        if _still_waiting(pipeline, this_run):
+            return "it matches the extracted data, which is kept for the next run"
+        if run_load is not None and run_load.committed(pipeline):
+            return "the data was already loaded into the warehouse"
+        return None
+
+    def _after_failed_run(
+        self,
+        pipeline: Any,
+        pipeline_name: str,
+        source_name: str,
+        backup_dir: Path | None,
+        this_run: frozenset[str] | None,
+        errors: tuple[BaseException | None, ...],
+        restoring_text: str,
+    ) -> None:
+        """After a run that raised: keep or put back the state, and record an aborted load (B05).
+
+        When the load aborted a package after part of it was written, no state is right for a plain
+        sync (``aborted_load.py``), so the stop is written first: a kill after it leaves the stop,
+        never a silent re-read or skip. A stop that cannot be written is said, and the state is
+        then handled as before.
+        """
+        aborted = aborted_packages(*errors)
+        record = None
+        folder = self._pipeline_dir(pipeline_name)
+        if aborted:
+            put_back = (
+                self._keep_state_reason(pipeline, this_run, aborted=True) is None
+                and backup_dir is not None
+            )
+            record = aborted_load.assess(aborted, this_run, state_put_back=put_back)
+            if record is None:
+                # Putting the old state back is exact: the stop written when the load raised goes
+                aborted_load.clear_marker(folder)
+        if record is not None:
+            try:
+                aborted_load.write_marker(folder, record)
+            except Exception as e:
+                console.print(
+                    f"  [yellow]⚠️  Part of this load was written before another part failed for "
+                    f"good, and the record that stops plain syncs of '{escape(source_name)}' "
+                    f"could not be saved ({self._rich_err(e)}). Run `dango sync "
+                    f"{escape(source_name)} --full-refresh` before the next plain sync: it would "
+                    f"store rows twice or miss them.[/yellow]"
+                )
+                record = None
+        if (
+            not self._keep_state_for_new_package(
+                pipeline, backup_dir, this_run, aborted=bool(aborted)
+            )
+            and backup_dir
+        ):
+            console.print(restoring_text)
+            self._restore_dlt_state(backup_dir)
+        if record is not None:
+            console.print(
+                f"  [yellow]⚠️  Part of this load was written before another part failed for "
+                f"good. Plain syncs of '{escape(source_name)}' are stopped until `dango sync "
+                f"{escape(source_name)} --full-refresh` (fix the cause first): a plain sync would "
+                f"store rows twice or miss them.[/yellow]"
+            )
 
     def _restore_dlt_state(self, backup_dir: Path | None):
         """
