@@ -10,6 +10,7 @@ failure is injected.
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -22,6 +23,11 @@ from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.empty_guard_runs import METHODS, sync
 
 pytestmark = pytest.mark.unit
+
+_SOURCES = (
+    "version: '1.0'\nsources:\n  - name: ev\n    type: csv\n    csv:\n"
+    "      directory: data/uploads\n"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -81,7 +87,8 @@ def test_a_removed_resource_is_named_with_the_way_out(tmp_path: Path, method: st
     text = _flat(refused["error"])
     assert "If that sync keeps failing on them, run the full refresh with r included" in text
     assert "r is no longer part of this source: add it back for that one full refresh" in text
-    assert "Deleting the pipeline folder does not get past this" in text
+    assert "Do not delete the pipeline folder instead: it is not a way past this" in text
+    assert "on a server the next sync starts over and loads rows a second time" in text
     assert _ids(runner, "a") == [1, 2] and _ids(runner, "r") == [1, 2]  # nothing changed
 
 
@@ -107,3 +114,28 @@ def test_a_resource_left_out_of_the_selection_is_not_called_removed(
     text = _flat(refused["error"])
     assert "If that sync keeps failing on them, run the full refresh with r included" in text
     assert "no longer part of this source" not in text
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_deleting_the_folder_on_a_server_loads_rows_twice(tmp_path: Path, method: str) -> None:
+    """Pins the server half of the warning (``DLT_DATA_DIR`` set, as on a server)."""
+    runner = _rows_of_r_waiting(tmp_path, method)
+    shutil.rmtree(tmp_path / "dlt_data" / "pipelines" / "ev")
+    assert sync(runner, method, "ev", _source(5, with_r=False))["status"] == "success"
+    assert _ids(runner, "a") == [1, 1, 2, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_deleting_the_folder_locally_leaves_both_syncs_refused(
+    tmp_path: Path, method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pins the local half of the warning (no ``DLT_DATA_DIR``: the project's own folder)."""
+    monkeypatch.delenv("DLT_DATA_DIR")
+    (tmp_path / ".dango").mkdir()
+    (tmp_path / ".dango" / "sources.yml").write_text(_SOURCES, encoding="utf-8")
+    runner = _rows_of_r_waiting(tmp_path, method)
+    shutil.rmtree(tmp_path / ".dlt" / "pipelines" / "ev")
+    assert sync(runner, method, "ev", _source(5, with_r=False))["status"] == "failed"
+    refresh = sync(runner, method, "ev", _source(5, with_r=False), full_refresh=True)
+    assert refresh["status"] == "failed"
+    assert _ids(runner, "a") == [1, 2] and _ids(runner, "r") == [1, 2]

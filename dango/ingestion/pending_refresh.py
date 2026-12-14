@@ -70,7 +70,9 @@ def unreloaded_rows_refusal(pipeline: Any, source: Any, source_name: str) -> str
     only on what can be read: if dlt cannot say what is waiting, the refresh runs as before.
     The text also covers a plain sync that keeps failing on those rows (N16): the full refresh
     with the resource included replaces them, and a resource the source no longer defines is put
-    back for that one run; deleting the pipeline folder instead leaves both syncs refused.
+    back for that one run; deleting the pipeline folder is named as no way past it (locally both
+    syncs are then refused; with an operator's ``DLT_DATA_DIR``, as on a server, the next sync
+    starts over and loads rows twice).
     """
     try:
         selected = set(source.selected_resources)
@@ -108,8 +110,9 @@ def unreloaded_rows_refusal(pipeline: Any, source: Any, source_name: str) -> str
             message += (
                 f" {gone} {'is' if len(removed) == 1 else 'are'} no longer part of this source: "
                 "add it back for that one full refresh (you can remove it again afterwards). "
-                "Deleting the pipeline folder does not get past this: the plain sync and the "
-                "full refresh are then both refused."
+                "Do not delete the pipeline folder instead: it is not a way past this. On "
+                "this computer the plain sync and the full refresh are then both refused; on "
+                "a server the next sync starts over and loads rows a second time."
             )
     if others:
         # a shared pipeline_name: a sync of this source would load them into this source's schema

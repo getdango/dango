@@ -273,8 +273,9 @@ def restart_after_restore_note(
     name = source_config.name
     return (
         f"Note: '{name}' is starting from the beginning: a restore set its saved sync position "
-        f"aside ({kept.parent.name + '/' if kept.name == pipeline_name else ''}{kept.name}), "
-        "because it was newer than the restored warehouse. Tables that add rows each sync "
+        f"aside ({kept.parent.name + '/' if kept.name == pipeline_name else ''}{kept.name}); a "
+        "restore always does, since that position may be newer than the restored warehouse. "
+        "Tables that add rows each sync "
         "(append) may now get rows the restored warehouse already holds a second time; nothing "
         f"is deleted. To check after this sync: SELECT <key>, COUNT(*) FROM {schema}.<table> "
         "GROUP BY <key> HAVING COUNT(*) > 1. If the source can still return its full history, "

@@ -136,3 +136,13 @@ def test_without_a_source_name_the_command_has_a_placeholder() -> None:
     error = LoadClientJobFailed("123.4", "b.abc.insert_values.gz", "boom", RuntimeError("boom"))
     text = f"{error}\nWARNING: package `123.4` is partially loaded. Data in destination ..."
     assert "`dango sync <source> --full-refresh`" in rewrite_dlt_advice(text)
+
+
+def test_a_failed_staged_refresh_never_gets_the_aborted_text() -> None:
+    """``kept=False``: the staged refresh discards its staging pipeline and restores no
+    position, so "Dango put back the saved position" would be false there."""
+    error = LoadClientJobFailed("123.4", "b.abc.insert_values.gz", "boom", RuntimeError("boom"))
+    text = f"{error}\nWARNING: package `123.4` is partially loaded. Data in destination ..."
+    rewritten = rewrite_dlt_advice(text, "ev", kept=False)
+    assert "put back the saved position" not in rewritten
+    assert "failed for good" not in rewritten

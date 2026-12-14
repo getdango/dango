@@ -1,7 +1,8 @@
 """tests/unit/test_restart_after_restore_note.py
 
-B04: a restore sets a saved position newer than the restored warehouse aside, and the next plain
-sync starts over, so append tables get rows the warehouse already holds a second time. The sync is
+B04: a restore always sets the saved position aside (it may be newer than the restored
+warehouse), and the next plain sync starts over, so append tables get rows the warehouse already
+holds a second time. The sync is
 not refused (giving the newer position back would skip the rows loaded since the backup), but it
 must say so when it runs, also in the activity log. Real `dango backup restore`, real dlt pipelines
 against a local DuckDB.
@@ -171,3 +172,37 @@ def test_a_source_that_cannot_load_a_row_twice_gets_no_note(tmp_path: Path) -> N
     cfg = ConfigLoader(root).load_sources_config().sources[0]
     assert restart_after_restore_note(root, cfg, "ev", runner.duckdb_path, src(), False) is None
     assert restart_after_restore_note(root, cfg, "ev", runner.duckdb_path, events(5), False)
+
+
+def test_a_warehouse_without_this_sources_data_gets_no_note(tmp_path: Path) -> None:
+    """Nothing to load twice: the note's "rows the restored warehouse already holds" is false."""
+    import duckdb
+
+    root = _project(tmp_path)
+    runner = DltPipelineRunner(root)
+    assert sync(runner, "native", "ev", events(4))["status"] == "success"
+    pipelines = root / ".dlt" / "pipelines"
+    (pipelines / "ev").rename(pipelines / "ev.pre-restore-20260101-000000")
+    con = duckdb.connect(str(runner.duckdb_path))
+    try:
+        con.execute("DROP SCHEMA raw_ev CASCADE")
+    finally:
+        con.close()
+    from dango.config.loader import ConfigLoader
+
+    cfg = ConfigLoader(root).load_sources_config().sources[0]
+    assert restart_after_restore_note(root, cfg, "ev", runner.duckdb_path, events(5), False) is None
+
+
+def test_the_note_never_claims_the_position_was_newer(tmp_path: Path) -> None:
+    """A restore right after its backup still sets the position aside; the note must hold then."""
+    root = _project(tmp_path)
+    runner = DltPipelineRunner(root)
+    assert sync(runner, "native", "ev", events(4))["status"] == "success"
+    _restore(root, _backup(tmp_path, runner))
+    from dango.config.loader import ConfigLoader
+
+    cfg = ConfigLoader(root).load_sources_config().sources[0]
+    note = restart_after_restore_note(root, cfg, "ev", runner.duckdb_path, events(5), False) or ""
+    assert "a restore always does, since that position may be newer" in note
+    assert "because it was newer" not in note
