@@ -18,6 +18,8 @@ import re
 # installed dlt still words it this way.
 _PENDING = re.compile(r"Pending packages are left in the pipeline[^\n]*")
 _PARTIAL = re.compile(r"WARNING: package `[^`\n]*` is partially loaded[^\n]*")
+#: dlt's ``LoadClientJobFailed`` text: a job failed terminally, so the package is never retried.
+_ABORTED = "The package is aborted and cannot be retried"
 
 
 def pending_advice(source_name: str | None = None, *, kept: bool = True) -> str:
@@ -40,6 +42,33 @@ PARTIAL_TEXT = (
     "Part of the previous load was written to the warehouse, so it may hold only part of that "
     "load's data. Run the same command again to finish it."
 )
+
+
+def aborted_partial_text(source_name: str | None = None) -> str:
+    """The partial-load advice when dlt aborted the package (a job failed terminally).
+
+    Nothing finishes that load: the runner put the position from before the sync back (keeping
+    the new one would skip the failed table's rows), so the rows the load already wrote can be
+    loaded again (B05). Worded to stay true once a later sync is refused instead of loading them
+    twice: it does not promise what the next sync does.
+    """
+    again = f"syncing '{source_name}' again" if source_name else "the next sync"
+    refresh = (
+        f"`dango sync {source_name} --full-refresh`"
+        if source_name
+        else "`dango sync <source> --full-refresh`"
+    )
+    return (
+        "Part of this load was written to the warehouse before another part failed for good, and "
+        "dlt does not retry it. Dango put back the saved position from before this sync so the "
+        "rows that failed are not skipped. That means the rows this load did write can be loaded "
+        "a second time: tables that add rows each sync (append) may then hold them twice. Fix "
+        f"the cause above before {again} (pause its schedule until then). The rows this load "
+        "wrote carry the load_id named above (column _dlt_load_id). If the source can still "
+        f"return its full history, {refresh} reloads every table cleanly instead (rows it no "
+        "longer returns are lost)."
+    )
+
 
 # A failed staged full refresh: the swap never happened and the staging pipeline was cleared.
 STAGED_PENDING_TEXT = (
@@ -70,5 +99,7 @@ def rewrite_dlt_advice(text: str, source_name: str | None = None, *, kept: bool 
         return text
     advice = pending_advice(source_name, kept=kept)
     partial = PARTIAL_TEXT if kept else STAGED_PARTIAL_TEXT
+    if kept and _ABORTED in text:
+        partial = aborted_partial_text(source_name)
     text = _PENDING.sub(lambda _match: advice, text)
     return _PARTIAL.sub(lambda _match: partial, text)
