@@ -169,16 +169,23 @@ def _marker_path(project_dir: str) -> str:
     return f"{project_dir}/{MARKER}"
 
 
-def restore_marker_cmd(project_dir: str, archive: str, safety: str | None) -> str:
+def restore_marker_cmd(
+    project_dir: str, archive: str, safety: str | None, *, latest: str | None = None
+) -> str:
     """Server shell step writing the unfinished-restore marker (``"server": true``).
 
-    Written as the service user (who owns the project tree, so root never writes through a link
-    planted there), to a temporary file renamed into place: a full disk or a kill leaves either
-    no marker or the whole one. Run it after the services are stopped and before the first
-    project file changes; a failure stops the restore with nothing changed.
+    *safety* is the backup the way out names: the earliest one, from before the first unfinished
+    restore (:func:`rollback_target`); *latest* is this run's own, kept for the record (after an
+    unfinished restore it holds the half-restored state). Written as the service user (who owns
+    the project tree, so root never writes through a link planted there), to a temporary file
+    renamed into place: a full disk or a kill leaves either no marker or the whole one. Run it
+    after the services are stopped and before the first project file changes; a failure stops
+    the restore with nothing changed (:func:`marker_write_failed`).
     """
     marker = _marker_path(project_dir)
-    record = {"archive": str(archive), "safety": str(safety) if safety else None}
+    record: dict[str, Any] = {"archive": str(archive), "safety": str(safety) if safety else None}
+    if latest and str(latest) != record["safety"]:
+        record["safety_latest"] = str(latest)
     content = json.dumps({**record, "pipelines": [], "server": True})
     script = (
         'umask 022 && mkdir -p "$1" && t=$(mktemp "$2.XXXXXX") && '
@@ -196,6 +203,33 @@ def clear_restore_marker_cmd(project_dir: str) -> str:
     return f"{AS_SERVICE_USER} rm -f {shlex.quote(_marker_path(project_dir))}"
 
 
+def rollback_target(earlier: dict[str, Any] | None, this_run: str | None) -> str | None:
+    """The safety backup a restore's way out names (M1 of the #933 review).
+
+    While an earlier restore is unfinished (its marker is there), this run's safety backup holds
+    that half-restored state, so the earlier marker's backup, from before the first unfinished
+    restore, is named. Without one (no marker, or one that cannot be read or names none), this
+    run's.
+    """
+    first = (earlier or {}).get("safety")
+    return first if isinstance(first, str) and first else this_run
+
+
+def marker_write_failed(error: BaseException) -> str:
+    """Error of a restore stopped because its unfinished-restore marker could not be written."""
+    return (
+        f"Could not write the unfinished-restore marker on the server ({error}); the restore "
+        "stopped before changing anything, so nothing was changed."
+    )
+
+
+#: What a restore that stopped after its first copy adds: its marker stays on the server.
+SYNCS_REFUSED_NOTE = (
+    "Syncs on the server are refused until a restore completes (run this restore again, or "
+    "roll back as above); `dango remote status` shows this."
+)
+
+
 def marker_left_warning(project_dir: str) -> str:
     """Warning of a restore that completed but could not remove its marker."""
     return (
@@ -204,29 +238,50 @@ def marker_left_warning(project_dir: str) -> str:
     )
 
 
-def server_restore_notice(ssh: Any, project_dir: str) -> str | None:
-    """What an unfinished server restore means (``None`` when its marker is not there).
-
-    Read over SSH as the service user. The answer counts only when it starts with
-    :data:`_MARKER_FOUND` (the marker exists); a marker that cannot be read or parsed still counts.
-    """
-    from dango.utils.restore_marker import server_restore_text
-
-    path = _marker_path(project_dir)
-    marker = shlex.quote(path)
-    result = ssh.exec_command(
+def read_marker_cmd(project_dir: str) -> str:
+    """Shell step printing :data:`_MARKER_FOUND` and the marker (read as the service user), or
+    nothing when there is none; :func:`parse_marker_answer` reads its output."""
+    marker = shlex.quote(_marker_path(project_dir))
+    return (
         f"if [ -e {marker} ] || [ -L {marker} ]; then echo {_MARKER_FOUND};"
         f" {AS_SERVICE_USER} cat {marker}; fi"
     )
-    stdout = result.stdout if isinstance(result.stdout, str) else ""
-    found, _, text = stdout.partition("\n")
+
+
+def parse_marker_answer(stdout: object) -> dict[str, Any] | None:
+    """The marker :func:`read_marker_cmd` printed: ``None`` when there is none, ``{}`` when it
+    exists but cannot be read or parsed."""
+    text = stdout if isinstance(stdout, str) else ""
+    found, _, body = text.partition("\n")
     if found.strip() != _MARKER_FOUND:
         return None
     try:
-        content = json.loads(text)
+        content = json.loads(body)
     except ValueError:
-        content = {}
-    return server_restore_text(content if isinstance(content, dict) else {}, path)
+        return {}
+    return content if isinstance(content, dict) else {}
+
+
+def earlier_marker(ssh: Any, project_dir: str) -> dict[str, Any] | None:
+    """The marker an earlier unfinished restore left (best effort: ``None`` when it cannot be
+    asked)."""
+    try:
+        return parse_marker_answer(ssh.exec_command(read_marker_cmd(project_dir)).stdout)
+    except Exception:
+        return None
+
+
+def server_restore_notice(ssh: Any, project_dir: str) -> str | None:
+    """What an unfinished server restore means (``None`` when its marker is not there).
+
+    Read over SSH as the service user; a marker that cannot be read or parsed still counts.
+    """
+    from dango.utils.restore_marker import server_restore_text
+
+    content = parse_marker_answer(ssh.exec_command(read_marker_cmd(project_dir)).stdout)
+    if content is None:
+        return None
+    return server_restore_text(content, _marker_path(project_dir))
 
 
 #: First line of :func:`server_restore_notice`'s answer when the marker exists.

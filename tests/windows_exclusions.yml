@@ -881,8 +881,15 @@ tests:
     - test_a_client_killed_after_the_file_copy_leaves_server_syncs_refused
     - test_a_completed_restore_removes_its_marker
     - test_a_completed_spaces_restore_removes_its_marker
+    - test_a_first_restore_names_its_own_safety_backup
+    - test_a_marker_that_cannot_be_written_says_so_and_that_nothing_changed
     - test_a_marker_that_cannot_be_written_stops_the_restore_before_anything_changes
+    - test_a_marker_write_that_fails_leaves_no_marker_and_no_temporary_file
+    - test_a_restore_stopped_by_the_guard_after_its_copy_says_syncs_are_refused
+    - test_a_restore_stopped_by_the_guard_before_its_copy_does_not
     - test_a_restore_that_fails_mid_copy_keeps_the_marker_and_says_syncs_are_refused
+    - test_a_second_failed_restore_keeps_naming_the_backup_from_before_the_first
+    - test_a_spaces_restore_after_an_unfinished_one_keeps_its_safety_backup
     - test_a_spaces_restore_that_fails_mid_copy_keeps_the_marker
     - test_the_marker_is_written_before_the_first_project_file_changes
     tests/unit/test_server_restore_vs_sync.py:

@@ -234,3 +234,166 @@ def test_remote_status_counts_an_unreadable_marker(tmp_path: Path) -> None:
 @pytest.mark.parametrize("answer", [None, ""])
 def test_remote_status_without_a_marker_says_nothing(tmp_path: Path, answer: str | None) -> None:
     assert "Restore not finished" not in _status_output(tmp_path, answer)
+
+
+_RUN1 = "/srv/dango/backups/deploy/pre-restore-RUN1.tar.gz"
+_RUN2 = "/srv/dango/backups/deploy/pre-restore-RUN2.tar.gz"
+
+
+def test_a_second_failed_restore_keeps_naming_the_backup_from_before_the_first(
+    tmp_path: Path,
+) -> None:
+    """#933 r1 M1: run 2's safety backup holds run 1's half-restored state, so the way out
+    (marker, refusal, error) keeps naming run 1's."""
+    from dango.platform.cloud.backup import RestoreFailedError, restore_from_archive
+
+    project = _project(tmp_path)
+    archive = str(_archive(tmp_path))
+    errors: list[str] = []
+    for safety in (_RUN1, _RUN2):
+        ssh = ShellSSH(tmp_path / "shim", fail_cp_match="dbt/models")
+        with (
+            _server(tmp_path, project),
+            patch(
+                "dango.platform.cloud.backup.create_backup",
+                return_value=MagicMock(archive_path=safety),
+            ),
+            pytest.raises(RestoreFailedError) as raised,
+        ):
+            restore_from_archive(ssh, archive)
+        errors.append(_plain(str(raised.value)))
+
+    marker = _marker(project)
+    assert marker is not None
+    assert marker["safety"] == _RUN1
+    assert marker["safety_latest"] == _RUN2
+    assert f"dango remote rollback --backup {_RUN1}" in errors[0]
+    assert f"dango remote rollback --backup {_RUN1}" in errors[1]
+    assert _RUN2 not in errors[1]
+    refusal = _plain(unfinished_restore_refusal(project) or "")
+    assert f"dango remote rollback --backup {_RUN1}" in refusal
+    assert _RUN2 not in refusal
+
+
+def test_a_first_restore_names_its_own_safety_backup(tmp_path: Path) -> None:
+    from dango.platform.cloud.backup import RestoreFailedError, restore_from_archive
+
+    project = _project(tmp_path)
+    ssh = ShellSSH(tmp_path / "shim", fail_cp_match="dbt/models")
+    with _server(tmp_path, project), pytest.raises(RestoreFailedError):
+        restore_from_archive(ssh, str(_archive(tmp_path)))
+    marker = _marker(project)
+    assert marker is not None and marker["safety"] == _SAFETY
+    assert "safety_latest" not in marker
+
+
+def test_a_spaces_restore_after_an_unfinished_one_keeps_its_safety_backup(
+    tmp_path: Path,
+) -> None:
+    from dango.platform.cloud.backup import RestoreFailedError
+
+    project = _project(tmp_path)
+    marker_file = project / MARKER
+    marker_file.parent.mkdir(parents=True, exist_ok=True)
+    marker_file.write_text(json.dumps({"archive": "a", "safety": _RUN1, "server": True}))
+    with pytest.raises(RestoreFailedError):
+        run_spaces_restore(tmp_path, project, _spaces_content(tmp_path), fail_cp_match="dbt/models")
+    marker = _marker(project)
+    assert marker is not None and marker["safety"] == _RUN1
+    assert f"rollback --backup {_RUN1}" in _plain(unfinished_restore_refusal(project) or "")
+
+
+@pytest.mark.parametrize("failing", ["printf", "mv"])
+def test_a_marker_write_that_fails_leaves_no_marker_and_no_temporary_file(
+    tmp_path: Path, failing: str
+) -> None:
+    """#933 r1 L1: the write is atomic (a temporary file renamed into place)."""
+    from dango.platform.cloud.restore_pipeline_state import restore_marker_cmd
+
+    project = tmp_path / "project"
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    if failing == "mv":
+        (shim / "mv").write_text("#!/bin/sh\necho 'mv: No space left on device' >&2\nexit 1\n")
+        (shim / "mv").chmod(0o755)
+        cmd = restore_marker_cmd(str(project), "/b/a.tar.gz", _SAFETY)
+    else:  # a full disk part-way through the write: printf fails after writing some of it
+        cmd = restore_marker_cmd(str(project), "/b/a.tar.gz", _SAFETY).replace(
+            'printf "%s" "$3" > "$t"', 'printf "%.5s" "$3" > "$t" && false'
+        )
+        assert "&& false" in cmd
+    ssh = ShellSSH(tmp_path / "shim")
+    ssh._env["PATH"] = f"{shim}:{ssh._env['PATH']}"
+    result = ssh.exec_command(cmd)
+    assert not result.success
+    state = project / ".dango" / "state"
+    assert sorted(p.name for p in state.iterdir()) == []
+
+
+def test_a_marker_that_cannot_be_written_says_so_and_that_nothing_changed(
+    tmp_path: Path,
+) -> None:
+    """#933 r1 L2."""
+    from dango.platform.cloud.backup import restore_from_archive
+
+    project = _project(tmp_path)
+    (project / ".dango" / "state").write_text("not a folder", encoding="utf-8")
+    with _server(tmp_path, project), pytest.raises(CloudProvisioningError) as raised:
+        restore_from_archive(ShellSSH(tmp_path / "shim"), str(_archive(tmp_path)))
+    text = _plain(str(raised.value))
+    assert "Could not write the unfinished-restore marker" in text
+    assert "nothing was changed" in text
+
+
+def test_a_restore_stopped_by_the_guard_after_its_copy_says_syncs_are_refused(
+    tmp_path: Path,
+) -> None:
+    """#933 r1 L3: the restart guard fired after the first copy; the marker stays."""
+    from dango.platform.cloud.backup import restore_from_archive
+    from dango.platform.cloud.service_guard import ServiceGuardFiredError
+
+    project = _project(tmp_path)
+
+    def progress(step: str, status: str) -> None:
+        if (step, status) == ("restore_metabase", "running"):
+            raise ServiceGuardFiredError("The restart guard started the site.")
+
+    with _server(tmp_path, project), pytest.raises(ServiceGuardFiredError) as raised:
+        restore_from_archive(
+            ShellSSH(tmp_path / "shim"), str(_archive(tmp_path)), on_progress=progress
+        )
+    assert _marker(project) is not None
+    assert "Syncs on the server are refused until a restore completes" in _plain(str(raised.value))
+
+
+def test_a_restore_stopped_by_the_guard_before_its_copy_does_not(tmp_path: Path) -> None:
+    from dango.platform.cloud.backup import restore_from_archive
+    from dango.platform.cloud.service_guard import ServiceGuardFiredError
+
+    project = _project(tmp_path)
+
+    def progress(step: str, status: str) -> None:
+        if (step, status) == ("stop_services", "done"):
+            raise ServiceGuardFiredError("The restart guard started the site.")
+
+    with _server(tmp_path, project), pytest.raises(ServiceGuardFiredError) as raised:
+        restore_from_archive(
+            ShellSSH(tmp_path / "shim"), str(_archive(tmp_path)), on_progress=progress
+        )
+    assert _marker(project) is None
+    assert "Syncs on the server are refused" not in _plain(str(raised.value))
+
+
+def test_an_unreadable_marker_on_a_server_gets_the_server_wording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#933 r1 L4."""
+    marker_file = tmp_path / MARKER
+    marker_file.parent.mkdir(parents=True)
+    marker_file.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("DANGO_CLOUD_MODE", "true")
+    assert "A restore of this server did not finish" in (unfinished_restore_refusal(tmp_path) or "")
+    monkeypatch.delenv("DANGO_CLOUD_MODE")
+    assert "A `dango backup restore` of this project" in (
+        unfinished_restore_refusal(tmp_path) or ""
+    )

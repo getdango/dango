@@ -64,11 +64,15 @@ from dango.platform.cloud.compose_helper import (
 )
 from dango.platform.cloud.restore_pipeline_state import (
     DUPLICATE_ROWS_WARNING,
+    SYNCS_REFUSED_NOTE,
     clear_restore_marker_cmd,
+    earlier_marker,
     marker_left_warning,
+    marker_write_failed,
     pipeline_state_moved_cmd,
     put_back_pipeline_state_cmd,
     restore_marker_cmd,
+    rollback_target,
     set_aside_pipeline_state_cmd,
 )
 from dango.platform.cloud.restore_rename import KEPT_MARKER, leftover_check_cmd
@@ -490,15 +494,24 @@ def _run_guarded(
 
 
 def _restore_stopped(
-    exc: ServiceGuardFiredError, safety_path: str | None, *, partly_applied: bool
+    exc: ServiceGuardFiredError,
+    safety_path: str | None,
+    *,
+    partly_applied: bool,
+    syncs_refused: bool = False,
 ) -> ServiceGuardFiredError:
-    """The stop error of a restore, naming its safety backup (plain `rollback` never picks one)."""
+    """The stop error of a restore, naming its safety backup (plain `rollback` never picks one).
+
+    *syncs_refused*: it stopped after its unfinished-restore marker was written, which stays.
+    """
     extra = exc.extra
     if safety_path:
         extra = (
             f"{extra} Your data from before the restore is kept in {safety_path}; "
             f"`dango remote rollback --backup {safety_path}` puts it back."
         ).strip()
+    if syncs_refused:
+        extra = f"{extra} {SYNCS_REFUSED_NOTE}".strip()
     return ServiceGuardFiredError(extra, partly_applied=partly_applied or exc.partly_applied)
 
 
@@ -564,10 +577,7 @@ class RestoreFailedError(CloudProvisioningError):
                 f"{DUPLICATE_ROWS_WARNING}"
             )
         if syncs_refused:
-            notes.append(
-                "Syncs on the server are refused until a restore completes (run this restore "
-                "again, or roll back as above); `dango remote status` shows this."
-            )
+            notes.append(SYNCS_REFUSED_NOTE)
         super().__init__(" ".join(notes))
 
 
@@ -1216,7 +1226,11 @@ def restore_from_archive(
     # From the safety backup on, the services are stopped: if this client dies, the guard
     # starts them again on the server.
     guard = ServiceGuard(ssh, warnings)
-    safety_path: str | None = None  # named when a restart stops this restore
+    # An earlier restore that did not finish left its marker: the backup to go back to is the one
+    # it recorded, from before it; this run's safety backup holds its half-restored state.
+    earlier = earlier_marker(ssh, PROJECT_DIR)
+    safety_path: str | None = rollback_target(earlier, None)  # named when this restore stops
+    this_safety: str | None = None
     try:
         _notify(on_progress, "extract_archive", "done")
         guard.arm()
@@ -1237,7 +1251,8 @@ def restore_from_archive(
                 on_progress=guard.watch(None),  # its steps are checkpoints too
             )
             warnings.append(f"Pre-restore safety backup created: {safety.archive_path}")
-            safety_path = safety.archive_path
+            this_safety = safety.archive_path
+            safety_path = rollback_target(earlier, this_safety)
             safety_ok = True
         except ServiceGuardFiredError:
             raise
@@ -1310,11 +1325,14 @@ def restore_from_archive(
             kept_dir = make_private_dir(ssh, "dango-restore-kept", service_write=True)
             # Before the first project file changes: syncs are refused until the last step is
             # done, so a client that dies part-way never leaves a half-restored site syncing.
-            _run_checked(
-                ssh,
-                restore_marker_cmd(PROJECT_DIR, archive_path, safety_path),
-                step="restore_files",
-            )
+            try:
+                _run_checked(
+                    ssh,
+                    restore_marker_cmd(PROJECT_DIR, archive_path, safety_path, latest=this_safety),
+                    step="restore_files",
+                )
+            except CloudProvisioningError as marker_exc:
+                raise CloudProvisioningError(marker_write_failed(marker_exc)) from marker_exc
             # Project files are written as the service user, which owns the project tree.
             copies_started = True
             _run_checked(ssh, hand_staging_to_service_user_cmd(staging), step="restore_files")
@@ -1431,7 +1449,9 @@ def restore_from_archive(
                 for note in warnings[seen:]:
                     _logger.warning("runner_permissions_not_reapplied", detail=note)
             if isinstance(exc, ServiceGuardFiredError):
-                raise _restore_stopped(exc, safety_path, partly_applied=files_copied) from None
+                raise _restore_stopped(
+                    exc, safety_path, partly_applied=files_copied, syncs_refused=copies_started
+                ) from None
             if copies_started:
                 # Files may have changed: say how to get back, and what the moved dlt state means.
                 # A step that did not answer may have got further than the client saw: warn

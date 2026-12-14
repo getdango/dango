@@ -1211,8 +1211,12 @@ def _restore_from_spaces(
         DUPLICATE_ROWS_WARNING,
         clear_restore_marker_cmd,
         marker_left_warning,
+        marker_write_failed,
+        parse_marker_answer,
         put_back_pipeline_state_cmd,
+        read_marker_cmd,
         restore_marker_cmd,
+        rollback_target,
         set_aside_pipeline_state_cmd,
     )
 
@@ -1277,7 +1281,18 @@ def _restore_from_spaces(
         # The old notebooks/ is renamed into a directory no runner can reach, not deleted.
         kept_dir = _private_restore_dir("dango-restore-kept", service_write=True)
         # Before the first project file changes: syncs are refused until the last step is done.
-        _run_builder_script(restore_marker_cmd(str(PROJECT_DIR), key, None), step="restore_files")
+        # This path takes no safety backup: an earlier unfinished restore's one stays named.
+        try:
+            earlier = parse_marker_answer(
+                _run_builder_script(read_marker_cmd(str(PROJECT_DIR)), step="restore_files")
+            )
+        except CloudProvisioningError:
+            earlier = None
+        marker = restore_marker_cmd(str(PROJECT_DIR), key, rollback_target(earlier, None))
+        try:
+            _run_builder_script(marker, step="restore_files")
+        except CloudProvisioningError as marker_exc:
+            raise CloudProvisioningError(marker_write_failed(marker_exc)) from marker_exc
         # Project files are written as the service user, which owns the project tree.
         copies_started = True
         _run_builder_script(

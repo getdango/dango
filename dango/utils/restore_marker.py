@@ -63,7 +63,10 @@ def unfinished_restore_refusal(project_root: Path) -> str | None:
     content = read_marker(project_root)
     if content is None:
         return None
-    if content.get("server") is True:
+    from dango.config.helpers import is_running_on_cloud
+
+    # A server marker; or, on a server, one that cannot be read (no way to tell whose it is).
+    if content.get("server") is True or (not content and is_running_on_cloud()):
         return server_restore_text(content, str(project_root / MARKER))
     archive = content.get("archive")
     if isinstance(archive, str) and archive:
