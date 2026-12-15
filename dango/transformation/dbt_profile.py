@@ -30,12 +30,15 @@ def render_profiles_yml(profile_name: str) -> str:
 
     The DuckDB path is relative to `dbt/` (Dango runs dbt there), so the file is the same on
     every machine and in every copy of the project. No DuckDB extensions are listed: an
-    extension is downloaded on first use and the first run would fail offline.
+    extension is downloaded on first use and the first run would fail offline. The key is
+    quoted: YAML reads a bare `on`, `no`, `true` or `null` as a boolean or null, and dbt then
+    cannot find a profile named after a project called that. (`profile_name` never holds a
+    quote: `dango init` writes letters, digits and _ only, and recreation checks it.)
     """
     return f"""# dbt Profile Configuration for DuckDB
 # Connects to local DuckDB warehouse
 
-{profile_name}:
+'{profile_name}':
   target: dev
   outputs:
     dev:

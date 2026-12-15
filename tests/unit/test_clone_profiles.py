@@ -15,7 +15,7 @@ import sys
 import textwrap
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import duckdb
 import pytest
@@ -339,6 +339,42 @@ def test_model_service_parse_and_docs_on_a_clone(origin: Path, clone: Path) -> N
     ok, output = generate_dbt_docs(clone)
     assert ok, output
     assert (clone / PROFILES).is_file()
+
+
+def test_web_model_run_and_file_watcher_on_a_clone(origin: Path, clone: Path) -> None:
+    import asyncio
+
+    import dango.web.routes.dbt as web_dbt
+    from dango.platform.local import watcher_runner
+
+    with patch.object(web_dbt, "get_project_root", return_value=clone):
+        with patch.object(web_dbt.ws_manager, "broadcast", AsyncMock()):
+            asyncio.run(web_dbt.run_dbt_model_task("no_such_model", cascade=False))
+    assert (clone / PROFILES).read_bytes() == (origin / PROFILES).read_bytes()
+    (clone / PROFILES).unlink()
+    watcher_runner.run_dbt_command(clone, [])
+    assert (clone / PROFILES).read_bytes() == (origin / PROFILES).read_bytes()
+
+
+def test_a_project_named_like_a_yaml_word_inits_clones_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`on`, `null`, `yes` ...: YAML reads the bare word as a boolean or null; dbt failed."""
+    origin_on = tmp_path / "on"
+    _init(origin_on, tmp_path / "home")
+    _git(origin_on, "init", "-q")
+    _git(origin_on, "add", "-A")
+    _git(origin_on, "commit", "-qm", "project")
+    monkeypatch.chdir(origin_on)
+    code, output = _invoke(["run"])
+    assert code == 0, output
+    copy = tmp_path / "copy"
+    _git(tmp_path, "clone", "-q", str(origin_on), str(copy))
+    monkeypatch.chdir(copy)
+    code, output = _invoke(["run"])
+    assert code == 0, output
+    assert "Could not find profile" not in output
+    assert (copy / PROFILES).read_bytes() == (origin_on / PROFILES).read_bytes()
 
 
 def test_quiet_callers_never_raise_and_leave_dbt_to_report(clone: Path) -> None:
