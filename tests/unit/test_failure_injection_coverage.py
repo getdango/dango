@@ -71,9 +71,6 @@ NOT_REACHED = {
     "dango.ingestion.dlt_runner._drop_packages_of_this_run": (
         "runs only when the empty-replace guard refuses a load, before anything is written"
     ),
-    "dango.ingestion.dlt_runner._drop_stale_pending_packages": (
-        "runs only when a full refresh finds a package an earlier failed load left behind"
-    ),
     "dango.ingestion.dlt_runner._restore_dlt_state": (
         "runs only after a failure, and the failure probes below do not reach it; the scan "
         "sees runs without failures"

@@ -35,6 +35,8 @@ nothing is recorded.
 - `CommittedWrites`: what a run's loads committed; `record()` says what to record (N7).
 - `combine()`: one record of an aborted load and of committed packages put back beside it.
 - `write_marker()`, `read_marker()`, `clear_marker()`, `refusal_text()`.
+- The same stop is held by a staged full refresh over its swap (`refresh_stop.py`, V4-1); its
+  record has ``FULL_REFRESH`` and `refusal_text()` says so.
 
 Local code: Windows, macOS, Linux.
 """
@@ -44,13 +46,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from dango.logging import get_logger
-from dango.utils.atomic_files import write_text_atomic
+from dango.utils.atomic_files import move_into_place, write_text_atomic
 
 logger = get_logger(__name__)
 
@@ -61,10 +65,12 @@ __all__ = [
     "CommittedWrites",
     "aborted_packages",
     "assess",
+    "FULL_REFRESH",
     "clear_marker",
     "combine",
     "read_marker",
     "refusal_text",
+    "write_content",
     "write_marker",
 ]
 
@@ -72,6 +78,9 @@ __all__ = [
 #: source and a restore move or delete it together with the saved position it is about).
 MARKER = "dango_aborted_load.json"
 ABORTED_LOAD_ERROR_TYPE = "aborted_partial_load"
+#: Marker key: a staged full refresh started its swap and has not yet saved the matching position.
+FULL_REFRESH = "full_refresh"
+_MAX_MARKER_BYTES = 64 * 1024
 _NAME = re.compile(r"[\w.$-]{1,200}")  # dlt load ids and table names: shown, never used as paths
 
 
@@ -294,15 +303,39 @@ def combine(first: AbortedLoad | None, second: AbortedLoad | None) -> AbortedLoa
 
 
 def read_marker(pipeline_dir: Path) -> dict[str, Any] | None:
-    """The marker's content; None without one, ``{}`` when it cannot be read."""
+    """The marker's content; None without one, ``{}`` when it cannot be read (not a regular file,
+    e.g. a link to a device or a folder, over 64 KiB, or not a JSON object)."""
     path = pipeline_dir / MARKER
     if not os.path.lexists(path):
         return None
     try:
-        content = json.loads(path.read_text(encoding="utf-8"))
+        if not stat.S_ISREG(path.stat().st_mode):  # a FIFO would block, a device never end
+            return {}
+        with open(path, "rb") as handle:
+            data = handle.read(_MAX_MARKER_BYTES + 1)
+        if len(data) > _MAX_MARKER_BYTES:
+            return {}
+        content = json.loads(data.decode("utf-8"))
     except (OSError, ValueError):
         return {}
     return content if isinstance(content, dict) else {}
+
+
+def write_content(pipeline_dir: Path, content: dict[str, Any]) -> None:
+    """Write *content* as the marker atomically. A link there is replaced, never written through
+    (`write_text_atomic` follows a link and would rewrite whatever file it points to)."""
+    path = pipeline_dir / MARKER
+    text = json.dumps(content, indent=2) + "\n"
+    if not os.path.islink(path):
+        write_text_atomic(path, text)
+        return
+    temporary = pipeline_dir / f"{MARKER}.{uuid4().hex}.tmp"
+    try:
+        write_text_atomic(temporary, text)
+        move_into_place(temporary, path)  # os.replace: the link itself is replaced
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _names(value: Any) -> list[str]:
@@ -321,7 +354,7 @@ def write_marker(pipeline_dir: Path, record: AbortedLoad) -> None:
         "reread": record.reread,
         "after_commit": record.after_commit,
     }
-    write_text_atomic(pipeline_dir / MARKER, json.dumps(content, indent=2) + "\n")
+    write_content(pipeline_dir, content)
 
 
 def clear_marker(pipeline_dir: Path) -> bool:
@@ -402,6 +435,27 @@ def refusal_text(
             f"after part of it was written to the warehouse, and dlt does not retry it. {what} Fix "
             f"the cause of that failure (see the source's sync history)"
         )
+    refreshing = bool(content) and content.get(FULL_REFRESH) is True
+    if refreshing:
+        earlier = any(key in content for key in ("load_ids", "doubled", "missing"))
+        refresh_anyway = (
+            "if that full refresh had replaced the tables, tables that add rows each sync may "
+            "then store rows twice"
+        )
+        stopped = (
+            f"Plain syncs of '{source_name}' are stopped: a full refresh of it did not finish. It "
+            "was stopped (killed or interrupted), failed, or could not save the new sync position, "
+            "while it replaced the source's tables or just after. The tables may already hold the refreshed rows while the saved sync "
+            "position is still the old one; a plain sync would then read the rows added since the "
+            "previous sync again, and tables that add rows each sync (append) would store them "
+            "twice"
+        ) + (
+            f". That refresh started while plain syncs were already stopped by an earlier load: "
+            f"{what} See the source's sync history for that failure"
+            if earlier
+            else ""
+        )
+        anyway = f"{anyway}; {refresh_anyway}" if earlier else refresh_anyway
     lost = "rows the source no longer returns are lost"
     if shared_with:
         names = [source_name, *shared_with]
@@ -419,8 +473,9 @@ def refusal_text(
             f"{anyway}."
         )
     refresh = f"`dango sync {source_name} --full-refresh`"
+    then_run = f". Run {refresh} again" if refreshing else f", then run {refresh}"
     return (
-        f"{stopped}, then run {refresh}: it reloads the source's tables, which repairs them, and "
+        f"{stopped}{then_run}: it reloads the source's tables, which repairs them, and "
         f"plain syncs run again ({lost}). To run plain syncs without a full refresh instead, "
         f"delete {marker}; {anyway}."
     )

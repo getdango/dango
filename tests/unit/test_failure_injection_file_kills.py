@@ -12,7 +12,7 @@ import pytest
 
 from tests.factories import failure_file_scenarios as scenarios
 from tests.factories.failure_cases import References, scenario_failures
-from tests.factories.failure_injection import KILL, kill_points
+from tests.factories.failure_injection import KILL, kill_points_first_and_last
 
 pytestmark = pytest.mark.unit
 
@@ -39,6 +39,8 @@ def test_no_row_is_lost(
     def workdir(label: str) -> Path:
         return tmp_path_factory.mktemp(label)
 
-    failures, ran = scenario_failures(scenarios, name, mode, prepared, workdir, kill_points)
+    failures, ran = scenario_failures(
+        scenarios, name, mode, prepared, workdir, kill_points_first_and_last
+    )
     assert ran >= 8, f"{name}: only {ran} case(s) ran"
     assert not failures, "\n".join(failures)

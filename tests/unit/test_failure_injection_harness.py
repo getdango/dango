@@ -39,6 +39,8 @@ from tests.factories.failure_injection import (
     Point,
     _shape,
     first_and_batch_occurrences,
+    kill_points,
+    kill_points_first_and_last,
 )
 
 pytestmark = pytest.mark.unit
@@ -230,6 +232,36 @@ def test_every_occurrence_of_a_batch_is_chosen() -> None:
     ]
     chosen = [p.label() for p in first_and_batch_occurrences(points)]
     assert chosen == [f"{batch}#1", f"{single}#1", f"{batch}#2"]
+
+
+def test_a_later_occurrence_after_a_commit_is_a_kill_point_of_its_own() -> None:
+    """V4-5: the same write again after a transaction committed runs against another warehouse
+    state, so it is a case of its own; without a commit in between it is not."""
+    write = "s.f|file:replace"
+    commit = "s.g|sql:COMMIT"
+    points = [
+        Point(write, 1, "file", False, "first write"),
+        Point(write, 2, "file", False, "same state"),
+        Point("s.g|sql:BEGIN TRANSACTION", 1, "sql", False, "begin"),
+        Point("s.g|sql:CREATE TABLE ?.?", 1, "sql", True, "in the transaction"),
+        Point(commit, 1, "sql", False, "commit"),
+        Point(write, 3, "file", False, "after the commit"),
+        Point(write, 4, "file", False, "after the commit, same state"),
+        Point(commit, 2, "sql", False, "commit"),
+        Point(write, 5, "file", False, "after the second commit"),
+    ]
+    assert [p.label() for p in kill_points(points)] == [
+        f"{write}#1",
+        "s.g|sql:BEGIN TRANSACTION#1",
+        f"{write}#3",
+        f"{write}#5",
+    ]
+    # the file scenarios keep the edges of each loop: the first and the last
+    assert [p.label() for p in kill_points_first_and_last(points)] == [
+        f"{write}#1",
+        "s.g|sql:BEGIN TRANSACTION#1",
+        f"{write}#5",
+    ]
 
 
 def test_a_warehouse_that_cannot_be_read_counts_as_every_row_lost(tmp_path: Path) -> None:
