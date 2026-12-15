@@ -4523,8 +4523,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 "fullrefresh-staging-swap",
                 project_root=self.project_root,
             )
-            # Where the swap is when something stops it: before COMMIT ("swap") nothing is replaced;
-            # an interrupt during COMMIT ("commit") may come after DuckDB committed
+            # Where the swap is when something stops it: "swap", nothing is replaced; "open", the
+            # transaction runs and an interrupt is checked with a ROLLBACK; "committed"
             phase, stop_written = "swap", False
             try:
                 mark = warehouse_mark(db, dataset_name)  # no load can follow: this writes alone
@@ -4533,6 +4533,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 stop_before = self._stop_plain_syncs_for_swap(pipeline_name)
                 stop_written = True
                 db.execute("BEGIN TRANSACTION")
+                phase = "open"  # until COMMIT returns: an interrupt may come after DuckDB committed
                 try:
                     # One of them may have been written while the staging load ran
                     refused = self._shared_table_refusal(
@@ -4553,7 +4554,6 @@ Need help? Visit: https://github.com/getdango/dango/issues
                             # pipeline still lists the table, and the next plain sync would
                             # fail on a missing one.
                             db.execute(f'DELETE FROM "{dataset_name}"."{table_name}"')
-                    phase = "commit"
                     db.execute("COMMIT")
                     phase = "committed"
                     swapped = refused is None
@@ -4564,7 +4564,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             except BaseException:
                 # Not committed: the stop goes back to what it was. An interrupt around COMMIT
                 # keeps it unless the transaction is provably still open (a ROLLBACK succeeds)
-                if phase == "commit" and _still_open(db):
+                if phase == "open" and _still_open(db):
                     phase = "swap"
                 if phase == "swap" and stop_written:
                     self._lift_swap_stop(pipeline_name, source_name, stop_before)
