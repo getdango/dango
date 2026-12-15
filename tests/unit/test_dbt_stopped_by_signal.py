@@ -17,10 +17,11 @@ from click.testing import CliRunner
 from dango.cli.main import cli
 from dango.transformation import run_dbt_models
 from dango.transformation.failure_report import describe_failure, reason_line
+from tests.factories.dbt_scaffold import write_dbt_scaffold
 
 
 def _run_with_exit_code(tmp_path: Path, returncode: int) -> tuple[bool, str]:
-    (tmp_path / "dbt").mkdir(exist_ok=True)
+    write_dbt_scaffold(tmp_path)
     done = subprocess.CompletedProcess(args=["dbt"], returncode=returncode, stdout="", stderr="")
     with (
         patch("dango.transformation._get_dbt_executable", return_value="dbt"),

@@ -250,6 +250,18 @@ def _discard(task: asyncio.Future[Any] | None) -> None:
         task.exception()
 
 
+def _log_ws_refused(websocket: WebSocket) -> None:
+    """Audit-log a WebSocket handshake refused for having no valid sign-in."""
+    from dango.auth.audit import AuditEvent, log_auth_event
+
+    client = websocket.client
+    log_auth_event(
+        AuditEvent.PERMISSION_DENIED,
+        ip=client.host if client else None,
+        details={"path": "/ws", "reason": "websocket_unauthenticated"},
+    )
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     """WebSocket endpoint for real-time updates.
@@ -268,6 +280,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     is closed with code 1008 when it is no longer valid. Connections with no credential to
     revoke (authentication turned off for a local request) are never re-checked.
     """
+    state = websocket.scope.get("state") or {}
+    if state.get("user") is None and state.get("auth_disabled") is not True:
+        # No credential and sign-in is not off for a local same-origin request (the middleware
+        # sets ``auth_disabled`` only then): the same refusal ``require_permission`` gives HTTP.
+        _log_ws_refused(websocket)
+        await websocket.close(code=1008)
+        return
+
     identity = _ws_identity(websocket)
     if not ws_manager.try_reserve(identity):
         logger.warning("WebSocket connection refused: connection limit reached")
