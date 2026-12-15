@@ -13,13 +13,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
-from unittest.mock import patch
 
 import pytest
-from click.testing import CliRunner
 
-from dango.cli.init import ProjectInitializer
 from dango.ingestion.pipeline_home import owns_pipeline_dir
 from dango.ingestion.shared_dlt_folder import shared_machine_folder, unsafe_project_folder
 from dango.ingestion.sources.setup_lifecycle import remove_source
@@ -27,69 +23,28 @@ from tests.factories.dlt_state_projects import (
     db_clean,
     entry,
     ids,
-    isolate_home,
     plant_orphan_state,
     project,
     run_sync,
     write_sources,
 )
 from tests.factories.empty_guard_runs import METHODS
+from tests.factories.home_folder_project import (
+    NAME,
+    WAY_OUT,
+    cli,
+    make_home,
+    other_projects_state,
+    tool_folder,
+    tree,
+)
 
 pytestmark = pytest.mark.unit
-
-NAME = "ev"
-WAY_OUT = "folder of its own"
 
 
 @pytest.fixture
 def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    path = tmp_path / "home"
-    isolate_home(monkeypatch, path)
-    monkeypatch.setattr("dango.utils.driver.reuse_verified_driver", lambda plugins_dir: True)
-    monkeypatch.setattr(ProjectInitializer, "_generate_dbt_docs", lambda self: True)
-    monkeypatch.setenv("COLUMNS", "400")
-    return path
-
-
-def tree(root: Path) -> dict[str, bytes | None]:
-    """Every path below *root*, but the log every command writes in a project (`.dango/logs`)."""
-    return {
-        rel: None if p.is_dir() else p.read_bytes()
-        for p in sorted(root.rglob("*"))
-        if not (rel := p.relative_to(root).as_posix()).startswith(".dango/logs")
-    }
-
-
-def cli(cwd: Path, monkeypatch: pytest.MonkeyPatch, *args: str) -> Any:
-    from dango.cli.main import cli as main
-
-    monkeypatch.chdir(cwd)
-    with patch(
-        "dango.transformation.docs_locked.generate_dbt_docs_locked", return_value=(True, "")
-    ):
-        return CliRunner().invoke(main, list(args), catch_exceptions=True)
-
-
-def other_projects_state(
-    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch, method: str = "native"
-) -> tuple[Path, bytes]:
-    """Another project synced as 1.0.14 did: its state in dlt's machine-wide `~/.dlt/pipelines`."""
-    other = project(tmp_path, "other", entry(NAME))
-    with monkeypatch.context() as m:
-        m.setenv("DLT_DATA_DIR", str(home / ".dlt"))
-        assert run_sync(other, method, NAME, 5)["status"] == "success"
-    folder = home / ".dlt" / "pipelines" / NAME
-    return other, (folder / "state.json").read_bytes()
-
-
-def tool_folder(home: Path, name: str = "tool_x") -> Path:
-    """A pipeline another dlt tool made, run from the home folder (dlt records cwd = HOME)."""
-    folder = home / ".dlt" / "pipelines" / name
-    folder.mkdir(parents=True)
-    (folder / "state.json").write_text(
-        json.dumps({"_local": {"initial_cwd": str(home)}, "_state_version": 3}), encoding="utf-8"
-    )
-    return folder
+    return make_home(monkeypatch, tmp_path)
 
 
 # --- `dango init` -------------------------------------------------------------------------------

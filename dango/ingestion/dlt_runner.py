@@ -101,7 +101,10 @@ from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.run_packages import RunLoadIds
 from dango.ingestion.shared_dataset import plain_load_check, shared_dataset_refusal
-from dango.ingestion.shared_dlt_folder import machine_folder_refusal
+from dango.ingestion.shared_dlt_folder import (
+    SHARED_DLT_FOLDER_ERROR_TYPE,
+    shared_folder_sync_refusal,
+)
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
@@ -674,6 +677,18 @@ class DltPipelineRunner:
         start_time = datetime.now(tz=timezone.utc)
         return self._env_file_failure(source_name, ValueError(message), full_refresh, start_time)
 
+    def _shared_folder_refusal(self, source_name: str, full_refresh: bool) -> dict[str, Any] | None:
+        """Failed result when this project's ``.dlt`` is dlt's machine-wide folder (S3-7), or None.
+
+        Asked by `run_source` (every source type and entry point) and again first thing in both
+        dlt sync methods, before any dlt step (undo, catch-up, state backup, adoption).
+        """
+        refusal = shared_folder_sync_refusal(self.project_root)
+        if refusal is None:
+            return None
+        result = self.refuse_source(source_name, refusal, full_refresh)
+        return {**result, "error_type": SHARED_DLT_FOLDER_ERROR_TYPE}
+
     def _shared_table_refusal(
         self,
         source_name: str,
@@ -933,16 +948,10 @@ class DltPipelineRunner:
     def _foreign_state_refusal(self, source_name: str, pipeline_name: str) -> dict[str, Any] | None:
         """Failed result when a full refresh would delete or rewrite another project's state folder.
 
-        Always for a project whose ``.dlt/pipelines`` is dlt's machine-wide folder (made in the
-        home folder: `machine_folder_refusal()`); otherwise only possible with an operator's
-        ``DLT_DATA_DIR`` outside the project: a folder in the project's own pipelines dir is
-        always this project's.
+        Only possible with an operator's ``DLT_DATA_DIR`` outside the project: a folder in the
+        project's own pipelines dir is always this project's (a project whose ``.dlt`` is dlt's
+        machine-wide folder syncs nothing: `_shared_folder_refusal()`).
         """
-        shared = machine_folder_refusal(self.project_root)
-        if shared is not None:
-            refusal = f"Source '{source_name}' was not fully refreshed. {shared}"
-            console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
-            return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
         folder = self._pipeline_dir(pipeline_name)
         if not folder.exists() or owns_pipeline_dir(folder, self.project_root):
             return None
@@ -1061,6 +1070,8 @@ class DltPipelineRunner:
         restore_refusal = unfinished_restore_refusal(self.project_root)
         if restore_refusal is not None:
             return self.refuse_source(source_name, restore_refusal, full_refresh)
+        if (shared := self._shared_folder_refusal(source_name, full_refresh)) is not None:
+            return shared
 
         # Check pip dependencies before sync
         deps_ok, missing_deps = self._check_dependencies(source_type.value)
@@ -1682,6 +1693,8 @@ class DltPipelineRunner:
 
         config = source_config.dlt_native
         source_name = source_config.name
+        if (shared := self._shared_folder_refusal(source_name, full_refresh)) is not None:
+            return shared
 
         # Auto-discover module/function from custom_sources/ if not specified
         if not config.source_module or not config.source_function:
@@ -2402,6 +2415,8 @@ class DltPipelineRunner:
             Load statistics
         """
         source_name = source_config.name
+        if (shared := self._shared_folder_refusal(source_name, full_refresh)) is not None:
+            return shared
         source_type = source_config.type
 
         # Get source metadata from registry
@@ -4665,9 +4680,6 @@ Need help? Visit: https://github.com/getdango/dango/issues
         )
         if refusal is not None:
             return refusal
-        shared = machine_folder_refusal(self.project_root)
-        if shared is not None:
-            return f"Source '{source_name}' was not fully refreshed. {shared}"
         if folder.exists() and not owns_pipeline_dir(folder, self.project_root):
             # Only with an operator's DLT_DATA_DIR outside the project: another project with a
             # source of this name has a staging folder of the same name and dataset

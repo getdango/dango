@@ -206,7 +206,7 @@ class ProjectInitializer:
         A project in the home folder gets dlt's machine-wide ``~/.dlt/pipelines``, which other dlt
         pipelines and 1.0.14 projects use (`shared_dlt_folder.unsafe_project_folder()`).
         """
-        from dango.ingestion.shared_dlt_folder import unsafe_project_folder
+        from dango.ingestion.shared_dlt_folder import MOVE_PROJECT_TEXT, unsafe_project_folder
 
         reason = unsafe_project_folder(self.project_dir)
         if reason is None:
@@ -224,6 +224,8 @@ class ProjectInitializer:
             highlight=False,
             soft_wrap=True,
         )
+        if self.loader.is_dango_project():  # made there by an earlier version: how to move it
+            console.print(MOVE_PROJECT_TEXT, markup=False, highlight=False, soft_wrap=True)
         raise SystemExit(1)
 
     def _refuse_to_replace_files(self) -> None:

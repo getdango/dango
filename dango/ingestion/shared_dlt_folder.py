@@ -23,7 +23,9 @@ logger = get_logger(__name__)
 
 __all__ = [
     "MOVE_PROJECT_TEXT",
+    "SHARED_DLT_FOLDER_ERROR_TYPE",
     "machine_folder_refusal",
+    "shared_folder_sync_refusal",
     "shared_machine_folder",
     "unsafe_project_folder",
 ]
@@ -125,13 +127,33 @@ def shared_machine_folder(project_root: Path) -> Path | None:
     return None
 
 
+#: ``error_type`` of a sync refused because the project's ``.dlt`` is dlt's machine-wide folder.
+SHARED_DLT_FOLDER_ERROR_TYPE = "project_in_shared_dlt_folder"
+
 #: The way out named by every refusal for a project whose ``.dlt`` is dlt's machine-wide folder.
+#: Never "move .dango": in the home folder it is also Dango's machine-wide folder (the cloud token,
+#: the SSH key, every project's Metabase secrets, routing and telemetry settings).
 MOVE_PROJECT_TEXT = (
     "Move the project into a folder of its own (for example a new folder in your home folder): "
-    "move its .dango, data and dbt folders and the other files 'dango init' made, copy "
-    ".dlt/config.toml and .dlt/secrets.toml into the new folder's .dlt, and leave .dlt/pipelines "
-    "where it is. Then run 'dango sync <source> --full-refresh' there once for each source."
+    "copy only the project's own files there: .dango/project.yml, .dango/sources.yml, "
+    ".dango/monitors.yml, .dango/auth.yml, .dango/auth.db, .dango/dango.db, .dango/scheduler.db, "
+    ".dango/history/ and .dango/state/; data/, dbt/, custom_sources/ and metabase-plugins/; "
+    ".dlt/config.toml and .dlt/secrets.toml; .env; and the files 'dango init' wrote "
+    "(docker-compose.yml, Dockerfile.metabase, entrypoint.sh, .gitignore, README.md, CLAUDE.md, "
+    "AGENTS.md). Copy nothing else and leave the rest of the home folder's .dango and .dlt where "
+    "they are: they also hold Dango's machine-wide files (cloud token, SSH key, other projects' "
+    "Metabase secrets) and other pipelines' saved state. Then run 'dango sync' in the new "
+    "folder; a source whose saved position stayed behind is refused there with the way on "
+    "('dango sync <source> --full-refresh')."
 )
+
+
+def _shared_text(project_root: Path, data_dir: Path) -> str:
+    return (
+        f"This project is in {project_root}, so its .dlt/pipelines is dlt's machine-wide folder "
+        f"({data_dir / 'pipelines'}), shared with every other dlt pipeline and Dango 1.0.14 "
+        "project on this computer."
+    )
 
 
 def machine_folder_refusal(project_root: Path) -> str | None:
@@ -144,10 +166,25 @@ def machine_folder_refusal(project_root: Path) -> str | None:
     if data_dir is None:
         return None
     return (
-        f"This project is in {project_root}, so its .dlt/pipelines is dlt's machine-wide folder "
-        f"({data_dir / 'pipelines'}), which other dlt pipelines and Dango 1.0.14 projects on this "
-        "computer use too. Dango cannot tell its own pipeline folders there from theirs, so it "
-        f"deletes, moves and rewrites none of them. {MOVE_PROJECT_TEXT}"
+        f"{_shared_text(project_root, data_dir)} Dango cannot tell its own pipeline folders there "
+        f"from theirs, so it deletes, moves and rewrites none of them. {MOVE_PROJECT_TEXT}"
+    )
+
+
+def shared_folder_sync_refusal(project_root: Path) -> str | None:
+    """Why no source of this project may sync (or None): its ``.dlt`` is dlt's machine-wide folder.
+
+    A sync would continue from, and rewrite, another pipeline's saved position of the same name
+    (rows silently skipped), or its own position kept after a source was removed (a re-added
+    source loads 0 rows), and a full refresh cannot repair either there. Every source type.
+    """
+    data_dir = shared_machine_folder(project_root)
+    if data_dir is None:
+        return None
+    return (
+        f"{_shared_text(project_root, data_dir)} Dango does not sync a project here: a sync could "
+        "continue from another pipeline's saved position of the same name and skip rows. Nothing "
+        f"was loaded, changed or deleted. {MOVE_PROJECT_TEXT}"
     )
 
 
