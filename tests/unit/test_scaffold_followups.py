@@ -177,6 +177,7 @@ def test_nothing_is_created_before_a_blocking_problem_aborts(project: Path) -> N
     shutil.rmtree(project / "data")
     shutil.rmtree(project / ".dlt")
     (project / "dbt" / "profiles.yml").unlink()
+    (project / "dbt" / "dbt_project.yml").unlink()
     before = tree(project)
     code, output = _sync()
     assert code == 1, output
