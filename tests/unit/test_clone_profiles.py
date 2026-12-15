@@ -377,6 +377,19 @@ def test_a_project_named_like_a_yaml_word_inits_clones_and_runs(
     assert (copy / PROFILES).read_bytes() == (origin_on / PROFILES).read_bytes()
 
 
+def test_run_dbt_models_on_a_clone_without_dbt_project_names_both_files(clone: Path) -> None:
+    """The scheduler/web/MCP refusal (#941) after the quiet recreate could not run."""
+    from dango.transformation import run_dbt_models
+
+    (clone / DBT_PROJECT).unlink()
+    ok, output = run_dbt_models(clone)
+    assert not ok
+    assert "dbt/dbt_project.yml: missing" in output
+    assert "dbt/profiles.yml: missing" in output and "missing too" in output
+    assert "Could not find profile" not in output and "Traceback" not in output
+    assert not (clone / PROFILES).exists()
+
+
 def test_quiet_callers_never_raise_and_leave_dbt_to_report(clone: Path) -> None:
     from dango.transformation.dbt_profile import ensure_profiles_quietly
 
@@ -412,7 +425,7 @@ def test_profile_name_comes_from_dbt_project_not_project_yml(clone: Path) -> Non
         text.replace("profile: 'shop'", "profile: 'renamed_profile'"), encoding="utf-8"
     )
     assert ensure_profiles_yml(clone)
-    assert (clone / PROFILES).read_text(encoding="utf-8").count("\nrenamed_profile:\n") == 1
+    assert (clone / PROFILES).read_text(encoding="utf-8").count("\n'renamed_profile':\n") == 1
 
 
 _KILL = textwrap.dedent(
