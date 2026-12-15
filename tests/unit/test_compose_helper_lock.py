@@ -142,6 +142,9 @@ def test_a_waiting_helper_gives_up_and_leaves_no_process(runner: Runner, tmp_pat
     holder = hold(runner, prepare_lock(tree))
     try:
         assert tree.call("up", sudo=True).returncode == 75
-        assert pids_matching(runner, "dango-compose.sh") == 0
+        # This tree's script path, not the bare name: on a GNU Linux host the other xdist
+        # workers run their own dango-compose.sh copies (test_compose_helper_signals and
+        # _lifetime keep one alive for seconds), and /proc shows them all.
+        assert pids_matching(runner, str(tree.script)) == 0
     finally:
         holder.kill()
