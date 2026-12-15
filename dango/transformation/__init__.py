@@ -130,7 +130,9 @@ def run_dbt_models(
     Returns:
         Tuple of (success, output)
     """
+    from dango.cli.scaffold import check_scaffold
     from dango.transformation.build_outcome import (
+        NOTICE_PREFIX,
         UNEXPLAINED_NOTE,
         assess_failed_build,
         failure_notes,
@@ -139,6 +141,19 @@ def run_dbt_models(
         tests_only_note,
     )
     from dango.utils.dbt_status import update_model_status
+
+    # Scheduler, web upload and MCP callers get no CLI scaffold check: say what is missing
+    # instead of a raw "[Errno 2]" or dbt's "No dbt_project.yml found".
+    scaffold = check_scaffold(project_root, "run")
+    if not scaffold.ok:
+        problems = [p.message for p in (*scaffold.unreadable, *scaffold.missing)]
+        structured = format_structured_error(
+            what_failed="dbt build not started: this project is missing files dbt needs",
+            causes=problems,
+            suggested_fix="Restore the files named above, then run it again",
+        )
+        note = f"{NOTICE_PREFIX}dbt did not start: {'; '.join(problems)}"
+        return (False, f"{structured}\n\n{note}")
 
     dbt_dir = project_root / "dbt"
 

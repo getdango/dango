@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from dango.transformation import build_outcome, run_dbt_models
+from tests.factories.dbt_scaffold import write_dbt_scaffold
 from tests.integration.dbt_outcome_support import VARIANTS, build_clock_ahead, make_matrix_project
 
 pytestmark = pytest.mark.integration
@@ -105,8 +106,7 @@ def _fake_dbt_run_with_verdict(
 
 @pytest.fixture
 def bare_project(tmp_path: Path) -> Path:
-    (tmp_path / "dbt").mkdir()
-    return tmp_path
+    return write_dbt_scaffold(tmp_path)
 
 
 def _notes(output: str) -> list[str]:

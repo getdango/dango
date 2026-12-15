@@ -17,6 +17,7 @@ import yaml
 from dango.cli.commands import mcp_docs
 from dango.exceptions import DbtLockError
 from dango.utils import DbtLock
+from tests.factories.dbt_scaffold import write_dbt_scaffold
 
 PLACEHOLDER = "TODO: Add description\n(Auto-generated - edit in dbt/models/[layer]/schema.yml)"
 
@@ -343,7 +344,7 @@ class TestGenerateDocs:
 def test_dbt_subprocesses_do_not_inherit_stdin(tmp_path: Path) -> None:
     from dango import transformation
 
-    (tmp_path / "dbt").mkdir()
+    write_dbt_scaffold(tmp_path)
     ok = MagicMock(returncode=0, stdout="", stderr="")
     for call in (
         lambda: transformation.generate_dbt_docs(tmp_path),

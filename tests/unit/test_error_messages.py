@@ -18,6 +18,7 @@ from dango.exceptions import (
     OAuthTokenRevokedError,
     format_structured_error,
 )
+from tests.factories.dbt_scaffold import write_dbt_scaffold
 
 
 def _assert_structured(msg: str) -> None:
@@ -125,7 +126,9 @@ class TestDbtErrorMessages:
 
     @patch("dango.transformation.subprocess.run")
     @patch("dango.transformation._get_dbt_executable", return_value="dbt")
-    def test_compilation_error_structured(self, _mock_exec: MagicMock, mock_run: MagicMock) -> None:
+    def test_compilation_error_structured(
+        self, _mock_exec: MagicMock, mock_run: MagicMock, tmp_path: Path
+    ) -> None:
         mock_run.return_value = MagicMock(
             returncode=1,
             stdout="Compilation Error in model foo\n",
@@ -133,20 +136,22 @@ class TestDbtErrorMessages:
         )
         from dango.transformation import run_dbt_models
 
-        success, output = run_dbt_models(Path("/tmp/fake"))
+        success, output = run_dbt_models(write_dbt_scaffold(tmp_path))
         assert not success
         _assert_structured(output)
         assert "dbt build failed" in output
 
     @patch("dango.transformation.subprocess.run")
     @patch("dango.transformation._get_dbt_executable", return_value="dbt")
-    def test_timeout_structured(self, _mock_exec: MagicMock, mock_run: MagicMock) -> None:
+    def test_timeout_structured(
+        self, _mock_exec: MagicMock, mock_run: MagicMock, tmp_path: Path
+    ) -> None:
         import subprocess
 
         mock_run.side_effect = subprocess.TimeoutExpired(cmd="dbt run", timeout=300)
         from dango.transformation import run_dbt_models
 
-        success, output = run_dbt_models(Path("/tmp/fake"))
+        success, output = run_dbt_models(write_dbt_scaffold(tmp_path))
         assert not success
         _assert_structured(output)
         assert "timed out" in output
