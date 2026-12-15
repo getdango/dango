@@ -3,8 +3,9 @@
 V4-2: sources that share a dlt pipeline name share one pipeline folder (saved positions, waiting
 packages). Two of them synced at the same time let the extract that finished last save the other's
 stale cursor, so its next sync stored rows twice. One sync of a pipeline runs at a time now: a sync
-of another source on it is refused like a second sync of the same source (nothing changed,
-``already_running``), and a killed holder never blocks the next sync.
+of another source on it waits for the running one (up to the run's ``max_lock_wait``), then runs; it
+is refused (``already_running``, nothing changed) only when the wait runs out. A killed holder never
+blocks the next sync.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import sys
 import textwrap
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -25,8 +27,15 @@ import pytest
 
 import dango
 from dango.config.models import DataSource, DltNativeConfig, SourceType
+from dango.ingestion import source_lock
 from dango.ingestion.dlt_runner import DltPipelineRunner, run_sync
-from dango.ingestion.source_lock import ALREADY_RUNNING_PHRASE, pipeline_sync_lock
+from dango.ingestion.source_lock import (
+    ALREADY_RUNNING_PHRASE,
+    pipeline_lock_name,
+    pipeline_sync_lock,
+    source_sync_lock,
+)
+from dango.utils.sync_history import load_sync_history
 from tests.factories.failure_cases import QUIET_ENV
 from tests.factories.shared_pipeline_child import sync_here, write_project
 from tests.factories.sync_holder import syncing_elsewhere, wait_for
@@ -55,8 +64,8 @@ def _native(name: str, pipeline: str) -> DataSource:
     )
 
 
-def _run(root: Path, *configs: DataSource) -> tuple[dict[str, Any], list[str]]:
-    """`run_sync` of *configs* in this process with the load replaced; (summary, loaded names)."""
+def _run(root: Path, *configs: DataSource, wait: int = 0) -> tuple[dict[str, Any], list[str]]:
+    """`run_sync` of *configs* here with the load replaced and *wait* as `max_lock_wait`."""
     loaded: list[str] = []
 
     def run_source(self: DltPipelineRunner, config: DataSource, *a: Any, **k: Any) -> Any:
@@ -68,8 +77,18 @@ def _run(root: Path, *configs: DataSource) -> tuple[dict[str, Any], list[str]]:
         patch("dango.transformation.generator.DbtModelGenerator", MagicMock()),
         patch("dango.utils.post_sync.dispatch_post_sync_hooks", return_value=None),
     ):
-        summary = run_sync(root, list(configs), skip_dbt=True)
+        summary = run_sync(root, list(configs), skip_dbt=True, max_lock_wait=wait)
     return summary, loaded
+
+
+def _in_thread(call: Callable[[], Any], limit: float = 60) -> Any:
+    """*call*'s result; fails (never hangs) when it has not returned within *limit* seconds."""
+    found: list[Any] = []
+    worker = threading.Thread(target=lambda: found.append(call()), daemon=True)
+    worker.start()
+    worker.join(limit)
+    assert not worker.is_alive(), "it did not return"
+    return found[0]
 
 
 def _refusal(summary: dict[str, Any]) -> str:
@@ -101,6 +120,39 @@ def _ids(root: Path, schema: str) -> list[int]:
         con.close()
 
 
+def _child(root: Path, kind: str, name: str, count: int, gate: Path | None = None) -> Any:
+    """A real `run_sync` of *name* in its own process; its output goes to ``<root>/../<name>.log``."""
+    log = root.parent / f"{name}_{count}.log"
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "PYTHONUTF8": "1"}
+    process = subprocess.Popen(
+        [sys.executable, "-m", "tests.factories.shared_pipeline_child"]
+        + [str(root), kind, name, str(count)]
+        + ([str(gate)] if gate else []),
+        cwd=REPO_ROOT,
+        env=env,
+        stdout=log.open("w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+    )
+    process.log = log  # type: ignore[attr-defined]
+    return process
+
+
+def _finished(process: Any) -> str:
+    process.wait(240)
+    out = process.log.read_text(encoding="utf-8")
+    assert process.returncode == 0, out
+    return out
+
+
+def _wait_until_waiting(process: Any) -> None:
+    """Until *process* says it waits for the pipeline lock (it must not end first)."""
+    deadline = time.time() + 180
+    while "Waiting for the sync of source" not in process.log.read_text(encoding="utf-8"):
+        assert process.poll() is None, process.log.read_text(encoding="utf-8")
+        assert time.time() < deadline, "the second sync never waited"
+        time.sleep(0.1)
+
+
 @pytest.mark.parametrize(
     ("pair", "layout", "end"),
     [
@@ -109,15 +161,14 @@ def _ids(root: Path, schema: str) -> list[int]:
         ("mixed", "local", "kill"),
     ],
 )
-def test_a_sync_of_another_source_on_the_running_pipeline_is_refused_and_rows_stay_exact(
+def test_a_sync_of_another_source_on_the_running_pipeline_waits_and_rows_stay_exact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pair: str, layout: str, end: str
 ) -> None:
-    """The audit's race: before the fix `b` also reported success and stored ids 4-6 twice.
-
-    *pair*: two `dlt_native` sources with ``pipeline_name: shared``, or the registry method's
+    """The audit's race: before V4-2 `b` ran beside `a` and stored ids 4-6 twice; review round 1
+    found it refused instead (H1). Now `b` waits for `a`, then runs. *pair*: two `dlt_native` sources with ``pipeline_name: shared``, or the registry method's
     source named ``shared`` and a `dlt_native` one using that name. *layout*: the project's own
     ``.dlt/pipelines``, or the server's ``DLT_DATA_DIR=<project>/.dlt``. *end*: the first sync
-    finishes, or is killed mid-extract (its lock must not block the next sync).
+    finishes, or is killed mid-extract (its lock must not block the waiting sync).
     """
     for key, value in QUIET_ENV.items():
         monkeypatch.setenv(key, value)
@@ -131,106 +182,190 @@ def test_a_sync_of_another_source_on_the_running_pipeline_is_refused_and_rows_st
 
     gate = tmp_path / "gate"
     gate.mkdir()
-    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT), "PYTHONUTF8": "1"}
-    child = subprocess.Popen(
-        [sys.executable, "-m", "tests.factories.shared_pipeline_child"]
-        + [str(root), a_kind, a_name, "6", str(gate)],
-        cwd=REPO_ROOT,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-    )
+    first = _child(root, a_kind, a_name, 6, gate)
+    second = None
     try:
-        wait_for(gate / "paused", child, timeout=180)
-        refused = sync_here(root, "native", "b", 6)
+        wait_for(gate / "paused", first, timeout=180)
+        second = _child(root, "native", "b", 6)
+        _wait_until_waiting(second)
+        out = second.log.read_text(encoding="utf-8")
+        assert f"source '{a_name}'" in out and "same dlt pipeline 'shared'" in out
+        assert _ids(root, "raw_b") == [1, 2, 3]  # nothing of b ran while it waited
         if end == "finish":
             (gate / "go").write_text("1", encoding="utf-8")
-            out, _ = child.communicate(timeout=180)
-            assert child.returncode == 0, out
+            _finished(first)
         else:
-            child.kill()
-            child.wait(30)
+            first.kill()
+            first.wait(30)
+        _finished(second)
     finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(30)
+        for process in (first, second):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait(30)
 
-    text = _refusal(refused)
-    assert f"a sync of source '{a_name}', which uses the same dlt pipeline 'shared'" in text
-    assert f"(process {child.pid}," in text or sys.platform == "win32"
-    assert "Nothing was loaded or changed" in text
-    assert _ids(root, "raw_b") == [1, 2, 3]
-
-    deadline = time.time() + 30
-    summary = sync_here(root, "native", "b", 9)
-    while summary["failed_count"] and time.time() < deadline:  # Windows: a killed lock lingers
-        time.sleep(0.2)
-        summary = sync_here(root, "native", "b", 9)
-    assert summary["success_sources"] == ["b"]
+    assert _ids(root, "raw_b") == list(range(1, 7))
+    assert sync_here(root, "native", "b", 9)["success_sources"] == ["b"]
     assert sync_here(root, a_kind, a_name, 9)["success_sources"] == [a_name]
     assert _ids(root, "raw_b") == list(range(1, 10))
     assert _ids(root, f"raw_{a_name}") == list(range(1, 10))
 
 
+def test_two_sources_on_one_pipeline_started_together_both_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H1: two schedules firing at once. Both syncs succeed (one waits), every row once."""
+    for key, value in QUIET_ENV.items():
+        monkeypatch.setenv(key, value)
+    root = tmp_path / "proj"
+    write_project(root, ("native", "a"), ("native", "b"))
+    for count in (3, 6):
+        started = [_child(root, "native", name, count) for name in ("a", "b")]
+        try:
+            for process in started:
+                _finished(process)
+        finally:
+            for process in started:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(30)
+    assert _ids(root, "raw_a") == list(range(1, 7))
+    assert _ids(root, "raw_b") == list(range(1, 7))
+
+
 # --- the lock itself -----------------------------------------------------------------------------
 
 
-def test_the_refusal_names_the_holder_and_the_pipeline(root: Path) -> None:
-    # the registry method: source 'shared' syncs with pipeline name 'shared'; case is ignored
+def test_a_sync_waits_for_the_pipeline_then_runs(root: Path) -> None:
+    held = threading.Event()
+
+    def hold() -> None:
+        with pipeline_sync_lock(root, "a", "shared"):
+            held.set()
+            time.sleep(1.5)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    held.wait(30)
+    began = time.monotonic()
+    summary, loaded = _in_thread(lambda: _run(root, _native("b", "shared"), wait=60))
+    assert loaded == ["b"] and summary["failed_count"] == 0
+    assert time.monotonic() - began >= 1.0
+
+
+def test_a_wait_that_runs_out_refuses_and_names_the_wait(root: Path) -> None:
     with syncing_elsewhere(root, "shared") as holder:
-        summary, loaded = _run(root, _native("b", "SHARED"), _native("c", "other"))
-    assert loaded == ["c"]
+        began = time.monotonic()
+        summary, loaded = _in_thread(
+            lambda: _run(root, _native("b", "SHARED"), _native("c", "other"), wait=2)
+        )
+        took = time.monotonic() - began
+    assert loaded == ["c"] and 2 <= took < 30
     text = _refusal(summary)
     assert text.startswith("Source 'b' was not synced: a sync of source 'shared', which uses")
-    assert f"the same dlt pipeline 'SHARED', is running (process {holder.pid}, started " in text
-    assert "Nothing was loaded or changed" in text
+    assert (
+        f"the same dlt pipeline 'SHARED', was still running (process {holder.pid}, started " in text
+    )
+    assert "after waiting 2 seconds. Nothing was loaded or changed" in text
     assert "put them in one schedule" in text
     # the file watcher queues a rerun only for this phrase (a second sync of the same source)
     assert ALREADY_RUNNING_PHRASE not in text
 
 
-def test_a_second_sync_of_the_same_source_keeps_its_own_text(root: Path) -> None:
-    """The source lock refuses first; the pipeline lock is not even tried."""
-    with syncing_elsewhere(root, "shared"):
-        summary, _ = _run(root, DataSource(name="shared", type=SourceType.CHESS))
-    assert f"'shared' was not synced: {ALREADY_RUNNING_PHRASE}" in _refusal(summary)
+def test_with_no_wait_the_refusal_says_it_is_running(root: Path) -> None:
+    with syncing_elsewhere(root, "shared") as holder:
+        summary, _ = _run(root, _native("b", "shared"))
+    text = _refusal(summary)
+    assert f"pipeline 'shared', is running (process {holder.pid}, started " in text
 
 
-def test_the_lock_file_is_named_by_the_case_folded_pipeline_and_never_removed(root: Path) -> None:
-    lock = root.joinpath(*LOCKS, "pipeline_shared.lock")
+def test_ctrl_c_while_waiting_stops_the_sync_and_releases_everything(root: Path) -> None:
+    real_try = source_lock._try_lock
+    tries: list[int] = []
+
+    def try_lock(fd: int) -> bool:
+        # b's source lock, then the pipeline lock (busy); Ctrl+C arrives during the wait
+        tries.append(fd)
+        if len(tries) > 2:
+            raise KeyboardInterrupt
+        return real_try(fd)
+
+    with pipeline_sync_lock(root, "a", "shared"):
+        with patch.object(source_lock, "_try_lock", try_lock):
+            summary, loaded = _run(root, _native("b", "shared"), _native("c", "other"), wait=60)
+    assert loaded == [] and summary["interrupted"] is True
+    assert summary["interrupted_source"] == "b"
+    history = load_sync_history(root, "b", limit=1)[0]
+    assert "interrupted while waiting" in history["error_message"]
+    assert "Nothing was loaded or changed" in history["error_message"]
+    # b's own lock and the pipeline lock are free again
+    assert _run(root, _native("b", "shared"))[1] == ["b"]
+
+
+def test_a_second_sync_of_the_same_source_keeps_its_own_text_and_takes_no_pipeline_lock(
+    root: Path,
+) -> None:
+    """The source lock refuses first (no wait); the pipeline lock is not even opened."""
+    opened: list[str] = []
+    real_open = source_lock._open_lock_file
+
+    def spy(path: Path, dir_fd: int | None = None) -> int:
+        opened.append(path.name)
+        return real_open(path, dir_fd)
+
+    with source_sync_lock(root, "b"):
+        with patch.object(source_lock, "_open_lock_file", spy):
+            summary, _ = _in_thread(lambda: _run(root, _native("b", "shared"), wait=60))
+    assert f"'b' was not synced: {ALREADY_RUNNING_PHRASE}" in _refusal(summary)
+    assert opened == ["source_b.lock"]
+
+
+def test_the_lock_file_is_named_by_a_digest_of_the_case_folded_name_and_never_removed(
+    root: Path,
+) -> None:
+    name = pipeline_lock_name("shared")
     _run(root, _native("b", "SHARED"))
-    # listed by name: on macOS and Windows a stat of either spelling finds the same file
-    assert "pipeline_shared.lock" in os.listdir(lock.parent)
-    first = lock.stat()
-    with pipeline_sync_lock(root, "x", "Shared") as held:
+    folder = root.joinpath(*LOCKS)
+    # listed by name: on macOS and Windows a stat of another spelling would find the same file
+    found = sorted(n for n in os.listdir(folder) if n.startswith("pipeline_"))
+    assert found == sorted([name, name.replace(".lock", ".holder.json")])
+    first = (folder / name).stat()
+    _run(root, _native("b", "SHARED"))
+    assert (folder / name).stat().st_ino == first.st_ino
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        ("Shared", "sHARED"),
+        ("x" * 300, "X" * 300),
+        (unicodedata.normalize("NFC", "café"), unicodedata.normalize("NFD", "CAFÉ")),
+        ("con", "CON"),
+        ("a b:c*?<>|\\", "A B:C*?<>|\\"),
+        ("..", ".."),
+    ],
+    ids=["case", "300 characters", "nfc-nfd", "reserved on windows", "odd characters", "dots"],
+)
+def test_every_spelling_of_one_pipeline_folder_is_one_lock(
+    root: Path, one: str, other: str
+) -> None:
+    lock = pipeline_lock_name(one)
+    assert lock == pipeline_lock_name(other) and len(lock.encode("utf-8")) <= 80
+    assert lock.startswith("pipeline_") and lock.endswith(".lock")
+    assert all(c.isascii() and (c.isalnum() or c in "_-.") for c in lock)
+    with pipeline_sync_lock(root, "x", one) as held:
         assert held is None
-        with pipeline_sync_lock(root, "y", "shared") as refusal:
+        with pipeline_sync_lock(root, "y", other) as refusal:
             assert refusal is not None and "source 'x'" in refusal
-    _run(root, _native("b", "SHARED"))
-    assert lock.stat().st_ino == first.st_ino
+    assert pipeline_lock_name("shared") != pipeline_lock_name("shared2")
 
 
 def test_sources_on_other_pipelines_and_file_sources_are_not_held_back(root: Path) -> None:
     with syncing_elsewhere(root, "shared"):
         csv = DataSource(name="files", type=SourceType.CSV)
-        summary, loaded = _run(root, _native("b", "elsewhere"), csv)
+        summary, loaded = _run(root, _native("b", "elsewhere"), csv, wait=60)
     assert loaded == ["b", "files"] and summary["failed_count"] == 0
-    assert not root.joinpath(*LOCKS, "pipeline_files.lock").exists()
-
-
-def test_a_refused_source_waits_for_nothing(root: Path) -> None:
-    """Neither lock waits: the refusal comes at once, so no order of the two can deadlock."""
-    with pipeline_sync_lock(root, "x", "shared"):
-        result: list[Any] = []
-        worker = threading.Thread(
-            target=lambda: result.append(_run(root, _native("b", "shared"))), daemon=True
-        )
-        worker.start()
-        worker.join(30)
-        assert not worker.is_alive()
-    assert result[0][1] == []
+    assert not any("files" in n for n in os.listdir(root.joinpath(*LOCKS)) if "pipeline" in n)
 
 
 # A sync in its own process, ended by `os._exit` at one step of taking or letting go of the locks
@@ -329,12 +464,25 @@ def _hostile_notes() -> list[tuple[str, Callable[[Path], None]]]:
             path.unlink()
             os.mkfifo(path)
 
-        cases += [("link to an endless file", link), ("fifo", fifo)]
+        def link_to_a_note(path: Path) -> None:
+            # a link is never followed, even to a well-formed note
+            target = path.parent / "elsewhere.json"
+            target.write_text(
+                '{"pid": 4242, "started_at": "then", "source": "linked"}', encoding="utf-8"
+            )
+            path.unlink()
+            path.symlink_to(target)
+
+        cases += [
+            ("link to an endless file", link),
+            ("fifo", fifo),
+            ("link to a note", link_to_a_note),
+        ]
     return cases
 
 
 def test_a_hand_made_holder_note_never_hangs_or_breaks_the_refusal(root: Path) -> None:
-    note = root.joinpath(*LOCKS, "pipeline_shared.holder.json")
+    note = root.joinpath(*LOCKS, pipeline_lock_name("shared").replace(".lock", ".holder.json"))
     with syncing_elsewhere(root, "shared"):
         for label, spoil in _hostile_notes():
             if note.is_dir():
@@ -343,16 +491,9 @@ def test_a_hand_made_holder_note_never_hangs_or_breaks_the_refusal(root: Path) -
                 note.unlink()
             note.write_text("{}", encoding="utf-8")
             spoil(note)
-            result: list[Any] = []
-            worker = threading.Thread(
-                target=lambda found=result: found.append(_run(root, _native("b", "shared"))),
-                daemon=True,
-            )
-            worker.start()
-            worker.join(30)
-            assert not worker.is_alive(), f"the refusal hung on a {label} holder note"
-            text = _refusal(result[0][0])
+            summary, _ = _in_thread(lambda: _run(root, _native("b", "shared"), wait=1), 30)
+            text = _refusal(summary)
             assert (
-                "a sync of another source, which uses the same dlt pipeline 'shared', is "
-                "running. Nothing was loaded or changed" in text
+                "a sync of another source, which uses the same dlt pipeline 'shared', was still "
+                "running after waiting 1 second. Nothing was loaded or changed" in text
             ), label

@@ -111,6 +111,7 @@ from dango.ingestion.shared_dlt_folder import (
 )
 from dango.ingestion.source_lock import (
     ALREADY_RUNNING_ERROR_TYPE,
+    LockWaitInterrupted,
     pipeline_sync_lock,
     source_sync_lock,
 )
@@ -5308,6 +5309,53 @@ def _interrupted_summary(
     }
 
 
+def _run_source_locked(
+    runner: DltPipelineRunner,
+    source_config: DataSource,
+    start_date: datetime | None,
+    end_date: datetime | None,
+    full_refresh: bool,
+    *,
+    limit: int | None,
+    allow_empty_replace: bool | None,
+    max_lock_wait: int,
+) -> dict[str, Any]:
+    """`run_source` under the source's sync lock and, for a dlt source, its pipeline's lock (V4-2).
+
+    Sources sharing a dlt pipeline share its folder, so one sync of a pipeline runs at a time: the
+    pipeline lock is taken inside the source lock (a source refused by its own lock takes none)
+    and waited for up to *max_lock_wait* seconds, holding nothing else (no dbt or warehouse lock:
+    `run_source` takes those). A busy lock gives the ``already_running`` refusal; Ctrl+C while
+    waiting raises ``LockWaitInterrupted``.
+    """
+    project_root = runner.project_root
+    with contextlib.ExitStack() as held:
+        busy = held.enter_context(source_sync_lock(project_root, source_config.name))
+        if not busy:
+            busy = held.enter_context(
+                pipeline_sync_lock(
+                    project_root,
+                    source_config.name,
+                    pipeline_name_of(source_config),
+                    wait=max_lock_wait,
+                    on_wait=lambda text: console.print(f"\n⏳ {text}", markup=False),
+                )
+            )
+        if busy:
+            result = runner.refuse_source(source_config.name, busy, full_refresh)
+            result["error_type"] = ALREADY_RUNNING_ERROR_TYPE
+            return result
+        return runner.run_source(
+            source_config,
+            start_date,
+            end_date,
+            full_refresh,
+            limit=limit,
+            allow_empty_replace=allow_empty_replace,
+            max_lock_wait=max_lock_wait,
+        )
+
+
 def run_sync(
     project_root: Path,
     sources: list[DataSource],
@@ -5371,30 +5419,25 @@ def run_sync(
                 source_config.name, refused[source_config.name], full_refresh
             )
         else:
-            # Sources sharing a dlt pipeline share its folder: one sync of that pipeline at a time
-            # (taken inside the source lock, never waited for; a refused source takes none)
-            with (
-                source_sync_lock(project_root, source_config.name) as own,
-                pipeline_sync_lock(
-                    project_root,
+            try:
+                result = _run_source_locked(
+                    runner,
+                    source_config,
+                    start_date,
+                    end_date,
+                    full_refresh,
+                    limit=limit,
+                    allow_empty_replace=allow_empty_replace,
+                    max_lock_wait=max_lock_wait,
+                )
+            except LockWaitInterrupted:
+                result = runner.refuse_source(
                     source_config.name,
-                    None if own else pipeline_name_of(source_config),
-                ) as shared,
-            ):
-                busy = own or shared
-                if busy:
-                    result = runner.refuse_source(source_config.name, busy, full_refresh)
-                    result["error_type"] = ALREADY_RUNNING_ERROR_TYPE
-                else:
-                    result = runner.run_source(
-                        source_config,
-                        start_date,
-                        end_date,
-                        full_refresh,
-                        limit=limit,
-                        allow_empty_replace=allow_empty_replace,
-                        max_lock_wait=max_lock_wait,
-                    )
+                    f"Source '{source_config.name}' was not synced: interrupted while waiting for "
+                    "another source's sync of the same dlt pipeline. Nothing was loaded or changed.",
+                    full_refresh,
+                )
+                result["status"] = "interrupted"
         results.append(result)
 
         if result.get("status") == "interrupted":
