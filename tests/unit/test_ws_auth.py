@@ -73,11 +73,67 @@ class TestWebSocketAuth:
 
         _assert_refused(client, 1008, headers={"cookie": "dango_session=not-a-real-token"})
 
-    def test_ws_auth_disabled_unchanged(self, project: AuthProject) -> None:
+    @pytest.mark.parametrize("host", ["localhost:8800", "127.0.0.1:8800"])
+    def test_ws_auth_disabled_local_connects(self, project: AuthProject, host: str) -> None:
         project.write_toggle("enabled: false\n")
         client = build_client(project.root, ws_router)
 
-        assert _connect_and_read(client)["event"] == "connected"
+        msg = _connect_and_read(client, headers={"host": host, "origin": f"http://{host}"})
+
+        assert msg["event"] == "connected"
+
+    def test_ws_auth_disabled_no_origin_header_connects(self, project: AuthProject) -> None:
+        project.write_toggle("enabled: false\n")
+        client = build_client(project.root, ws_router)
+
+        assert _connect_and_read(client, headers={"host": "localhost:8800"})["event"] == (
+            "connected"
+        )
+
+    def test_ws_auth_disabled_rebinding_host_refused_and_logged(
+        self, project: AuthProject, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """DNS rebinding: Host and Origin are both the attacker's name, so the same-origin
+        check passes; the HTTP API answers 401 and the socket must be refused too."""
+        events: list[tuple[Any, dict[str, Any]]] = []
+        monkeypatch.setattr(
+            "dango.auth.audit.log_auth_event",
+            lambda event, **kw: events.append((event, kw)),
+        )
+        project.write_toggle("enabled: false\n")
+        client = build_client(project.root, ws_router)
+        host = "rebind.attacker.example:18947"
+
+        _assert_refused(client, 1008, headers={"host": host, "origin": f"http://{host}"})
+
+        assert ws_module.ws_manager.active_connections == []
+        assert [e.value for e, _ in events] == ["permission_denied"]
+        assert events[0][1]["details"]["reason"] == "websocket_unauthenticated"
+
+    def test_ws_auth_disabled_non_loopback_peer_refused(self, project: AuthProject) -> None:
+        project.write_toggle("enabled: false\n")
+        client = build_client(project.root, ws_router, peer=("203.0.113.9", 5000))
+
+        _assert_refused(
+            client, 1008, headers={"host": "localhost:8800", "origin": "http://localhost:8800"}
+        )
+
+    def test_ws_auth_disabled_rebinding_host_http_also_refused(self, project: AuthProject) -> None:
+        """The HTTP side of the same state, to pin that the two now agree."""
+        project.write_toggle("enabled: false\n")
+        client = build_client(project.root)
+
+        resp = client.get("/api/probe", headers={"host": "rebind.attacker.example:18947"})
+
+        assert resp.json()["auth_disabled"] is False
+
+    def test_ws_local_no_auth_db_without_credential_refused(self, tmp_path: Path) -> None:
+        """Toggle on but no auth.db (local): HTTP never sets auth_disabled; so /ws refuses."""
+        p = AuthProject(tmp_path)
+        p.write_toggle("enabled: true\n")
+        client = build_client(p.root, ws_router)
+
+        _assert_refused(client, 1008, headers={"host": "localhost:8800"})
 
 
 @pytest.mark.unit
