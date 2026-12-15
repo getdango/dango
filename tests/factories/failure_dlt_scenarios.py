@@ -8,6 +8,7 @@ sync methods (the registry method and dlt_native).
 
 from __future__ import annotations
 
+import contextlib
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -98,7 +99,7 @@ def leave_waiting_package(project: Path, method: str, tables: tuple[str, ...]) -
     from dlt.pipeline.pipeline import Pipeline
 
     failing = patch.object(Pipeline, "load", side_effect=OSError(5, "load failed (fixture)"))
-    with failing:
+    with failing, contextlib.suppress(OSError):  # the registry method raises it on
         assert sync(project, method, NOW, tables)["status"] == "failed"
     pipelines = project / "dlt_data" / "pipelines" / NAME / "normalize"
     assert any(pipelines.rglob("*")), "the failed load must leave its package waiting"
