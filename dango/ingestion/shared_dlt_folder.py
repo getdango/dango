@@ -93,13 +93,41 @@ def _home_folders() -> list[Path]:
     return homes
 
 
+def _root_home() -> Path | None:
+    """uid 0's own home folder when this process runs as root (POSIX), else None."""
+    geteuid = getattr(os, "geteuid", None)  # not on Windows
+    if geteuid is None or geteuid() != 0:
+        return None
+    try:
+        import pwd
+
+        return Path(pwd.getpwuid(0).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def _shared_home_folders() -> list[Path]:
+    """The home folders whose ``.dlt`` other dlt pipelines may use.
+
+    Not root's own home when run as root: dlt's rule for euid 0 (`global_dir()`) keeps its state
+    in ``/var/dlt``, never in ``~/.dlt``, and only root can write root's home, so no other dlt
+    pipeline uses that folder. A user's HOME kept under ``sudo`` stays: that user's own dlt
+    tools use its ``.dlt``.
+    """
+    root_home = _root_home()
+    return [
+        home for home in _home_folders() if root_home is None or not _same_place(home, root_home)
+    ]
+
+
 def _machine_data_dirs() -> list[Path]:
     """dlt's machine-wide data folders, whatever ``DLT_DATA_DIR`` says.
 
-    ``<home>/.dlt`` for each home folder, and the folder dlt itself picks without
-    ``DLT_DATA_DIR`` (``XDG_DATA_HOME``, ``/var/dlt`` for root, a temp folder without a home).
+    ``<home>/.dlt`` for each home folder (`_shared_home_folders()`: not root's own when run as
+    root), and the folder dlt itself picks without ``DLT_DATA_DIR`` (``XDG_DATA_HOME``,
+    ``/var/dlt`` for root, a temp folder without a home).
     """
-    dirs = [home / ".dlt" for home in _home_folders()]
+    dirs = [home / ".dlt" for home in _shared_home_folders()]
     try:
         import warnings
 
@@ -191,7 +219,8 @@ def shared_folder_sync_refusal(project_root: Path) -> str | None:
 def unsafe_project_folder(folder: Path) -> str | None:
     """Why ``dango init`` must not make a project in *folder* (None when it may).
 
-    Refused: the top of a file system or drive, the home folder (``~``, ``%USERPROFILE%``), and a
+    Refused: the top of a file system or drive, the home folder (``~``, ``%USERPROFILE%``; not
+    root's own when run as root, `_shared_home_folders()`), and a
     folder that holds, is, or lies inside dlt's machine-wide folder (``~/.dlt``, dlt's own
     choice) or ``DLT_DATA_DIR``: the project's ``.dlt/pipelines`` would then be a folder other dlt
     pipelines use. ``DLT_DATA_DIR=<folder>/.dlt`` (the server's layout) is the project's own.
@@ -203,7 +232,7 @@ def unsafe_project_folder(folder: Path) -> str | None:
         target = Path(os.path.abspath(folder))
     if target.parent == target:
         return f"{target} is the top of the file system"
-    for home in _home_folders():
+    for home in _shared_home_folders():
         if _same_place(target, home):
             return f"{target} is your home folder"
     shared = list(_machine_data_dirs())

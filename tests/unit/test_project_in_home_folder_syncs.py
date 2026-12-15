@@ -6,19 +6,25 @@ pipeline's saved position of the same name: rows silently missing (the other pro
 a re-added source loading 0 rows (its own kept state). Every sync, plain or full refresh, every
 source type and every entry point (CLI, scheduler/web runner, MCP) is refused before any dlt step,
 with one message (`error_type` `project_in_shared_dlt_folder`) naming the way out. Normal projects
-and the server layout sync as before.
+and the server layout sync as before, and so does a project in root's own home folder run as root
+(dlt keeps root's state in /var/dlt).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import sys
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import yaml
 
+from dango.ingestion.pipeline_home import owns_pipeline_dir
 from dango.ingestion.shared_dlt_folder import (
     MOVE_PROJECT_TEXT,
     SHARED_DLT_FOLDER_ERROR_TYPE,
@@ -227,3 +233,57 @@ class TestTheWayOut:
         assert not (home / ".dlt").exists()
         reason = unsafe_project_folder(xdg)
         assert reason is not None and str(xdg / "dlt") in reason
+
+
+@pytest.fixture
+def as_root(monkeypatch: pytest.MonkeyPatch) -> Callable[[Path], None]:
+    """Run as root (euid 0) with *root_home* as uid 0's own home folder (its passwd entry)."""
+
+    def become(root_home: Path) -> None:
+        monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+        monkeypatch.setattr("pwd.getpwuid", lambda uid: SimpleNamespace(pw_dir=str(root_home)))
+
+    return become
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no root user (euid 0) on Windows")
+class TestRunAsRoot:
+    """r2 S1: as root dlt keeps its state in /var/dlt (`global_dir()`), never root's own ~/.dlt."""
+
+    def test_a_project_in_roots_own_home_syncs(
+        self, home: Path, as_root: Callable[[Path], None]
+    ) -> None:
+        as_root(home)  # HOME is root's own home (/root)
+        write_sources(home, entry(NAME))
+        assert shared_folder_sync_refusal(home) is None
+        assert unsafe_project_folder(home) is None  # init there too
+        assert run_sync(home, "native", NAME, 3)["status"] == "success"
+        assert run_sync(home, "dlt", NAME, 5)["status"] == "success"
+        assert ids(home, NAME) == [1, 2, 3, 4, 5]
+        folder = home / ".dlt" / "pipelines" / NAME
+        assert owns_pipeline_dir(folder, home)
+
+    def test_another_users_home_kept_under_sudo_is_still_refused(
+        self, home: Path, tmp_path: Path, as_root: Callable[[Path], None]
+    ) -> None:
+        """`sudo` with HOME=/home/x: that user's own dlt tools use /home/x/.dlt."""
+        as_root(tmp_path / "root")
+        write_sources(home, entry(NAME))
+        assert_refused(run_sync(home, "native", NAME, 3), home)
+        assert unsafe_project_folder(home) is not None
+
+    def test_the_folder_root_dlt_really_uses_is_still_refused(
+        self, home: Path, as_root: Callable[[Path], None]
+    ) -> None:
+        as_root(home)
+        from dlt.common.runtime.run_context import global_dir
+
+        var_dlt = Path(global_dir())
+        assert var_dlt == Path("/var/dlt")  # dlt's own choice for euid 0
+        reason = unsafe_project_folder(var_dlt.parent)
+        assert reason is not None and str(var_dlt) in reason
+        assert unsafe_project_folder(var_dlt) is not None
+
+    def test_not_root_the_home_project_is_still_refused(self, home: Path) -> None:
+        write_sources(home, entry(NAME))
+        assert_refused(run_sync(home, "native", NAME, 3), home)
