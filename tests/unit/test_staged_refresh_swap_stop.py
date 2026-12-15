@@ -307,7 +307,8 @@ def test_an_unreadable_earlier_stop_is_left_as_it_is(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "content",
-    [b"x" * (64 * 1024 + 1), b"[1, 2]", b"\xff\xfe", b""],
+    # huge: a valid object padded past 64 KiB (the bounded read alone would still parse it)
+    [b'{"full_refresh": true}' + b" " * (64 * 1024), b"[1, 2]", b"\xff\xfe", b""],
     ids=["huge", "not-an-object", "not-utf8", "empty"],
 )
 def test_an_odd_marker_reads_as_unreadable(tmp_path: Path, content: bytes) -> None:
