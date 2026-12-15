@@ -1202,24 +1202,10 @@ on-run-end:
         with open(dbt_project_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(dbt_project_content)
 
-        # Create profiles.yml
-        profiles_content = f"""# dbt Profile Configuration for DuckDB
-# Connects to local DuckDB warehouse
+        # Create profiles.yml (the same text `dango sync`/`run` write when a git clone lacks it)
+        from dango.transformation.dbt_profile import render_profiles_yml
 
-{dbt_project_name}:
-  target: dev
-  outputs:
-    dev:
-      type: duckdb
-      path: ../data/warehouse.duckdb
-      schema: main
-      threads: 4
-
-      # Settings
-      settings:
-        memory_limit: 4GB
-        threads: 4
-"""
+        profiles_content = render_profiles_yml(dbt_project_name)
 
         profiles_path = self.project_dir / "dbt" / "profiles.yml"
         with open(profiles_path, "w", encoding="utf-8", newline="\n") as f:

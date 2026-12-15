@@ -579,10 +579,21 @@ class ProjectValidator:
         problems = {p.item.path: ("warn", p.message) for p in report.missing}
         problems.update({p.item.path: ("fail", p.message) for p in report.unreadable})
         for item in scaffold.SCAFFOLD_ITEMS:
-            if "validate" not in item.commands or item.action == scaffold.REQUIRED:
+            # dbt_project.yml and profiles.yml have their own "dbt: ..." rows
+            if "validate" not in item.commands or item.action in (
+                scaffold.REQUIRED,
+                scaffold.GENERATE,
+            ):
                 continue
             status, message = problems.get(item.path, ("pass", ""))
             self.results.append(ValidationResult(f"Scaffold: {item.path}", status, message))
+
+    def _missing_profiles_problem(self):
+        """The scaffold check's entry for a missing dbt/profiles.yml, or None when it is there."""
+        from dango.cli import scaffold
+
+        report = scaffold.check_scaffold(self.project_root, "validate")
+        return next((p for p in report.missing if p.item.path == scaffold.PROFILES_PATH), None)
 
     def _check_dbt_setup(self):
         """Check if dbt is properly configured"""
@@ -593,12 +604,18 @@ class ProjectValidator:
         else:
             self.results.append(ValidationResult("dbt: dbt_project.yml", "fail", "File not found"))
 
-        # Check profiles.yml
+        # Check profiles.yml: a git clone has none (Dango's .gitignore lists it), and `dango sync`
+        # and `dango run` recreate it, so a missing one is a warning when it can be recreated
         profiles_yml = self.project_root / "dbt" / "profiles.yml"
         if profiles_yml.exists():
             self.results.append(ValidationResult("dbt: profiles.yml", "pass"))
         else:
-            self.results.append(ValidationResult("dbt: profiles.yml", "fail", "File not found"))
+            problem = self._missing_profiles_problem()
+            if problem is None:  # gone between the two checks: report it plainly
+                self.results.append(ValidationResult("dbt: profiles.yml", "fail", "File not found"))
+            else:
+                status = "warn" if problem.regenerable else "fail"
+                self.results.append(ValidationResult("dbt: profiles.yml", status, problem.message))
 
         # Check if dbt models exist
         staging_dir = self.project_root / "dbt" / "models" / "staging"
@@ -632,13 +649,19 @@ class ProjectValidator:
             return
 
         if not (dbt_dir / "dbt_project.yml").is_file() or not (dbt_dir / "profiles.yml").is_file():
-            self.results.append(
-                ValidationResult(
-                    "dbt: Model validation",
+            problem = self._missing_profiles_problem()
+            if (dbt_dir / "dbt_project.yml").is_file() and problem and problem.regenerable:
+                status, text = (
+                    "warn",
+                    "Skipped: dbt/profiles.yml is missing. Run 'dango run' (it recreates the "
+                    "file), then validate again.",
+                )
+            else:
+                status, text = (
                     "fail",
                     "Skipped: dbt project files are missing (see the checks above).",
                 )
-            )
+            self.results.append(ValidationResult("dbt: Model validation", status, text))
             return
 
         try:

@@ -13,6 +13,11 @@ import click
 from rich.markup import escape
 
 from dango.cli import console
+from dango.transformation.dbt_profile import (
+    ProfileNotRecreatable,
+    ensure_profiles_yml,
+    profile_name_from_project,
+)
 
 # What a missing item means:
 #   required  Dango cannot rebuild it (it holds the user's own settings or edits): say so, stop.
@@ -20,6 +25,9 @@ from dango.cli import console
 #             (`dango start --yes` or a yes at the prompt), and never over an existing file.
 #   render    rewritten from project.yml before every `dango start`: nothing to do, only reported.
 #   auto      an empty directory (or empty credential templates): recreated silently when missing.
+#   generate  a generated file with no user content that `dango init`'s .gitignore keeps out of
+#             version control, so every clone lacks it (dbt/profiles.yml): recreated silently from
+#             dbt/dbt_project.yml, exactly as `dango init` writes it, and never over a file.
 #   advise    only `dango validate` mentions it; no command needs it and Dango never recreates it.
 #   marker    the file that makes a folder a project: `require_project_context` handles it.
 #   optional  nothing needs it: the config loader treats a missing file as "no sources".
@@ -30,10 +38,17 @@ AUTO = "auto"
 ADVISE = "advise"
 MARKER = "marker"
 OPTIONAL = "optional"
-_REGENERABLE = (RESTORE, RENDER, AUTO)
+GENERATE = "generate"
+_REGENERABLE = (RESTORE, RENDER, AUTO, GENERATE)
 
 _VCS_FIX = "Restore it from version control or a backup of the project."
 MACRO_PATH = "dbt/macros/get_custom_schema.sql"
+PROFILES_PATH = "dbt/profiles.yml"
+DBT_PROJECT_PATH = "dbt/dbt_project.yml"
+_PROFILES_FIX = (
+    "It is not kept in version control (Dango's .gitignore lists it), so a git clone has none. "
+    "'dango sync' and 'dango run' recreate it from dbt/dbt_project.yml."
+)
 
 
 @dataclass(frozen=True)
@@ -81,8 +96,8 @@ SCAFFOLD_ITEMS: tuple[ScaffoldItem, ...] = (
         "Run 'dango start --yes' to recreate it from Dango's packaged template "
         "(an existing file is never overwritten).",
     ),
-    ScaffoldItem("dbt/dbt_project.yml", "file", ("sync", "run", "validate"), REQUIRED, _VCS_FIX),
-    ScaffoldItem("dbt/profiles.yml", "file", ("sync", "run", "validate"), REQUIRED, _VCS_FIX),
+    ScaffoldItem(DBT_PROJECT_PATH, "file", ("sync", "run", "validate"), REQUIRED, _VCS_FIX),
+    ScaffoldItem(PROFILES_PATH, "file", ("sync", "run", "validate"), GENERATE, _PROFILES_FIX),
     ScaffoldItem(
         "data",
         "dir",
@@ -168,6 +183,8 @@ def check_scaffold(project_root: Path, for_command: str) -> ScaffoldReport:
                 "Remove the link, then try again."
             )
             report.unreadable.append(ScaffoldProblem(item, text, False))
+        elif item.action == GENERATE:
+            report.missing.append(_generated_problem(project_root, item))
         else:
             report.missing.append(
                 ScaffoldProblem(
@@ -175,6 +192,19 @@ def check_scaffold(project_root: Path, for_command: str) -> ScaffoldReport:
                 )
             )
     return report
+
+
+def _generated_problem(project_root: Path, item: ScaffoldItem) -> ScaffoldProblem:
+    """A missing generated file: regenerable only when dbt_project.yml names a usable profile."""
+    try:
+        profile_name_from_project(project_root)
+    except ProfileNotRecreatable as exc:
+        text = (
+            f"{item.path}: missing. It is not kept in version control (Dango's .gitignore lists "
+            f"it) and Dango recreates it from dbt/dbt_project.yml, but {exc}"
+        )
+        return ScaffoldProblem(item, text, False)
+    return ScaffoldProblem(item, f"{item.path}: missing. {item.fix}", True)
 
 
 def _write_template(project_root: Path, name: str) -> bool:
@@ -202,7 +232,7 @@ class ScaffoldError(Exception):
 
 
 def restore_scaffold(project_root: Path, problems: list[ScaffoldProblem]) -> list[str]:
-    """Recreate the missing `restore` and `auto` items among `problems`; return one line each.
+    """Recreate the missing `restore`, `generate` and `auto` items in `problems`; one line each.
 
     Raises `ScaffoldError` naming the path and the reason when the file system refuses.
     """
@@ -213,6 +243,9 @@ def restore_scaffold(project_root: Path, problems: list[ScaffoldProblem]) -> lis
             if item.path in _TEMPLATE_FILES and item.action == RESTORE:
                 if _write_template(project_root, item.path):
                     done.append(f"Recreated {item.path}")
+            elif item.action == GENERATE and item.path == PROFILES_PATH:
+                if ensure_profiles_yml(project_root):
+                    done.append(f"Recreated {item.path} from dbt/dbt_project.yml")
             elif item.action == AUTO and not (project_root / item.path).exists():
                 if item.path == ".dlt":
                     from dango.config.credentials import init_dlt_directory
@@ -221,6 +254,8 @@ def restore_scaffold(project_root: Path, problems: list[ScaffoldProblem]) -> lis
                 else:
                     (project_root / item.path).mkdir(parents=True, exist_ok=True)
                 done.append(f"Recreated {item.path}")
+        except ProfileNotRecreatable as exc:  # dbt_project.yml changed since the check
+            raise ScaffoldError(f"{item.path}: could not be recreated: {exc}") from exc
         except OSError as exc:
             raise ScaffoldError(
                 f"{item.path}: could not be recreated ({exc.strerror or type(exc).__name__}). "
@@ -250,12 +285,14 @@ def _fail(text: str) -> click.Abort:
 def enforce_scaffold(project_root: Path, command: str, *, assume_yes: bool = False) -> None:
     """Make sure the scaffold `command` needs is there, or print what to do and abort.
 
-    Nothing is written when the command has to stop. Empty directories are recreated silently,
-    a missing template copy only after `assume_yes` or a yes at the prompt.
+    Nothing is written when the command has to stop. Empty directories and dbt/profiles.yml (which
+    a git clone lacks) are recreated silently, a missing template copy only after `assume_yes` or
+    a yes at the prompt.
     """
     report = check_scaffold(project_root, command)
     blocking = [p for p in (*report.unreadable, *report.missing) if p.item.action == REQUIRED]
     blocking += [p for p in report.unreadable if p.item.action != REQUIRED]
+    blocking += [p for p in report.missing if p.item.action == GENERATE and not p.regenerable]
     restorable = [p for p in report.missing if p.item.action == RESTORE]
 
     try:
@@ -282,7 +319,8 @@ def enforce_scaffold(project_root: Path, command: str, *, assume_yes: bool = Fal
                 console.print(f"  - {escape(problem.message)}")
             raise click.Abort()
 
-        autos = [p for p in report.missing if p.item.action == AUTO]
+        # A git clone has no dbt/profiles.yml (Dango's .gitignore lists it): recreated silently.
+        autos = [p for p in report.missing if p.item.action in (AUTO, GENERATE)]
         for line in restore_scaffold(project_root, autos):
             console.print(f"[dim]{escape(line)}[/dim]")
     except ScaffoldError as exc:

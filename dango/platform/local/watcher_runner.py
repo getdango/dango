@@ -183,6 +183,7 @@ def run_dbt_command(project_root: Path, changed_files: list[Any] | None = None) 
         changed_files: Optional list of changed file paths for selective runs
     """
     from dango.transformation import _dbt_telemetry_env, _get_dbt_executable
+    from dango.transformation.dbt_profile import ensure_profiles_quietly
     from dango.utils import DbtLock, DbtLockError
 
     print(f"[FileWatcher] Triggering dbt at {datetime.now().isoformat()}")
@@ -191,6 +192,7 @@ def run_dbt_command(project_root: Path, changed_files: list[Any] | None = None) 
     if not dbt_dir.exists():
         print("[FileWatcher] dbt directory not found, skipping")
         return False
+    ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
     # Try to acquire lock before running dbt
     try:
