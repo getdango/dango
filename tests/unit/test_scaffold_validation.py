@@ -255,7 +255,8 @@ def test_web_does_not_demand_docker_files(project: Path) -> None:
 # --- sync and run ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["dbt/dbt_project.yml", "dbt/profiles.yml"])
+# dbt/profiles.yml is recreated instead (a git clone has none): tests/unit/test_clone_profiles.py
+@pytest.mark.parametrize("name", ["dbt/dbt_project.yml"])
 def test_sync_without_dbt_files_aborts_before_loading_anything(project: Path, name: str) -> None:
     _remove(project / name)
     before = _tree(project)
@@ -295,7 +296,7 @@ def test_sync_on_a_healthy_project_succeeds(project: Path) -> None:
     assert "missing" not in output.lower()
 
 
-@pytest.mark.parametrize("name", ["dbt/dbt_project.yml", "dbt/profiles.yml"])
+@pytest.mark.parametrize("name", ["dbt/dbt_project.yml"])
 def test_run_without_dbt_files_names_them_and_does_not_call_dbt(project: Path, name: str) -> None:
     _remove(project / name)
     before = _tree(project)
@@ -364,13 +365,17 @@ def test_validate_healthy_project_only_gains_passing_scaffold_rows(project: Path
     }
 
 
-@pytest.mark.parametrize("name", ["dbt/dbt_project.yml", "dbt/profiles.yml"])
-def test_validate_does_not_pass_a_raw_dbt_error_through(project: Path, name: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "expected"), [("dbt/dbt_project.yml", "fail"), ("dbt/profiles.yml", "warn")]
+)
+def test_validate_does_not_pass_a_raw_dbt_error_through(
+    project: Path, name: str, expected: str
+) -> None:
     _remove(project / name)
     rows = _validate_rows(project)
-    assert rows[f"dbt: {name.split('/')[1]}"][0] == "fail"
+    assert rows[f"dbt: {name.split('/')[1]}"][0] == expected
     status, message = rows["dbt: Model validation"]
-    assert status == "fail"
+    assert status == expected
     assert "skipped" in message.lower()
     for text in RAW_TOOL_TEXT:
         assert text not in message
@@ -467,7 +472,7 @@ def test_every_message_has_the_fix_and_is_ascii(project: Path) -> None:
             assert item.path in text
             assert text.isascii()
             assert any(w in text for w in ("dango start", "version control", "backup")), text
-            assert missing.regenerable == (item.action in ("restore", "render", "auto"))
+            assert missing.regenerable == (item.action in ("restore", "render", "auto", "generate"))
 
 
 def test_a_missing_regenerable_file_is_never_reported_as_blocking_for_validate(

@@ -1,7 +1,7 @@
 """dango/cli/commands/local_backup_partials.py
 
-The unfinished copy a restore writes before it changes anything, and the errors of a cut-off
-archive. Local code: runs on Windows, macOS and Linux.
+The unfinished copy a restore writes before it changes anything, the errors of a cut-off
+archive, and the refusals before a restore starts. Local code: runs on Windows, macOS and Linux.
 """
 
 from __future__ import annotations
@@ -19,6 +19,20 @@ DAMAGED_ARCHIVE_ERRORS = (EOFError, zlib.error)
 # The safety copy is written as `<name>.tar.gz.<pid>.part` and renamed to `<name>.tar.gz` when
 # complete. The process id says whether the process that was writing it is still there.
 _PART = re.compile(r"pre-restore-\d{8}-\d{6}-[a-z0-9_]{8}\.tar\.gz\.(\d+)\.part")
+
+
+def refusal_before_restore(project_root: Path, archive_path: Path) -> str | None:
+    """Why ``dango backup restore`` stops before it changes anything (None: it may go on).
+
+    The archive is not a ``.tar.gz``, or the project's ``.dlt`` is dlt's machine-wide folder (a
+    project made in the home folder): moving its dlt state aside would move other tools' folders.
+    """
+    from dango.ingestion.shared_dlt_folder import machine_folder_refusal
+
+    if not archive_path.name.endswith(".tar.gz"):
+        return "Backup file must be a .tar.gz archive."
+    shared = machine_folder_refusal(project_root)
+    return None if shared is None else f"Nothing was restored. {shared}"
 
 
 def archive_error_text(exc: BaseException) -> str:

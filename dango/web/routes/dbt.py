@@ -108,12 +108,14 @@ async def run_dbt_model(
 
 async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
     """Run dbt model in background."""
+    from dango.transformation.dbt_profile import ensure_profiles_quietly
     from dango.utils import DbtLock, DbtLockError
     from dango.utils.dbt_status import update_model_status
 
     start_time = time.time()
     project_root = get_project_root()
     dbt_dir = project_root / "dbt"
+    ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
     # Try to acquire lock before running dbt
     lock = None

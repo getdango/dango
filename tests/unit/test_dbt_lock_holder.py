@@ -20,6 +20,7 @@ import psutil
 import pytest
 
 from dango.exceptions import DbtLockError
+from tests.factories.dbt_scaffold import write_dbt_scaffold
 
 importlib.import_module("dango.utils.dbt_lock")
 DbtLock = sys.modules["dango.utils.dbt_lock"].DbtLock
@@ -140,6 +141,7 @@ class TestOrphanedDbt:
         """A sync child started at the same moment (another thread) is not mistaken for dbt."""
         from dango.transformation import run_dbt_models
 
+        write_dbt_scaffold(tmp_path)
         children: list[subprocess.Popen] = []
         seen: list[dict | None] = []
         sleeper = "import time; time.sleep(60)"
