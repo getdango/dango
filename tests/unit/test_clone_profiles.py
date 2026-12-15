@@ -254,6 +254,7 @@ _HOSTILE_DBT_PROJECTS = {
     "a-list": b"- profile: shop\n",
     "not-utf8": b"name: shop\nprofile: '\xff\xfe'\n",
     "quote-in-name": b'name: shop\nprofile: "a: b\\n"\n',
+    "trailing-newline": b'name: shop\nprofile: "shop\\n"\n',
     "empty": b"",
 }
 

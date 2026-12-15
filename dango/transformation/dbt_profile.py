@@ -16,7 +16,7 @@ DBT_PROJECT_RELATIVE = Path("dbt") / "dbt_project.yml"
 
 # dbt's own rule for a project or profile name, and so the only names `dango init` writes
 # (it turns every other character into "_" and puts "_" before a leading digit).
-_PROFILE_NAME = re.compile(r"^[^\d\W]\w*$")
+_PROFILE_NAME = re.compile(r"[^\d\W]\w*")  # used with fullmatch: "$" also matches before "\n"
 
 # Errors os.link raises on a file system with no hard links (FAT, exFAT, some network shares).
 _NO_HARD_LINKS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS}
@@ -73,7 +73,7 @@ def profile_name_from_project(project_root: Path) -> str:
             f"{where} cannot be read as YAML. Fix it so dbt can read it, then try again."
         ) from None
     name = data.get("profile") if isinstance(data, dict) else None
-    if not isinstance(name, str) or not _PROFILE_NAME.match(name):
+    if not isinstance(name, str) or not _PROFILE_NAME.fullmatch(name):
         raise ProfileNotRecreatable(
             f"{where} does not name a plain profile ('profile: my_project': letters, digits "
             "and _ only). Set one there, or write dbt/profiles.yml yourself, then try again."
