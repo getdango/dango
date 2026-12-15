@@ -207,6 +207,12 @@ class TestStopFileWatcherIdentityIntegration:
     """1.0.8-OPS-1 end-to-end coverage for watcher.pid: real is_process_running()/
     kill_process() (only psutil mocked), same bug class and fix shape as web.pid."""
 
+    @pytest.fixture(autouse=True)
+    def _no_real_windows_probe(self, monkeypatch):
+        """On Windows, is_process_running() also opens the real PID (_ended_but_listed);
+        PID 6543 is made up, so that probe must not see whatever runs on the runner."""
+        monkeypatch.setattr("dango.utils.process._ended_but_listed", lambda pid: False)
+
     def _setup_project(self, tmp_path):
         dango_dir = tmp_path / ".dango"
         dango_dir.mkdir(parents=True, exist_ok=True)

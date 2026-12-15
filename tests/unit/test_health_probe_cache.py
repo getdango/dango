@@ -350,14 +350,17 @@ def test_the_metabase_request_itself_has_a_timeout(
         second = await _metabase_state(client)
         return first, second, time.monotonic() - started
 
+    # Without the request timeout the probe is still in flight at the second call (hard limit
+    # 4 s), which then waits the whole 1.5 s budget; a cached answer takes far less than 1 s
+    # even on a loaded runner (0.24 s seen; the old bound of 0.2 s flaked).
     with (
         patch("dango.web.health_probe.METABASE_REQUEST_TIMEOUT_SECONDS", 0.3),
-        patch("dango.web.health_probe.RESPONSE_BUDGET_SECONDS", 0.5),
-        patch("dango.web.health_probe.PROBE_HARD_TIMEOUT_SECONDS", 2.0),
+        patch("dango.web.health_probe.RESPONSE_BUDGET_SECONDS", 1.5),
+        patch("dango.web.health_probe.PROBE_HARD_TIMEOUT_SECONDS", 4.0),
     ):
         first, second, elapsed = _scenario(run)
     assert (first, second) == ("unavailable", "unavailable")
-    assert elapsed < 0.2  # the finished probe's state is cached; nothing is still in flight
+    assert elapsed < 1.0  # the finished probe's state is cached; nothing is still in flight
 
 
 @pytest.mark.unit
