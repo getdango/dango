@@ -31,7 +31,11 @@ from dango.config.models import (
     PlatformSettings,
     SourceType,
 )
-from dango.config.source_datasets import dlt_dataset_name, refresh_staging_schemas
+from dango.config.source_datasets import (
+    dlt_dataset_name,
+    pipeline_name_of,
+    refresh_staging_schemas,
+)
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError
 from dango.ingestion import aborted_load
 from dango.ingestion.aborted_load import (
@@ -105,7 +109,11 @@ from dango.ingestion.shared_dlt_folder import (
     SHARED_DLT_FOLDER_ERROR_TYPE,
     shared_folder_sync_refusal,
 )
-from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
+from dango.ingestion.source_lock import (
+    ALREADY_RUNNING_ERROR_TYPE,
+    pipeline_sync_lock,
+    source_sync_lock,
+)
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
     MergeStagingRefused,
@@ -5363,7 +5371,17 @@ def run_sync(
                 source_config.name, refused[source_config.name], full_refresh
             )
         else:
-            with source_sync_lock(project_root, source_config.name) as busy:
+            # Sources sharing a dlt pipeline share its folder: one sync of that pipeline at a time
+            # (taken inside the source lock, never waited for; a refused source takes none)
+            with (
+                source_sync_lock(project_root, source_config.name) as own,
+                pipeline_sync_lock(
+                    project_root,
+                    source_config.name,
+                    None if own else pipeline_name_of(source_config),
+                ) as shared,
+            ):
+                busy = own or shared
                 if busy:
                     result = runner.refuse_source(source_config.name, busy, full_refresh)
                     result["error_type"] = ALREADY_RUNNING_ERROR_TYPE

@@ -9,6 +9,12 @@ unlinked: a lock is on the file itself, and a new file under the same name would
 Only a lock that someone else holds refuses; a lock that cannot be made or taken for any other
 reason is logged and the sync runs. A local restore holds the lock of every source while it runs
 (``every_source_sync_lock``), so it never overlaps a sync.
+
+Sources that share a dlt pipeline name share one pipeline folder (saved positions, waiting packages),
+so a sync of one also holds ``pipeline_<name>.lock`` (``pipeline_sync_lock``, name case-folded),
+taken inside the source lock: a sync of another source on that pipeline is refused the same way
+(V4-2). No lock here ever waits, so their order cannot deadlock; a restore needs no pipeline lock,
+since every sync holds its source lock first.
 """
 
 from __future__ import annotations
@@ -18,7 +24,7 @@ import json
 import os
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -149,10 +155,12 @@ def _give_to_project_user(fd: int, state_dir: Path) -> None:
         logger.debug("source_sync_lock_owner_not_set", error_type=type(exc).__name__)
 
 
-def _write_holder(path: Path, operation: str, dir_fd: int | None = None) -> None:
+def _write_holder(
+    path: Path, operation: str, dir_fd: int | None = None, source: str | None = None
+) -> None:
     """Note who holds the lock, for the message of whoever is refused (best effort)."""
     started = datetime.now(tz=timezone.utc).isoformat()
-    holder = {"pid": os.getpid(), "started_at": started, "operation": operation}
+    holder = {"pid": os.getpid(), "started_at": started, "operation": operation, "source": source}
     try:
         target = path if dir_fd is None else path.name
         fd = _open_in(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, dir_fd)
@@ -164,14 +172,41 @@ def _write_holder(path: Path, operation: str, dir_fd: int | None = None) -> None
         logger.debug("source_sync_holder_not_written", error_type=type(exc).__name__)
 
 
+# A holder note is a few dozen bytes; more than this is not one (never read a huge or endless file)
+_HOLDER_MAX_BYTES = 4096
+
+
+def _holder_record(holder_path: Path) -> dict[str, object]:
+    """The holder note as written, or {} when it cannot be read as one.
+
+    Opened without following a link and without waiting (a FIFO), and only a regular file of at
+    most ``_HOLDER_MAX_BYTES`` is read: the refusal message must never hang on a hand-made file.
+    """
+    flags = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(holder_path, flags)
+    except OSError:
+        return {}
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or found.st_size > _HOLDER_MAX_BYTES:
+            return {}
+        record = json.loads(os.read(fd, _HOLDER_MAX_BYTES + 1).decode("utf-8"))
+        return record if isinstance(record, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    finally:
+        os.close(fd)
+
+
 def _holder(holder_path: Path) -> tuple[str, str]:
     """(operation, " (process N, started T)") of the lock's holder, as far as it can be read."""
-    try:
-        holder = json.loads(holder_path.read_text(encoding="utf-8"))
-        operation = str(holder.get("operation", _SYNC))
-        return operation, f" (process {int(holder['pid'])}, started {holder['started_at']})"
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return _SYNC, ""
+    holder = _holder_record(holder_path)
+    operation = str(holder.get("operation", _SYNC))
+    pid, started = holder.get("pid"), holder.get("started_at")
+    if type(pid) is not int or not isinstance(started, str):
+        return operation, ""
+    return operation, f" (process {pid}, started {started})"
 
 
 def _already_running_message(source_name: str, holder_path: Path) -> str:
@@ -197,6 +232,19 @@ def _restore_refused_message(source_name: str, holder_path: Path) -> str:
     )
 
 
+def _pipeline_busy_message(source_name: str, pipeline_name: str, holder_path: Path) -> str:
+    _, who = _holder(holder_path)
+    holder = _holder_record(holder_path).get("source")
+    other = f"source '{holder}'" if isinstance(holder, str) and holder else "another source"
+    return (
+        f"Source '{source_name}' was not synced: a sync of {other}, which uses the same dlt "
+        f"pipeline '{pipeline_name}', is running{who}. Nothing was loaded or changed. Sources "
+        "that share a pipeline sync one at a time: run it again when that sync has finished, or "
+        "put them in one schedule, which syncs its sources one after another. If that process "
+        "is stuck, ending it releases the pipeline."
+    )
+
+
 @contextmanager
 def source_sync_lock(
     project_root: Path, source_name: str, operation: str = _SYNC
@@ -206,6 +254,53 @@ def source_sync_lock(
     Yields None when the caller may go on (the lock is held, or could not be used at all), or the
     message saying why it must not: someone else, in this process or another, holds the lock.
     *operation* is what the caller is doing: a sync, or a restore (``every_source_sync_lock``).
+    """
+    message = _already_running_message if operation == _SYNC else _restore_refused_message
+    with _file_lock(
+        project_root,
+        (f"source_{source_name}.lock", "source name"),
+        operation,
+        source_name,
+        lambda holder_path: message(source_name, holder_path),
+    ) as refusal:
+        yield refusal
+
+
+@contextmanager
+def pipeline_sync_lock(
+    project_root: Path, source_name: str, pipeline_name: str | None
+) -> Iterator[str | None]:
+    """Hold the lock of dlt pipeline *pipeline_name* while *source_name* syncs, without waiting.
+
+    Take it inside the source's own lock. Yields None (go on) or the refusal, as
+    ``source_sync_lock`` does. The name is case-folded: on macOS and Windows ``Shared`` and
+    ``shared`` are one pipeline folder. A source without a dlt pipeline (None) locks nothing.
+    """
+    if pipeline_name is None:
+        yield None
+        return
+    with _file_lock(
+        project_root,
+        (f"pipeline_{pipeline_name.casefold()}.lock", "pipeline name"),
+        _SYNC,
+        source_name,
+        lambda holder_path: _pipeline_busy_message(source_name, pipeline_name, holder_path),
+    ) as refusal:
+        yield refusal
+
+
+@contextmanager
+def _file_lock(
+    project_root: Path,
+    lock_file: tuple[str, str],
+    operation: str,
+    source_name: str,
+    refused: Callable[[Path], str],
+) -> Iterator[str | None]:
+    """Hold the lock file (name, what the name is) for the block, without waiting for it.
+
+    Yields None when the caller may go on (the lock is held, or could not be used at all), or
+    ``refused(holder_path)``: someone else, in this process or another, holds the lock.
     """
     fd: int | None = None
     dir_fd: int | None = None
@@ -219,7 +314,7 @@ def source_sync_lock(
             dir_fd = _open_lock_dir(lock_dir)  # root only
             if dir_fd is not None:
                 _give_to_project_user(dir_fd, lock_dir.parent)
-            lock_path = contained_child(lock_dir, f"source_{source_name}.lock", "source name")
+            lock_path = contained_child(lock_dir, *lock_file)
             holder_path = lock_path.with_suffix(".holder.json")
             fd = _open_lock_file(lock_path, dir_fd)
             _held.add(fd)
@@ -227,15 +322,15 @@ def source_sync_lock(
                 _give_to_project_user(fd, lock_dir.parent)
             if _try_lock(fd):
                 locked = True
-                _write_holder(holder_path, operation, dir_fd)
+                _write_holder(holder_path, operation, dir_fd, source_name)
             else:
-                message = _restore_refused_message
-                if operation == _SYNC:
-                    message = _already_running_message
-                refusal = message(source_name, holder_path)
+                refusal = refused(holder_path)
         except (OSError, ValueError) as exc:
             logger.warning(
-                "source_sync_lock_unavailable", source=source_name, error_type=type(exc).__name__
+                "source_sync_lock_unavailable",
+                source=source_name,
+                lock=lock_file[1],
+                error_type=type(exc).__name__,
             )
         if dir_fd is not None:  # only the hand-over needed it
             os.close(dir_fd)
