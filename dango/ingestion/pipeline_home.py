@@ -35,6 +35,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from dango.ingestion.shared_dlt_folder import _inside, _same_place, shared_machine_folder
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
@@ -109,34 +110,22 @@ def made_by_project(pipeline_dir: Path, project_root: Path) -> bool:
         return False
 
 
-def _inside(path: Path, root: Path) -> bool:
-    """True when *path* (links followed) is the folder *root* or below it.
-
-    Each existing folder from *path* up is compared with ``os.path.samefile``, so letter case
-    (macOS, Windows), links, ``8.3`` short names and drive letters do not matter. False when
-    *root* does not exist or nothing can be compared.
-    """
-    try:
-        current = Path(path).resolve()
-    except (OSError, RuntimeError):
-        return False
-    for candidate in (current, *current.parents):
-        try:
-            if os.path.samefile(candidate, root):
-                return True
-        except OSError:  # a folder that does not exist (yet), or no longer
-            continue
-    return False
-
-
 def owns_pipeline_dir(folder: Path, project_root: Path) -> bool:
     """True when the pipeline *folder* is this project's to delete or rewrite.
 
-    Proof is either its place (its pipelines folder lies inside the project, as
-    ``<project>/.dlt/pipelines`` and the server's ``DLT_DATA_DIR`` do) or, for a folder anywhere
-    else (an operator's shared ``DLT_DATA_DIR``), `made_by_project()`.
+    Never when the project's ``.dlt`` is dlt's machine-wide folder (`shared_machine_folder()`:
+    a project in the home folder), whatever dlt recorded: every tool run from the home folder
+    records it too. Otherwise proof is either its place (it lies in ``<project>/.dlt/pipelines``,
+    as locally and with the server's ``DLT_DATA_DIR=<project>/.dlt``, and that folder, links
+    followed, is inside the project) or, for a folder anywhere else (an operator's
+    ``DLT_DATA_DIR``, inside the project or not), `made_by_project()`.
     """
-    return _inside(Path(folder).parent, project_root) or made_by_project(Path(folder), project_root)
+    if shared_machine_folder(project_root) is not None:
+        return False
+    folder = Path(folder)
+    own = Path(project_root) / ".dlt" / "pipelines"
+    by_place = own.is_dir() and _inside(own, project_root) and _same_place(folder.parent, own)
+    return by_place or made_by_project(folder, project_root)
 
 
 def _adoptable(entry: Path) -> bool:

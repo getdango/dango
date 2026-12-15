@@ -172,7 +172,7 @@ def _staging_args() -> dict:
 def test_staging_reload_does_not_start_when_the_old_staging_cache_cannot_be_cleared(
     tmp_path: Path,
 ) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     (pipelines / "orders_fullrefresh_staging").mkdir(parents=True)
     runner = _runner(tmp_path)
     dlt_mock = MagicMock()
@@ -192,7 +192,7 @@ def test_staging_reload_does_not_start_when_the_old_staging_cache_cannot_be_clea
 def test_a_cleanup_failure_after_a_failed_staging_reload_does_not_hide_that_failure(
     tmp_path: Path,
 ) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     staging_dir = pipelines / "orders_fullrefresh_staging"
     staging_dir.mkdir(parents=True)
     runner = _runner(tmp_path)
@@ -242,7 +242,7 @@ def _seed_state(pipelines: Path, name: str) -> None:
 
 @pytest.mark.unit
 def test_native_full_refresh_restores_state_when_the_clear_fails(tmp_path: Path) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     _seed_state(pipelines, "test_pipeline")
     runner = _runner(tmp_path)
     runner._detect_write_disposition = MagicMock(return_value=True)
@@ -264,7 +264,7 @@ def test_native_full_refresh_restores_state_when_the_clear_fails(tmp_path: Path)
 
 @pytest.mark.unit
 def test_source_full_refresh_restores_state_when_the_clear_fails(tmp_path: Path) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     _seed_state(pipelines, "test_source2")
     runner = _runner(tmp_path)
     runner._build_source_config = MagicMock(return_value={})

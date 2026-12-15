@@ -34,7 +34,7 @@ def _state(pipelines: Path, name: str, cursor: str) -> Path:
 @pytest.mark.unit
 @pytest.mark.parametrize("name", ["café", "Tiny Pipeline", "数据", "a.b-c_d"])
 def test_names_dlt_accepts_are_backed_up_and_cleared(tmp_path: Path, name: str) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     _state(pipelines, name, "c1")
     with patch(_PIPELINES, return_value=pipelines):
         backup = _runner()._backup_dlt_state(name)
@@ -67,7 +67,7 @@ def test_config_refuses_names_that_are_not_a_single_component(name: str) -> None
 def test_restoring_a_backup_of_a_name_containing_backup_targets_that_pipeline(
     tmp_path: Path,
 ) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     orders = _state(pipelines, "orders", "orders-cursor")
     v2 = _state(pipelines, "orders_backup_v2", "v2-before")
     with patch(_PIPELINES, return_value=pipelines):
@@ -82,7 +82,7 @@ def test_restoring_a_backup_of_a_name_containing_backup_targets_that_pipeline(
 def test_restoring_the_short_name_leaves_the_longer_named_pipeline_alone(
     tmp_path: Path,
 ) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     orders = _state(pipelines, "orders", "orders-before")
     v2 = _state(pipelines, "orders_backup_v2", "v2-cursor")
     with patch(_PIPELINES, return_value=pipelines):
@@ -95,7 +95,7 @@ def test_restoring_the_short_name_leaves_the_longer_named_pipeline_alone(
 
 @pytest.mark.unit
 def test_restore_refuses_a_directory_that_is_not_one_of_our_backups(tmp_path: Path) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     keep = _state(pipelines, "orders", "keep")
     stray = pipelines / "orders_backup_notes"
     stray.mkdir()
@@ -108,7 +108,7 @@ def test_restore_refuses_a_directory_that_is_not_one_of_our_backups(tmp_path: Pa
 
 @pytest.mark.unit
 def test_failed_cache_clear_raises_by_default(tmp_path: Path) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     _state(pipelines, "orders", "c")
     with (
         patch(_PIPELINES, return_value=pipelines),
@@ -121,7 +121,7 @@ def test_failed_cache_clear_raises_by_default(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 def test_cleanup_after_a_run_still_only_warns(tmp_path: Path) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     _state(pipelines, "orders", "c")
     console = MagicMock()
     with (
@@ -137,7 +137,7 @@ def test_cleanup_after_a_run_still_only_warns(tmp_path: Path) -> None:
 def test_full_refresh_stops_before_loading_when_the_cache_cannot_be_cleared(
     tmp_path: Path,
 ) -> None:
-    pipelines = tmp_path / "pipelines"
+    pipelines = tmp_path / ".dlt" / "pipelines"
     _state(pipelines, "test_pipeline", "stale")
     runner = _runner()
     runner.project_root = tmp_path

@@ -15,6 +15,7 @@ from typing import Any, NamedTuple
 from dango.config.models import DataSource
 from dango.config.source_datasets import dataset_name_of, pipeline_name_of, schemas_of
 from dango.ingestion.pipeline_home import adopt_machine_state, made_by_project, owns_pipeline_dir
+from dango.ingestion.shared_dlt_folder import machine_folder_refusal
 from dango.logging import get_logger
 
 logger = get_logger(__name__)
@@ -83,7 +84,11 @@ def pipeline_names_in_state_table(conn: Any, schema: str) -> set[str]:
 
 
 class StateDrop(NamedTuple):
-    """What happened to one pipeline directory: removed, absent, foreign (kept) or failed."""
+    """What happened to one pipeline directory: removed, absent, foreign or shared (kept), failed.
+
+    ``shared``: the project's ``.dlt/pipelines`` is dlt's machine-wide folder (a project in the
+    home folder); *error* then holds `shared_dlt_folder.machine_folder_refusal()`'s text.
+    """
 
     status: str
     error: str = ""
@@ -105,6 +110,8 @@ def _own_state_dir(pipeline_name: str, project_root: Path) -> Path:
 def will_be_removed(pipeline_name: str, project_root: Path) -> bool:
     """True when ``drop_local_pipeline_state`` would remove the directory now."""
     try:
+        if machine_folder_refusal(project_root) is not None:
+            return False
         path = _own_state_dir(pipeline_name, project_root)
         return path.is_dir() and owns_pipeline_dir(path, project_root)
     except Exception:
@@ -117,10 +124,15 @@ def drop_local_pipeline_state(pipeline_name: str, project_root: Path) -> StateDr
     Only that exact directory, only for a name that is a single path component, and only when it is
     this project's (`owns_pipeline_dir`: inside the project's own ``.dlt/pipelines``, or, in an
     operator's ``DLT_DATA_DIR`` outside the project, created in *project_root*; another project's
-    cursor is never deleted: ``foreign``). Best effort: never raises; ``failed`` carries the error
-    type. The pipelines dir is the one every sync of this project uses.
+    cursor is never deleted: ``foreign``). Nothing at all when the pipelines dir is dlt's
+    machine-wide folder (a project in the home folder: ``shared``, nothing made or changed). Best
+    effort: never raises; ``failed`` carries the error type. The pipelines dir is the one every sync
+    of this project uses.
     """
     try:
+        refusal = machine_folder_refusal(project_root)
+        if refusal is not None:
+            return StateDrop("shared", refusal)
         path = _own_state_dir(pipeline_name, project_root)
         if not path.is_dir():
             return StateDrop("absent")
@@ -146,6 +158,8 @@ def state_note(pipeline_name: str, drop: StateDrop) -> str | None:
             f"Kept the local sync state for '{pipeline_name}': it was created in another "
             f"folder. {again}{command}"
         )
+    if drop.status == "shared":
+        return f"Kept the local sync state for '{pipeline_name}': {drop.error}"
     if drop.status == "failed":
         return (
             f"Could not clear the local sync state for '{pipeline_name}' ({drop.error}); "

@@ -64,6 +64,9 @@ class ProjectInitializer:
         # Track initialization status
         warnings = []
 
+        # Never in the home folder (or `/`, or around dlt's own folder): before any write, --force too
+        self._refuse_shared_folder()
+
         # Check if project already exists
         existing = self._existing = self.loader.is_dango_project()
         if existing and not force:
@@ -196,6 +199,34 @@ class ProjectInitializer:
         # CI environments, and any prior opt-out or stored answer.
         if not skip_wizard:
             self._prompt_telemetry_consent(config)
+
+    def _refuse_shared_folder(self) -> None:
+        """Exit when the folder would make the project's ``.dlt/pipelines`` one others use.
+
+        A project in the home folder gets dlt's machine-wide ``~/.dlt/pipelines``, which other dlt
+        pipelines and 1.0.14 projects use (`shared_dlt_folder.unsafe_project_folder()`).
+        """
+        from dango.ingestion.shared_dlt_folder import MOVE_PROJECT_TEXT, unsafe_project_folder
+
+        reason = unsafe_project_folder(self.project_dir)
+        if reason is None:
+            return
+        print_error(
+            f"'dango init' does not make a project in {escape(str(self.project_dir))}: "
+            f"{escape(reason)}. The project's .dlt/pipelines would then be a folder that other dlt "
+            "pipelines and Dango projects on this computer use too, and removing a source or "
+            "cleaning the warehouse could delete their saved state."
+        )
+        console.print(
+            "Nothing was changed. Create a folder of its own for the project and run "
+            "'dango init' there, for example: dango init my-dango",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        if self.loader.is_dango_project():  # made there by an earlier version: how to move it
+            console.print(MOVE_PROJECT_TEXT, markup=False, highlight=False, soft_wrap=True)
+        raise SystemExit(1)
 
     def _refuse_to_replace_files(self) -> None:
         """Exit with the list of existing files init would replace, if there are any."""
