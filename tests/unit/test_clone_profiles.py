@@ -14,7 +14,6 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -153,6 +152,22 @@ def test_a_clone_has_no_profiles_yml_and_the_check_says_it_is_regenerable(clone:
         assert "dango sync" in problem.message and "dango run" in problem.message
 
 
+def test_nothing_dango_init_gitignores_is_required_to_exist(origin: Path) -> None:
+    """A clone lacks every gitignored path, so the scaffold check must be able to recreate it."""
+    from dango.cli import scaffold
+
+    assert _GIT is not None
+    for item in scaffold.SCAFFOLD_ITEMS:
+        ignored = (
+            subprocess.run(
+                [_GIT, "check-ignore", "-q", item.path], cwd=origin, capture_output=True
+            ).returncode
+            == 0
+        )
+        if ignored:
+            assert item.action in (scaffold.AUTO, scaffold.GENERATE, scaffold.RENDER), item
+
+
 # --- dango start / sync / run on a clone -----------------------------------------------
 
 
@@ -251,6 +266,7 @@ def test_sync_on_a_clone_with_an_unusable_dbt_project_says_why_and_writes_nothin
     before = _tree(clone)
     code, output = _invoke(["sync", "--yes"])
     assert code == 1, output
+    assert "missing files that 'dango sync' needs" in output  # stopped before any write
     assert "dbt/profiles.yml" in output and "dbt/dbt_project.yml" in output
     assert "Restore it from version control" not in output
     for text in RAW_TOOL_TEXT:
@@ -347,25 +363,7 @@ def test_validate_on_a_clone_warns_and_does_not_create_the_profile(clone: Path) 
     assert {k: v for k, v in _tree(clone).items() if k.startswith("dbt/")} == before
 
 
-# --- what is written -----------------------------------------------------------------
-
-
-@pytest.mark.parametrize("name", ["shop", "My Shop 2024", "2go", "café-data", "a.b c"])
-def test_recreated_file_equals_what_init_writes(tmp_path: Path, name: str) -> None:
-    from dango.transformation.dbt_profile import ensure_profiles_yml
-
-    root = tmp_path / "p"
-    (root / "dbt" / "macros").mkdir(parents=True)
-    init = ProjectInitializer(root)
-    init._create_dbt_project(SimpleNamespace(project=SimpleNamespace(name=name)))
-    written = (root / PROFILES).read_bytes()
-    (root / PROFILES).unlink()
-    assert ensure_profiles_yml(root) is True
-    assert (root / PROFILES).read_bytes() == written
-    assert ensure_profiles_yml(root) is False  # never twice, never over a file
-    text = written.decode("utf-8")
-    assert "path: ../data/warehouse.duckdb" in text
-    assert "extensions" not in text and "httpfs" not in text and "\r" not in text
+# --- what is written (more in test_dbt_profile_write.py) -------------------------------
 
 
 def test_profile_name_comes_from_dbt_project_not_project_yml(clone: Path) -> None:
@@ -378,56 +376,6 @@ def test_profile_name_comes_from_dbt_project_not_project_yml(clone: Path) -> Non
     )
     assert ensure_profiles_yml(clone)
     assert (clone / PROFILES).read_text(encoding="utf-8").count("\nrenamed_profile:\n") == 1
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows always renames (never over a file)")
-def test_no_hard_links_falls_back_to_a_rename(tmp_path: Path) -> None:
-    from dango.transformation import dbt_profile
-
-    folder = tmp_path / "dbt"
-    folder.mkdir()
-    target = folder / "profiles.yml"
-
-    def no_links(src: Any, dst: Any) -> None:
-        raise OSError(errno.EPERM, "Operation not permitted")
-
-    with patch.object(dbt_profile.os, "link", no_links):
-        assert dbt_profile._create_new(target, "x: 1\n") is True
-    assert target.read_bytes() == b"x: 1\n"
-    assert [p.name for p in folder.iterdir()] == ["profiles.yml"]
-
-
-def test_a_file_that_appears_during_the_write_is_kept(tmp_path: Path) -> None:
-    from dango.transformation import dbt_profile
-
-    folder = tmp_path / "dbt"
-    folder.mkdir()
-    target = folder / "profiles.yml"
-    real_place = dbt_profile._place
-
-    def someone_else_first(src: Path, dst: Path) -> bool:
-        dst.write_text("theirs\n", encoding="utf-8")
-        return real_place(src, dst)
-
-    with patch.object(dbt_profile, "_place", someone_else_first):
-        assert dbt_profile._create_new(target, "mine\n") is False
-    assert target.read_text(encoding="utf-8") == "theirs\n"
-    assert [p.name for p in folder.iterdir()] == ["profiles.yml"]
-
-
-def test_a_failed_write_leaves_no_file_and_no_temporary(tmp_path: Path) -> None:
-    from dango.transformation import dbt_profile
-
-    folder = tmp_path / "dbt"
-    folder.mkdir()
-    target = folder / "profiles.yml"
-
-    def broken(src: Any, dst: Any) -> None:
-        raise OSError(errno.EIO, "I/O error")
-
-    with patch.object(dbt_profile, "_place", broken), pytest.raises(OSError):
-        dbt_profile._create_new(target, "x: 1\n")
-    assert list(folder.iterdir()) == []
 
 
 _KILL = textwrap.dedent(

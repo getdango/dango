@@ -131,6 +131,11 @@ def run_dbt_models(
     Returns:
         Tuple of (success, output)
     """
+    # First, before any check of the project files: a git clone has no dbt/profiles.yml
+    # (Dango's .gitignore lists it), and the scheduler, web upload and MCP callers get here
+    # without the CLI's scaffold check.
+    ensure_profiles_quietly(project_root)
+
     from dango.transformation.build_outcome import (
         UNEXPLAINED_NOTE,
         assess_failed_build,
@@ -142,7 +147,6 @@ def run_dbt_models(
     from dango.utils.dbt_status import update_model_status
 
     dbt_dir = project_root / "dbt"
-    ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
     # Get dbt executable path
     dbt_cmd = _get_dbt_executable()
