@@ -40,6 +40,7 @@ from dango.cli.commands.local_backup_partials import (
     finished_name,
     part_suffix,
     parts_notice,
+    refusal_before_restore,
 )
 from dango.cli.utils import require_project_context, safe_confirm
 from dango.platform.cloud.backup import (
@@ -387,9 +388,9 @@ def backup_restore(ctx: click.Context, file: str, yes: bool) -> None:
     project_root = require_project_context(ctx)
     archive_path = Path(file).resolve()
 
-    # Validate .tar.gz extension
-    if not archive_path.name.endswith(".tar.gz"):
-        console.print("[red]Error:[/red] Backup file must be a .tar.gz archive.")
+    # Not a .tar.gz, or a project in the home folder (its dlt state is other tools' too)
+    if (refusal := refusal_before_restore(project_root, archive_path)) is not None:
+        console.print(f"[red]Error:[/red] {escape(refusal)}", soft_wrap=True)
         raise click.Abort()
 
     # Links and special files are never restored: refuse before changing anything.

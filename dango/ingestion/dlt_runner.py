@@ -101,6 +101,7 @@ from dango.ingestion.refresh_outcome import settle_full_refresh
 from dango.ingestion.refresh_state import adopt_staged_state, staged_source_state
 from dango.ingestion.run_packages import RunLoadIds
 from dango.ingestion.shared_dataset import plain_load_check, shared_dataset_refusal
+from dango.ingestion.shared_dlt_folder import machine_folder_refusal
 from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE, source_sync_lock
 from dango.ingestion.sources.registry import get_source_metadata
 from dango.ingestion.staging_cleanup import (
@@ -932,9 +933,16 @@ class DltPipelineRunner:
     def _foreign_state_refusal(self, source_name: str, pipeline_name: str) -> dict[str, Any] | None:
         """Failed result when a full refresh would delete or rewrite another project's state folder.
 
-        Only possible with an operator's ``DLT_DATA_DIR`` outside the project: a folder in the
-        project's own pipelines dir is always this project's.
+        Always for a project whose ``.dlt/pipelines`` is dlt's machine-wide folder (made in the
+        home folder: `machine_folder_refusal()`); otherwise only possible with an operator's
+        ``DLT_DATA_DIR`` outside the project: a folder in the project's own pipelines dir is
+        always this project's.
         """
+        shared = machine_folder_refusal(self.project_root)
+        if shared is not None:
+            refusal = f"Source '{source_name}' was not fully refreshed. {shared}"
+            console.print(f"  [red]❌ {self._rich_err(refusal)}[/red]")
+            return {"status": "failed", "source": source_name, "error": refusal, "rows_loaded": 0}
         folder = self._pipeline_dir(pipeline_name)
         if not folder.exists() or owns_pipeline_dir(folder, self.project_root):
             return None
@@ -4657,6 +4665,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
         )
         if refusal is not None:
             return refusal
+        shared = machine_folder_refusal(self.project_root)
+        if shared is not None:
+            return f"Source '{source_name}' was not fully refreshed. {shared}"
         if folder.exists() and not owns_pipeline_dir(folder, self.project_root):
             # Only with an operator's DLT_DATA_DIR outside the project: another project with a
             # source of this name has a staging folder of the same name and dataset
