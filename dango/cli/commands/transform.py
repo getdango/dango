@@ -210,6 +210,7 @@ def docs(ctx: click.Context) -> None:
 
     from dango.config import ConfigLoader
     from dango.transformation import _dbt_telemetry_env, _get_dbt_executable
+    from dango.transformation.dbt_profile import ensure_profiles_quietly
 
     from ..utils import require_project_context
 
@@ -221,6 +222,7 @@ def docs(ctx: click.Context) -> None:
             console.print("[red]Error:[/red] dbt directory not found")
             console.print(f"[dim]Expected: {dbt_dir}[/dim]")
             raise click.Abort()
+        ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
         console.print("[dim]Generating dbt documentation...[/dim]\n")
 

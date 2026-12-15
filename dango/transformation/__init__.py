@@ -15,6 +15,7 @@ from pathlib import Path
 from rich.console import Console
 
 from dango.exceptions import format_structured_error
+from dango.transformation.dbt_profile import ensure_profiles_quietly
 from dango.utils.dbt_child import record_dbt_child
 from dango.utils.duckdb_lock_text import is_lock_error_text
 
@@ -130,6 +131,11 @@ def run_dbt_models(
     Returns:
         Tuple of (success, output)
     """
+    # First, before the project-file check below: a git clone has no dbt/profiles.yml
+    # (Dango's .gitignore lists it), and the scheduler, web upload and MCP callers get here
+    # without the CLI's scaffold check.
+    ensure_profiles_quietly(project_root)
+
     from dango.cli.scaffold import check_scaffold
     from dango.transformation.build_outcome import (
         NOTICE_PREFIX,
@@ -281,6 +287,7 @@ def run_dbt_snapshots(
     from dango.transformation.build_outcome import stop_signal
 
     dbt_dir = project_root / "dbt"
+    ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
     # Get dbt executable path
     dbt_cmd = _get_dbt_executable()
@@ -368,6 +375,7 @@ def generate_dbt_docs(project_root: Path) -> tuple[bool, str]:
         Tuple of (success, output)
     """
     dbt_dir = project_root / "dbt"
+    ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
     # Get dbt executable path
     dbt_cmd = _get_dbt_executable()
