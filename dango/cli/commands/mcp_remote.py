@@ -93,7 +93,7 @@ def _run(fn: Any) -> dict[str, Any] | list[Any]:
 @mcp.tool()
 def remote_status() -> dict[str, Any]:
     """Show the deployed server's health: resources, services, DuckDB size, versions,
-    last syncs, last deployment and backup (read-only, over SSH). ``restore_unfinished``
+    last deployment and backup (read-only, over SSH). ``restore_unfinished``
     is set when a server restore did not finish (syncs there are refused until one does)."""
 
     def go(ssh: Any, cfg: Any, _root: Path) -> dict[str, Any]:

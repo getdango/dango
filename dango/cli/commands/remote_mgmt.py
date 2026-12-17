@@ -96,7 +96,7 @@ def remote_status(ctx: click.Context) -> None:
     """Show server status, resource usage, and deployment info.
 
     Connects to the remote server via SSH and collects CPU, RAM, disk,
-    service status, DuckDB size, sync history, and version information.
+    service status, DuckDB size, and version information.
 
     Example:
       dango remote status

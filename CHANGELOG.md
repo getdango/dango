@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`dango remote backup restore` now prints the right hint for server variables:** `dango remote env set KEY=VALUE` (it printed `KEY VALUE`, which the command rejects).
+- **A custom dlt source that loads no tables no longer gets the Google Analytics hint** ("Check your property ID, date range, or API permissions"). That hint is shown only for the Google Analytics source.
+- **Row counts in sync messages say what they are:** the number is the total the source's tables hold after the sync, not the rows this run added. The messages now read "Tables now hold N rows" / "tables hold N rows" (CLI, activity log, schedule log, Slack "Rows in tables", and the source history column). The stored history value is unchanged.
+- **`dango remote status` no longer shows "Last sync: N/A" after every sync.** It read a file nothing writes, so the line was always empty; it is removed, and the MCP `remote_status` result no longer has the always-empty `last_sync_per_source` key.
+- **A remote sync stopped at the server's 60-minute limit no longer prints the server's raw result JSON** (CLI and MCP). The message and exit code (124) are unchanged.
 - **Facebook Ads breakdowns keep every row.** With an insights breakdown (age and gender, country, platform and device, region, DMA, hourly), rows for the same ad and day used to overwrite each other. A breakdown value Facebook leaves out or returns as null is stored as `no_<column>`. If you use a breakdown, run `dango sync <source> --full-refresh` once after upgrading; until then recent days can show both the old combined row and the new breakdown rows.
 - **A sync could store append rows twice after a failed save of its position.** This happened when `state.json` could not be saved right after dlt committed the extracted data (a Windows file lock, Ctrl+C or a kill at that moment). The saved position is now brought up to the waiting data before extracting; if that cannot be written, the sync stops without loading anything.
 - **A `dlt_native` source whose function returns a single resource** no longer loads the rows of a `--full-refresh` a second time on the next plain sync. See Upgrade for a project whose last 1.0.14 run was such a refresh.
