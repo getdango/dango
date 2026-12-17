@@ -63,6 +63,7 @@ def upgrade_scenario(name: str, method: str, tables: tuple[str, ...]) -> Scenari
         run=run,
         read=dlt_scenarios.read,
         follow=run,
+        warned=dlt_scenarios.warned,
     )
 
 

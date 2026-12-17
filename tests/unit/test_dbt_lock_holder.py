@@ -6,6 +6,7 @@ Dango process counts as holding it until that dbt process ends.
 
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import os
@@ -184,3 +185,20 @@ class TestOrphanedDbt:
         lock = DbtLock(tmp_path, source="cli", operation="dbt run")
         assert lock.acquire(timeout=0)
         lock.release()
+
+
+@pytest.mark.unit
+def test_a_lock_that_could_not_be_made_is_released_quietly(tmp_path: Path) -> None:
+    # Its state folder cannot be made (a file is in the way): the error is raised, and releasing
+    # the half-made object when it is collected raises nothing of its own
+    (tmp_path / ".dango").write_text("not a folder", encoding="utf-8")
+    seen: list[BaseException | None] = []
+    old_hook = sys.unraisablehook
+    sys.unraisablehook = lambda report: seen.append(report.exc_value)
+    try:
+        with pytest.raises(OSError):
+            DbtLock(tmp_path, source="sync", operation="load")
+        gc.collect()
+    finally:
+        sys.unraisablehook = old_hook
+    assert seen == []

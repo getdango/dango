@@ -93,6 +93,34 @@ def read(project: Path) -> Snapshot:
         con.close()
 
 
+def warned(project: Path) -> dict[str, Counter]:
+    """Per table, the live rows of the loads the source's saved possible-duplicates warning names.
+
+    A kill after a load job committed and before dlt marked it done makes the next sync run that job
+    again (``possible_duplicates.py``); Dango saves that warning before the load. Only its tables,
+    in its dataset, and only rows carrying one of its load ids are returned.
+    """
+    from dango.utils.possible_duplicates import read_warning
+
+    warning = read_warning(project, NAME) or {}
+    if warning.get("dataset") != SCHEMA:
+        return {}
+    out: dict[str, Counter] = {}
+    con = duckdb.connect(str(project / "data" / "warehouse.duckdb"), read_only=True)
+    try:
+        for table, load_ids in (warning.get("tables") or {}).items():
+            if table in TABLES and load_ids:
+                rows = con.execute(
+                    f'SELECT id, v FROM "{SCHEMA}"."{table}" WHERE _dlt_load_id IN '
+                    "(SELECT unnest(?::VARCHAR[]))",
+                    [list(load_ids)],
+                ).fetchall()
+                out[table] = Counter(tuple(r) for r in rows)
+    finally:
+        con.close()
+    return out
+
+
 def leave_waiting_package(project: Path, method: str, tables: tuple[str, ...]) -> None:
     """A plain sync of NOW whose load fails before it writes anything: its package waits in the
     real pipeline, with the position that matches it (the next plain sync loads it)."""
@@ -142,6 +170,7 @@ def dlt_scenario(
         read=read,
         follow=follow,
         whole=whole,
+        warned=warned,
     )
 
 

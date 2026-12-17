@@ -22,6 +22,7 @@ from tests.factories.failure_cases import (
     Outcome,
     References,
     Scenario,
+    check_after_follow,
     check_after_run,
     child_end,
     read_live,
@@ -272,3 +273,22 @@ def test_a_warehouse_that_cannot_be_read_counts_as_every_row_lost(tmp_path: Path
     outcome = Outcome(Point("k", 1, "sql", False, "a write"), EXCEPTION, True, "raised")
     assert read_live(scenario, tmp_path, outcome) is None
     assert any("live table unreadable" in p and "every row lost" in p for p in outcome.problems)
+
+
+def test_next_sync_duplicates_pass_only_as_copies_from_a_warned_load() -> None:
+    """The possible-duplicates residual: a kill between a job's commit and dlt marking it done makes
+    the next sync run it again; Dango warns about exactly that table and load. Only that passes."""
+    want = Counter({(i, f"l{i}"): 1 for i in range(1, 9)})
+    refs = References(Path("p"), Path("q"), {}, {}, [{"log": want}], [])
+    doubled = {"log": want + Counter({(i, f"l{i}"): 1 for i in (6, 7, 8)})}
+    load = Counter({(i, f"l{i}"): 2 for i in (6, 7, 8)})  # both copies carry the warned load id
+
+    assert check_after_follow(refs, doubled, {"log": load}) == []
+    assert check_after_follow(refs, doubled, None) != []  # no warning saved
+    assert check_after_follow(refs, doubled, {"events": load}) != []  # another table warned
+    once = Counter({(i, f"l{i}"): 1 for i in (6, 7, 8)})  # the warned load wrote them only once
+    assert check_after_follow(refs, doubled, {"log": once}) != []
+    partly = Counter({(6, "l6"): 2, (7, "l7"): 2, (8, "l8"): 1})
+    assert check_after_follow(refs, doubled, {"log": partly}) != []
+    missing = {"log": doubled["log"] - Counter({(1, "l1"): 1})}
+    assert check_after_follow(refs, missing, {"log": load}) != []  # a lost row still fails
