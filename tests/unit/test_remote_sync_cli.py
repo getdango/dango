@@ -304,7 +304,7 @@ class TestRemoteSyncServerLimit:
         assert result.exit_code == 1
         assert "record_id" not in result.output
         assert "Sync interrupted. Progress saved" in result.output
-        assert "stopped at the 60-minute limit" in " ".join(result.output.split())
+        assert "stopped at the 60-minute limit" in " ".join(_ANSI_RE.sub("", result.output).split())
 
     @pytest.mark.parametrize(("code", "outcome"), [(124, "Sync failed"), (137, "outcome unknown")])
     @patch(f"{_PATCH_MGMT}._make_ssh_manager")
