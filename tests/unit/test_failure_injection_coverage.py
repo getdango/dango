@@ -71,8 +71,9 @@ NOT_REACHED = {
     "dango.ingestion.dlt_runner._drop_packages_of_this_run": (
         "runs only when the empty-replace guard refuses a load, before anything is written"
     ),
-    "dango.ingestion.dlt_runner._drop_stale_pending_packages": (
-        "runs only when a full refresh finds a package an earlier failed load left behind"
+    "dango.ingestion.dlt_runner._still_open": (
+        "only a ROLLBACK, after an interrupt inside the staged swap's transaction; it undoes the "
+        "open transaction and writes nothing (the INTERRUPT cases of the staged refresh reach it)"
     ),
     "dango.ingestion.dlt_runner._restore_dlt_state": (
         "runs only after a failure, and the failure probes below do not reach it; the scan "

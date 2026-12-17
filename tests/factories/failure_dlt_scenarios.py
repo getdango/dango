@@ -8,9 +8,11 @@ sync methods (the registry method and dlt_native).
 
 from __future__ import annotations
 
+import contextlib
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import dlt
 import duckdb
@@ -91,6 +93,46 @@ def read(project: Path) -> Snapshot:
         con.close()
 
 
+def warned(project: Path) -> dict[str, Counter]:
+    """Per table, the live rows of the loads the source's saved possible-duplicates warning names.
+
+    A kill after a load job committed and before dlt marked it done makes the next sync run that job
+    again (``possible_duplicates.py``); Dango saves that warning before the load. Only its tables,
+    in its dataset, and only rows carrying one of its load ids are returned.
+    """
+    from dango.utils.possible_duplicates import read_warning
+
+    warning = read_warning(project, NAME) or {}
+    if warning.get("dataset") != SCHEMA:
+        return {}
+    out: dict[str, Counter] = {}
+    con = duckdb.connect(str(project / "data" / "warehouse.duckdb"), read_only=True)
+    try:
+        for table, load_ids in (warning.get("tables") or {}).items():
+            if table in TABLES and load_ids:
+                rows = con.execute(
+                    f'SELECT id, v FROM "{SCHEMA}"."{table}" WHERE _dlt_load_id IN '
+                    "(SELECT unnest(?::VARCHAR[]))",
+                    [list(load_ids)],
+                ).fetchall()
+                out[table] = Counter(tuple(r) for r in rows)
+    finally:
+        con.close()
+    return out
+
+
+def leave_waiting_package(project: Path, method: str, tables: tuple[str, ...]) -> None:
+    """A plain sync of NOW whose load fails before it writes anything: its package waits in the
+    real pipeline, with the position that matches it (the next plain sync loads it)."""
+    from dlt.pipeline.pipeline import Pipeline
+
+    failing = patch.object(Pipeline, "load", side_effect=OSError(5, "load failed (fixture)"))
+    with failing, contextlib.suppress(OSError):  # the registry method raises it on
+        assert sync(project, method, NOW, tables)["status"] == "failed"
+    pipelines = project / "dlt_data" / "pipelines" / NAME / "normalize"
+    assert any(pipelines.rglob("*")), "the failed load must leave its package waiting"
+
+
 def dlt_scenario(
     name: str,
     method: str,
@@ -98,13 +140,18 @@ def dlt_scenario(
     now: dict[str, Any],
     whole: bool = False,
     recover: bool = False,
+    waiting: bool = False,
     **run_kwargs: Any,
 ) -> Scenario:
     """With *recover*, a next sync refused because a load was aborted after part of it was written
-    (B05) is followed by the recovery that refusal names, ``--full-refresh``, as a user would."""
+    (B05), or because a staged full refresh stopped between its swap and its saved position (V4-1),
+    is followed by the recovery that refusal names, ``--full-refresh``, as a user would. With
+    *waiting*, the run starts with a failed load's package waiting in the real pipeline."""
 
     def prepare(project: Path) -> None:
         assert sync(project, method, BEFORE, tables)["status"] == "success"
+        if waiting:
+            leave_waiting_package(project, method, tables)
 
     def run(project: Path) -> Any:
         return sync(project, method, now, tables, **run_kwargs)
@@ -123,6 +170,7 @@ def dlt_scenario(
         read=read,
         follow=follow,
         whole=whole,
+        warned=warned,
     )
 
 
@@ -139,8 +187,37 @@ SCENARIOS: dict[str, Scenario] = {
         dlt_scenario("native-incremental-plain-sync", "native", INCREMENTAL, NOW),
         dlt_scenario("dlt-replace-plain-sync", "dlt", REPLACE_ONLY, NOW),
         dlt_scenario("native-replace-plain-sync", "native", REPLACE_ONLY, NOW),
+        # V4-1: a kill between the swap and the saved position stops plain syncs until the
+        # refresh is run again (the follow then runs it, as the refusal says)
         dlt_scenario(
-            "dlt-staged-full-refresh", "dlt", MIXED, NOW_REFRESH, whole=True, full_refresh=True
+            "dlt-staged-full-refresh",
+            "dlt",
+            MIXED,
+            NOW_REFRESH,
+            whole=True,
+            recover=True,
+            full_refresh=True,
+        ),
+        dlt_scenario(
+            "native-staged-full-refresh",
+            "native",
+            MIXED,
+            NOW_REFRESH,
+            whole=True,
+            recover=True,
+            full_refresh=True,
+        ),
+        # A failed load's package waits in the real pipeline: the refresh drops it after the swap,
+        # and plain syncs stay stopped until it has (a plain sync would load its rows again)
+        dlt_scenario(
+            "dlt-staged-full-refresh-waiting",
+            "dlt",
+            MIXED,
+            NOW_REFRESH,
+            whole=True,
+            recover=True,
+            waiting=True,
+            full_refresh=True,
         ),
         dlt_scenario("native-replace-full-refresh", "native", REPLACE_ONLY, NOW, full_refresh=True),
         # a load job failing for good (TERMINAL), or a dlt_native sync failing after its load

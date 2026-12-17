@@ -3,8 +3,8 @@
 B06: a staged --full-refresh whose swap committed, after which something failed before (or after)
 the new sync position was saved. The live tables are the refreshed ones, so the result must not
 say "the existing destination data was never touched" nor be tagged as untouched, and when the
-position was not saved it must say to run the full refresh again before the next plain sync (which
-otherwise loads rows twice). Real dlt pipelines against a local DuckDB; the failure is injected at
+position was not saved it must say to run the full refresh again; until then plain syncs are
+refused (V4-1: a plain sync would load rows twice). Real dlt pipelines against a local DuckDB; the failure is injected at
 that one point.
 """
 
@@ -19,6 +19,7 @@ import duckdb
 import pytest
 
 import dango.ingestion.dlt_runner as dr
+from dango.ingestion.aborted_load import ABORTED_LOAD_ERROR_TYPE
 from dango.ingestion.dlt_runner import DltPipelineRunner
 from tests.factories.empty_guard_runs import METHODS, sync
 from tests.factories.refresh_cursor_runs import events
@@ -94,16 +95,23 @@ def test_a_failure_after_the_swap_does_not_say_never_touched(tmp_path: Path, met
     assert result.get("error_type") is None  # not "untouched": downstream models are stale
     assert "The full refresh of 'ev' replaced its tables, but then failed before it saved" in text
     assert "disk went away right after the swap committed" in text
-    assert "Run `dango sync ev --full-refresh` again before the next plain sync" in text
+    assert (
+        "Run `dango sync ev --full-refresh` again: until it finishes, plain syncs are refused"
+        in text
+    )
     assert _ids(runner) == [1, 2, 3, 4, 5]  # the refreshed data is in place
 
 
 @pytest.mark.parametrize("method", METHODS)
 def test_what_the_text_says_happens_and_its_way_out(tmp_path: Path, method: str) -> None:
-    """A plain sync loads rows twice; the full refresh it names puts things right."""
+    """A plain sync is refused (it would load rows twice); the full refresh it names puts things
+    right."""
     runner = _runner(tmp_path, method)
     with _close_fails_after_swap():
         sync(runner, method, "ev", events(5), full_refresh=True)
+    refused = sync(runner, method, "ev", events(6))
+    assert refused["error_type"] == ABORTED_LOAD_ERROR_TYPE
+    assert _ids(runner) == [1, 2, 3, 4, 5]
     assert sync(runner, method, "ev", events(6), full_refresh=True)["status"] == "success"
     assert sync(runner, method, "ev", events(7))["status"] == "success"
     assert _ids(runner) == [1, 2, 3, 4, 5, 6, 7]
@@ -133,8 +141,9 @@ def test_a_position_that_cannot_be_saved_is_written_to_the_activity_log(
     assert result["status"] == "success"
     logged = [e for e in _activity(runner.project_root) if "could not save" in str(e)]
     assert logged and logged[0]["level"] == "warning"
-    assert "Run `dango sync ev --full-refresh` again before the next plain sync" in _flat(
-        logged[0]["message"]
+    assert (
+        "Run `dango sync ev --full-refresh` again: until it finishes, plain syncs are refused"
+        in _flat(logged[0]["message"])
     )
 
 
@@ -151,7 +160,10 @@ def test_an_interrupt_after_the_swap_says_what_to_run(
         sync(runner, method, "ev", events(5), full_refresh=True)
     out = _flat(capsys.readouterr().out)
     assert "Stopped after the full refresh of 'ev' replaced its tables" in out
-    assert "Run `dango sync ev --full-refresh` again before the next plain sync" in out
+    assert (
+        "Run `dango sync ev --full-refresh` again: until it finishes, plain syncs are refused"
+        in out
+    )
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -165,7 +177,7 @@ def test_a_failure_after_the_position_was_saved_says_so(tmp_path: Path, method: 
     text = _flat(result["error"])
     assert "replaced its tables and saved the new sync position, then failed" in text
     assert "late failure" in text
-    assert "again before the next plain sync" not in text
+    assert "again: until it finishes" not in text
     assert "never touched" not in text
     assert sync(runner, method, "ev", events(6))["status"] == "success"
     assert _ids(runner) == [1, 2, 3, 4, 5, 6]
@@ -185,7 +197,10 @@ def test_a_failure_after_a_position_that_could_not_be_saved_says_to_run_it_again
         result = sync(runner, method, "ev", events(5), full_refresh=True)
     text = _flat(result["error"])
     assert "but then failed before it saved the new sync position" in text
-    assert "Run `dango sync ev --full-refresh` again before the next plain sync" in text
+    assert (
+        "Run `dango sync ev --full-refresh` again: until it finishes, plain syncs are refused"
+        in text
+    )
 
 
 @pytest.mark.parametrize("method", METHODS)

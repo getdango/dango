@@ -37,7 +37,7 @@ from dango.config.source_datasets import (
     refresh_staging_schemas,
 )
 from dango.exceptions import ConfigError, ConfigNotFoundError, DbtLockError
-from dango.ingestion import aborted_load
+from dango.ingestion import aborted_load, refresh_stop
 from dango.ingestion.aborted_load import (
     ABORTED_LOAD_ERROR_TYPE,
     CommittedWrites,
@@ -66,6 +66,7 @@ from dango.ingestion.file_refresh import (
 )
 from dango.ingestion.interrupts import (
     interrupts_stay_interrupts,
+    is_interrupt,
     reraise_if_interrupt,
     sigterm_as_interrupt,
     stop_with_interrupts,
@@ -477,6 +478,16 @@ def _listed(pipeline: Any) -> frozenset[str] | None:
     except Exception as exc:
         _logging.getLogger(__name__).debug("run_packages_unlisted: %s", type(exc).__name__)
         return None
+
+
+def _still_open(db: Any) -> bool:
+    """True when *db*'s transaction was not committed: a ROLLBACK of it succeeds (after an interrupt
+    that arrived around COMMIT). Unknown (any error, or an interrupt here) counts as committed."""
+    try:
+        db.execute("ROLLBACK")
+    except Exception:  # "no transaction is active": COMMIT went through (or DuckDB undid it)
+        return False
+    return True
 
 
 def _note_aborted_load(pipeline: Any, error: BaseException) -> None:
@@ -4389,6 +4400,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
         # Set once the swap committed (the live tables are the refreshed ones) and once the real
         # pipeline's position matches them: a failure after the first must not say "never touched".
         swapped = adopted = False
+        commit_unknown = False  # the swap's COMMIT raised and no transaction is open after it
+        stop_before: dict[str, Any] | None = None  # what the stop file held before the swap
         try:
             # Phase 1: Extract (API calls, NO LOCK, with retry for network errors)
             self._run_extract_with_retry(staging_pipeline, source, max_retries=3)
@@ -4521,9 +4534,17 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 "fullrefresh-staging-swap",
                 project_root=self.project_root,
             )
+            # Where the swap is when something stops it: "swap", nothing is replaced; "open", the
+            # transaction runs and an interrupt is checked with a ROLLBACK; "committed"
+            phase, stop_written = "swap", False
             try:
                 mark = warehouse_mark(db, dataset_name)  # no load can follow: this writes alone
+                # V4-1: plain syncs stop from just before the swap until the position matching the
+                # swapped-in tables is saved, so a hard kill in between leaves the stop on disk
+                stop_before = self._stop_plain_syncs_for_swap(pipeline_name)
+                stop_written = True
                 db.execute("BEGIN TRANSACTION")
+                phase = "open"  # until COMMIT returns: an interrupt may come after DuckDB committed
                 try:
                     # One of them may have been written while the staging load ran
                     refused = self._shared_table_refusal(
@@ -4545,34 +4566,52 @@ Need help? Visit: https://github.com/getdango/dango/issues
                             # fail on a missing one.
                             db.execute(f'DELETE FROM "{dataset_name}"."{table_name}"')
                     db.execute("COMMIT")
+                    phase = "committed"
                     swapped = refused is None
                 except Exception:
-                    db.execute("ROLLBACK")
+                    # Undo an open transaction. COMMIT may raise after DuckDB committed (a Ctrl+C
+                    # or stop signal during it arrives as RuntimeError("Query interrupted")): then
+                    # no transaction is open, the ROLLBACK fails, and the stop stays ("open")
+                    if _still_open(db):
+                        phase = "swap"
                     raise
+            except BaseException:
+                # Not committed: the stop goes back to what it was. An interrupt around COMMIT
+                # keeps it unless the transaction is provably still open (a ROLLBACK succeeds)
+                if phase == "open" and _still_open(db):
+                    phase = "swap"
+                commit_unknown = phase == "open"
+                if phase == "swap" and stop_written:
+                    self._lift_swap_stop(pipeline_name, source_name, stop_before)
+                raise
             finally:
                 db.close()
 
             if refused is not None:
+                self._lift_swap_stop(pipeline_name, source_name, stop_before)
                 _cleanup_staging()
                 return refused
 
             # The swap is committed: the real pipeline's cursor must now match the refreshed tables,
             # or the next plain sync re-reads every row since the old cursor (duplicates in append
             # tables). Only after the commit: a cursor ahead of tables that were not swapped would
-            # leave rows unread. Nothing but this write sits between the commit and the state, so an
-            # interrupt there is the only way to leave the new tables with the old cursor.
+            # leave rows unread. Until the stop written before the swap is removed below, plain
+            # syncs are refused, so a kill, an interrupt or a failed save here leaves no duplicates.
             adopted = self._adopt_staged_cursor(pipeline, staged_state, source_name)
-            if adopted:
-                # The tables are reloaded and the position matches them: plain syncs may run again
-                self._clear_aborted_load(pipeline_name, source_name)
-                if pipeline is not None:
-                    record_full_refresh(self._pipeline_dir(pipeline_name), mark)
+            if adopted and pipeline is not None:
+                record_full_refresh(self._pipeline_dir(pipeline_name), mark)
 
             # Packages an earlier failed load left in the REAL pipeline
             # describe data this refresh just replaced, and the next plain sync would load them
             # back. (Before the swap, or when it was blocked or failed, they are kept: they belong
             # to a load the user may still want to resume.)
             self._drop_stale_pending_packages(pipeline)
+            if adopted:
+                # The tables are reloaded, the position matches them and no older package waits:
+                # plain syncs may run again
+                self._clear_aborted_load(
+                    pipeline_name, source_name, announce=stop_before is not None
+                )
 
             _cleanup_staging(staging_pipeline)
             console.print(f"  ✓ Loaded {rows_loaded:,} rows")
@@ -4592,8 +4631,22 @@ Need help? Visit: https://github.com/getdango/dango/issues
 
         except Exception as e:
             if swapped:
+                if adopted:  # the position matches the swapped-in tables, as the result says
+                    self._clear_aborted_load(
+                        pipeline_name, source_name, announce=stop_before is not None
+                    )
                 _cleanup_staging(staging_pipeline)
                 return self._failed_after_swap(e, source_name, adopted, uses_replace_mode)
+            if commit_unknown:  # the swap may have committed: never "never touched"
+                _cleanup_staging(staging_pipeline)
+                if is_interrupt(e):  # a Ctrl+C or stop signal stays one (exit 130)
+                    console.print(
+                        f"  [yellow]⚠️  {escape(self._commit_unknown_text(source_name))}[/yellow]"
+                    )
+                    raise KeyboardInterrupt from e
+                return self._failed_after_swap(
+                    e, source_name, adopted, uses_replace_mode, committed=False
+                )
             # kept=False: the staging pipeline is cleared just below, so dlt's "pending packages
             # will be re-tried" does not apply; nothing was swapped in.
             console.print(
@@ -4619,16 +4672,35 @@ Need help? Visit: https://github.com/getdango/dango/issues
                     f"  [yellow]⚠️  {escape(self._unsaved_position_text(source_name, stopped=True))}"
                     "[/yellow]"
                 )
+            elif commit_unknown:  # stopped just as COMMIT returned
+                console.print(
+                    f"  [yellow]⚠️  {escape(self._commit_unknown_text(source_name))}[/yellow]"
+                )
             raise
 
     @staticmethod
-    def _rerun_refresh_advice(source_name: str) -> str:
-        """The way out when the swap committed but the new position was not saved."""
+    def _run_again_advice(source_name: str) -> str:
+        """Run the full refresh again: plain syncs are refused until it finishes."""
         return (
-            f"The refreshed data is in place. Run `dango sync {source_name} --full-refresh` "
-            "again before the next plain sync: until then a plain sync reads the rows added "
-            "since the previous sync again, and tables that add rows each sync (append) get "
-            "them twice."
+            f"Run `dango sync {source_name} --full-refresh` "
+            "again: until it finishes, plain syncs are refused, because a plain sync would read "
+            "the rows added since the previous sync again, and tables that add rows each sync "
+            "(append) would get them twice."
+        )
+
+    @classmethod
+    def _rerun_refresh_advice(cls, source_name: str) -> str:
+        """The way out when the swap committed but the new position was not saved."""
+        return f"The refreshed data is in place. {cls._run_again_advice(source_name)}"
+
+    @classmethod
+    def _commit_unknown_text(cls, source_name: str, cause: str = "") -> str:
+        """A staged refresh stopped or failed during its swap's COMMIT (it may have gone through)."""
+        how = f" ({cause})" if cause else ""
+        return (
+            f"The full refresh of '{source_name}' was stopped or failed while it committed the "
+            f"replaced tables{how}. They may already hold the refreshed rows while the saved sync "
+            f"position is still the old one. {cls._run_again_advice(source_name)}"
         )
 
     @classmethod
@@ -4644,15 +4716,24 @@ Need help? Visit: https://github.com/getdango/dango/issues
         return f"{lead} {cls._rerun_refresh_advice(source_name)}"
 
     def _failed_after_swap(
-        self, error: Exception, source_name: str, adopted: bool, uses_replace_mode: bool
+        self,
+        error: Exception,
+        source_name: str,
+        adopted: bool,
+        uses_replace_mode: bool,
+        *,
+        committed: bool = True,
     ) -> dict[str, Any]:
-        """Failed result of a staged refresh that failed after its swap committed (B06).
+        """Failed result of a staged refresh that failed after its swap committed (B06), or whose
+        COMMIT raised with no transaction open after it (*committed* False: it may have).
 
-        The live tables are the refreshed ones, so the text never says they were not touched and
+        The live tables may be the refreshed ones, so the text never says they were not touched and
         the result is not tagged as untouched (downstream models count as stale).
         """
         cause = redacted_error_text(self.project_root, error, source_name, kept=False)
-        if adopted:
+        if not committed:
+            error_msg = self._commit_unknown_text(source_name, cause)
+        elif adopted:
             error_msg = (
                 f"The full refresh of '{source_name}' replaced its tables and saved the new sync "
                 f"position, then failed: {cause}. The refreshed data is in place."
@@ -4715,8 +4796,8 @@ Need help? Visit: https://github.com/getdango/dango/issues
         """Make the real pipeline's incremental state equal the refreshed data's, after the swap.
 
         A failure only warns (printed, and written to the activity log so a scheduled or web sync
-        shows it too): the swap is committed and cannot be undone, the old cursor is kept (a later
-        plain sync may load some rows twice, it never misses any) and the same refresh run again
+        shows it too): the swap is committed and cannot be undone, the old cursor is kept, the stop
+        written before the swap stays (plain syncs are refused, V4-1) and the same refresh run again
         repairs it. Returns whether the position was saved.
         """
         if pipeline is None:
@@ -4726,9 +4807,9 @@ Need help? Visit: https://github.com/getdango/dango/issues
         except Exception as e:
             console.print(
                 f"  ⚠️  Could not save the new incremental position ({self._rich_err(e)}); "
-                f"the data is refreshed, but the next plain sync may load rows added since the "
-                f"last sync a second time. Run `dango sync {escape(source_name)} --full-refresh` "
-                f"again to repair this"
+                f"the data is refreshed, but a plain sync would load rows added since the last "
+                f"sync a second time, so plain syncs are refused until "
+                f"`dango sync {escape(source_name)} --full-refresh` runs again and finishes"
             )
             from dango.utils.activity_log import log_activity
 
@@ -4742,16 +4823,50 @@ Need help? Visit: https://github.com/getdango/dango/issues
             return False
         return True
 
-    def _clear_aborted_load(self, pipeline_name: str, source_name: str) -> None:
-        """Remove the aborted-load stop of *pipeline_name* after a full refresh reloaded it."""
+    def _stop_plain_syncs_for_swap(self, pipeline_name: str) -> dict[str, Any] | None:
+        """Write the stop on plain syncs a staged refresh holds over its swap (V4-1).
+
+        Returns the record that was there (None: none). Raises `RefreshStopNotSaved` when it cannot
+        be written: the swap is then not started, so the destination stays untouched.
+        """
         folder = self._pipeline_dir(pipeline_name)
-        had = os.path.lexists(folder / aborted_load.MARKER)
+        try:
+            return refresh_stop.stop_for_refresh(folder)
+        except OSError as exc:
+            raise refresh_stop.RefreshStopNotSaved(
+                f"{folder / aborted_load.MARKER} could not be written ({type(exc).__name__}). "
+                f"Dango writes it to stop plain syncs while the tables are swapped, so no table "
+                f"was replaced. Make that file writable (or remove it, if Dango did not write it) "
+                f"and run the full refresh again"
+            ) from exc
+
+    def _lift_swap_stop(
+        self, pipeline_name: str, source_name: str, previous: dict[str, Any] | None
+    ) -> None:
+        """Put the stop back as it was before the swap, which did not commit."""
+        folder = self._pipeline_dir(pipeline_name)
+        if not refresh_stop.lift_refresh_stop(folder, previous):
+            console.print(
+                f"  ⚠️  Plain syncs of '{escape(source_name)}' stay stopped: "
+                f"{escape(str(folder / aborted_load.MARKER))} could not be put back as it was "
+                f"before this full refresh, which replaced no table"
+            )
+
+    def _clear_aborted_load(
+        self, pipeline_name: str, source_name: str, *, announce: bool = True
+    ) -> None:
+        """Remove the stop on plain syncs of *pipeline_name* after a full refresh reloaded it.
+
+        *announce*: say that plain syncs run again (only when one was stopped before the refresh).
+        """
+        folder = self._pipeline_dir(pipeline_name)
         if not aborted_load.clear_marker(folder):
             console.print(
-                f"  ⚠️  The stop on plain syncs of '{escape(source_name)}' (an earlier aborted "
-                f"load) could not be removed: delete {escape(str(folder / aborted_load.MARKER))}"
+                f"  ⚠️  The stop on plain syncs of '{escape(source_name)}' could not be removed: "
+                f"delete {escape(str(folder / aborted_load.MARKER))} (this full refresh finished, "
+                f"so plain syncs may run again)"
             )
-        elif had:
+        elif announce:
             console.print(f"  [dim]Plain syncs of '{escape(source_name)}' run again[/dim]")
 
     def _drop_stale_pending_packages(self, pipeline: Any) -> None:

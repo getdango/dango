@@ -66,6 +66,8 @@ class Scenario:
     backup_rows: Callable[[Path], Counter] | None = None
     whole: bool = False  # the run replaces everything at once: no group may mix old and new
     leftovers: Callable[[Path], list[str]] | None = None  # temporary objects a failed run left
+    # Per table, the live rows of the loads Dango's saved possible-duplicates warning names
+    warned: Callable[[Path], dict[str, Counter]] | None = None
 
 
 @dataclass
@@ -220,18 +222,35 @@ def check_after_run(
     return problems
 
 
-def check_after_follow(refs: References, after: Snapshot) -> list[str]:
-    """The next normal sync must end where it ends without the failure."""
+def check_after_follow(
+    refs: References, after: Snapshot, warned: dict[str, Counter] | None = None
+) -> list[str]:
+    """The next normal sync must end where it ends without the failure.
+
+    One exception, the documented residual of ``possible_duplicates.py``: a kill after a load job
+    committed but before dlt marked it done makes the next sync run that job again. Extra rows are
+    accepted only as further copies written by a load the saved warning names for that table
+    (*warned*: per table, the live rows whose ``_dlt_load_id`` the warning lists); any other extra
+    row, or any missing one, is a violation.
+    """
     if not refs.follow_refs or after in refs.follow_refs:
         return []
     expected = refs.follow_refs[-1]
-    problems = []
+    problems: list[str] = []
+    accepted: list[str] = []
     for group in sorted(set(expected) | set(after)):
         want, got = expected.get(group, Counter()), after.get(group, Counter())
         if want - got:
             problems.append(f"next sync: {group}: rows missing: {_rows(want - got)}")
-        if got - want:
-            problems.append(f"next sync: {group}: rows doubled or extra: {_rows(got - want)}")
+        from_warned = (warned or {}).get(group, Counter())
+        repeated = from_warned - Counter(set(from_warned))  # a warned load's copies past its first
+        extra = got - want
+        if extra - repeated:
+            problems.append(f"next sync: {group}: rows doubled or extra: {_rows(extra - repeated)}")
+        elif extra:
+            accepted.append(group)
+    if not problems and accepted:
+        return []  # only the warned residual: the warning names those tables and loads
     return problems or [f"next sync ended with {after}"]
 
 
@@ -315,7 +334,8 @@ def run_case(
                 return outcome
             followed = read_live(scenario, project, outcome, "next sync: ")
             if followed is not None:
-                outcome.problems += check_after_follow(refs, followed)
+                warned = scenario.warned(project) if scenario.warned else None
+                outcome.problems += check_after_follow(refs, followed, warned)
     return outcome
 
 

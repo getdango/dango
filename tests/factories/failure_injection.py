@@ -36,6 +36,12 @@ from unittest.mock import patch
 
 import duckdb
 
+# The kill-point choices live beside this module; the suites import them from here
+from tests.factories.failure_kill_points import (  # noqa: F401
+    kill_points,
+    kill_points_first_and_last,
+)
+
 EXCEPTION, INTERRUPT, KILL = "exception", "interrupt", "kill"
 #: The exception again at every later occurrence of the same key: an error that does not go away on
 #: a retry (a full disk, a read-only file, a row the table refuses), not a one-time glitch.
@@ -341,9 +347,27 @@ def _dlt_step(name: str, real: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+def _state_save(real: Callable[..., Any]) -> Callable[..., Any]:
+    """dlt's save of a pipeline's ``state.json`` (the saved position), as a file point.
+
+    dlt saves it from inside its own code (an extract step, ``managed_state()``), so the caller is
+    never Dango's: the point is keyed by the Dango function that set it off (V4-5: the save after a
+    staged refresh's swap was no point, and a kill just before it was never tried).
+    """
+
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if _ACTIVE:
+            key = f"{_site()}|file:state.json"
+            _ACTIVE[-1].reach(key, "file", False, "save state.json", InjectedFailure)
+        return real(self, *args, **kwargs)
+
+    return wrapper
+
+
 @contextlib.contextmanager
 def injecting(injector: Injector) -> Iterator[Injector]:
-    """Watch every warehouse connection, Dango file operation and dlt step while active."""
+    """Watch every warehouse connection, Dango file operation, dlt step and dlt state save while
+    active."""
     from dlt.pipeline.pipeline import Pipeline
 
     real_connect = duckdb.connect
@@ -359,6 +383,8 @@ def injecting(injector: Injector) -> Iterator[Injector]:
         for name in _DLT_STEPS:
             real = getattr(Pipeline, name)
             stack.enter_context(patch.object(Pipeline, name, _dlt_step(name, real)))
+        save = Pipeline._save_state
+        stack.enter_context(patch.object(Pipeline, "_save_state", _state_save(save)))
         _ACTIVE.append(injector)
         try:
             yield injector
@@ -404,25 +430,6 @@ def _run(injector: Injector, run: Callable[[], Any]) -> tuple[Any, BaseException
                     pass
         except BaseException as exc:  # an interrupt or the injected failure: the outcome to check
             return None, exc
-
-
-def kill_points(points: list[Point]) -> list[Point]:
-    """The points where a hard kill can leave a different warehouse or disk state.
-
-    A kill throws away what is not committed, so a kill inside an explicit transaction (its COMMIT
-    included) leaves the same as a kill just before its BEGIN. The first occurrence of each key is
-    enough: later ones come from the same code with the same committed state around them.
-    """
-    seen: set[str] = set()
-    chosen = []
-    for point in points:
-        if point.in_transaction or point.key in seen:
-            continue
-        if point.kind == "sql" and point.key.split("sql:", 1)[1].startswith("COMMIT"):
-            continue
-        seen.add(point.key)
-        chosen.append(point)
-    return chosen
 
 
 def load_job_statements(points: list[Point]) -> list[Point]:

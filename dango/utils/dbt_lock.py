@@ -112,6 +112,9 @@ class DbtLock:
             source: Source of the lock (e.g., "ui", "cli", "sync")
             operation: Description of the operation being performed
         """
+        # Set first: __del__ releases, and runs on an object whose __init__ raised below
+        self._lock_file: IO[str] | None = None
+        self._acquired = False
         self.project_root = Path(project_root)
         self.source = source
         self.operation = operation
@@ -123,9 +126,6 @@ class DbtLock:
         # Lock file paths
         self.lock_file_path = self.state_dir / "dbt.lock"
         self.lock_info_path = self.state_dir / "dbt.lock.json"
-
-        self._lock_file: IO[str] | None = None
-        self._acquired = False
 
     def _read_lock_info(self) -> dict[str, Any] | None:
         """Read lock information from the lock info file."""
