@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`dango remote backup` on a server without Spaces no longer blames a missing `cloud.yml`.** The server never has one; the warning now says no Spaces bucket is set on the server and to run `dango remote backup enable`. The `Off-site: NO` line is unchanged.
 - **`dango remote backup restore` now prints the right hint for server variables:** `dango remote env set KEY=VALUE` (it printed `KEY VALUE`, which the command rejects).
 - **A custom dlt source that loads no tables no longer gets the Google Analytics hint** ("Check your property ID, date range, or API permissions"). That hint is shown only for the Google Analytics source.
 - **Row counts in sync messages say what they are:** the number is the total the source's tables hold after the sync, not the rows this run added. The messages now read "Tables now hold N rows" / "tables hold N rows" (CLI, activity log, schedule log, Slack "Rows in tables", and the source history column). The stored history value is unchanged.

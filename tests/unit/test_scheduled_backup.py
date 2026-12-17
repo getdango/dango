@@ -392,8 +392,10 @@ class TestLoadSpacesConfig:
             "dango.platform.cloud.scheduled_backup.PROJECT_DIR",
             tmp_path,
         ):
-            with pytest.raises(CloudProvisioningError, match="cloud.yml not found"):
+            with pytest.raises(CloudProvisioningError, match="no Spaces bucket is set") as exc:
                 _load_spaces_config()
+        assert "cloud.yml" not in str(exc.value)
+        assert "dango remote backup enable" in str(exc.value)
 
     def test_missing_spaces_config_raises(self, tmp_path):
         """Raises when spaces is not configured in cloud.yml."""
@@ -407,7 +409,7 @@ class TestLoadSpacesConfig:
             "dango.platform.cloud.scheduled_backup.PROJECT_DIR",
             tmp_path,
         ):
-            with pytest.raises(CloudProvisioningError, match="Spaces not configured"):
+            with pytest.raises(CloudProvisioningError, match="no Spaces bucket is set"):
                 _load_spaces_config()
 
     def test_valid_config_loads(self, tmp_path):
