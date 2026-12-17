@@ -54,6 +54,8 @@ def main(argv: list[str]) -> int:
         return _SignalDuringCommit(con, delay) if op == "fullrefresh-staging-swap" else con
 
     dr._connect_with_lock_retry = connect  # type: ignore[assignment]
+    # A parent that ignores SIGINT passes that on: the signal would never reach the swap
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         result = sync(DltPipelineRunner(project), method, "ev", events(5), full_refresh=True)
         outcome = f"{result.get('status')}: {result.get('error', '')}"
