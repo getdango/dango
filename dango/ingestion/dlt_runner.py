@@ -2042,6 +2042,7 @@ class DltPipelineRunner:
 
             # Extract load statistics
             stats = self._extract_load_stats(load_info)
+            self._warn_no_tables_loaded(stats, source_config.type)
             rows_loaded = stats.get("rows_loaded", 0)
 
             # Empty replace protection: block 0-row replace-mode syncs
@@ -2814,6 +2815,7 @@ class DltPipelineRunner:
 
             # Extract load statistics
             stats = self._extract_load_stats(load_info)
+            self._warn_no_tables_loaded(stats, source_config.type)
             rows_loaded = stats.get("rows_loaded", 0)
 
             # Empty replace protection: block 0-row replace-mode syncs
@@ -3052,6 +3054,7 @@ class DltPipelineRunner:
                             pipeline, source_name, max_lock_wait, before_load=retry_check
                         )
                         stats = self._extract_load_stats(load_info)
+                        self._warn_no_tables_loaded(stats, source_config.type)
                         self._cleanup_state_backup(state_backup)
                         console.print(
                             f"  ✓ Partial sync: {stats.get('rows_loaded', 0):,} rows "
@@ -4241,12 +4244,19 @@ Need help? Visit: https://github.com/getdango/dango/issues
         elif not loaded_tables:
             # No tables loaded (or couldn't extract list)
             stats["rows_loaded"] = 0
-            console.print(
-                "  [yellow]⚠ Sync completed but no data tables were loaded. "
-                "Check your property ID, date range, or API permissions.[/yellow]"
-            )
+            stats["no_tables_loaded"] = True
 
         return stats
+
+    @staticmethod
+    def _warn_no_tables_loaded(stats: dict[str, Any], source_type: Any) -> None:
+        """Say that a sync loaded no tables; the property-ID hint is only true for GA4."""
+        if not stats.get("no_tables_loaded"):
+            return
+        text = "Sync completed but no data tables were loaded."
+        if getattr(source_type, "value", source_type) == "google_analytics":
+            text += " Check your property ID, date range, or API permissions."
+        console.print(f"  [yellow]⚠ {text}[/yellow]")
 
     def _full_refresh_via_staging(
         self,
@@ -4505,6 +4515,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
             # Extract load statistics BEFORE cleanup -- _extract_load_stats queries
             # row counts from the staging dataset, which the swap+cleanup below removes.
             stats = self._extract_load_stats(staging_load_info)
+            self._warn_no_tables_loaded(stats, None)
             rows_loaded = stats.get("rows_loaded", 0)
 
             # Swap: under lock, per real table, drop the destination table and replace
