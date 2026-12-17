@@ -148,20 +148,6 @@ class TestCollectServerStatus:
         status = collect_server_status(ssh, _make_cloud_config())
         assert status.dango_version == "1.0.0"
 
-    def test_parses_sync_history(self):
-        """Sync history JSONL is parsed into per-source timestamps."""
-        responses = {
-            "sync_history": _make_result(
-                stdout='{"source": "stripe", "timestamp": "2024-01-15T10:00:00"}\n'
-                '{"source": "google_sheets", "timestamp": "2024-01-15T11:00:00"}\n'
-                '{"source": "stripe", "timestamp": "2024-01-15T12:00:00"}\n'
-            ),
-        }
-        ssh = _make_ssh(responses)
-        status = collect_server_status(ssh, _make_cloud_config())
-        assert status.last_sync_per_source["stripe"] == "2024-01-15T12:00:00"
-        assert status.last_sync_per_source["google_sheets"] == "2024-01-15T11:00:00"
-
     def test_parses_last_backup(self):
         """Last backup filename is returned from ls."""
         responses = {
@@ -195,7 +181,6 @@ class TestMissingData:
         assert status.dango_version is None
         assert status.last_deploy is None
         assert status.last_backup is None
-        assert status.last_sync_per_source == {}
         assert status.docker_access == "unknown"
         assert status.server_recorded_version is None
 
@@ -205,15 +190,6 @@ class TestMissingData:
         ssh.exec_command.return_value = _make_result(stdout="")
         status = collect_server_status(ssh, _make_cloud_config())
         assert status.cpu_usage_pct is None
-
-    def test_malformed_json_in_sync_history(self):
-        """Malformed JSONL lines are silently skipped."""
-        responses = {
-            "sync_history": _make_result(stdout='not json\n{"source": "x", "timestamp": "t"}\n'),
-        }
-        ssh = _make_ssh(responses)
-        status = collect_server_status(ssh, _make_cloud_config())
-        assert status.last_sync_per_source == {"x": "t"}
 
     def test_services_not_found(self):
         """Services show not-found when commands fail."""
@@ -305,4 +281,3 @@ class TestServerStatusDataclass:
         status = ServerStatus()
         assert status.cpu_usage_pct is None
         assert status.services == []
-        assert status.last_sync_per_source == {}
