@@ -373,6 +373,7 @@ _KILLED = textwrap.dedent(
     """
     import os, sys
     from pathlib import Path
+    from tests.factories.failure_injection import hard_kill
     from unittest.mock import MagicMock, patch
 
     from dango.config.models import DataSource, SourceType
@@ -384,24 +385,24 @@ _KILLED = textwrap.dedent(
 
     def write_holder(path, operation, dir_fd=None, source=None):
         if path.name.startswith("pipeline_") and step == "before_note":
-            os._exit(9)
+            hard_kill(9)
         if path.name.startswith("pipeline_") and step == "half_note":
             path.write_text('{"pid": 12', encoding="utf-8")
-            os._exit(9)
+            hard_kill(9)
         real_write(path, operation, dir_fd, source)
 
     def pipeline_lock(*args, **kwargs):
-        os._exit(9)
+        hard_kill(9)
 
     def run_source(self, config, *args, **kwargs):
         if step == "loading":
-            os._exit(9)
+            hard_kill(9)
         return {"status": "success", "source": config.name, "rows_loaded": 0}
 
     def unlock(fd):
         real_unlock(fd)
         if step == "after_release":
-            os._exit(9)
+            hard_kill(9)
 
     patches = [
         patch.object(source_lock, "_write_holder", write_holder),

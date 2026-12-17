@@ -39,6 +39,7 @@ pytestmark = pytest.mark.unit
 _KILLED_CHILD = textwrap.dedent(
     """
     import os, sys
+    from tests.factories.failure_injection import hard_kill
     from pathlib import Path
     from tests.factories.backup_shell import ShellSSH
     from tests.factories.server_restore_copy import _archive, _project, _server
@@ -50,7 +51,7 @@ _KILLED_CHILD = textwrap.dedent(
 
     def progress(step, status):
         if (step, status) == ("restore_files", "done"):
-            os._exit(137)  # the client is killed: none of its own cleanup runs
+            hard_kill(137)  # the client is killed: none of its own cleanup runs
 
     with _server(tmp, project):
         restore_from_archive(ShellSSH(tmp / "shim"), str(archive), on_progress=progress)

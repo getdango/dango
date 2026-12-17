@@ -156,6 +156,7 @@ def test_a_warehouse_error_in_the_fill_refuses_with_its_type_only(project: Path,
 
 _CHILD = """
 import os, sys
+from tests.factories.failure_injection import hard_kill
 from pathlib import Path
 from dango.ingestion import csv_loader
 from tests.factories.file_keys import sync
@@ -167,7 +168,7 @@ class Killing:
     def _tick(self):
         self.count += 1
         if self.count == at:
-            os._exit(9)
+            hard_kill(9)
     def execute(self, *a, **k):
         self._tick()
         return self.conn.execute(*a, **k)
@@ -180,11 +181,11 @@ def wrapped(conn, **kwargs):
     killing = Killing(conn)
     result = real(killing, **kwargs)
     if at > killing.count:
-        os._exit(9)  # after COMMIT, before anything else
+        hard_kill(9)  # after COMMIT, before anything else
     return result
 csv_loader.fill_file_keys = wrapped
 sync(Path(sys.argv[1]))
-os._exit(0)
+hard_kill(0)
 """
 
 
