@@ -96,7 +96,7 @@ def remote_status(ctx: click.Context) -> None:
     """Show server status, resource usage, and deployment info.
 
     Connects to the remote server via SSH and collects CPU, RAM, disk,
-    service status, DuckDB size, sync history, and version information.
+    service status, DuckDB size, and version information.
 
     Example:
       dango remote status
@@ -221,12 +221,6 @@ def remote_status(ctx: click.Context) -> None:
     data_lines = []
     if status.duckdb_size_bytes is not None:
         data_lines.append(f"  DuckDB: {_format_bytes(status.duckdb_size_bytes)}")
-    if status.last_sync_per_source:
-        data_lines.append("  Last sync:")
-        for source, ts in sorted(status.last_sync_per_source.items()):
-            data_lines.append(f"    {source}: {ts}")
-    else:
-        data_lines.append("  Last sync: N/A")
     if data_lines:
         console.print(Panel("\n".join(data_lines), title="Data", border_style="blue"))
     console.print(Panel("\n".join(backup_lines), title="Backups", border_style="blue"))

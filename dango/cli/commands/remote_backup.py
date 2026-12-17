@@ -539,7 +539,7 @@ def _print_post_restore_credential_guidance() -> None:
     console.print("To reconnect your data sources:")
     console.print("  [bold]dango oauth setup[/bold]              (for OAuth sources)")
     console.print(
-        "  [bold]dango remote env set KEY VALUE[/bold]  (for server environment variables)"
+        "  [bold]dango remote env set KEY=VALUE[/bold]  (for server environment variables)"
     )
     console.print("  [bold]dango remote backup download --from-server[/bold]  (save a local copy)")
 

@@ -287,6 +287,40 @@ class TestRemoteSyncServerLimit:
         CliRunner().invoke(cli, ["remote", "sync", *args], catch_exceptions=False)
         assert _LIMITED in ssh.exec_command.call_args[0][0]
 
+    @patch(f"{_PATCH_MGMT}._make_ssh_manager")
+    @patch(f"{_PATCH_MGMT}._load_cloud_config_with_ip")
+    def test_limit_stop_prints_no_raw_result_json(self, mock_load, mock_ssh_maker, tmp_path):
+        """L-5: the server's raw result line is not shown; its own progress text still is."""
+        mock_load.return_value = (_make_cloud_cfg(), tmp_path)
+        raw = (
+            "Sync interrupted. Progress saved\n"
+            '{"record_id": 9, "status": "failed", "duration_seconds": 118.3, '
+            '"error": "Sync stopped by a signal", "interrupted": true}'
+        )
+        ssh = _make_ssh_mock(stdout=raw, success=False)
+        ssh.exec_command.return_value.exit_code = 124
+        mock_ssh_maker.return_value = ssh
+        result = CliRunner().invoke(cli, ["remote", "sync", "my_source", "--wait"])
+        assert result.exit_code == 1
+        assert "record_id" not in result.output
+        assert "Sync interrupted. Progress saved" in result.output
+        assert "stopped at the 60-minute limit" in " ".join(_ANSI_RE.sub("", result.output).split())
+
+    @patch(f"{_PATCH_MGMT}._make_ssh_manager")
+    @patch(f"{_PATCH_MGMT}._load_cloud_config_with_ip")
+    def test_other_failure_codes_keep_the_server_text_as_it_is(
+        self, mock_load, mock_ssh_maker, tmp_path
+    ):
+        """Only the limit stop drops the raw result line; any other failed command shows all."""
+        mock_load.return_value = (_make_cloud_cfg(), tmp_path)
+        raw = '{"record_id": 9, "status": "failed", "duration_seconds": 1.0}'
+        ssh = _make_ssh_mock(stdout=raw, success=False)
+        ssh.exec_command.return_value.exit_code = 2
+        mock_ssh_maker.return_value = ssh
+        result = CliRunner().invoke(cli, ["remote", "sync", "my_source", "--wait"])
+        assert result.exit_code == 1
+        assert "record_id" in result.output
+
     @pytest.mark.parametrize(("code", "outcome"), [(124, "Sync failed"), (137, "outcome unknown")])
     @patch(f"{_PATCH_MGMT}._make_ssh_manager")
     @patch(f"{_PATCH_MGMT}._load_cloud_config_with_ip")

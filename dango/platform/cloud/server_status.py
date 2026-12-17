@@ -3,7 +3,7 @@
 Server status collection for Dango cloud deployments.
 
 Gathers system resource metrics (CPU, RAM, disk), service status, and
-application data (DuckDB size, sync history, versions) via SSH commands.
+application data (DuckDB size, versions) via SSH commands.
 All collection is fault-tolerant — missing data returns ``None`` fields,
 never raises.
 """
@@ -57,7 +57,6 @@ class ServerStatus:
     dango_version: str | None = None
     last_deploy: str | None = None
     last_backup: str | None = None
-    last_sync_per_source: dict[str, str] = field(default_factory=dict)
 
     # Deployment version info (from deployments.jsonl)
     deployed_git_commit: str | None = None
@@ -81,11 +80,9 @@ class ServerStatus:
 
 _DUCKDB_PATH = "/srv/dango/project/data/warehouse.duckdb"
 _VENV_PYTHON = "/srv/dango/venv/bin/python3"
-_SYNC_HISTORY = "/srv/dango/project/.dango/state/sync_history.jsonl"
 _DEPLOY_TIMESTAMP = "/srv/dango/project/.dango/state/deploy_timestamp"
 _DEPLOY_JOURNAL = "/srv/dango/project/.dango/state/deployments.jsonl"
 _BACKUP_DIR = "/srv/dango/backups/deploy"
-_SYNC_HISTORY_TAIL = 50  # Recent lines to read — sufficient for per-source latest timestamps
 
 
 def collect_server_status(ssh: Any, cloud_config: Any) -> ServerStatus:
@@ -116,7 +113,6 @@ def collect_server_status(ssh: Any, cloud_config: Any) -> ServerStatus:
         dango_version=_get_dango_version(ssh),
         last_deploy=_get_last_deploy(ssh),
         last_backup=_get_last_backup(ssh),
-        last_sync_per_source=_get_sync_history(ssh),
         deployed_git_commit=deploy_info.get("git_commit"),
         deployed_git_branch=deploy_info.get("git_branch"),
         deployed_at=deploy_info.get("deployed_at"),
@@ -362,26 +358,6 @@ def _get_last_backup(ssh: Any) -> str | None:
     if not result.success or not result.stdout.strip():
         return None
     return str(result.stdout.strip())
-
-
-def _get_sync_history(ssh: Any) -> dict[str, str]:
-    """Parse per-source last sync timestamps from sync_history.jsonl."""
-    result = ssh.exec_command(
-        f"runuser -u dango -- tail -{_SYNC_HISTORY_TAIL} {_SYNC_HISTORY} 2>/dev/null"
-    )
-    if not result.success or not result.stdout.strip():
-        return {}
-    latest: dict[str, str] = {}
-    for line in result.stdout.strip().splitlines():
-        try:
-            entry: dict[str, Any] = json.loads(line)
-            source = entry.get("source", "")
-            timestamp = entry.get("timestamp", entry.get("completed_at", ""))
-            if source and timestamp:
-                latest[source] = timestamp
-        except (json.JSONDecodeError, TypeError, AttributeError):
-            continue
-    return latest
 
 
 # ---------------------------------------------------------------------------
