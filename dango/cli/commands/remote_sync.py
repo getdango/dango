@@ -103,10 +103,13 @@ def _report_result(source: str, result: Any) -> None:
     stdout = (result.stdout or "").strip()
     # A command that ended with an error status has no result to trust.
     data, other = read_sync_result(stdout) if result.success else (None, stdout)
+    limit = stopped_at_server_limit(getattr(result, "exit_code", None))
+    if not result.success and limit is not None:
+        # The limit message below says it all; the server's raw result line is not shown.
+        other = read_sync_result(stdout)[1]
     if other:
         click.echo(other)  # server text, printed as it is (no Rich markup)
 
-    limit = stopped_at_server_limit(getattr(result, "exit_code", None))
     if not result.success and limit is not None:
         console.print(f"[red]Sync failed[/red] for [bold]{escape(source)}[/bold]: {escape(limit)}")
         raise SystemExit(1)

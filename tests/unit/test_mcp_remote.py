@@ -464,6 +464,17 @@ def test_remote_sync_stopped_at_the_limit_says_so(deployed: Any, known_source: s
 
 
 @pytest.mark.unit
+def test_remote_sync_stopped_at_the_limit_returns_no_raw_result_json(
+    deployed: Any, known_source: str
+) -> None:
+    raw = 'Interrupted\n{"record_id": 9, "status": "failed", "duration_seconds": 118.3, "interrupted": true}'
+    deployed.ssh = FakeSSH(lambda c: _res(stdout=raw, code=124))
+    out = mcp_remote.remote_sync(known_source)
+    assert "record_id" not in str(out)
+    assert out["output"] == "Interrupted"
+
+
+@pytest.mark.unit
 def test_remote_sync_killed_on_the_server_is_unknown_and_names_the_limit(
     deployed: Any, known_source: str
 ) -> None:

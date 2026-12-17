@@ -3,7 +3,7 @@
 Server status collection for Dango cloud deployments.
 
 Gathers system resource metrics (CPU, RAM, disk), service status, and
-application data (DuckDB size, sync history, versions) via SSH commands.
+application data (DuckDB size, versions) via SSH commands.
 All collection is fault-tolerant — missing data returns ``None`` fields,
 never raises.
 """

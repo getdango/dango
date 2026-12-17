@@ -358,6 +358,7 @@ def remote_sync(
         data, output = read_sync_result(stdout) if res.success else (None, stdout)
         limit = None if res.success else stopped_at_server_limit(res.exit_code)
         if limit is not None:
+            output = read_sync_result(stdout)[1]  # without the server's raw result line
             stopped = {"status": "failed", "error": limit}
             return {**stopped, "output": _safe(output)} if output else stopped
         killed = None if res.success else killed_on_server(res.exit_code)
