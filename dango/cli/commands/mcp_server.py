@@ -383,8 +383,10 @@ def get_sync_history(source_name: str | None = None, limit: int = 10) -> list[di
             recent entries across all configured sources.
         limit: Number of recent records to return (default 10).
 
-    Returns list of dicts with: source, status, rows_processed, duration_seconds,
-    timestamp, full_refresh.
+    Returns list of dicts with: source, status, rows_processed (rows in the tables this
+    sync loaded, counted after it; a table the sync wrote nothing to is not counted, so
+    this can be lower than what the source holds), duration_seconds, timestamp,
+    full_refresh.
     """
     project_root = _get_project_root()
     from dango.utils.sync_history import load_sync_history

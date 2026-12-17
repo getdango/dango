@@ -49,14 +49,14 @@ def test_property_id_hint_only_for_ga4():
 
 
 def test_slack_row_line_says_rows_in_tables():
-    """L-2: the count is what the tables hold after the sync, not what this run added."""
+    """L-2: the count is the rows, after the sync, of the tables this sync loaded."""
     from dango.platform.notifications.slack import _build_body
     from dango.platform.notifications.webhook import EventType, WebhookPayload
 
     body = _build_body(
         WebhookPayload(event_type=EventType.SYNC_COMPLETED, schedule_name="s", rows_loaded=7)
     )
-    assert "*Rows in tables:* 7" in body
+    assert "*Rows in the tables this sync loaded:* 7" in body
     assert "Rows loaded" not in body
 
 
@@ -68,4 +68,4 @@ def test_no_sync_line_claims_rows_were_loaded():
     text = (root / "ingestion" / "dlt_runner.py").read_text(encoding="utf-8")
     assert "✓ Loaded {rows_loaded" not in text
     jobs = (root / "platform" / "scheduling" / "jobs.py").read_text(encoding="utf-8")
-    assert "Completed: {total_rows} rows" not in jobs
+    assert "Completed: {total_rows} rows (" not in jobs

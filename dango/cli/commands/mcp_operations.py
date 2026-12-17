@@ -50,7 +50,9 @@ def run_sync(
 
     Returns dict with: status (completed/partial/failed/dry_run), the sync summary
     keys (success_count, failed_count, ...), warnings, metabase
-    (refreshed/not_running), or error. status is "failed" also when the data loaded but the
+    (refreshed/not_running), or error. A source's rows_loaded is the number of rows in the
+    tables this sync loaded, counted after it (a table the sync wrote nothing to is not
+    counted), not the rows it added. status is "failed" also when the data loaded but the
     dbt transform failed (transform_status "failed"; transform_error says why).
     """
     from datetime import datetime, timedelta

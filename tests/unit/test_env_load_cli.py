@@ -108,7 +108,7 @@ def test_valid_utf8_env_still_syncs(project: Path) -> None:
     code, output = _dango(project, "sync", "--yes")
     assert code == 0, output
     assert "Cannot read" not in output
-    assert "Synced demo: tables hold 2 rows" in output
+    assert "Synced demo: 2 rows in the tables this sync loaded" in output
 
 
 @pytest.fixture
