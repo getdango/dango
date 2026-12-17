@@ -185,17 +185,18 @@ class TestTheRecord:
             f"""
             import os, sys
             sys.path.insert(0, {str(REPO)!r})
+            from tests.factories.failure_injection import hard_kill
             from pathlib import Path
             from unittest.mock import patch
             from tests.factories.dlt_state_projects import run_sync
             def die(*a, **k):
-                os._exit(9)
+                hard_kill(9)
             def half(path, text, **k):
                 Path(str(path) + ".0123.tmp").write_text(text, encoding="utf-8")
-                os._exit(9)
+                hard_kill(9)
             with {die}:
                 run_sync(Path({str(root)!r}), "native", {NAME!r}, 8, full_refresh=True)
-            os._exit(0)
+            hard_kill(0)
             """
         )
         utf8 = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}  # Windows cp1252

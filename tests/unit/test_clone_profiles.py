@@ -431,6 +431,7 @@ def test_profile_name_comes_from_dbt_project_not_project_yml(clone: Path) -> Non
 _KILL = textwrap.dedent(
     """
     import os, sys
+    from tests.factories.failure_injection import hard_kill
     from pathlib import Path
     from dango.transformation import dbt_profile
 
@@ -447,10 +448,10 @@ _KILL = textwrap.dedent(
             def write(self, text):
                 self.handle.write(text[: len(text) // 2])
                 self.handle.flush()
-                os._exit(9)
+                hard_kill(9)
         dbt_profile.open = lambda *a, **k: Half(real_open(*a, **k))
     else:
-        dbt_profile._place = lambda *a: os._exit(9)
+        dbt_profile._place = lambda *a: hard_kill(9)
     dbt_profile.ensure_profiles_yml(Path(sys.argv[1]))
     """
 )
@@ -461,7 +462,10 @@ def test_a_kill_at_any_step_leaves_no_partial_profile(clone: Path, point: str) -
     from dango.transformation.dbt_profile import ensure_profiles_yml
 
     result = subprocess.run(
-        [sys.executable, "-c", _KILL, str(clone), point], capture_output=True, text=True
+        [sys.executable, "-c", _KILL, str(clone), point],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[2],
     )
     assert result.returncode == 9, result.stderr
     assert not os.path.lexists(clone / PROFILES)  # never a half-written profile

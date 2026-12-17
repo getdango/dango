@@ -143,6 +143,7 @@ class TestFailuresAndKills:
             f"""
             import os, sys
             sys.path.insert(0, {str(REPO)!r})
+            from tests.factories.failure_injection import hard_kill
             from pathlib import Path
             from unittest.mock import patch
             import dango.ingestion.stale_state as st
@@ -151,12 +152,12 @@ class TestFailuresAndKills:
             def hit(what, *args):
                 calls[what] += 1
                 if (what, calls[what]) == {step!r}:
-                    os._exit(9)
+                    hard_kill(9)
                 return real[what](*args)
             with patch.object(st, "_copy_checked", side_effect=lambda *a: hit("copy", *a)), \\
                  patch.object(st.os, "rename", side_effect=lambda *a: hit("rename", *a)):
                 st.check_saved_position(Path({str(root)!r}), {NAME!r}, {NAME!r}, lambda: False)
-            os._exit(0)
+            hard_kill(0)
             """
         )
         utf8 = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}  # Windows cp1252
