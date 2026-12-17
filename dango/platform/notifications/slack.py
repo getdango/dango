@@ -70,7 +70,7 @@ def _build_body(payload: WebhookPayload) -> str:
 
     if payload.event_type == EventType.SYNC_COMPLETED:
         if payload.rows_loaded is not None:
-            lines.append(f"*Rows in tables:* {payload.rows_loaded:,}")
+            lines.append(f"*Rows in the tables this sync loaded:* {payload.rows_loaded:,}")
         if payload.duration_seconds is not None:
             lines.append(f"*Duration:* {_format_duration(payload.duration_seconds)}")
 

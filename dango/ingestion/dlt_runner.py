@@ -1329,7 +1329,7 @@ class DltPipelineRunner:
                 dur_str = self._format_duration(duration)
                 console.print(
                     f"\n  [yellow]⚠ Partially synced {escape(source_name)}: "
-                    f"tables hold {rows_loaded:,} rows ({dur_str})[/yellow]"
+                    f"{rows_loaded:,} rows in the tables this sync loaded ({dur_str})[/yellow]"
                 )
                 detail = (
                     f": {redacted_error_text(self.project_root, error_message)}"
@@ -1342,7 +1342,7 @@ class DltPipelineRunner:
                     source=source_name,
                     message=(
                         f"Sync partly completed in {round(duration, 1)}s - "
-                        f"tables hold {rows_loaded:,} rows{detail}"
+                        f"{rows_loaded:,} rows in the tables this sync loaded{detail}"
                     ),
                 )
             elif success:
@@ -1352,12 +1352,12 @@ class DltPipelineRunner:
                 table_count = len(tables) if tables else 0
                 if table_count > 0:
                     console.print(
-                        f"\n  ✓ Synced {source_name}: tables hold {rows_loaded:,} rows "
-                        f"across {table_count} table(s) ({dur_str})"
+                        f"\n  ✓ Synced {source_name}: {rows_loaded:,} rows in the tables this sync loaded "
+                        f"(across {table_count} table(s), {dur_str})"
                     )
                 else:
                     console.print(
-                        f"\n  ✓ Synced {source_name}: tables hold {rows_loaded:,} rows ({dur_str})"
+                        f"\n  ✓ Synced {source_name}: {rows_loaded:,} rows in the tables this sync loaded ({dur_str})"
                     )
                 log_activity(
                     project_root=self.project_root,
@@ -1365,7 +1365,7 @@ class DltPipelineRunner:
                     source=source_name,
                     message=(
                         f"Sync completed in {round(duration, 1)}s - "
-                        f"tables hold {rows_loaded:,} rows"
+                        f"{rows_loaded:,} rows in the tables this sync loaded"
                     ),
                 )
             elif interrupted:
@@ -2130,7 +2130,7 @@ class DltPipelineRunner:
                 )
             else:
                 self._cleanup_state_backup(state_backup)
-            console.print(f"  ✓ Tables now hold {rows_loaded:,} rows")
+            console.print(f"  ✓ {rows_loaded:,} rows in the tables this sync loaded")
 
             result = {
                 "status": "success",
@@ -2922,7 +2922,7 @@ class DltPipelineRunner:
                 )
             else:
                 self._cleanup_state_backup(state_backup)
-            console.print(f"  ✓ Tables now hold {rows_loaded:,} rows")
+            console.print(f"  ✓ {rows_loaded:,} rows in the tables this sync loaded")
 
             result = {
                 "status": "success",
@@ -3062,7 +3062,7 @@ class DltPipelineRunner:
                         self._warn_no_tables_loaded(stats, source_config.type)
                         self._cleanup_state_backup(state_backup)
                         console.print(
-                            f"  ✓ Partial sync: tables hold {stats.get('rows_loaded', 0):,} rows "
+                            f"  ✓ Partial sync: {stats.get('rows_loaded', 0):,} rows in the tables this sync loaded "
                             f"({len(remaining)} of {len(source.resources)} resources)"
                         )
                         return {
@@ -4630,7 +4630,7 @@ Need help? Visit: https://github.com/getdango/dango/issues
                 )
 
             _cleanup_staging(staging_pipeline)
-            console.print(f"  ✓ Tables now hold {rows_loaded:,} rows")
+            console.print(f"  ✓ {rows_loaded:,} rows in the tables this sync loaded")
 
             result = {
                 "status": "success",

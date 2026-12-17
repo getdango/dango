@@ -870,7 +870,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
                 project_root,
                 "success",
                 f"schedule:{schedule_name}",
-                f"Completed: tables hold {total_rows} rows ({round(elapsed, 1)}s)",
+                f"Completed: {total_rows} rows in the tables this sync loaded ({round(elapsed, 1)}s)",
             )
             _try_finish_record(project_root, schedule_name, record_id, "record_completion")
             _log_execution_event(
