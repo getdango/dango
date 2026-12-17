@@ -807,6 +807,12 @@ def _verify_upload(spaces_config: dict[str, Any], key: str, local_size: int) -> 
         return False
 
 
+_NO_SPACES_BUCKET = (
+    "no Spaces bucket is set on this server (SPACES_BUCKET in its .env). "
+    "Run 'dango remote backup enable' from your project to set one up"
+)
+
+
 def _load_spaces_config() -> dict[str, Any]:
     """Return the Spaces destination ``{bucket, region}`` this server uploads to.
 
@@ -819,10 +825,10 @@ def _load_spaces_config() -> dict[str, Any]:
         return validated_destination(env["SPACES_BUCKET"], env.get("SPACES_REGION"), source=".env")
     data = load_cloud_yml(PROJECT_DIR)
     if data is None:
-        raise CloudProvisioningError("cloud.yml not found — Spaces not configured")
+        raise CloudProvisioningError(_NO_SPACES_BUCKET)
     spaces = data.get("spaces")
     if not isinstance(spaces, dict) or not spaces.get("bucket"):
-        raise CloudProvisioningError("Spaces not configured in cloud.yml. Set spaces.bucket first.")
+        raise CloudProvisioningError(_NO_SPACES_BUCKET)
     return validated_destination(
         spaces["bucket"], spaces.get("region") or data.get("region"), source="cloud.yml"
     )
@@ -1061,7 +1067,7 @@ def _run_scheduled_backup() -> ScheduledBackupResult:
         try:
             spaces_config = _load_spaces_config()
         except CloudProvisioningError as exc:
-            result.warnings.append(f"Spaces not configured — local-only backup ({exc})")
+            result.warnings.append(f"Local-only backup, nothing uploaded: {exc}")
             _write_health_status(success=True)
             result.duration_seconds = round(time.monotonic() - start_time, 1)
             return result
