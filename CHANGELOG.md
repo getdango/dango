@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.15] - 2026-12-19
+
 ### Upgrade
 
 - **Run `dango upgrade`, then `dango stop` and `dango start`.** The first sync after upgrading does some one-time work, each step safe to retry:
