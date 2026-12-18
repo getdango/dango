@@ -322,6 +322,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Secrets from `.env` and `.dlt/secrets.toml` are now masked in `.dango/web.log` and in MCP tool error messages; webhook request addresses are no longer written to `dango.log`; "Invalid YAML" messages no longer repeat the line that failed to parse; and turning dlt telemetry off takes effect for the MCP server's next sync without a restart.
 - The dbt docs pages (`/dbt-docs`, `/manifest.json`, `/catalog.json`) require the `dbt.view` permission.
+- Cross-origin requests are now limited to Dango's own origins. In 1.0.14 and earlier, while you were signed in, a web page served from another port on your own computer could read your warehouse and act as you. In a local project Dango now accepts cross-origin requests only from `localhost`, `127.0.0.1` and `[::1]` on its own port; on a server, only from the server's own address (and from none if that address is unknown).
 - A password or 2FA sign-in that completes at the same moment as a password reset no longer keeps a session.
 - `dango deploy destroy` on your own server removes Dango's sudoers rules and runner users (see Changed).
 - `opentelemetry-api` 1.46.0 is excluded (`!=1.46.0`): it makes every web request fail with a 500 error; 1.46.1 fixes it.
