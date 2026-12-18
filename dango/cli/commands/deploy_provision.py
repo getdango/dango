@@ -34,6 +34,7 @@ from dango.platform.cloud.project_files import (
     write_project_file,
 )
 from dango.platform.cloud.ssh import CommandResult
+from dango.utils.atomic_files import write_bytes_atomic
 
 _logger = get_logger(__name__)
 
@@ -108,7 +109,7 @@ class _ResourceTracker:
             if self.cloud_yml_before is None:
                 self.cloud_yml.unlink(missing_ok=True)
             else:
-                self.cloud_yml.write_bytes(self.cloud_yml_before)
+                write_bytes_atomic(self.cloud_yml, self.cloud_yml_before)
         except OSError as exc:
             errors.append(f"{self.cloud_yml}: could not restore ({exc}); edit or delete it")
 
@@ -445,9 +446,13 @@ def run_provisioning(
         _status("Waiting for Metabase to initialize...")
         ssh.connect(droplet_ip, username="root")
         try:
-            _wait_for_metabase(ssh, timeout=180)
+            metabase_ready = _wait_for_metabase(ssh, timeout=_METABASE_WAIT_SECONDS)
         finally:
             ssh.disconnect()
+        if not metabase_ready:
+            warnings.append(
+                f"Metabase is still starting. It should be ready in a few minutes: {url}"
+            )
 
         return ProvisionResult(
             droplet_ip=droplet_ip,
@@ -463,7 +468,7 @@ def run_provisioning(
 
     except SizeUnavailableError as exc:
         # Nothing was created, so there is nothing to clean up.
-        console.print(f"\n[red]Cannot deploy:[/red] {exc}")
+        console.print(f"\n[red]Cannot deploy:[/red] {escape(str(exc))}")
         raise CloudProvisioningError(str(exc)) from exc
     except Exception as exc:
         # BUG-122: Handle empty exception messages (e.g. SSH timeout)
@@ -671,9 +676,13 @@ def run_byos_setup(
         _status("Waiting for Metabase to initialize...")
         ssh.connect(config.server_ip, username=config.ssh_user)
         try:
-            _wait_for_metabase(ssh, timeout=180)
+            metabase_ready = _wait_for_metabase(ssh, timeout=_METABASE_WAIT_SECONDS)
         finally:
             ssh.disconnect()
+        if not metabase_ready:
+            warnings.append(
+                f"Metabase is still starting. It should be ready in a few minutes: {url}"
+            )
 
         return BYOSResult(
             server_ip=config.server_ip,
@@ -854,11 +863,16 @@ def _push_secrets(
     # Written as the dango user (never through a symlink in the project).
     if secrets_path.exists():
         write_project_file(
-            ssh, "/srv/dango/project/.dlt/secrets.toml", secrets_path.read_text(), mode=0o600
+            ssh,
+            "/srv/dango/project/.dlt/secrets.toml",
+            secrets_path.read_text(encoding="utf-8"),
+            mode=0o600,
         )
 
     if env_path.exists():
-        write_project_file(ssh, "/srv/dango/project/.env", env_path.read_text(), mode=0o600)
+        write_project_file(
+            ssh, "/srv/dango/project/.env", env_path.read_text(encoding="utf-8"), mode=0o600
+        )
 
 
 _ADMIN_SCRIPT_WAIT_SECONDS = 120
@@ -955,11 +969,11 @@ def _build_auth_timeout_script() -> str:
         "import yaml\n"
         "config_path = Path('.dango/project.yml')\n"
         "if config_path.exists():\n"
-        "    config_data = yaml.safe_load(config_path.read_text()) or {}\n"
+        "    config_data = yaml.safe_load(config_path.read_text(encoding='utf-8')) or {}\n"
         "    config_data.setdefault('auth', {})\n"
         "    config_data['auth']['session_max_days'] = 30\n"
         "    config_data['auth']['idle_timeout_minutes'] = 60\n"
-        "    config_path.write_text(yaml.dump(config_data, default_flow_style=False, sort_keys=False))\n"
+        "    config_path.write_text(yaml.dump(config_data, default_flow_style=False, sort_keys=False), encoding='utf-8')\n"
     )
 
 
@@ -1227,7 +1241,7 @@ def _generate_cloud_profiles(
     project_name = "dango"
     if dbt_project_path.is_file():
         try:
-            dbt_cfg = yaml.safe_load(dbt_project_path.read_text()) or {}
+            dbt_cfg = yaml.safe_load(dbt_project_path.read_text(encoding="utf-8")) or {}
             project_name = dbt_cfg.get("name", "dango")
         except Exception:
             _logger.debug("dbt_project_yml_parse_failed", exc_info=True)
@@ -1273,6 +1287,11 @@ def _start_services(ssh: Any) -> None:
         )
 
 
+# Metabase's first boot (Java plus H2 migrations) can take minutes. Before ``/api/health`` stopped
+# proxying Metabase, the readiness poll and the Metabase poll together allowed about this long.
+_METABASE_WAIT_SECONDS = 360
+
+
 def _wait_for_metabase(ssh: Any, timeout: int = 180) -> bool:
     """Poll Metabase health endpoint via SSH until it responds ok.
 
@@ -1294,7 +1313,10 @@ def _wait_for_metabase(ssh: Any, timeout: int = 180) -> bool:
 
 
 def _health_check(url: str, timeout: int = 60, interval: int = 5) -> bool:
-    """Poll server health endpoint until it responds 200.
+    """Poll the server's ``/api/health`` until it responds 200.
+
+    200 means Dango's own web server is up; Metabase is reported as a component and is waited
+    for separately (``_wait_for_metabase``).
 
     Returns:
         True if healthy, False if timeout.

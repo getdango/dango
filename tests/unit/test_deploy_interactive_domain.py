@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from click.testing import CliRunner
 
+pytestmark = pytest.mark.usefixtures("rsync_available")
+
 _PASSWORD = "Str0ng-and-l0ng-passw0rd!"
 
 

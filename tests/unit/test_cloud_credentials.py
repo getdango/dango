@@ -66,8 +66,9 @@ class TestSaveDoToken:
         cc.save_do_token("test-token")
 
         assert creds_file.is_file()
-        mode = stat.S_IMODE(os.stat(creds_file).st_mode)
-        assert mode == 0o600, f"Expected 0o600, got 0o{mode:03o}"
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            mode = stat.S_IMODE(os.stat(creds_file).st_mode)
+            assert mode == 0o600, f"Expected 0o600, got 0o{mode:03o}"
 
     def test_roundtrip(self, monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
         """Token survives save + load cycle."""
@@ -148,8 +149,9 @@ class TestSaveDoTokenProjectLevel:
 
         cred_file = project / ".dango" / "credentials"
         assert cred_file.is_file()
-        mode = stat.S_IMODE(os.stat(cred_file).st_mode)
-        assert mode == 0o600
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            mode = stat.S_IMODE(os.stat(cred_file).st_mode)
+            assert mode == 0o600
 
     def test_save_project_level_does_not_touch_global(
         self, monkeypatch: MonkeyPatch, tmp_path: Path

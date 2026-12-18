@@ -19,6 +19,7 @@ from dango.cli.env_helpers import (
     guide_env_setup,
 )
 from dango.config.helpers import load_config, save_config
+from dango.config.loader import ConfigLoader
 from dango.config.models import DataSource
 from dango.ingestion.sources.registry import (
     SOURCE_REGISTRY,
@@ -41,11 +42,18 @@ from dango.ingestion.sources.setup_service import (
     write_default_config,
     write_secrets_toml_template,
 )
+from dango.ingestion.status_codes import has_status_code
 from dango.oauth.router import (
     OAUTH_PROVIDER_MAP,
     run_oauth_for_source,
 )
 from dango.oauth.storage import OAuthStorage
+from dango.utils.project_env import (
+    EnvFileError,
+    read_env_text,
+    set_env_value,
+    unset_env_value,
+)
 
 console = Console()
 
@@ -162,6 +170,13 @@ class SourceWizard:
 
             self._print_git_warnings()
 
+            # Credentials are saved to .env: stop before asking for any if it cannot be read.
+            try:
+                read_env_text(self.env_file)
+            except EnvFileError as exc:
+                console.print(f"\n[red]❌ {escape(str(exc))}[/red]")
+                return False
+
             # State machine for navigation with back button support
             source_type = None
             metadata = None
@@ -219,7 +234,8 @@ class SourceWizard:
                             "until you complete authentication.[/yellow]"
                         )
                         if not click.confirm("Continue setup anyway?", default=False):
-                            raise click.Abort()
+                            console.print("\n[yellow]Wizard cancelled[/yellow]")
+                            return False
 
                     state = "params"
 
@@ -255,11 +271,7 @@ class SourceWizard:
                     # All inputs collected, break out of state machine
                     break
 
-            # Step 6: Write default_config to .dlt/config.toml (for stability across upgrades)
-            if metadata.get("default_config"):
-                self._write_config_template(source_type, metadata)
-
-            # Step 6a: Provision geo_targets seed + staging model for Google Ads
+            # Step 6a: Provision geo_targets seed for Google Ads
             if source_type == "google_ads":
                 self._provision_geo_targets(source_name)
 
@@ -312,31 +324,17 @@ class SourceWizard:
 
                     # Validate database connection for postgres sources
                     if source_type in ("postgres",):
-                        import os
-
-                        from dotenv import load_dotenv
-
-                        load_dotenv(self.env_file, override=True)
-                        for sp in self.secret_params:
-                            if sp.get("param_name") != "credentials_env":
-                                continue
-                            env_val = os.getenv(sp.get("name", ""))
-                            if not env_val:
-                                continue
-                            while not self._validate_database_connection(env_val):
-                                if not click.confirm(
-                                    "  Try a different connection URL?", default=True
-                                ):
-                                    break
-                                env_val = click.prompt("  Connection URL")
-                                # Update .env with new value
-                                from dotenv import set_key
-
-                                set_key(str(self.env_file), sp["name"], env_val)
+                        self._check_postgres_connections()
 
             # Step 9: Only save source config if validation passed or no secrets required
             self._save_source(source_config)
             console.print(f"\n[green]✅ Saved '{source_name}' to sources.yml[/green]")
+
+            # Step 9a: Write default_config to .dlt/config.toml (for stability across upgrades).
+            # After the source is saved, so a removal of another source of this type that runs
+            # meanwhile sees it and keeps the type's section.
+            if metadata.get("default_config"):
+                self._write_config_template(source_type, metadata)
 
             # Step 9b: Show setup guide + secrets.toml template for
             # sources with credentials in secrets.toml (not .env).
@@ -369,7 +367,9 @@ class SourceWizard:
                             "\n[dim]Credential template already exists in .dlt/secrets.toml[/dim]"
                         )
                 except Exception as e:
-                    console.print(f"[yellow]Could not write secrets template: {e}[/yellow]")
+                    console.print(
+                        f"[yellow]Could not write secrets template: {escape(str(e))}[/yellow]"
+                    )
 
             # Step 10: Offer automatic analysis metrics
             try:
@@ -385,6 +385,12 @@ class SourceWizard:
                         console.print(
                             f"[green]✅ Added {added} analysis monitor(s) to monitors.yml[/green]"
                         )
+            except KeyboardInterrupt:
+                # The source is already saved: only this extra step is skipped
+                console.print(
+                    f"\n[yellow]Skipped automatic analysis. '{source_name}' is already saved "
+                    "in sources.yml.[/yellow]"
+                )
             except Exception:
                 pass  # Never block source add
 
@@ -440,11 +446,39 @@ class SourceWizard:
             return True
 
         except KeyboardInterrupt:
+            # Every question raises this (inquirer is told not to swallow it)
+            console.print("\n\n[yellow]Wizard cancelled[/yellow]")
+            return False
+        except click.Abort:
             console.print("\n\n[yellow]Wizard cancelled[/yellow]")
             return False
         except Exception as e:
             console.print(f"\n[red]❌ Error: {escape(str(e))}[/red]")
             return False
+
+    def _check_postgres_connections(self) -> None:
+        """Test each saved ``credentials_env`` connection URL; offer a new URL on failure.
+
+        Raises:
+            EnvFileError: The project ``.env`` cannot be read (the wizard reports it).
+        """
+        import os
+
+        from dango.utils.project_env import load_env
+
+        load_env(self.project_root, override=True)
+        for sp in self.secret_params:
+            if sp.get("param_name") != "credentials_env":
+                continue
+            env_val = os.getenv(sp.get("name", ""))
+            if not env_val:
+                continue
+            while not self._validate_database_connection(env_val):
+                if not click.confirm("  Try a different connection URL?", default=True):
+                    break
+                env_val = click.prompt("  Connection URL")
+                # Update .env with new value
+                set_env_value(self.env_file, sp["name"], env_val)
 
     def _select_source_flat(self) -> str | None:
         """Select source from flat list (no categories)"""
@@ -474,7 +508,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or answers["source"] == "← Cancel":
             return None
 
@@ -526,7 +562,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or answers["category"] == "← Back":
             return None
 
@@ -567,7 +605,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or answers["source"] == "← Back":
             return None
 
@@ -611,9 +651,11 @@ class SourceWizard:
                 default=defaults,
             ),
         ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
-            return defaults  # Ctrl+C during selection — use defaults
+            return defaults
         return answers.get("resources", defaults) or defaults
 
     def _show_source_info(self, metadata: dict[str, Any]) -> None:
@@ -688,7 +730,9 @@ class SourceWizard:
                         carousel=True,
                     )
                 ]
-                answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+                answers = inquirer.prompt(
+                    questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not answers:
                     return "cancel"
 
@@ -735,7 +779,9 @@ class SourceWizard:
             )
         ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return "cancel"
 
@@ -806,7 +852,9 @@ class SourceWizard:
                     carousel=True,
                 )
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return "cancel"
 
@@ -817,14 +865,12 @@ class SourceWizard:
                 # Clear cached credentials from both os.environ AND .env file
                 import os
 
-                from dotenv import unset_key
-
                 os.environ.pop("GOOGLE_CLIENT_ID", None)
                 os.environ.pop("GOOGLE_CLIENT_SECRET", None)
                 env_file = self.project_root / ".env"
                 if env_file.exists():
-                    unset_key(str(env_file), "GOOGLE_CLIENT_ID")
-                    unset_key(str(env_file), "GOOGLE_CLIENT_SECRET")
+                    unset_env_value(env_file, "GOOGLE_CLIENT_ID")
+                    unset_env_value(env_file, "GOOGLE_CLIENT_SECRET")
                 console.print("\n[cyan]Re-entering credentials...[/cyan]\n")
                 continue
             else:  # Retry
@@ -858,7 +904,9 @@ class SourceWizard:
                 )
             ]
 
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
 
@@ -924,7 +972,7 @@ class SourceWizard:
                     )
             return True
         except Exception as e:
-            console.print(f"[red]  ✗ Connection failed: {e}[/red]")
+            console.print(f"[red]  ✗ Connection failed: {escape(str(e))}[/red]")
             return False
         finally:
             engine.dispose()
@@ -953,7 +1001,9 @@ class SourceWizard:
                 message="Source name (e.g., my_api, shopify_orders)",
             )
         ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return False
         source_name = answers["source_name"].strip().lower()
@@ -1033,7 +1083,7 @@ def {module_name}_resource(api_key: str):
     #   yield from response.json()["items"]
     yield {{"id": 1, "name": "example"}}
 '''
-        template_path.write_text(template_content)
+        template_path.write_text(template_content, encoding="utf-8", newline="\n")
         console.print(
             f"[green]✅ Created template: {template_path.relative_to(self.project_root)}[/green]"
         )
@@ -1086,7 +1136,9 @@ def {module_name}_resource(api_key: str):
             )
         ]
         while True:  # re-ask until the base URL is usable
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             if answers["base_url"].strip().lower() == "back":
@@ -1115,7 +1167,9 @@ def {module_name}_resource(api_key: str):
                 choices=auth_choices,
             )
         ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return None
         auth_type = answers["auth_type"]
@@ -1136,7 +1190,9 @@ def {module_name}_resource(api_key: str):
                     default=default_env,
                 )
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["auth_token_env"] = answers["auth_token_env"].strip()
@@ -1164,7 +1220,9 @@ def {module_name}_resource(api_key: str):
                     choices=[("Header", "header"), ("Query parameter", "query")],
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["auth_token_env"] = answers["auth_token_env"].strip()
@@ -1190,7 +1248,9 @@ def {module_name}_resource(api_key: str):
                     default=default_pass_env,
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["basic_username_env"] = answers["basic_username_env"].strip()
@@ -1231,7 +1291,9 @@ def {module_name}_resource(api_key: str):
                     default=default_secret_env,
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["access_token_url"] = answers["access_token_url"].strip()
@@ -1274,7 +1336,9 @@ def {module_name}_resource(api_key: str):
                     default=default_env,
                 ),
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             params["auth_header_name"] = answers["auth_header_name"].strip()
@@ -1298,8 +1362,10 @@ def {module_name}_resource(api_key: str):
                     inquirer.Text("header_name", message="Header name"),
                     inquirer.Text("header_value", message="Header value"),
                 ]
-                hdr_answers = inquirer.prompt(hdr_questions, theme=themes.GreenPassion())
-                if not hdr_answers:  # Ctrl+C → stop collecting headers
+                hdr_answers = inquirer.prompt(
+                    hdr_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
+                if not hdr_answers:  # no answer: stop collecting headers
                     break
                 h_name = hdr_answers["header_name"].strip()
                 h_value = hdr_answers["header_value"].strip()
@@ -1366,7 +1432,9 @@ def {module_name}_resource(api_key: str):
                     message="Resource name (table name in DuckDB)",
                 ),
             ]
-            answers = inquirer.prompt(ep_questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                ep_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not answers:
                 return None
             path = answers["path"].strip()
@@ -1381,8 +1449,10 @@ def {module_name}_resource(api_key: str):
                         inquirer.Text("param_name", message="Parameter name"),
                         inquirer.Text("param_value", message="Parameter value"),
                     ]
-                    qp_answers = inquirer.prompt(qp_questions, theme=themes.GreenPassion())
-                    if not qp_answers:  # Ctrl+C → stop collecting params
+                    qp_answers = inquirer.prompt(
+                        qp_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                    )
+                    if not qp_answers:  # no answer: stop collecting params
                         break
                     p_name = qp_answers["param_name"].strip()
                     p_value = qp_answers["param_value"].strip()
@@ -1410,7 +1480,9 @@ def {module_name}_resource(api_key: str):
                     choices=paginator_choices,
                 )
             ]
-            pag_answers = inquirer.prompt(pag_questions, theme=themes.GreenPassion())
+            pag_answers = inquirer.prompt(
+                pag_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if not pag_answers:
                 return None
             pag_type = pag_answers["paginator_type"]
@@ -1548,7 +1620,9 @@ def {module_name}_resource(api_key: str):
                     message=f"{description} (saved to .env as {env_var_name})",
                 )
             ]
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers or not answers["value"]:
             return None
 
@@ -1557,9 +1631,7 @@ def {module_name}_resource(api_key: str):
 
         # Write to .env file
         self.env_file.parent.mkdir(parents=True, exist_ok=True)
-        from dotenv import set_key
-
-        set_key(str(self.env_file), env_var_name, value)
+        set_env_value(self.env_file, env_var_name, value)
 
         console.print(f"  [green]✓[/green] Saved {env_var_name} to .env")
         return value
@@ -1774,6 +1846,8 @@ def {module_name}_resource(api_key: str):
                 # Skip auth credential params when user selected "none" auth
                 if param["name"] == "auth_token_env" and params.get("auth_type") == "none":
                     continue
+                if param.get("prompt_in_wizard") is False:
+                    continue  # asked about in its own step (the date check below)
                 value = self._prompt_parameter(
                     param, source_name, source_type_display, metadata, required=False
                 )
@@ -1783,7 +1857,16 @@ def {module_name}_resource(api_key: str):
                 if value is not None:
                     params[param["name"]] = value
 
+        if source_type_key in ("csv", "local_files"):
+            params.update(self._ask_date_formats(source_type_key, params))
+
         return params
+
+    def _ask_date_formats(self, source_type: str, params: dict[str, Any]) -> dict[str, str]:
+        """Sample the source's CSV files and ask how ambiguous dates are written (see module)."""
+        from dango.cli.date_format_prompt import ask_date_formats
+
+        return ask_date_formats(self.project_root, params, console)
 
     def _prompt_parameter(
         self,
@@ -1827,7 +1910,7 @@ def {module_name}_resource(api_key: str):
             # Check if env var already exists in .env
             env_exists = False
             if self.env_file.exists():
-                env_content = self.env_file.read_text()
+                env_content = read_env_text(self.env_file)
                 for line in env_content.split("\n"):
                     line = line.strip()
                     if line and not line.startswith("#"):
@@ -1928,7 +2011,9 @@ def {module_name}_resource(api_key: str):
                         default="Sheet1",
                     )
                 ]
-                answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+                answers = inquirer.prompt(
+                    questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not answers:
                     return None
                 # Parse comma-separated input into list
@@ -1956,7 +2041,9 @@ def {module_name}_resource(api_key: str):
                         default=[sheets[0]] if sheets else [],  # Default to first sheet
                     )
                 ]
-                answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+                answers = inquirer.prompt(
+                    questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not answers:
                     return None
 
@@ -1980,7 +2067,9 @@ def {module_name}_resource(api_key: str):
                         ],
                     )
                 ]
-                confirm_answers = inquirer.prompt(confirm_questions, theme=themes.GreenPassion())
+                confirm_answers = inquirer.prompt(
+                    confirm_questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+                )
                 if not confirm_answers:
                     return None
 
@@ -2036,7 +2125,9 @@ def {module_name}_resource(api_key: str):
                 )
             ]
 
-        answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+        answers = inquirer.prompt(
+            questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+        )
         if not answers:
             return None  # User cancelled (Ctrl+C) - always abort
 
@@ -2078,6 +2169,7 @@ def {module_name}_resource(api_key: str):
                     retry = inquirer.prompt(
                         [inquirer.Text(param_name, message=prompt)],
                         theme=themes.GreenPassion(),
+                        raise_keyboard_interrupt=True,
                     )
                     if not retry:
                         return None
@@ -2097,6 +2189,7 @@ def {module_name}_resource(api_key: str):
                     retry = inquirer.prompt(
                         [inquirer.Text(param_name, message=prompt)],
                         theme=themes.GreenPassion(),
+                        raise_keyboard_interrupt=True,
                     )
                     if not retry:
                         return None
@@ -2120,6 +2213,7 @@ def {module_name}_resource(api_key: str):
             console.print("  • start_date is only used for the FIRST sync")
             console.print("  • Future syncs load NEW data since last run")
             console.print("  • To reload history, use 'dango sync --full-refresh'")
+            console.print("    Rows the source can no longer return are lost.")
 
             # Per-source education (use dlt_function from metadata as identifier)
             dlt_func = (metadata or {}).get("dlt_function", "")
@@ -2129,6 +2223,7 @@ def {module_name}_resource(api_key: str):
                 console.print("  • Yesterday's data may be incomplete until processed")
                 console.print("  • Lookback window (7 days) automatically re-fetches recent data")
                 console.print("  • Changing dimensions later requires 'dango sync --full-refresh'")
+                console.print("    Rows the source can no longer return are lost.")
             elif dlt_func == "google_ads":
                 console.print("\n[yellow]Google Ads-specific notes:[/yellow]")
                 console.print("  • start_date controls the initial history load")
@@ -2216,7 +2311,7 @@ def {module_name}_resource(api_key: str):
                 credentials.refresh(Request())
             except Exception as refresh_error:
                 console.print("[red]Failed to refresh OAuth token[/red]")
-                console.print(f"[dim]Details: {refresh_error}[/dim]")
+                console.print(f"[dim]Details: {escape(str(refresh_error))}[/dim]")
                 console.print(f"[dim]Error type: {type(refresh_error).__name__}[/dim]")
                 # Re-raise so the outer try-except can handle it
                 raise
@@ -2299,7 +2394,7 @@ def {module_name}_resource(api_key: str):
             error_str = str(e).lower()
 
             # Provide specific error messages for common issues
-            if "404" in error_str or "not found" in error_str:
+            if has_status_code(error_str, "404") or "not found" in error_str:
                 console.print("\n[red]✗ Spreadsheet not found[/red]")
                 console.print("\n[yellow]Possible causes:[/yellow]")
                 console.print("  • Invalid spreadsheet ID or URL")
@@ -2310,7 +2405,11 @@ def {module_name}_resource(api_key: str):
                 console.print("  2. Make sure the spreadsheet is shared with your Google account")
                 console.print("  3. Your account: check with [bold]dango oauth list[/bold]")
                 raise  # Re-raise to abort wizard
-            elif "403" in error_str or "permission" in error_str or "forbidden" in error_str:
+            elif (
+                has_status_code(error_str, "403")
+                or "permission" in error_str
+                or "forbidden" in error_str
+            ):
                 console.print("\n[red]✗ Permission denied[/red]")
                 console.print("\n[yellow]Possible causes:[/yellow]")
                 console.print("  • You don't have access to this spreadsheet")
@@ -2320,18 +2419,18 @@ def {module_name}_resource(api_key: str):
                 console.print("  2. Or re-authenticate: [bold]dango oauth google_sheets[/bold]")
                 raise  # Re-raise to abort wizard
             elif (
-                "401" in error_str
+                has_status_code(error_str, "401")
                 or "invalid" in error_str
                 or "expired" in error_str
                 or "refresh" in error_str
             ):
                 console.print("\n[red]✗ OAuth credential expired or invalid[/red]")
-                console.print(f"[dim]Error details: {e}[/dim]")
+                console.print(f"[dim]Error details: {escape(str(e))}[/dim]")
                 console.print("\n[cyan]How to fix:[/cyan]")
                 console.print("  Re-authenticate: [bold]dango oauth google_sheets[/bold]")
                 raise  # Re-raise to abort wizard
             else:
-                console.print(f"[yellow]Error fetching sheets: {e}[/yellow]")
+                console.print(f"[yellow]Error fetching sheets: {escape(str(e))}[/yellow]")
                 console.print(f"[dim]Error type: {type(e).__name__}[/dim]")
                 raise  # Re-raise to abort wizard
 
@@ -2346,25 +2445,27 @@ def {module_name}_resource(api_key: str):
         return build_source_config(source_type, source_name, params)
 
     def _provision_geo_targets(self, source_name: str) -> None:
-        """Provision geo_targets seed CSV and staging join model for Google Ads."""
+        """Provision the geo_targets seed CSV for Google Ads."""
         for path in provision_geo_targets(self.project_root, source_name):
             if path.endswith("geo_targets.csv"):
                 console.print(
                     "[green]✓[/green] Provisioned dbt/seeds/geo_targets.csv (country names)"
                 )
-            else:
-                console.print(f"[green]✓[/green] Provisioned staging model {Path(path).name}")
 
     def _write_config_template(self, source_type: str, metadata: dict[str, Any]) -> None:
         """Write default_config to .dlt/config.toml for pipeline stability (prompts on overwrite)."""
-        written = write_default_config(
-            self.project_root,
-            source_type,
-            confirm_overwrite=lambda key: click.confirm(
-                f"  Overwrite existing '{key}' config for {source_type}?",
-                default=False,
-            ),
-        )
+
+        def overwrite(key: str) -> bool:
+            """Ask whether to replace an existing key; Ctrl+C means no."""
+            question = f"  Overwrite existing '{key}' config for {source_type}?"
+            try:
+                return click.confirm(question, default=False)
+            except click.Abort:
+                # The source is already saved: Ctrl+C here keeps what the file has
+                console.print(f"\n  Kept the existing '{key}' config.")
+                return False
+
+        written = write_default_config(self.project_root, source_type, confirm_overwrite=overwrite)
         if written:
             console.print("[green]✅ Created config template: .dlt/config.toml[/green]")
             console.print(
@@ -2375,8 +2476,6 @@ def {module_name}_resource(api_key: str):
 
     def _save_source(self, source_config: dict[str, Any]) -> None:
         """Save source to sources.yml"""
-        config = load_config(self.project_root)
-
         if source_config.get("type") in REPLACE_MODE_SOURCE_TYPES:
             console.print(
                 "\nThis source replaces its entire table on every sync. "
@@ -2394,17 +2493,20 @@ def {module_name}_resource(api_key: str):
                     default="Keep the existing data, fail the sync, and alert you (recommended)",
                 )
             ]
-            answers = inquirer.prompt(questions, theme=themes.GreenPassion())
+            answers = inquirer.prompt(
+                questions, theme=themes.GreenPassion(), raise_keyboard_interrupt=True
+            )
             if answers and answers["empty_sync_choice"].startswith("Replace"):
                 source_config["empty_sync_policy"] = "allow"
             else:
                 source_config["empty_sync_policy"] = "block"
 
-        # Add new source
-        config.sources.sources.append(DataSource(**source_config))
-
-        # Save
-        save_config(config, self.project_root)
+        # Read the config only now, after the question, so a change another process made while
+        # the question was open is kept; the lock keeps it from changing between read and save.
+        with ConfigLoader(self.project_root).config_lock():
+            config = load_config(self.project_root)
+            config.sources.sources.append(DataSource(**source_config))
+            save_config(config, self.project_root)
 
 
 def add_source(project_root: Path) -> bool:

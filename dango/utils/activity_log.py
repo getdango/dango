@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 import dango
+from dango.utils.redact import redact_project_text
 
 LogLevel = Literal["info", "success", "warning", "error"]
 LogCategory = Literal["core", "auxiliary"]
@@ -48,7 +49,7 @@ def log_activity(
         "timestamp": timestamp,
         "level": level,
         "source": source,
-        "message": message.strip(),  # Remove leading/trailing whitespace
+        "message": redact_project_text(project_root, message.strip()),  # secrets never rest here
         "category": category,
         "dango_version": dango.__version__,
     }
@@ -56,7 +57,7 @@ def log_activity(
     log_file = get_activity_log_file(project_root)
 
     try:
-        with open(log_file, "a") as f:
+        with open(log_file, "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(log_entry) + "\n")
     except Exception as e:
         # Don't fail if logging fails

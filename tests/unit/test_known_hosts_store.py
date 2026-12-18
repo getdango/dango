@@ -4,6 +4,7 @@ Dango's known_hosts store: verbatim preservation, @revoked keys, locked merge of
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -51,12 +52,14 @@ class TestVerbatimSave:
         lines = kh.read_text().splitlines()
         assert lines[: len(original)] == original
         assert lines[len(original) :] == [_line(_HOST, new)]
-        assert stat.S_IMODE(kh.stat().st_mode) == 0o600
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            assert stat.S_IMODE(kh.stat().st_mode) == 0o600
 
     def test_new_file_created_0600(self, tmp_path: Path) -> None:
         kh = tmp_path / "sub" / "known_hosts"
         _TOFUHostKeyPolicy(kh).missing_host_key(MagicMock(), _HOST, _key())
-        assert stat.S_IMODE(kh.stat().st_mode) == 0o600
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            assert stat.S_IMODE(kh.stat().st_mode) == 0o600
         assert (tmp_path / "sub" / "known_hosts.lock").exists()
 
 

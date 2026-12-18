@@ -290,13 +290,13 @@ class WebhookSender:
                     logger.warning(
                         "webhook_send_exception",
                         webhook=self._config.webhooks[i].name,
-                        error=str(result),
+                        error_type=type(result).__name__,
                     )
-        except Exception:
+        except Exception as exc:
             logger.warning(
                 "webhook_send_unexpected_error",
                 schedule_name=schedule_name,
-                exc_info=True,
+                error_type=type(exc).__name__,
             )
 
     def _format_payload(self, webhook: WebhookConfig, payload: WebhookPayload) -> dict[str, Any]:
@@ -347,24 +347,26 @@ class WebhookSender:
                 )
                 return False
 
-            except _RETRYABLE_ERRORS:
+            except _RETRYABLE_ERRORS as exc:
+                # the error type only: a traceback buries the sync output, and with locals shown
+                # it can print the webhook URL (for Slack and Discord the URL is the secret)
                 logger.warning(
                     "webhook_transport_error",
                     webhook=webhook.name,
                     attempt=attempt + 1,
-                    exc_info=True,
+                    error_type=type(exc).__name__,
                 )
                 if attempt < _MAX_RETRIES - 1:
                     await asyncio.sleep(_RETRY_DELAYS[attempt])
                     continue
                 return False
 
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "webhook_send_error",
                     webhook=webhook.name,
                     attempt=attempt + 1,
-                    exc_info=True,
+                    error_type=type(exc).__name__,
                 )
                 return False
 

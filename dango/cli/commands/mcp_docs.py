@@ -15,8 +15,10 @@ from dango.cli.commands.mcp_helpers import (
     _connect_readonly_with_retry,
     _get_project_root,
     _git_warnings,
+    _safe_error,
 )
 from dango.cli.commands.mcp_server import mcp
+from dango.utils.duckdb_lock_text import describe_error
 
 # Copied verbatim from validate.py _check_description_completeness (a local tuple there).
 _TODO_PATTERNS = ("# TODO", "TODO:", "todo:", "Add description", "add description")
@@ -40,8 +42,8 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     import yaml
 
     try:
-        data = yaml.safe_load(path.read_text())
-    except (yaml.YAMLError, OSError):
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (yaml.YAMLError, OSError, UnicodeDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -210,6 +212,7 @@ def get_table_schema(table_name: str, schema: str | None = None) -> dict[str, An
             docs = _docs_for_relation(project_root, detected_schema, table_name)
         except Exception as e:  # noqa: BLE001 - e.g. duplicate model names; schema still useful
             docs_error = "; ".join(getattr(e, "errors", None) or [str(e)])
+            docs_error = _safe_error(docs_error)
         doc_cols = (docs or {}).get("columns", {})
         columns = [
             {
@@ -236,7 +239,7 @@ def get_table_schema(table_name: str, schema: str | None = None) -> dict[str, An
             )
         return response
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(describe_error(e, project_root))}
 
 
 @mcp.tool()
@@ -306,7 +309,7 @@ def get_source_docs(source_name: str) -> dict[str, Any]:
 
         cfg = ConfigLoader(project_root).load_sources_config()
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not load .dango/sources.yml: {e}"}
+        return {"error": f"Could not load .dango/sources.yml: {_safe_error(e)}"}
     source = cfg.get_source(source_name)
     if source is None:
         names = [s.name for s in cfg.sources]
@@ -357,8 +360,14 @@ def update_source_table_docs(
     Returns dict with: status ("updated"/"unchanged"), path; or error.
     """
     project_root = _get_project_root()
+    from dango.config.transaction import config_transaction
     from dango.transformation.model_common import ModelServiceError
-    from dango.transformation.model_docs import _load_yaml, _write_yaml, validate_column_entries
+    from dango.transformation.model_docs import (
+        _load_yaml,
+        _write_yaml,
+        merge_column_docs,
+        validate_column_entries,
+    )
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", source_name) or ".." in source_name:
         return {"error": f"Invalid source name '{source_name}'"}
@@ -369,46 +378,34 @@ def update_source_table_docs(
         return {
             "error": f"No docs file for source '{source_name}' (expected {path.name}). Sync it first."
         }
-    try:
-        validate_column_entries(columns, description)
-        data = _load_yaml(path)
-    except ModelServiceError as e:
-        return {"error": "; ".join(e.errors), "errors": list(e.errors)}
+    with config_transaction(project_root):  # read, change and write as one step
+        try:
+            validate_column_entries(columns, description)
+            data = _load_yaml(path)
+        except ModelServiceError as e:
+            return {"error": "; ".join(e.errors), "errors": list(e.errors)}
 
-    original = copy.deepcopy(data)
-    sources = data.get("sources")
-    tbls = [
-        t
-        for src in (sources if isinstance(sources, list) else [])
-        for t in ((src.get("tables") if isinstance(src, dict) else None) or [])
-        if isinstance(t, dict)
-    ]
-    names = [str(t.get("name")) for t in tbls]
-    entry = next((t for t in tbls if t.get("name") == table), None)
-    if entry is None:
-        return {"error": f"Table '{table}' not found in {path.name}." + _suggest(table, names)}
-    if description is not None:
-        entry["description"] = description
-    if columns:
-        existing = entry.get("columns")
-        existing = existing if isinstance(existing, list) else []
-        for col in columns:
-            target = next(
-                (c for c in existing if isinstance(c, dict) and c.get("name") == col["name"]), None
-            )
-            if target is None:
-                existing.append(dict(col))
-            else:
-                if "data_tests" in col or "tests" in col:  # dbt rejects both keys on one column
-                    target.pop("tests", None)
-                    target.pop("data_tests", None)
-                target.update(col)
-        entry["columns"] = existing
+        original = copy.deepcopy(data)
+        sources = data.get("sources")
+        tbls = [
+            t
+            for src in (sources if isinstance(sources, list) else [])
+            for t in ((src.get("tables") if isinstance(src, dict) else None) or [])
+            if isinstance(t, dict)
+        ]
+        names = [str(t.get("name")) for t in tbls]
+        entry = next((t for t in tbls if t.get("name") == table), None)
+        if entry is None:
+            return {"error": f"Table '{table}' not found in {path.name}." + _suggest(table, names)}
+        if description is not None:
+            entry["description"] = description
+        if columns:
+            merge_column_docs(entry, columns)
 
-    rel = str(path.relative_to(project_root))
-    if data == original:
-        return {"status": "unchanged", "path": rel}
-    _write_yaml(path, data)
+        rel = str(path.relative_to(project_root))
+        if data == original:
+            return {"status": "unchanged", "path": rel}
+        _write_yaml(path, data)
     result: dict[str, Any] = {"status": "updated", "path": rel}
     try:
         if warnings := _git_warnings(project_root):
@@ -488,7 +485,7 @@ def generate_docs() -> dict[str, Any]:
     try:
         success, output = generate_dbt_docs(project_root)
     except Exception as e:  # noqa: BLE001
-        return {"status": "failed", "output": f"{type(e).__name__}: {e}"}
+        return {"status": "failed", "output": f"{type(e).__name__}: {_safe_error(e)}"}
     finally:
         if lock._acquired:
             lock.release()

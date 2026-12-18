@@ -25,11 +25,23 @@
                 <a href="/login" class="text-sm text-dango-600 hover:text-dango-700">Go to login</a>
             </div>
             {% else %}
-            <!-- Valid invite — show password form -->
+            <!-- Valid invite (or a link whose token is after "#", checked first) — password form -->
             <div x-data="inviteForm()">
+                <div x-show="checking" class="text-center">
+                    <p class="text-sm text-gray-500">Checking your invite link...</p>
+                </div>
+
+                <div x-show="linkError" x-cloak class="text-center">
+                    <div class="mb-4 p-4 bg-red-50 border border-red-200 rounded-md">
+                        <p class="text-sm text-red-700" x-text="linkError"></p>
+                    </div>
+                    <a href="/login" class="text-sm text-dango-600 hover:text-dango-700">Go to login</a>
+                </div>
+
+                <div x-show="!checking && !linkError" {% if token is none %}x-cloak{% endif %}>
                 <div class="mb-4">
                     <label class="block text-sm font-medium text-gray-700 mb-1">Email</label>
-                    <input type="email" value="{{ email }}" readonly
+                    <input type="email" :value="email" readonly
                            class="w-full px-3 py-2 border border-gray-300 rounded-md bg-gray-50 text-gray-500">
                 </div>
 
@@ -67,6 +79,7 @@
                         <span x-show="loading" x-cloak>Setting password...</span>
                     </button>
                 </form>
+                </div>
             </div>
             {% endif %}
         </div>
@@ -83,7 +96,43 @@ function inviteForm() {
     return {
         password: '', confirmPassword: '',
         error: '', issues: [], loading: false,
+        // older /invite/<token> links: the server checked the token; newer links carry it after "#",
+        // which the browser never sends, so it is read here and checked with a POST
         token: {{ token | tojson }},
+        email: {{ email | tojson }},
+        checking: {{ (token is none) | tojson }},
+        linkError: '',
+        async init() {
+            if (this.token) return;
+            let fragment = '';
+            try {
+                fragment = decodeURIComponent(window.location.hash.slice(1));
+            } catch (e) {
+                fragment = '';
+            }
+            if (!fragment) {
+                this.linkError = 'This invite link is incomplete. Ask your admin for a new link.';
+                this.checking = false;
+                return;
+            }
+            try {
+                const res = await fetch('/api/auth/invite-info', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
+                    body: JSON.stringify({token: fragment})
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    this.token = fragment;
+                    this.email = data.email;
+                } else {
+                    this.linkError = data.message || 'This invite link cannot be used.';
+                }
+            } catch (e) {
+                this.linkError = 'Unable to connect to server';
+            }
+            this.checking = false;
+        },
         async submit() {
             this.error = '';
             this.issues = [];

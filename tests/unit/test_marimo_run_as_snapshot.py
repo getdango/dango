@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import stat
 from datetime import datetime
 from pathlib import Path
@@ -93,7 +94,8 @@ def test_non_isolated_snapshot_unchanged(tmp_path: Path) -> None:
     with patch(_ISO, return_value=False):
         path = snapshot.create_snapshot(tmp_path, "bob")
     assert path.parent == tmp_path / ".dango" / "snapshots"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600  # copy2 keeps the source mode
+    if os.name != "nt":  # Windows has no POSIX mode bits
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600  # copy2 keeps the source mode
 
 
 def test_two_isolated_snapshots_in_the_same_second_both_succeed(tmp_path: Path) -> None:

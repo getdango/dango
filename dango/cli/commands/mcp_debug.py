@@ -5,14 +5,16 @@ Read-only MCP debugging tools: project validation, logs, platform status, and wa
 
 from __future__ import annotations
 
+import errno
 import json
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root
+from dango.cli.commands.mcp_helpers import _get_project_root, _safe_error
 from dango.cli.commands.mcp_server import mcp
+from dango.utils.duckdb_lock_text import describe_error, is_duckdb_lock_error
 from dango.utils.redact import SECRET_KEY_RE, load_secret_values, redact_text
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -83,6 +85,38 @@ def _read_tail_lines(path: Path) -> list[str]:
     return lines
 
 
+# What msvcrt.locking raises for a byte another handle holds: EACCES, or EDEADLOCK (EDEADLK where
+# the platform has no EDEADLOCK name).
+_WINDOWS_LOCK_HELD_ERRNOS = frozenset({errno.EACCES, getattr(errno, "EDEADLOCK", errno.EDEADLK)})
+
+
+def _probe_windows_lock(lock_path: Path) -> bool | None:
+    """Whether another handle holds the dbt lock on Windows; None when the probe cannot tell.
+
+    Takes the same one-byte msvcrt lock as DbtLock, without blocking, and gives it back at once.
+    Never creates, truncates or unlinks the file.
+    """
+    if sys.platform != "win32":
+        return None
+    if not lock_path.exists():
+        return False
+    import msvcrt
+
+    try:
+        with open(lock_path, "rb") as f:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                return True if exc.errno in _WINDOWS_LOCK_HELD_ERRNOS else None
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass  # closing the handle below releases the byte as well
+            return False
+    except OSError:
+        return None
+
+
 def _lock_status(project_root: Path) -> dict[str, Any]:
     """Probe the dbt lock without ever creating, truncating or unlinking it."""
     state_dir = project_root / ".dango" / "state"
@@ -90,17 +124,24 @@ def _lock_status(project_root: Path) -> dict[str, Any]:
     info_path = state_dir / "dbt.lock.json"
     info: dict[str, Any] | None = None
     try:
-        info = json.loads(info_path.read_text()) if info_path.exists() else None
+        info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else None
     except (OSError, ValueError):
         info = None
     if sys.platform == "win32":
-        return {"held": None, "holder": None, "last_holder": info}
+        win_held = _probe_windows_lock(lock_path)
+        if win_held is None:
+            return {"held": None, "holder": None, "last_holder": info}
+        return {
+            "held": win_held,
+            "holder": info if win_held else None,
+            "last_holder": None if win_held else info,
+        }
     held = False
     if lock_path.exists():
         import fcntl
 
         try:
-            with open(lock_path) as f:
+            with open(lock_path, encoding="utf-8") as f:
                 try:
                     fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -146,7 +187,7 @@ def validate_project(
             "checks": _redact_obj(checks),
         }
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Validation failed: {e}"}
+        return {"error": f"Validation failed: {_safe_error(e)}"}
 
 
 @mcp.tool()
@@ -224,7 +265,7 @@ def get_logs(
             truncated = True
         return {"log": log, "path": str(rel), "entries": entries, "truncated": truncated}
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not read logs: {e}"}
+        return {"error": f"Could not read logs: {_safe_error(e)}"}
 
 
 @mcp.tool()
@@ -268,14 +309,16 @@ def get_platform_status() -> dict[str, Any]:
             },
         }
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not get platform status: {e}"}
+        return {"error": f"Could not get platform status: {_safe_error(e)}"}
 
 
 _BUSY = "Warehouse is busy (a sync or dbt build is writing); retry shortly"
 
 
 def _warehouse_error(e: Exception) -> dict[str, Any]:
-    text = str(e)
+    if is_duckdb_lock_error(e):
+        return {"error": _safe_error(describe_error(e))}
+    text = _safe_error(e)
     if "lock" in text.lower() or "already open" in text.lower():
         return {"error": _BUSY}
     return {"error": text}
@@ -303,4 +346,4 @@ def get_warehouse_health() -> dict[str, Any]:
             "health": json.loads(json.dumps(health, default=str)),
         }
     except Exception as e:  # noqa: BLE001
-        return {"error": f"Could not check warehouse health: {e}"}
+        return {"error": f"Could not check warehouse health: {_safe_error(e)}"}

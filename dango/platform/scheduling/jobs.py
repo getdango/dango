@@ -292,12 +292,16 @@ def _check_freshness(
 
 _PENDING_DBT_FILE = ".dango/state/pending_dbt_sources.json"
 
+#: Seconds the coalesced dbt run waits for the DuckDB writer lock (the wait each scheduled
+#: source sync uses for its load).
+_DBT_LOCK_WAIT_SECONDS = 300
+
 
 def _add_pending_dbt_source(project_root: Path, source_name: str) -> None:
     """Atomically add a source to the pending dbt list."""
     path = project_root / _PENDING_DBT_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+") as f:
+    with open(path, "a+", encoding="utf-8", newline="\n") as f:
         if sys.platform == "win32":
             f.seek(0)
             msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
@@ -320,7 +324,7 @@ def _consume_pending_dbt_sources(project_root: Path) -> list[str]:
     path = project_root / _PENDING_DBT_FILE
     if not path.exists():
         return []
-    with open(path, "r+") as f:
+    with open(path, "r+", encoding="utf-8", newline="\n") as f:
         if sys.platform == "win32":
             msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
         else:
@@ -335,6 +339,38 @@ def _consume_pending_dbt_sources(project_root: Path) -> list[str]:
     return list(data)
 
 
+def _restore_pending_dbt_sources(project_root: Path, sources: list[str]) -> None:
+    """Put consumed sources back, ahead of any added meanwhile (de-duplicated).
+
+    Same file and lock as ``_add_pending_dbt_source`` / ``_consume_pending_dbt_sources``.
+    """
+    path = project_root / _PENDING_DBT_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8", newline="\n") as f:
+        if sys.platform == "win32":
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        try:
+            current = json.load(f)
+        except (json.JSONDecodeError, ValueError):
+            current = []
+        merged = list(dict.fromkeys([*sources, *current]))
+        f.seek(0)
+        f.truncate()
+        json.dump(merged, f)
+
+
+def _put_back_pending_dbt_sources(project_root: Path, sources: list[str]) -> None:
+    """Restore consumed sources; a failure here is logged and never replaces the run's outcome."""
+    try:
+        _restore_pending_dbt_sources(project_root, sources)
+    except Exception:
+        logger.warning("pending_dbt_sources_restore_failed", sources=sources, exc_info=True)
+
+
 def _get_coalesce_seconds(project_root: Path) -> int:
     """Read dbt_coalesce_seconds from config."""
     try:
@@ -346,8 +382,38 @@ def _get_coalesce_seconds(project_root: Path) -> int:
         return 10
 
 
+def _run_dbt_under_lock(project_root: Path, select_criteria: str) -> tuple[bool, str]:
+    """Run dbt for ``select_criteria`` holding the dbt lock, Metabase stopped around the write.
+
+    Raises ``DbtLockError`` if the lock is not free within ``_DBT_LOCK_WAIT_SECONDS``.
+    """
+    from dango.platform.common.metabase_lifecycle import (
+        start_metabase_after_writes,
+        stop_metabase_for_writes,
+    )
+    from dango.transformation import run_dbt_models
+    from dango.utils.dbt_lock import DbtLock
+
+    metabase_was_stopped = stop_metabase_for_writes(project_root)
+    try:
+        lock = DbtLock(project_root, source="scheduler", operation="coalesced dbt run")
+        try:
+            lock.acquire(timeout=_DBT_LOCK_WAIT_SECONDS)
+            return run_dbt_models(project_root, select=select_criteria)
+        finally:
+            lock.release()
+    finally:
+        if metabase_was_stopped:
+            start_metabase_after_writes(project_root)
+
+
 def _run_coalesced_dbt(project_root: Path) -> bool:
     """Run dbt for all pending sources, plus dbt docs and Metabase refresh.
+
+    dbt runs under the dbt lock. The pending sources are consumed up front; if dbt never got to
+    run (lock timeout, exception) they are put back for the next run. A dbt run that completed,
+    even with a failure, is not repeated: the failure is logged, and the failed source is queued
+    again by its own next sync (restoring it would fail every later run for unrelated sources).
 
     Returns True if dbt succeeded (or no pending sources), False on failure.
     """
@@ -359,7 +425,17 @@ def _run_coalesced_dbt(project_root: Path) -> bool:
     if not pending:
         return True
 
-    from dango.transformation import generate_dbt_docs, run_dbt_models
+    # Loaded data the models do not show yet. Marked before dbt starts: a process killed from
+    # here on has already consumed the list, and the marks are what is left of it.
+    try:
+        from dango.utils.dbt_status import mark_source_models_stale
+
+        mark_source_models_stale(project_root, pending)
+    except Exception:
+        logger.debug("mark_stale_before_coalesced_dbt", exc_info=True)
+
+    from dango.exceptions import DbtLockError
+    from dango.transformation.docs_locked import generate_dbt_docs_locked
     from dango.utils.activity_log import log_activity as log_activity_fn
 
     select_criteria = " ".join(f"source:{s}+" for s in pending)
@@ -370,7 +446,22 @@ def _run_coalesced_dbt(project_root: Path) -> bool:
         f"dbt:{select_criteria}",
         f"Coalesced dbt starting for sources: {', '.join(pending)}",
     )
-    dbt_success, _dbt_output = run_dbt_models(project_root, select=select_criteria)
+    try:
+        dbt_success, dbt_output = _run_dbt_under_lock(project_root, select_criteria)
+    except DbtLockError as exc:
+        reason = str(exc).splitlines()[0] if str(exc) else "dbt lock unavailable"
+        log_activity_fn(
+            project_root,
+            "error",
+            f"dbt:{select_criteria}",
+            f"Coalesced dbt failed for sources: {', '.join(pending)}. {reason}",
+        )
+        logger.error("coalesced_dbt_lock_timeout", sources=pending, select=select_criteria)
+        _put_back_pending_dbt_sources(project_root, pending)
+        return False
+    except BaseException:
+        _put_back_pending_dbt_sources(project_root, pending)
+        raise
 
     if dbt_success:
         log_activity_fn(
@@ -380,7 +471,7 @@ def _run_coalesced_dbt(project_root: Path) -> bool:
             f"Coalesced dbt completed for sources: {', '.join(pending)}",
         )
         # Generate docs and refresh Metabase (mirrors run_sync post-dbt steps)
-        generate_dbt_docs(project_root)
+        generate_dbt_docs_locked(project_root, source="scheduler")
         try:
             from dango.visualization.metabase import (
                 refresh_metabase_connection,
@@ -393,13 +484,18 @@ def _run_coalesced_dbt(project_root: Path) -> bool:
         except Exception:
             logger.warning("metabase_refresh_after_coalesced_dbt_failed", exc_info=True)
     else:
+        from dango.transformation.failure_report import reason_line
+
+        reason = reason_line(project_root, dbt_output)
         log_activity_fn(
             project_root,
             "error",
             f"dbt:{select_criteria}",
-            f"Coalesced dbt failed for sources: {', '.join(pending)}",
+            f"Coalesced dbt failed for sources: {', '.join(pending)}. {reason}",
         )
-        logger.error("coalesced_dbt_run_failed", sources=pending, select=select_criteria)
+        logger.error(
+            "coalesced_dbt_run_failed", sources=pending, select=select_criteria, reason=reason
+        )
 
     return dbt_success
 
@@ -413,8 +509,9 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
     """Run a scheduled data sync for the given sources.
 
     Called by APScheduler from a thread-pool executor.  When the scheduler
-    service is available, delegates to ``run_with_resilience`` for retry,
-    timeout, and cancellation support.
+    service is available, delegates to ``run_with_resilience`` for retry and
+    cancellation support. The time limit (``_timeout_minutes``) is enforced by the
+    job itself (``sync_deadline``), never by an exception injected into this thread.
 
     Sources are synced individually with cancellation checks between each source.
     dbt is coalesced after all sources complete.
@@ -428,8 +525,7 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
         from dango.platform.scheduling.resilience import ResilienceConfig, run_with_resilience
 
         job_id = f"schedule:{schedule_name}"
-        timeout = kwargs.pop("_timeout_minutes", None)
-        cfg = ResilienceConfig(timeout_minutes=timeout if timeout is not None else 60)
+        cfg = ResilienceConfig(timeout_minutes=_schedule_limit_minutes(kwargs))
 
         run_with_resilience(
             _run_scheduled_sync_impl,
@@ -438,6 +534,7 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
             scheduler_service=_scheduler_service,
             job_id=job_id,
             resilience=cfg,
+            inject_timeout=False,
             **kwargs,
         )
         return
@@ -445,14 +542,31 @@ def run_scheduled_sync(schedule_name: str, sources: list[str], **kwargs: Any) ->
     return _run_scheduled_sync_impl(schedule_name, sources, **kwargs)
 
 
+def _schedule_limit_minutes(kwargs: dict[str, Any]) -> int:
+    """The schedule's ``timeout_minutes`` (stored in the job's kwargs), else the default."""
+    from dango.platform.sync_deadline import DEFAULT_SCHEDULE_LIMIT_MINUTES
+
+    value = kwargs.get("_timeout_minutes")
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return DEFAULT_SCHEDULE_LIMIT_MINUTES
+
+
 def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: Any) -> None:
     """Implementation of ``run_scheduled_sync`` — extracted so the resilience
     wrapper can re-invoke on retry without re-entering the outer dispatch.
+
+    The job's deadline is its start plus the schedule's limit: each source sync is polled
+    with the time left and, past it, stopped with everything it started
+    (``sync_deadline.finish_timed_out``); no source starts after it. The job is then recorded
+    as timed out. The sync subprocesses write no execution row: the job's row is the only one.
     """
     project_root = Path(kwargs.get("project_root", "."))
     full_refresh = bool(kwargs.get("full_refresh", False))
     skip_dbt = bool(kwargs.get("skip_dbt", False))
     t0 = time.monotonic()
+    limit_minutes = _schedule_limit_minutes(kwargs)
+    deadline = t0 + limit_minutes * 60
 
     from dango.exceptions import JobCancelledError, JobTimeoutError
     from dango.platform.notifications.webhook import (
@@ -460,17 +574,22 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
         WebhookSender,
         load_notification_config,
     )
+    from dango.platform.sync_deadline import finish_timed_out, schedule_limit_message
     from dango.platform.sync_process import (
         cleanup_sync_status,
         launch_sync_subprocess,
         poll_sync_status_blocking,
     )
+    from dango.platform.sync_stop import stop_sync_process
+    from dango.transformation.failure_report import exception_line
     from dango.utils.activity_log import log_activity
 
     sender = WebhookSender(load_notification_config(project_root))
+    limit_text = schedule_limit_message(limit_minutes)
     source_names = list(sources)
 
     record_id: int | None = None
+    sync_id: str | None = None
 
     try:
         resolved = _resolve_sources(project_root, source_names)
@@ -515,25 +634,48 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
         for src in resolved:
             if _scheduler_service is not None and _scheduler_service.is_cancelled(job_id):
                 raise JobCancelledError(f"Sync cancelled between sources for {schedule_name}")
+            time_left = deadline - time.monotonic()
+            if time_left <= 0:
+                raise JobTimeoutError(limit_text)
 
+            started_at = datetime.now(tz=timezone.utc)
             process, sync_id, log_path = launch_sync_subprocess(
                 project_root,
                 sources=[src.name],
                 full_refresh=full_refresh,
                 skip_dbt=True,
                 source_label="scheduler",
-                max_lock_wait=300,
+                max_lock_wait=_DBT_LOCK_WAIT_SECONDS,
+                record_execution=False,
             )
 
-            success, _result = poll_sync_status_blocking(
-                project_root,
-                process,
-                source_name=src.name,
-                sync_id=sync_id,
-                broadcast_fn=_broadcast,
-                log_path=log_path,
-                sources=[src.name],
-            )
+            success, _result = False, None
+            try:
+                success, _result = poll_sync_status_blocking(
+                    project_root,
+                    process,
+                    source_name=src.name,
+                    sync_id=sync_id,
+                    broadcast_fn=_broadcast,
+                    log_path=log_path,
+                    sources=[src.name],
+                    max_poll_time=time_left,
+                    timeout_message=limit_text,
+                )
+            finally:
+                # A sync that did not complete (limit, cancel, error, failure) must have
+                # ended before the job goes on or records its own outcome
+                if not success:
+                    if _result is not None and _result.get("timed_out"):
+                        finish_timed_out(
+                            project_root, process, sync_id, [src.name], limit_text, started_at
+                        )
+                    else:
+                        stop_sync_process(
+                            project_root, process, sync_id, reported=_result is not None
+                        )
+            if _result is not None and _result.get("timed_out"):
+                raise JobTimeoutError(limit_text)
 
             if not success:
                 error_msg = (
@@ -576,12 +718,15 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
             # Mark downstream dbt models as stale
             try:
                 from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+                from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE
                 from dango.utils.dbt_status import mark_source_models_stale
 
+                # these failures changed nothing: the models are not stale because of them
+                untouched = (EMPTY_REPLACE_PROTECTION_ERROR_TYPE, ALREADY_RUNNING_ERROR_TYPE)
                 stale_candidates = [
                     n
                     for n in failed_source_errors
-                    if failed_source_error_types.get(n) != EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+                    if failed_source_error_types.get(n) not in untouched
                 ]
                 mark_source_models_stale(project_root, stale_candidates)
             except Exception:  # noqa: BLE001
@@ -623,12 +768,15 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
             # Mark downstream dbt models as stale for failed sources
             try:
                 from dango.ingestion.dlt_runner import EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+                from dango.ingestion.source_lock import ALREADY_RUNNING_ERROR_TYPE
                 from dango.utils.dbt_status import mark_source_models_stale
 
+                # these failures changed nothing: the models are not stale because of them
+                untouched = (EMPTY_REPLACE_PROTECTION_ERROR_TYPE, ALREADY_RUNNING_ERROR_TYPE)
                 stale_candidates = [
                     n
                     for n in failed_source_errors
-                    if failed_source_error_types.get(n) != EMPTY_REPLACE_PROTECTION_ERROR_TYPE
+                    if failed_source_error_types.get(n) not in untouched
                 ]
                 mark_source_models_stale(project_root, stale_candidates)
             except Exception:  # noqa: BLE001
@@ -722,7 +870,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
                 project_root,
                 "success",
                 f"schedule:{schedule_name}",
-                f"Completed: {total_rows} rows ({round(elapsed, 1)}s)",
+                f"Completed: {total_rows} rows in the tables this sync loaded ({round(elapsed, 1)}s)",
             )
             _try_finish_record(project_root, schedule_name, record_id, "record_completion")
             _log_execution_event(
@@ -783,6 +931,14 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
             duration_seconds=elapsed,
         )
 
+    except (KeyboardInterrupt, SystemExit):
+        # A stop signal passes the handlers above: close what this run opened, then let it go on
+        log_activity(project_root, "warning", f"schedule:{schedule_name}", "Sync stopped")
+        _try_finish_record(project_root, schedule_name, record_id, "record_cancellation")
+        if sync_id is not None:
+            cleanup_sync_status(project_root, sync_id=sync_id)
+        raise
+
     except JobCancelledError:
         elapsed = time.monotonic() - t0
         log_activity(project_root, "warning", f"schedule:{schedule_name}", "Sync cancelled")
@@ -815,7 +971,7 @@ def _run_scheduled_sync_impl(schedule_name: str, sources: list[str], **kwargs: A
 
     except Exception as exc:  # noqa: BLE001
         elapsed = time.monotonic() - t0
-        error_msg = str(exc)
+        error_msg = exception_line(project_root, exc)  # redacted, one line, bounded
         log_activity(
             project_root, "error", f"schedule:{schedule_name}", f"Sync failed: {error_msg}"
         )
@@ -910,6 +1066,7 @@ def _run_scheduled_dbt_impl(
         WebhookSender,
         load_notification_config,
     )
+    from dango.transformation.failure_report import exception_line, reason_line
     from dango.utils.activity_log import log_activity
     from dango.utils.dbt_lock import DbtLock
 
@@ -1017,27 +1174,29 @@ def _run_scheduled_dbt_impl(
                 dashboard_url=dbt_dashboard_url,
             )
         else:
+            # every sink gets the one redacted, bounded reason line, never dbt's raw output
+            reason = reason_line(project_root, output)
             log_activity(
                 project_root,
                 "error",
                 dbt_label,
-                f"Scheduled dbt failed: {output}",
+                f"Scheduled dbt failed: {reason}",
             )
             _try_finish_record(
-                project_root, schedule_name, record_id, "record_failure", error=output
+                project_root, schedule_name, record_id, "record_failure", error=reason
             )
             _log_execution_event(
                 schedule_name=schedule_name,
                 job_type="dbt",
                 status="failed",
                 duration_seconds=elapsed,
-                error=output,
+                error=reason,
             )
             _broadcast(
                 {
                     "event": "dbt_failed",
                     "schedule": schedule_name,
-                    "error": output,
+                    "error": reason,
                     "timestamp": _ts(),
                 }
             )
@@ -1045,7 +1204,7 @@ def _run_scheduled_dbt_impl(
                 sender,
                 event_type=EventType.SYNC_FAILED,
                 schedule_name=schedule_name,
-                error=output,
+                error=reason,
                 duration_seconds=elapsed,
             )
 
@@ -1097,7 +1256,7 @@ def _run_scheduled_dbt_impl(
 
     except Exception as exc:  # noqa: BLE001
         elapsed = time.monotonic() - t0
-        error_msg = str(exc)
+        error_msg = exception_line(project_root, exc)  # redacted, one line, bounded
         log_activity(project_root, "error", dbt_label, f"Scheduled dbt failed: {error_msg}")
         logger.error(
             "scheduled_dbt_failed",
@@ -1168,8 +1327,12 @@ def _write_script_logs(
         if len(stderr_str) > _MAX:
             stderr_str = stderr_str[:_MAX] + "\n\n[TRUNCATED at 1MB]"
 
-        (log_dir / "stdout.txt").write_text(stdout_str, encoding="utf-8", errors="replace")
-        (log_dir / "stderr.txt").write_text(stderr_str, encoding="utf-8", errors="replace")
+        (log_dir / "stdout.txt").write_text(
+            stdout_str, encoding="utf-8", errors="replace", newline="\n"
+        )
+        (log_dir / "stderr.txt").write_text(
+            stderr_str, encoding="utf-8", errors="replace", newline="\n"
+        )
 
         meta: dict[str, Any] = {
             "run_id": run_id,
@@ -1183,14 +1346,14 @@ def _write_script_logs(
             "error": error,
             **({"unisolated": True} if unisolated else {}),
         }
-        (log_dir / "meta.json").write_text(_json.dumps(meta))
+        (log_dir / "meta.json").write_text(_json.dumps(meta), encoding="utf-8", newline="\n")
 
         # Also append to .jsonl history so the scripts UI can show last_run.
         # Path mirrors _get_history_file() in dango.web.routes.scripts_helpers —
         # do not import from web routes to keep platform layer independent.
         safe_name = script_path.replace("/", "__").replace("\\", "__")
         history_file = project_root / ".dango" / "logs" / "scripts" / f"{safe_name}.jsonl"
-        with open(history_file, "a", encoding="utf-8") as _fh:
+        with open(history_file, "a", encoding="utf-8", newline="\n") as _fh:
             _fh.write(_json.dumps(meta) + "\n")
     except Exception:  # noqa: BLE001
         logger.debug("script_log_write_failed", script=script_path, exc_info=True)
@@ -1278,7 +1441,7 @@ def run_scheduled_script(
         script_full = (scripts_dir / script_path).resolve()
 
         # Belt-and-suspenders path traversal check
-        if not str(script_full).startswith(str(scripts_dir)):
+        if not script_full.is_relative_to(scripts_dir):
             elapsed = time.monotonic() - t0
             logger.warning(
                 "script_path_invalid",

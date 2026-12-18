@@ -93,13 +93,19 @@ def _run(fn: Any) -> dict[str, Any] | list[Any]:
 @mcp.tool()
 def remote_status() -> dict[str, Any]:
     """Show the deployed server's health: resources, services, DuckDB size, versions,
-    last syncs, last deployment and backup (read-only, over SSH)."""
+    last deployment and backup (read-only, over SSH). ``restore_unfinished``
+    is set when a server restore did not finish (syncs there are refused until one does)."""
 
     def go(ssh: Any, cfg: Any, _root: Path) -> dict[str, Any]:
         """Operation body run over the connected SSH session."""
+        from dango.platform.cloud.backup import PROJECT_DIR
+        from dango.platform.cloud.restore_pipeline_state import server_restore_notice
         from dango.platform.cloud.server_status import collect_server_status
 
         status = _json_safe(dataclasses.asdict(collect_server_status(ssh, cfg)))
+        notice = server_restore_notice(ssh, PROJECT_DIR)
+        if notice:
+            status["restore_unfinished"] = _safe(notice)
         return _redact_obj(status)  # type: ignore[no-any-return]
 
     return _run(go)  # type: ignore[return-value]
@@ -284,9 +290,14 @@ def remote_sync(
 
     The server runs the config it was last pushed: sources or changes not yet pushed
     (remote_push) are not on the server. source_name must exist in the local sources.yml.
-    backfill: e.g. "7d", "2w", "1m". wait=True blocks until the sync finishes (up to 1 hour,
-    which can exceed the MCP client's own timeout; the sync keeps running on the server);
+    backfill: e.g. "7d", "2w", "1m". wait=True blocks until the sync finishes (the server stops
+    it at 60 minutes; that can exceed the MCP client's own timeout, and the sync keeps running
+    on the server until it ends or reaches that limit);
     wait=False starts it in the background and returns immediately.
+
+    With wait=True, status "success" or "failed" is the server's own result. Status
+    "unknown" means no result was received: the sync may have completed, failed or still be
+    running, so check the server before running it again.
     """
     try:
         from dango.cli.commands.mcp_governance import _check_source
@@ -310,8 +321,16 @@ def remote_sync(
 
     def go(ssh: Any, _cfg: Any, _root: Path) -> dict[str, Any]:
         """Operation body run over the connected SSH session."""
-        from dango.cli.commands.remote_mgmt import _VENV_PYTHON
-        from dango.cli.commands.remote_sync import _PROJECT_ROOT, SERVICE_ENV
+        from dango.cli.commands.remote_sync import (
+            _PROJECT_ROOT,
+            OUTCOME_UNKNOWN,
+            killed_on_server,
+            read_sync_result,
+            server_sync_command,
+            stopped_at_server_limit,
+        )
+        from dango.exceptions import CloudSSHError
+        from dango.platform.sync_deadline import client_wait_seconds
 
         payload: dict[str, object] = {
             "sources": [source_name],
@@ -320,11 +339,7 @@ def remote_sync(
         }
         if backfill_days is not None:
             payload["backfill_days"] = backfill_days
-        sudo_cmd = (
-            f"runuser -u dango -- {SERVICE_ENV}"
-            f" {_VENV_PYTHON} -m dango.platform.scheduling.sync_trigger"
-            f" {shlex.quote(json.dumps(payload))}"
-        )
+        sudo_cmd = server_sync_command(payload)
         cmd = f"cd / && {sudo_cmd}"
         if not wait:
             from dango.platform.cloud.remote_launch import build_background_launch
@@ -334,14 +349,33 @@ def remote_sync(
             if not res.success:
                 return {"status": "failed", "error": _safe(res.stderr or "Could not start sync")}
             return {"status": "started", "source": source_name}
-        res = ssh.exec_command(cmd, timeout=3600, check=False)
-        if res.success and res.stdout:
-            try:
-                data = json.loads(res.stdout.strip())
-            except ValueError:
-                return {"status": "unknown", "output": _safe(res.stdout)}
-            return _json_safe(data) if isinstance(data, dict) else {"status": "unknown"}
-        return {"status": "failed", "error": _safe(res.stderr or "No output")}
+        unknown = {"status": "unknown", "message": f"Sync {OUTCOME_UNKNOWN}"}
+        try:
+            res = ssh.exec_command(cmd, timeout=client_wait_seconds(), check=False)
+        except CloudSSHError as e:
+            return {**unknown, "error": f"SSH command failed: {_safe(str(e))}"}
+        stdout = (res.stdout or "").strip()
+        data, output = read_sync_result(stdout) if res.success else (None, stdout)
+        limit = None if res.success else stopped_at_server_limit(res.exit_code)
+        if limit is not None:
+            output = read_sync_result(stdout)[1]  # without the server's raw result line
+            stopped = {"status": "failed", "error": limit}
+            return {**stopped, "output": _safe(output)} if output else stopped
+        killed = None if res.success else killed_on_server(res.exit_code)
+        if killed is not None:
+            unknown["message"] = f"{unknown['message']} {killed}"
+        if data is not None:
+            if "error" in data:
+                data["error"] = _safe(str(data["error"]))
+            return data
+        if 0 < res.exit_code < 128 and not output:
+            # The command ended with an error before the sync printed anything: it did not run.
+            return {"status": "failed", "error": _safe(res.stderr or "No output")}
+        if output:
+            unknown["output"] = _safe(output)
+        if res.stderr:
+            unknown["error"] = _safe(res.stderr)
+        return unknown
 
     return _run(go)  # type: ignore[return-value]
 
@@ -395,6 +429,9 @@ def remote_push(dry_run: bool = True, confirm: bool = False) -> dict[str, Any]:
             )
         }
     try:
+        from dango.platform.cloud.rsync_transport import require_push_supported
+
+        require_push_supported()  # native Windows: refuse before anything is read or sent
         project_root = _get_project_root()
         cloud_cfg = _cloud(project_root)
         if cloud_cfg is None:
@@ -442,8 +479,10 @@ def remote_push(dry_run: bool = True, confirm: bool = False) -> dict[str, Any]:
                 git_info=git_info if git_info.is_git_repo else None,
             )
         except Exception as e:  # noqa: BLE001
+            from dango.platform.cloud.deployer import DeployLockHeldError
+
             msg = f"Push failed: {_safe(str(e))}"
-            if not dry_run:
+            if not dry_run and not isinstance(e, DeployLockHeldError):  # nothing was changed
                 msg += (
                     " A pre-deploy backup may have been created; rollback is CLI-only "
                     "(`dango remote rollback`)."

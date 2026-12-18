@@ -15,8 +15,17 @@ from typing import Any
 import requests
 import yaml
 
-from dango.security.metabase_config import load_metabase_admin_credentials, write_metabase_metadata
-from dango.security.metabase_credentials import MetabaseCredentialStore
+from dango.security.metabase_config import (
+    load_metabase_admin_credentials,
+    update_metabase_metadata,
+    write_metabase_metadata,
+)
+from dango.security.metabase_credentials import (
+    MetabaseCredentialStore,
+    MetabaseCredentialStoreError,
+)
+from dango.utils.atomic_files import write_text_atomic
+from dango.utils.docker_hints import DOCKER_UNAVAILABLE_ERROR
 from dango.visualization.metabase_connection_lock import apply_lock_catchup, locked_duckdb_details
 
 logger = logging.getLogger(__name__)
@@ -107,31 +116,36 @@ DASHBOARD_QUERIES = {
         "visualization": "table",
     },
     "row_counts_trend": {
-        "name": "Row Counts Over Time",
-        "description": "Track data growth across all sources",
+        "name": "Rows in Synced Tables by Day",
+        "description": (
+            "Size of the tables loaded that day, not rows added: each source's largest "
+            "successful sync, summed across sources. 0 means no successful sync loaded rows."
+        ),
         "sql": """
-        -- Cumulative (not per-day) total: sync_history.rows_processed is the
-        -- count processed *in that sync* (often an incremental delta), not a
-        -- running warehouse total, so a running SUM approximates overall
-        -- data growth over the window — matching the "Row Counts Over Time"
-        -- / area-chart intent better than a per-day bar would.
+        -- sync_history.rows_processed is the number of rows held in the tables a sync
+        -- loaded, not the rows that sync added. It must not be summed over syncs or
+        -- over days: take the largest value per source per day, then add the sources.
         WITH dates AS (
             SELECT date_trunc('day', CURRENT_DATE - INTERVAL (n) DAY) as date
             FROM generate_series(0, 29) as t(n)
         ),
-        daily_rows AS (
+        source_days AS (
             SELECT
                 date_trunc('day', sync_timestamp) as date,
-                SUM(rows_processed) as rows_that_day
+                source_name,
+                MAX(rows_processed) as source_rows
             FROM _dango_meta.sync_history
             WHERE status = 'success'
+            GROUP BY 1, 2
+        ),
+        daily_rows AS (
+            SELECT date, SUM(source_rows) as rows_that_day
+            FROM source_days
             GROUP BY 1
         )
         SELECT
             d.date::DATE as date,
-            SUM(COALESCE(dr.rows_that_day, 0)) OVER (
-                ORDER BY d.date ROWS UNBOUNDED PRECEDING
-            ) as total_rows
+            COALESCE(dr.rows_that_day, 0) as rows_in_synced_tables
         FROM dates d
         LEFT JOIN daily_rows dr ON dr.date = d.date
         ORDER BY d.date
@@ -475,7 +489,7 @@ def _apply_metabase_site_url_catchup(
     if not creds_file.exists():
         return
     try:
-        with open(creds_file) as f:
+        with open(creds_file, encoding="utf-8") as f:
             creds = yaml.safe_load(f) or {}
         if creds.get("site_url_set"):
             return
@@ -499,8 +513,8 @@ def _apply_metabase_site_url_catchup(
         )
         if applied:
             creds["site_url_set"] = True
-            with open(creds_file, "w") as f:
-                yaml.safe_dump(creds, f, default_flow_style=False)
+            # Atomic (temporary file, then replace): a cut-off write must not leave an empty file
+            update_metabase_metadata(project_root, creds)
     except Exception as e:  # noqa: BLE001
         logger.debug(f"metabase_site_url_catchup_failed: {e}")
 
@@ -565,6 +579,8 @@ def _wait_for_metabase_log_ready(
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    encoding="utf-8",
+                    errors="replace",
                 )
             if "Metabase Initialization COMPLETE" in result.stdout:
                 return True
@@ -1194,7 +1210,20 @@ def setup_metabase(
             else:
                 # Retain the existing initialized-volume/reset behavior when
                 # there is no protected recovery candidate.
-                print("  ⚠ Metabase already initialized, using default credentials")
+                #
+                # A first setup that stopped after the verified password became active but
+                # before metabase.yml was written has no candidate left, only the active
+                # credential. Try that one (a freshly generated password cannot be the
+                # administrator's): the rest of setup then finishes the interrupted save.
+                try:
+                    saved_password = credential_store.load()
+                except (MetabaseCredentialStoreError, OSError):  # unreadable store: old path
+                    saved_password = None
+                if isinstance(saved_password, str) and saved_password:
+                    admin_password = saved_password
+                    print("  ⚠ Metabase already initialized, trying the saved admin credential")
+                else:
+                    print("  ⚠ Metabase already initialized, using default credentials")
 
                 # Try to login with default credentials to verify they work
                 try:
@@ -1206,7 +1235,11 @@ def setup_metabase(
 
                     if login_response.status_code == 200:
                         session_token = login_response.json().get("id")
-                        print("  ✓ Login successful with default credentials")
+                        print(
+                            "  ✓ Signed in to the existing Metabase with the saved admin credential"
+                            if admin_password == saved_password
+                            else "  ✓ Login successful with default credentials"
+                        )
 
                         summary["admin_created"] = True  # Already existed
 
@@ -1641,7 +1674,7 @@ def sync_metabase_schema(
 
     try:
         # Load credentials
-        with open(credentials_file) as f:
+        with open(credentials_file, encoding="utf-8") as f:
             credentials = yaml.safe_load(f)
 
         metabase_url = metabase_url or credentials.get("metabase_url", "http://localhost:3000")
@@ -1897,7 +1930,7 @@ def set_metabase_telemetry(
         raise click.ClickException("Metabase not configured. Run dango start first.")
 
     try:
-        with open(credentials_file) as f:
+        with open(credentials_file, encoding="utf-8") as f:
             credentials = yaml.safe_load(f) or {}
 
         admin_credentials = load_metabase_admin_credentials(project_root)
@@ -1950,7 +1983,7 @@ def set_metabase_telemetry(
         try:
             state_file = project_root / ".dango" / "metabase_telemetry_state"
             state_file.parent.mkdir(parents=True, exist_ok=True)
-            state_file.write_text("true" if enabled else "false")
+            write_text_atomic(state_file, "true" if enabled else "false")
         except Exception:
             logger.warning(
                 "Metabase telemetry set to %s via API, but failed to write "
@@ -1980,7 +2013,7 @@ def get_metabase_telemetry_intent(project_root: Path) -> bool:
     """True only if telemetry consent recorded an explicit "yes" for Metabase."""
     state_file = project_root / ".dango" / "metabase_telemetry_state"
     try:
-        return state_file.read_text().strip() == "true"
+        return state_file.read_text(encoding="utf-8").strip() == "true"
     except OSError:
         return False
 
@@ -2005,7 +2038,7 @@ def get_metabase_telemetry_state(project_root: Path | None) -> bool:
     state_file = project_root / ".dango" / "metabase_telemetry_state"
     if not state_file.exists():
         return True
-    return state_file.read_text().strip() == "true"
+    return state_file.read_text(encoding="utf-8").strip() == "true"
 
 
 def refresh_metabase_connection(
@@ -2050,7 +2083,7 @@ def refresh_metabase_connection(
             metabase_url = "http://localhost:3000"
             try:
                 creds_file = project_root / ".dango" / "metabase.yml"
-                with open(creds_file) as f:
+                with open(creds_file, encoding="utf-8") as f:
                     _creds = yaml.safe_load(f) or {}
                 metabase_url = _creds.get("metabase_url", metabase_url)
             except (OSError, yaml.YAMLError):
@@ -2075,12 +2108,27 @@ def refresh_metabase_connection(
                 ServiceStatus.UNHEALTHY,
             )
         else:
-            check_result = subprocess.run(
-                ["docker", "ps", "--filter", f"name={container_name}", "--format", "{{.Names}}"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
+            try:
+                check_result = subprocess.run(
+                    [
+                        "docker",
+                        "ps",
+                        "--filter",
+                        f"name={container_name}",
+                        "--format",
+                        "{{.Names}}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                # No docker binary, or a daemon that is hung or still starting: nothing to refresh, and nothing worth a stack trace.
+                return (False, DOCKER_UNAVAILABLE_ERROR, None)
+            if check_result.returncode != 0:  # daemon stopped or unreachable
+                return (False, DOCKER_UNAVAILABLE_ERROR, None)
             running = container_name in check_result.stdout
 
         if not running:
@@ -2105,6 +2153,8 @@ def refresh_metabase_connection(
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    encoding="utf-8",
+                    errors="replace",
                 )
         except (compose_exec.ComposeBusy, compose_exec.ComposeInterrupted) as exc:
             return (False, f"Docker restart failed: {exc}"[:200], None)

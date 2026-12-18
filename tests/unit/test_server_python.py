@@ -432,15 +432,18 @@ class TestConstants:
         assert sps.PYTHON_BIN.startswith(sps.PYTHON_HOME + "/")
 
     def test_system_python_scripts_stay_valid_for_python_3_10(self) -> None:
-        from dango.platform.cloud import runner_isolation
+        from dango.platform.cloud import restore_rename, runner_isolation
 
         users = sorted(
             p.name
             for p in CLOUD.glob("*.py")
             if re.search(r"\bpython3 (-[A-Za-z]+ )*-c\b", p.read_text())
         )
-        assert users == ["runner_isolation.py"], users  # a new one must be added below
-        for code in (runner_isolation.record_python(), _sps().PROBE):
+        assert users == ["restore_rename.py", "runner_isolation.py"], (
+            users
+        )  # a new one must be added below
+        programs = (runner_isolation.record_python(), restore_rename._PROGRAM)
+        for code in (*programs, _sps().PROBE):
             ast.parse(code, feature_version=(3, 10))
         for code in (_sps().PROBE, _sps().VERSION_PROBE):  # run by any candidate interpreter
             ast.parse(code, feature_version=(3, 6))

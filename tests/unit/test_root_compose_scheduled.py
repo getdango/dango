@@ -20,7 +20,6 @@ import pytest
 from dango.exceptions import CloudProvisioningError
 from dango.platform.cloud import _server_templates as templates
 from dango.platform.cloud import compose_helper as ch
-from dango.platform.cloud import scheduled_backup as sb
 
 pytestmark = pytest.mark.unit
 
@@ -109,6 +108,8 @@ def _env(runner: _Runner, *, helper: bool) -> Iterator[None]:
 
 class TestHelperStopStart:
     def test_stop_order_metabase_web_metabase(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         with _env(runner, helper=True):
             sb._stop_services()
@@ -116,12 +117,16 @@ class TestHelperStopStart:
         assert not any(argv[0] == "docker" for argv, _ in runner.calls)
 
     def test_busy_first_stop_aborts_with_nothing_stopped(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner({"stop metabase": 75})
         with _env(runner, helper=True), pytest.raises(CloudProvisioningError, match="(?i)progress"):
             sb._stop_services()
         assert runner.events() == ["helper:stop metabase"]
 
     def test_busy_second_stop_restarts_dango_web_first(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner({"stop metabase": [0, 75]})
         with _env(runner, helper=True), pytest.raises(CloudProvisioningError, match="(?i)progress"):
             sb._stop_services()
@@ -130,6 +135,8 @@ class TestHelperStopStart:
 
     @pytest.mark.parametrize("code", [64, 127])
     def test_failed_stop_is_a_failure_and_restarts(self, code: int) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner({"stop metabase": code})
         with _env(runner, helper=True), pytest.raises(CloudProvisioningError):
             sb._stop_services()
@@ -137,6 +144,8 @@ class TestHelperStopStart:
         assert "web:start" in runner.events()
 
     def test_timed_out_first_stop_runs_the_restart_path(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         runner.raises["stop metabase"] = "hang"
         with _env(runner, helper=True), pytest.raises(CloudProvisioningError):
@@ -146,12 +155,16 @@ class TestHelperStopStart:
         assert events.index("web:start") < events.index("helper:start metabase")
 
     def test_start_runs_dango_web_before_the_helper(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner({"start metabase": 75})
         with _env(runner, helper=True):
             sb._start_services()
         assert runner.events() == ["web:start", "helper:start metabase"]
 
     def test_interrupted_second_stop_still_starts_dango_web(self, tmp_path: Path) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         with _env(runner, helper=True):
             real = runner.popen
@@ -173,6 +186,8 @@ class TestHelperStopStart:
         assert "web:start" in runner.events()
 
     def test_each_helper_call_is_bounded(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         with _env(runner, helper=True):
             sb._stop_services()
@@ -181,6 +196,8 @@ class TestHelperStopStart:
         assert all(t is not None and t <= _CALL_LIMIT for t in runner.communicate_timeouts)
 
     def test_hung_call_is_terminated_then_killed(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         runner.raises["volume-path"] = "hang"
         with _env(runner, helper=True):
@@ -188,6 +205,8 @@ class TestHelperStopStart:
         assert runner.signals[0] == "terminate"
 
     def test_helper_is_called_directly_not_through_sudo(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         with _env(runner, helper=True):
             sb._stop_services()
@@ -196,6 +215,8 @@ class TestHelperStopStart:
 
 class TestHelperArchive:
     def test_busy_stop_never_restarts_anything(self, tmp_path: Path) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner({"stop metabase": 75})
         with (
             _env(runner, helper=True),
@@ -208,12 +229,16 @@ class TestHelperArchive:
 
 class TestVolumePath:
     def test_uses_the_helper_verb(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner(volume="/var/lib/docker/volumes/x/_data")
         with _env(runner, helper=True):
             assert sb._get_metabase_volume_path() == "/var/lib/docker/volumes/x/_data"
         assert [a for a, _ in runner.calls] == [[_HELPER, "volume-path"]]
 
     def test_failed_lookup_is_none(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner({"volume-path": 1})
         with _env(runner, helper=True):
             assert sb._get_metabase_volume_path() is None
@@ -221,6 +246,8 @@ class TestVolumePath:
 
 class TestLegacyUnchanged:
     def test_service_commands(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         with _env(runner, helper=False):
             sb._stop_services()
@@ -234,6 +261,8 @@ class TestLegacyUnchanged:
         ]
 
     def test_volume_lookup(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         runner = _Runner()
         with _env(runner, helper=False):
             sb._get_metabase_volume_path()
@@ -251,6 +280,8 @@ class TestHelperEnabledCheck:
     def test_requires_root_owned_non_writable_parents(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         srv, compose = tmp_path / "srv", tmp_path / "srv" / "compose"
         compose.mkdir(parents=True)
         monkeypatch.setattr(sb, "_HELPER_PARENT_DIRS", (str(srv), str(compose)))
@@ -266,6 +297,8 @@ class TestHelperEnabledCheck:
         assert sb._helper_enabled() is False
 
     def test_marker_check_failing_means_legacy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         monkeypatch.setattr(sb, "uses_helper", lambda: False)
         assert sb._helper_enabled() is False
 

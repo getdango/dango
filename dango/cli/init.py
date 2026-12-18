@@ -3,15 +3,32 @@
 Handles creation of new Dango projects.
 """
 
+import os
 import re
 from pathlib import Path
 
+import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from dango.config import ConfigLoader, DangoConfig, ProjectContext, SourcesConfig
 from dango.config.credentials import ensure_sensitive_artifact_gitignores
 
+from .init_force import (
+    finish_force_rollback,
+    load_kept_config,
+    refuse_existing_project,
+    save_copies,
+    save_project_config,
+)
+from .init_guard import (
+    PRE_COMMIT_CONFIG,
+    SCHEMA_MACRO,
+    files_init_would_replace,
+    packaged_template,
+)
+from .init_rollback import InitSnapshot, rollback_to_snapshot, take_snapshot
 from .utils import print_error, print_success
 from .wizard import ProjectWizard
 
@@ -24,6 +41,11 @@ class ProjectInitializer:
     def __init__(self, project_dir: Path):
         self.project_dir = project_dir.resolve()
         self.loader = ConfigLoader(self.project_dir)
+        self._snapshot: InitSnapshot | None = None
+        self._existing = False  # reinitializing an existing project (`--force`)
+        self._copies: str | None = None  # where that run saved the files it may rewrite
+        # Paths of `CREATED_IF_MISSING` this run created: only these are removed by a rollback
+        self._created: set[str] = set()
 
     def initialize(self, skip_wizard: bool = False, force: bool = False):
         """
@@ -31,32 +53,48 @@ class ProjectInitializer:
 
         Args:
             skip_wizard: Skip interactive wizard, create blank project
-            force: Force initialization even if project already exists
+            force: Reinitialize an existing project. Its configuration is kept (see
+                `init_force.py`) and the wizard is not run
 
         Raises:
-            SystemExit: If project already exists and not force
+            SystemExit: If project already exists and not force; if an existing project's
+                configuration cannot be read or copies cannot be saved; or if a directory that
+                is not a Dango project holds files init would replace (`force` does not override)
         """
         # Track initialization status
         warnings = []
 
+        # Never in the home folder (or `/`, or around dlt's own folder): before any write, --force too
+        self._refuse_shared_folder()
+
         # Check if project already exists
-        if self.loader.is_dango_project() and not force:
-            print_error(
-                f"Dango project already exists at {self.project_dir}\nUse --force to reinitialize."
-            )
-            raise SystemExit(1)
+        existing = self._existing = self.loader.is_dango_project()
+        if existing and not force:
+            refuse_existing_project(self.project_dir)
+
+        # Outside a Dango project nothing of the user's is replaced: stop before any write
+        if not existing:
+            self._refuse_to_replace_files()
 
         # Create project directory if it doesn't exist
         if not self.project_dir.exists():
             console.print(f"Creating directory: {self.project_dir}")
             self.project_dir.mkdir(parents=True)
 
-        # Run wizard or create blank config
-        if skip_wizard:
+        # Keep an existing project's config, else run wizard or create blank config
+        if existing:
+            config = load_kept_config(self.loader)
+        elif skip_wizard:
             config = self._create_blank_config()
         else:
             wizard = ProjectWizard(self.project_dir)
             config = wizard.run()
+
+        # Copies are saved before the snapshot, so a rollback never removes them
+        self._copies = save_copies(self.project_dir) if existing else None
+
+        # Remember what exists so a rollback removes only what this run creates
+        self._snapshot = take_snapshot(self.project_dir)
 
         # Wrap initialization in try/catch for atomic rollback on critical errors
         try:
@@ -64,7 +102,7 @@ class ProjectInitializer:
             self._create_directory_structure()
 
             # Save configuration
-            self.loader.save_config(config)
+            save_project_config(self.loader, config, existing=existing)
 
             # Create monitors config
             self._create_monitors_config(force=force)
@@ -105,13 +143,13 @@ class ProjectInitializer:
             if not docs_success:
                 # dbt docs is critical - rollback initialization
                 print_error("✗ dbt docs generation is required for Dango to work correctly")
-                print_error("  Rolling back initialization...")
+                console.print("[red]  Rolling back initialization...[/red]")
                 self._rollback_initialization()
-                print_error("\n❌ Initialization failed")
+                console.print("\n[red]❌ Initialization failed[/red]")
                 console.print("\n[yellow]To fix:[/yellow]")
                 console.print("  1. Install dbt-duckdb: pip install dbt-duckdb")
                 console.print("  2. Verify dbt works: dbt --version")
-                console.print("  3. Retry: dango init")
+                console.print(f"  3. Retry: dango init{' --force' if existing else ''}")
                 raise SystemExit(1)
 
             # Setup authentication (admin user + auth.yml)
@@ -120,17 +158,19 @@ class ProjectInitializer:
             if not auth_success:
                 warnings.append("Auth setup skipped (run 'dango auth enable' to set up later)")
 
-        except KeyboardInterrupt:
-            # User cancelled - rollback
-            print_error("\n\n✗ Initialization cancelled by user")
-            print_error("  Rolling back...")
+        except (KeyboardInterrupt, click.Abort):
+            # User cancelled (Ctrl+C or EOF at an admin prompt; click raises Abort) - rollback
+            console.print("\n\n[red]✗ Initialization cancelled by user[/red]")
+            console.print("[red]  Rolling back...[/red]")
             self._rollback_initialization()
             raise SystemExit(1) from None
 
         except Exception as e:
             # Unexpected error - rollback
-            print_error(f"\n\n✗ Unexpected error during initialization: {e}")
-            print_error("  Rolling back...")
+            console.print(
+                f"\n\n[red]✗ Unexpected error during initialization: {escape(str(e))}[/red]"
+            )
+            console.print("[red]  Rolling back...[/red]")
             self._rollback_initialization()
             raise
 
@@ -139,8 +179,6 @@ class ProjectInitializer:
             self._create_pre_push_hook()
         except Exception as exc:
             # Never fail init over a convenience hook, but say it is missing
-            from rich.markup import escape
-
             hook_path = self.project_dir / ".git" / "hooks" / "pre-push"
             console.print(
                 "[yellow]Could not install the pre-push secret-scanning hook: "
@@ -149,6 +187,10 @@ class ProjectInitializer:
 
         # Print success message
         self._print_success_message(warnings=warnings, auth_success=auth_success)
+        if self._copies:
+            console.print(
+                f"Copies of the previous files: {self._copies}", markup=False, soft_wrap=True
+            )
 
         # First-run anonymous telemetry consent (install ping now, plus a
         # periodic heartbeat while the project exists — one consent answer
@@ -157,6 +199,51 @@ class ProjectInitializer:
         # CI environments, and any prior opt-out or stored answer.
         if not skip_wizard:
             self._prompt_telemetry_consent(config)
+
+    def _refuse_shared_folder(self) -> None:
+        """Exit when the folder would make the project's ``.dlt/pipelines`` one others use.
+
+        A project in the home folder gets dlt's machine-wide ``~/.dlt/pipelines``, which other dlt
+        pipelines and 1.0.14 projects use (`shared_dlt_folder.unsafe_project_folder()`).
+        """
+        from dango.ingestion.shared_dlt_folder import MOVE_PROJECT_TEXT, unsafe_project_folder
+
+        reason = unsafe_project_folder(self.project_dir)
+        if reason is None:
+            return
+        print_error(
+            f"'dango init' does not make a project in {escape(str(self.project_dir))}: "
+            f"{escape(reason)}. The project's .dlt/pipelines would then be a folder that other dlt "
+            "pipelines and Dango projects on this computer use too, and removing a source or "
+            "cleaning the warehouse could delete their saved state."
+        )
+        console.print(
+            "Nothing was changed. Create a folder of its own for the project and run "
+            "'dango init' there, for example: dango init my-dango",
+            markup=False,
+            highlight=False,
+            soft_wrap=True,
+        )
+        if self.loader.is_dango_project():  # made there by an earlier version: how to move it
+            console.print(MOVE_PROJECT_TEXT, markup=False, highlight=False, soft_wrap=True)
+        raise SystemExit(1)
+
+    def _refuse_to_replace_files(self) -> None:
+        """Exit with the list of existing files init would replace, if there are any."""
+        existing = files_init_would_replace(self.project_dir)
+        if not existing:
+            return
+        print_error(
+            f"'dango init' would replace files that already exist in "
+            f"{escape(str(self.project_dir))}:"
+        )
+        for rel in existing:
+            console.print(f"  - {rel}", markup=False, highlight=False, soft_wrap=True)
+        console.print(
+            "Nothing was changed. Move or rename these files, or run 'dango init' "
+            "in a new, empty folder."
+        )
+        raise SystemExit(1)
 
     def _create_blank_config(self) -> DangoConfig:
         """Create blank configuration"""
@@ -174,12 +261,13 @@ class ProjectInitializer:
         return DangoConfig(project=project, sources=sources)
 
     def _create_monitors_config(self, *, force: bool = False) -> None:
-        """Create ``.dango/monitors.yml`` with default monitors.
+        """Create ``.dango/monitors.yml`` with default monitors, never over an existing one.
 
-        Fresh init creates an empty config.  ``--force`` re-init with existing
-        sources generates templates for configured source types by reading
-        the on-disk ``sources.yml`` (not the wizard config, which is blank).
+        Fresh init creates an empty config.  ``--force`` re-init of a project without
+        ``monitors.yml`` generates templates for the source types in ``sources.yml``.
         """
+        if os.path.lexists(self.project_dir / ".dango" / "monitors.yml"):
+            return
         try:
             from dango.analysis.config import save_monitors_config
             from dango.analysis.models import MonitorsConfig
@@ -243,12 +331,38 @@ class ProjectInitializer:
         self._create_custom_sources_init()
         self._create_custom_sources_readme()
 
+        # Made here (empty) when missing, so a rollback knows this run created it: the .dlt setup
+        # below and `_create_gitignore` add their rules to it
+        self._create_new(self.project_dir / ".gitignore", "")
+
         # Initialize .dlt/ directory for dlt-native credential storage
         from dango.config.credentials import init_dlt_directory
 
         init_dlt_directory(self.project_dir)
 
         print_success("Created project structure")
+
+    def _create_new(self, path: Path, content: str) -> bool:
+        """Write *content* to *path* only if nothing is there; True when this run created it.
+
+        An exclusive create: a file (or a link, even a dangling one) another program saved
+        meanwhile is never overwritten, and only a file this run created is recorded for the
+        rollback (`init_rollback.CREATED_IF_MISSING`).
+
+        The `lexists` check comes first because Windows has no O_NOFOLLOW: there an exclusive
+        create follows a link to a missing file and creates that file. On POSIX the exclusive
+        create alone already refuses any link.
+        """
+        if os.path.lexists(path):
+            return False
+        try:
+            handle = open(path, "x", encoding="utf-8", newline="\n")
+        except FileExistsError:
+            return False
+        with handle:
+            self._created.add(path.relative_to(self.project_dir).as_posix())
+            handle.write(content)
+        return True
 
     def _create_gitignore(self):
         """Create .gitignore file"""
@@ -263,6 +377,8 @@ dango-backup-*
 .dango/credentials
 .dlt/.encryption_key
 .env*.backup
+.env*.tmp
+.dlt/*.tmp
 .dango/dev/
 .dango/snapshots/
 .dango/*.pid
@@ -329,21 +445,26 @@ secrets/
 
         gitignore_path = self.project_dir / ".gitignore"
 
-        # If .gitignore exists, merge
-        if gitignore_path.exists():
-            with open(gitignore_path, encoding="utf-8") as f:
-                existing = f.read()
+        # Create it, or merge into the one that exists (also one saved since the check)
+        if self._create_new(gitignore_path, gitignore_content):
+            print_success("Created .gitignore")
+        else:
+            try:
+                with open(gitignore_path, encoding="utf-8") as f:
+                    existing = f.read()
+            except FileNotFoundError:  # a link to a missing file: not written through
+                console.print(
+                    "[yellow]⚠[/yellow] .gitignore is a link to a missing file, so Dango's rules "
+                    "were not added to it"
+                )
+                return
 
             if "# Dango" not in existing:
-                with open(gitignore_path, "a", encoding="utf-8") as f:
+                with open(gitignore_path, "a", encoding="utf-8", newline="\n") as f:
                     f.write("\n" + gitignore_content)
                 print_success("Updated .gitignore")
             else:
                 ensure_sensitive_artifact_gitignores(self.project_dir)
-        else:
-            with open(gitignore_path, "w", encoding="utf-8") as f:
-                f.write(gitignore_content)
-            print_success("Created .gitignore")
 
     def _create_pre_push_hook(self):
         """Create git pre-push hook with checklist reminder.
@@ -396,34 +517,9 @@ echo ""
 
     def _create_pre_commit_config(self):
         """Create .pre-commit-config.yaml with ruff and dango validation hooks."""
-        pre_commit_content = """\
-repos:
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.11.0
-    hooks:
-      - id: ruff
-        args: [--fix]
-      - id: ruff-format
-  - repo: local
-    hooks:
-      - id: dango-validate
-        name: dango config validate
-        entry: dango config validate
-        language: system
-        pass_filenames: false
-        files: '(\\.dango/|dbt/)'
-      - id: no-secrets
-        name: check for secrets
-        entry: >-
-          bash -c 'git diff --cached --name-only |
-          grep -qE "\\.dlt/secrets\\.toml|\\.env$|\\.env\\.local|cloud_key|\\.key$"
-          && echo "ERROR: Sensitive files staged" && exit 1 || exit 0'
-        language: system
-        pass_filenames: false
-"""
         config_path = self.project_dir / ".pre-commit-config.yaml"
-        with open(config_path, "w", encoding="utf-8") as f:
-            f.write(pre_commit_content)
+        with open(config_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(PRE_COMMIT_CONFIG)
 
         print_success("Created .pre-commit-config.yaml")
 
@@ -458,7 +554,7 @@ jobs:
         workflow_dir.mkdir(parents=True, exist_ok=True)
 
         workflow_path = workflow_dir / "dango-validate.yml"
-        with open(workflow_path, "w", encoding="utf-8") as f:
+        with open(workflow_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(workflow_content)
 
         print_success("Created .github/workflows/dango-validate.yml")
@@ -568,9 +664,7 @@ When creating dashboards and reports in Metabase, use tables in this priority or
         readme_path = self.project_dir / "README.md"
 
         # Only create if doesn't exist
-        if not readme_path.exists():
-            with open(readme_path, "w", encoding="utf-8") as f:
-                f.write(readme_content)
+        if self._create_new(readme_path, readme_content):
             print_success("Created README.md")
 
     def _create_claude_md(self, config: DangoConfig) -> None:
@@ -632,12 +726,10 @@ data/
 *Generated by Dango. Edit freely — this file is yours.*
 """
 
-        claude_path.write_text(content)
-        print_success("Created CLAUDE.md")
+        if self._create_new(claude_path, content):
+            print_success("Created CLAUDE.md")
 
-        agents_path = self.project_dir / "AGENTS.md"
-        if not agents_path.exists():
-            agents_path.write_text(content)
+        if self._create_new(self.project_dir / "AGENTS.md", content):
             print_success("Created AGENTS.md")
 
     @staticmethod
@@ -668,7 +760,7 @@ Version requirements and platform support for this Dango project.
 |----|---------|-------|
 | macOS | 12 (Monterey)+ | Primary development platform |
 | Ubuntu | 22.04 LTS | Recommended for cloud deployment |
-| Windows | WSL2 only | Native Windows is not supported |
+| Windows | 10 and 11 | Native (PowerShell, `install.ps1`) or WSL2. `dango deploy` and `dango remote push` need WSL2 |
 
 ## Docker
 
@@ -698,7 +790,8 @@ Latest 2 versions of:
 The `en_core_web_sm` language model is required for PII scanning (data governance).
 
 - **Automatic:** Downloaded on first governance scan
-- **Manual:** `python -m spacy download en_core_web_sm`
+- **Manual** (if the download fails, e.g. offline or behind a proxy; run it with the Python that runs Dango): `python -m spacy download en_core_web_sm`
+- Without the model only the PII scan is skipped; everything else works
 
 ## Upgrade Notes
 
@@ -712,9 +805,7 @@ The `en_core_web_sm` language model is required for PII scanning (data governanc
 """
 
         compat_path = self.project_dir / "COMPATIBILITY.md"
-        if not compat_path.exists():
-            with open(compat_path, "w", encoding="utf-8") as f:
-                f.write(content)
+        if self._create_new(compat_path, content):
             print_success("Created COMPATIBILITY.md")
 
     def _create_scalability_md(self):
@@ -772,9 +863,7 @@ If you outgrow it, your dbt models and SQL are portable — migration is straigh
 """
 
         scale_path = self.project_dir / "SCALABILITY.md"
-        if not scale_path.exists():
-            with open(scale_path, "w", encoding="utf-8") as f:
-                f.write(content)
+        if self._create_new(scale_path, content):
             print_success("Created SCALABILITY.md")
 
     def _create_marts_readme(self):
@@ -855,18 +944,14 @@ SELECT * FROM marts.fct_orders
 """
         marts_readme_path = self.project_dir / "dbt" / "models" / "marts" / "README.md"
 
-        if not marts_readme_path.exists():
-            with open(marts_readme_path, "w", encoding="utf-8") as f:
-                f.write(marts_readme_content)
+        if self._create_new(marts_readme_path, marts_readme_content):
             console.print("[green]✓[/green] Created marts/README.md with guidance")
 
     def _create_custom_sources_init(self):
         """Create __init__.py in custom_sources/ directory for Python imports"""
         init_path = self.project_dir / "custom_sources" / "__init__.py"
 
-        if not init_path.exists():
-            with open(init_path, "w", encoding="utf-8") as f:
-                f.write("# Custom dlt sources for this project\n")
+        self._create_new(init_path, "# Custom dlt sources for this project\n")
 
     def _create_custom_sources_readme(self):
         """Create README.md in custom_sources/ directory with guidance"""
@@ -976,9 +1061,7 @@ custom_sources/
 """
         custom_sources_readme_path = self.project_dir / "custom_sources" / "README.md"
 
-        if not custom_sources_readme_path.exists():
-            with open(custom_sources_readme_path, "w", encoding="utf-8") as f:
-                f.write(custom_sources_readme_content)
+        if self._create_new(custom_sources_readme_path, custom_sources_readme_content):
             console.print("[green]✓[/green] Created custom_sources/README.md with guidance")
 
     def _create_docker_compose(self, config: DangoConfig):
@@ -995,28 +1078,19 @@ custom_sources/
         Returns:
             True if successful, False if driver download failed
         """
-        from jinja2 import Environment, PackageLoader
-
         console.print("Setting up Metabase with DuckDB support...")
 
         # Copy Dockerfile.metabase from templates
-        env = Environment(loader=PackageLoader("dango", "templates"))
-        dockerfile_template = env.get_template("Dockerfile.metabase")
-        dockerfile_content = dockerfile_template.render()
-
         dockerfile_path = self.project_dir / "Dockerfile.metabase"
-        with open(dockerfile_path, "w", encoding="utf-8") as f:
-            f.write(dockerfile_content)
+        with open(dockerfile_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(packaged_template("Dockerfile.metabase"))
 
         console.print("[green]✓[/green] Created Dockerfile.metabase")
 
         # Copy entrypoint.sh from templates (required by Dockerfile.metabase)
-        entrypoint_template = env.get_template("entrypoint.sh")
-        entrypoint_content = entrypoint_template.render()
-
         entrypoint_path = self.project_dir / "entrypoint.sh"
-        with open(entrypoint_path, "w", encoding="utf-8") as f:
-            f.write(entrypoint_content)
+        with open(entrypoint_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(packaged_template("entrypoint.sh"))
         entrypoint_path.chmod(0o755)
 
         console.print("[green]✓[/green] Created entrypoint.sh")
@@ -1035,11 +1109,13 @@ custom_sources/
         )
 
         from dango.utils.driver import (
+            DriverCertificateError,
             DriverFilesystemError,
             DriverIntegrityError,
             download_verified_driver,
             reuse_verified_driver,
         )
+        from dango.utils.tls_errors import print_certificate_guidance
 
         try:
             reused = reuse_verified_driver(plugins_dir)
@@ -1069,6 +1145,9 @@ custom_sources/
                     print_error("✗ DuckDB driver integrity verification failed")
                 elif isinstance(exc, DriverFilesystemError):
                     print_error("✗ DuckDB driver could not be written locally")
+                elif isinstance(exc, DriverCertificateError):
+                    print_error("✗ DuckDB driver download failed certificate verification")
+                    print_certificate_guidance(console)
                 else:
                     print_error("✗ Failed to download DuckDB driver (network issue)")
                 console.print(
@@ -1091,6 +1170,8 @@ custom_sources/
             dbt_project_name = f"_{dbt_project_name}"
 
         # Create dbt_project.yml
+        # Every key that is the project name is quoted: YAML reads a bare `on`, `no`, `true` or
+        # `null` as a boolean or null, and dbt then rejects the project.
         dbt_project_content = f"""# dbt Project Configuration
 # Auto-generated by Dango
 
@@ -1117,7 +1198,7 @@ clean-targets:
 
 # Model configurations
 models:
-  {dbt_project_name}:
+  '{dbt_project_name}':
     # Staging models (clean, deduplicated source data)
     staging:
       +materialized: table
@@ -1135,7 +1216,7 @@ models:
 
 # Seeds configuration
 seeds:
-  {dbt_project_name}:
+  '{dbt_project_name}':
     +quote_columns: false
     +schema: seeds
 
@@ -1151,58 +1232,22 @@ on-run-end:
 """
 
         dbt_project_path = self.project_dir / "dbt" / "dbt_project.yml"
-        with open(dbt_project_path, "w", encoding="utf-8") as f:
+        with open(dbt_project_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(dbt_project_content)
 
-        # Create profiles.yml
-        profiles_content = f"""# dbt Profile Configuration for DuckDB
-# Connects to local DuckDB warehouse
+        # Create profiles.yml (the same text `dango sync`/`run` write when a git clone lacks it)
+        from dango.transformation.dbt_profile import render_profiles_yml
 
-{dbt_project_name}:
-  target: dev
-  outputs:
-    dev:
-      type: duckdb
-      path: ../data/warehouse.duckdb
-      schema: main
-      threads: 4
-
-      # DuckDB-specific settings
-      extensions:
-        - httpfs
-        - parquet
-
-      # Settings
-      settings:
-        memory_limit: 4GB
-        threads: 4
-"""
+        profiles_content = render_profiles_yml(dbt_project_name)
 
         profiles_path = self.project_dir / "dbt" / "profiles.yml"
-        with open(profiles_path, "w", encoding="utf-8") as f:
+        with open(profiles_path, "w", encoding="utf-8", newline="\n") as f:
             f.write(profiles_content)
 
         # Create dbt macro for clean schema naming (removes main_ prefix)
-        macro_content = """{#
-    Override dbt's default schema naming to use clean schema names
-
-    Default behavior: custom_schema_name="staging" → "main_staging"
-    Our behavior: custom_schema_name="staging" → "staging"
-
-    This gives us clean schemas: raw, staging, marts (not main_staging, main_marts)
-#}
-
-{% macro generate_schema_name(custom_schema_name, node) -%}
-    {%- if custom_schema_name is none -%}
-        {{ target.schema }}
-    {%- else -%}
-        {{ custom_schema_name | trim }}
-    {%- endif -%}
-{%- endmacro %}
-"""
         macro_path = self.project_dir / "dbt" / "macros" / "get_custom_schema.sql"
-        with open(macro_path, "w", encoding="utf-8") as f:
-            f.write(macro_content)
+        with open(macro_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(SCHEMA_MACRO)
 
         print_success("Created dbt project files (dbt_project.yml, profiles.yml, macros)")
 
@@ -1213,23 +1258,17 @@ on-run-end:
         Returns:
             True if successful, False if generation failed
         """
-        import shutil
         import subprocess
-        import sys
 
-        from dango.transformation import _dbt_telemetry_env
+        from dango.transformation import _dbt_telemetry_env, _get_dbt_executable
 
         console.print("Generating dbt documentation...")
 
         dbt_dir = self.project_dir / "dbt"
 
-        # Find dbt command - prefer venv's dbt to avoid using system dbt
+        # Prefer the venv's dbt to avoid using system dbt
         # (system dbt may use ~/.dbt/profiles.yml which won't have this project's profile)
-        venv_dbt = Path(sys.executable).parent / "dbt"
-        if venv_dbt.exists():
-            dbt_cmd = str(venv_dbt)
-        else:
-            dbt_cmd = shutil.which("dbt") or "dbt"
+        dbt_cmd = _get_dbt_executable()
 
         try:
             # Run dbt docs generate
@@ -1246,6 +1285,8 @@ on-run-end:
                 cwd=dbt_dir,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=60,
                 env=_dbt_telemetry_env(),
             )
@@ -1279,7 +1320,7 @@ on-run-end:
             console.print("    Install dbt-duckdb: pip install dbt-duckdb")
             return False
         except Exception as e:
-            print_error(f"✗ Failed to generate dbt docs: {e}")
+            print_error(f"✗ Failed to generate dbt docs: {escape(str(e))}")
             console.print("    You can generate docs later with: cd dbt && dbt docs generate")
             return False
 
@@ -1288,7 +1329,10 @@ on-run-end:
         project_yml = self.project_dir / ".dango" / "project.yml"
         if project_yml.exists():
             data = self.loader.load_yaml(project_yml)
-            data.setdefault("auth", {})["enabled"] = True
+            auth = data.setdefault("auth", {})
+            if auth.get("enabled") is True:
+                return  # nothing to change: leave the user's file and its comments alone
+            auth["enabled"] = True
             self.loader.save_yaml(data, project_yml)
 
     def _setup_auth(self, *, skip_wizard: bool = False, force: bool = False) -> bool:
@@ -1308,8 +1352,6 @@ on-run-end:
         """
         import os
         import re
-
-        import click
 
         from dango.auth.admin import (
             SKIP_WIZARD_DEFAULT_ADMIN_EMAIL,
@@ -1434,8 +1476,11 @@ on-run-end:
             console.print()
             return True
 
+        except click.Abort:
+            # Ctrl+C / EOF at an admin prompt is a cancel, not an auth failure
+            raise
         except Exception as e:
-            print_error(f"Auth setup failed: {e}")
+            print_error(f"Auth setup failed: {escape(str(e) or type(e).__name__)}")
             console.print("  [yellow]You can set up auth later with:[/yellow] dango auth enable")
             return False
 
@@ -1444,40 +1489,32 @@ on-run-end:
         Rollback project initialization by removing created files/directories.
 
         Called when critical initialization steps fail to prevent partial state.
-        Only removes Dango-created files, preserves any user files that existed before.
+        Removes only paths created since init started (compared with a snapshot taken
+        before the first write); files and directories that existed before are kept, and a
+        pre-existing top-level file init changed (such as `.gitignore`) is put back.
+        In an existing project nothing inside a folder is deleted, and the saved copies are put
+        back instead.
         """
-        import shutil
+        from dango.logging import close_file_handlers
 
         console.print("[dim]Cleaning up partial initialization...[/dim]")
 
-        # List of files/directories to remove (in order)
-        cleanup_targets = [
-            ".dango",
-            "data",
-            "dbt",
-            "metabase-plugins",
-            "docker-compose.yml",
-            "Dockerfile.metabase",
-            "entrypoint.sh",
-            "README.md",  # Only if created by us
-            "COMPATIBILITY.md",
-            "SCALABILITY.md",
-            ".gitignore",  # Only if created by us
-        ]
+        # Release the open .dango/logs/dango.log so .dango can be removed on Windows
+        close_file_handlers()
 
-        for target in cleanup_targets:
-            target_path = self.project_dir / target
-            try:
-                if target_path.exists():
-                    if target_path.is_dir():
-                        shutil.rmtree(target_path)
-                        console.print(f"[dim]  ✓ Removed {target}/[/dim]")
-                    else:
-                        target_path.unlink()
-                        console.print(f"[dim]  ✓ Removed {target}[/dim]")
-            except Exception as e:
-                # Log but don't fail on cleanup errors
-                console.print(f"[dim]  ⚠ Could not remove {target}: {e}[/dim]")
+        if self._snapshot is None:
+            console.print("[dim]  Nothing recorded to roll back; no files were removed.[/dim]")
+            return
+
+        for line in rollback_to_snapshot(
+            self.project_dir,
+            self._snapshot,
+            existing_project=self._existing,
+            created=frozenset(self._created),
+        ):
+            console.print(f"[dim]  {escape(line)}[/dim]")
+        if self._copies:
+            finish_force_rollback(self.project_dir, self._copies)
 
         console.print("[green]✓[/green] Cleanup complete")
 
@@ -1637,8 +1674,6 @@ def _ask_telemetry_consent() -> bool | None:
     Returns:
         True or False for a real answer, None if none could be obtained.
     """
-    import click
-
     text = (
         "Dango can send anonymous usage data, and the tools it uses report their own telemetry:\n"
         "  - Dango: an install ping and a periodic heartbeat (version, OS, configured "

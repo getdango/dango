@@ -93,7 +93,6 @@ def _make_server_status(**kwargs):
         "dango_version": "1.0.0",
         "last_deploy": "2024-01-15T10:00:00",
         "last_backup": "backup-2024-01-15.tar.gz",
-        "last_sync_per_source": {"stripe": "2024-01-15T12:00:00"},
     }
     defaults.update(kwargs)
     return ServerStatus(**defaults)
@@ -123,6 +122,22 @@ class TestRemoteStatusCommand:
         assert result.exit_code == 0
         assert "1.2.3.4" in result.output
         assert "nyc1" in result.output
+
+    def test_does_not_print_a_last_sync_line(self, tmp_path):
+        """L-1: the server writes no file `status` could read a last sync from, so no line."""
+        mock_loader = _make_loader()
+        with (
+            patch(_PATCH_REQUIRE_CTX, return_value=tmp_path),
+            patch(_PATCH_LOADER, return_value=mock_loader),
+            patch(_PATCH_SSH, return_value=MagicMock()),
+            patch(_PATCH_COLLECT, return_value=_make_server_status()),
+            patch(_PATCH_PYPI, return_value="1.0.0"),
+        ):
+            result = _run(["status"], tmp_path)
+
+        assert result.exit_code == 0
+        assert "Last sync" not in result.output
+        assert "DuckDB" in result.output
 
     def test_shows_services(self, tmp_path):
         """status command displays service status table."""

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Literal
 
 from dango.exceptions import DangoError
+from dango.utils import process_group
 
 __all__ = [
     "DISABLED_MARKER",
@@ -198,16 +199,13 @@ def resolve_declared(
     Raises:
         ValueError: If a name is invalid or reserved.
     """
-    import io
-
-    from dotenv import dotenv_values
-
     from dango.config.scripts import check_env_name
+    from dango.utils.project_env import parse_env_text
 
     for name in names:
         check_env_name(name)
     text = _read_env_file(project_root) if env_text is None else env_text
-    parsed = dotenv_values(stream=io.StringIO(text))
+    parsed = parse_env_text(text)
     values = {n: v for n in names if (v := parsed.get(n)) is not None}
     return values, tuple(n for n in names if n not in values)
 
@@ -231,6 +229,8 @@ def build_env(
         "HOME": home,
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
+        # Output is decoded as UTF-8 by the launcher whatever the child's locale.
+        "PYTHONIOENCODING": "utf-8",
         "DANGO_PROJECT_ROOT": str(project_root),
         "DANGO_WORKSPACE": home,
         "DANGO_CLOUD_MODE": "true",
@@ -317,13 +317,7 @@ def _sudo_kill(role: str, signame: str, target: str) -> bool:
 
 def _group_alive(pgid: int) -> bool:
     """True while any process is left in group *pgid* (EPERM means one exists)."""
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return process_group.group_alive(pgid)
 
 
 def _wait_until(done: Callable[[], bool], grace: float) -> bool:
@@ -405,6 +399,9 @@ def runner_uid(role: str) -> int:
         KeyError: If the user does not exist.
         ValueError: If the uid is not allowed.
     """
-    import pwd
+    try:
+        import pwd
+    except ImportError:  # no user database (Windows): there is no runner user
+        raise KeyError(runner_user(role)) from None
 
     return assert_runner_uid(pwd.getpwnam(runner_user(role)).pw_uid)

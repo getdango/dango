@@ -6,7 +6,10 @@ Registers all command modules from dango.cli.commands and provides the
 top-level ``cli`` group with version info and project-root discovery.
 """
 
+from typing import Any
+
 import click
+from rich.markup import escape
 
 from dango import __version__
 from dango.cli.commands.analyze import analyze, monitor
@@ -35,13 +38,44 @@ from dango.cli.commands.seed import seed
 from dango.cli.commands.serve import serve
 from dango.cli.commands.snapshot import snapshot
 from dango.cli.commands.source import source, sync
+from dango.cli.commands.source_duplicates import clear_duplicate_warning
 from dango.cli.commands.telemetry import telemetry
 from dango.cli.commands.transform import docs, generate, run
 from dango.cli.commands.upgrade import upgrade
 from dango.cli.commands.web import web
+from dango.utils.stdio import ensure_safe_stdio
 
 
-@click.group()
+class _StdioSafeGroup(click.Group):
+    """Top-level group that makes stdout/stderr safe before any output (incl. --help)."""
+
+    def main(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the CLI after making stdout/stderr safe for non-encodable text."""
+        ensure_safe_stdio()
+        return super().main(*args, **kwargs)
+
+    def invoke(self, ctx: click.Context) -> Any:
+        """Run the command; a DuckDB lock conflict nobody handled becomes a plain message (exit 1)."""
+        try:
+            return super().invoke(ctx)
+        except Exception as exc:
+            from dango.exceptions import is_debug_mode
+            from dango.utils.duckdb_lock_text import describe_error, is_duckdb_lock_error
+
+            if (
+                isinstance(exc, (click.ClickException, click.Abort, click.exceptions.Exit))
+                or is_debug_mode()
+                or not is_duckdb_lock_error(exc, follow_context=False)
+            ):
+                raise
+            from dango.cli import console
+
+            project_root = (ctx.obj or {}).get("project_root")
+            console.print(f"[red]Error:[/red] {escape(describe_error(exc, project_root))}")
+            ctx.exit(1)
+
+
+@click.group(cls=_StdioSafeGroup)
 @click.version_option(version=__version__, prog_name="dango")
 @click.pass_context
 def cli(ctx: click.Context) -> None:
@@ -61,24 +95,12 @@ def cli(ctx: click.Context) -> None:
     """
     ctx.ensure_object(dict)
 
-    from dango.logging import configure_logging
-
-    configure_logging()
-
-    # Warn if the dango binary doesn't match the active venv
     import os
     import sys
 
-    venv_prefix = os.environ.get("VIRTUAL_ENV")
-    if venv_prefix and not sys.executable.startswith(venv_prefix):
-        click.echo(
-            "Warning: Running 'dango' from outside the active venv. "
-            "Run 'hash -r' or restart your terminal.",
-            err=True,
-        )
-
-    # Try to find project root for commands that need it
-    # (init command doesn't need it, but most others do)
+    # Find the project root first: it decides where the log file goes. A command run from a
+    # project subdirectory logs in the project, and one run outside any project (init, --help
+    # of a subcommand) creates no .dango directory in the working directory.
     try:
         from dango.config.helpers import find_project_root
 
@@ -86,6 +108,24 @@ def cli(ctx: click.Context) -> None:
     except Exception:
         # Not in a project - that's OK for some commands like init
         ctx.obj["project_root"] = None
+
+    from dango.logging import configure_logging
+
+    if os.environ.get("DANGO_PROJECT_ROOT"):
+        configure_logging()  # a server process names its project explicitly
+    elif ctx.obj["project_root"] is not None:
+        configure_logging(log_dir=ctx.obj["project_root"] / ".dango" / "logs")
+    else:
+        configure_logging(file_logging=False)
+
+    # Warn if the dango binary doesn't match the active venv
+    venv_prefix = os.environ.get("VIRTUAL_ENV")
+    if venv_prefix and not sys.executable.startswith(venv_prefix):
+        click.echo(
+            "Warning: Running 'dango' from outside the active venv. "
+            "Run 'hash -r' or restart your terminal.",
+            err=True,
+        )
 
 
 # --- Register top-level commands ---
@@ -109,6 +149,7 @@ cli.add_command(doctor)
 cli.add_command(docker_audit)
 
 # --- Register command groups ---
+source.add_command(clear_duplicate_warning)
 cli.add_command(source)
 cli.add_command(config)
 cli.add_command(db)

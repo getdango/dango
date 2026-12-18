@@ -21,6 +21,7 @@ import yaml
 
 from dango.utils.redact import redact_project_text
 from dango.web.models import SourceStatus, TableInfo
+from dango.web.proxy_client import forbid_cookies
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +81,19 @@ def load_sources_config() -> list[dict[str, Any]]:
         if custom_sources_dir.exists():
             discovered = discover_custom_sources(custom_sources_dir)
             existing_names = {s.get("name", "") for s in sources}
+            # a configured source may use another name than its function: it is not listed twice
+            configured = {
+                (cfg.get("source_module"), cfg.get("source_function"))
+                for s in sources
+                if s.get("type") == "dlt_native" and isinstance(s.get("dlt_native"), dict)
+                for cfg in [s["dlt_native"]]
+            }
             for name, d in discovered.items():
-                if name not in existing_names:
+                already_configured = any(
+                    function == d.function_name and module in (None, "", d.module_name)
+                    for module, function in configured
+                )
+                if name not in existing_names and not already_configured:
                     sources.append(
                         {
                             "name": name,
@@ -260,14 +272,16 @@ def get_source_row_count(source_name: str) -> int | None:
             raise TimeoutError(f"Query timed out after {seconds} seconds")
 
         # Set the signal handler and alarm (Unix only)
-        if hasattr(signal, "SIGALRM"):
-            old_handler = signal.signal(signal.SIGALRM, timeout_handler)
-            signal.alarm(seconds)
+        sigalrm = getattr(signal, "SIGALRM", None)
+        alarm = getattr(signal, "alarm", None)
+        if sigalrm is not None and alarm is not None:
+            old_handler = signal.signal(sigalrm, timeout_handler)
+            alarm(seconds)
             try:
                 yield
             finally:
-                signal.alarm(0)
-                signal.signal(signal.SIGALRM, old_handler)
+                alarm(0)
+                signal.signal(sigalrm, old_handler)
         else:
             # Windows doesn't support SIGALRM - just skip timeout
             yield
@@ -652,6 +666,7 @@ def _get_health_check_client() -> httpx.Client:
     global _health_check_client  # noqa: PLW0603
     if _health_check_client is None:
         _health_check_client = httpx.Client(timeout=5.0, follow_redirects=False)
+        forbid_cookies(_health_check_client)
     return _health_check_client
 
 
@@ -699,6 +714,8 @@ def check_service_via_docker(service_name: str) -> str:
             capture_output=True,
             text=True,
             timeout=10,
+            encoding="utf-8",
+            errors="replace",
         )
 
         if result.returncode == 0 and result.stdout.strip():
@@ -708,6 +725,8 @@ def check_service_via_docker(service_name: str) -> str:
                 return "stopped"
         else:
             return "not_found"
+    except FileNotFoundError:
+        return "unknown"  # no docker binary: nothing to report, and nothing worth an error line
     except Exception as e:
         logger.error(f"Error checking service {service_name}: {e}")
         return "unknown"
@@ -995,6 +1014,23 @@ def _get_staleness_threshold_hours(source_name: str) -> float | None:
     return (min(intervals) / 3600) * 2
 
 
+def possible_duplicates_of(source_name: str) -> dict[str, Any]:
+    """The source's saved "rows may be loaded twice" warning, as status fields (None: none)."""
+    from dango.utils.possible_duplicates import qualified_tables, read_warning, warning_text
+
+    try:
+        warning = read_warning(get_project_root(), source_name)
+    except Exception:  # extra detail only: the rest of the status still shows
+        logger.debug("possible_duplicates_status_unreadable", exc_info=True)
+        warning = None
+    if warning is None:
+        return {"possible_duplicates": None, "possible_duplicates_message": None}
+    return {
+        "possible_duplicates": qualified_tables(warning),
+        "possible_duplicates_message": warning_text(warning),
+    }
+
+
 async def get_source_status_data(
     source: dict, *, staleness_thresholds: dict[str, float | None] | None = None
 ) -> SourceStatus:
@@ -1144,6 +1180,8 @@ async def get_source_status_data(
     if lookback_days is None and meta:
         lookback_days = (meta.get("default_config") or {}).get("lookback_days")
 
+    duplicates = await asyncio.to_thread(possible_duplicates_of, source_name)
+
     return SourceStatus(
         name=source_name,
         type=source_type,
@@ -1159,4 +1197,9 @@ async def get_source_status_data(
         lookback_days=lookback_days,
         write_disposition=write_disposition,
         last_sync_duration_seconds=last_sync_duration,
+        needs_attention=duplicates["possible_duplicates"] is not None,
+        attention_reason="Some rows may be loaded twice"
+        if duplicates["possible_duplicates"]
+        else None,
+        **duplicates,
     )

@@ -33,6 +33,8 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("POST", "/api/auth/login"): "pre-login: credentials are the check",
     ("POST", "/api/auth/2fa/verify"): "pre-login: second step of login, partial session",
     ("POST", "/api/auth/accept-invite"): "pre-login: invite token is the check",
+    ("POST", "/api/auth/invite-info"): "pre-login: invite token is the check",
+    ("GET", "/invite/"): "pre-login: invite HTML shell (token stays in the URL fragment)",
     ("GET", "/api/auth/oauth/{provider_name}/login"): "pre-login: starts an OAuth login",
     ("GET", "/api/auth/oauth/{provider_name}/callback"): "pre-login: completes an OAuth login",
     ("GET", "/login"): "pre-login: HTML shell",
@@ -41,7 +43,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     (
         "*",
         "/api/health",
-    ): "public liveness probe; also the Metabase API proxy catch for /api/health",
+    ): "public liveness probe: Dango's own state, coarse component states only",
     # --- HTML shells and API docs: no data, the pages call permission-checked APIs ---
     ("GET", "/"): "HTML shell, redirects/renders UI only",
     ("GET", "/api"): "static API info document",
@@ -76,7 +78,7 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ): "AuthMiddleware authenticates the connection (login and Origin) before the handler",
     ("POST", "/api/internal/schedules/reload"): "loopback-only guard in the handler (tested)",
     ("GET", "/api/internal/scheduler/status"): "loopback-only guard in the handler (tested)",
-    # --- catch-all proxies: the upstream (Metabase / dbt docs) is reached only after AuthMiddleware ---
+    # --- catch-all proxies: the upstream (Metabase) is reached only after AuthMiddleware ---
     (
         "*",
         "/metabase",
@@ -90,10 +92,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
     ("GET", "/public/{path:path}"): "Metabase static asset proxy",
     ("GET", "/styles.css"): "Metabase stylesheet proxy",
     ("GET", "/metabase/_dango/recovery.js"): "Static recovery script for the Metabase proxy",
-    ("GET", "/dbt-docs"): "dbt docs static proxy; middleware requires a session",
-    ("GET", "/dbt-docs/{path:path}"): "dbt docs static proxy; middleware requires a session",
-    ("GET", "/manifest.json"): "dbt docs asset proxy; middleware requires a session",
-    ("GET", "/catalog.json"): "dbt docs asset proxy; middleware requires a session",
 }
 
 

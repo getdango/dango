@@ -384,6 +384,16 @@ def generate_invite_token() -> tuple[str, str]:
     return raw_token, token_hash
 
 
+def invite_link(base_url: str, raw_token: str) -> str:
+    """The invite link for *raw_token*: the token is in the fragment (after ``#``).
+
+    Browsers never send the fragment to the server, so the token is not written to any access
+    log (Dango's web log, journald, nginx) or sent in a Referer header. The invite page reads it
+    and posts it. Links of the older ``/invite/<token>`` shape still work until they expire.
+    """
+    return f"{base_url.rstrip('/')}/invite/#{raw_token}"
+
+
 # ---------------------------------------------------------------------------
 # Temporary passwords
 # ---------------------------------------------------------------------------

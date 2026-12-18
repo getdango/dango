@@ -14,6 +14,9 @@ Usage (subprocess from web UI / scheduler)::
     python -m dango.platform.scheduling.sync_trigger \
         '{"sources":["x"],"full_refresh":false,"write_progress":true,"source_label":"ui"}'
 
+As a subprocess, everything it writes to stdout and stderr (the sync log file) has secrets
+masked as it is written (``dango.utils.log_redaction``).
+
 Prints a JSON result line to stdout on completion::
 
     {"record_id": 1, "status": "success", "duration_seconds": 42.1}
@@ -68,6 +71,8 @@ def _write_status(state_dir: Path, sync_id: str | None = None, **fields: Any) ->
         prefix=".sync_status_",
         suffix=".tmp",
         delete=False,
+        encoding="utf-8",
+        newline="\n",
     )
     try:
         json.dump(data, tmp_f)
@@ -127,6 +132,7 @@ def run_manual_sync(
     sync_id: str | None = None,
     record_id: int | None = None,
     allow_empty_replace: bool | None = None,
+    record_execution: bool = True,
 ) -> dict[str, Any]:
     """Execute a manual sync with execution history tracking.
 
@@ -143,6 +149,8 @@ def run_manual_sync(
         max_lock_wait: Max seconds to wait for lock (0 = use default of 300s).
         sync_id: Unique identifier for the status file (avoids concurrent clobber).
         record_id: Existing execution history record ID to reuse (avoids double records).
+        record_execution: False when the caller keeps the execution record itself (a
+            scheduled job): no row is made, and none is closed here.
 
     Returns:
         Dict with ``record_id``, ``status``, ``duration_seconds``, and optionally
@@ -154,9 +162,14 @@ def run_manual_sync(
 
     state_dir = project_root / ".dango" / "state"
     db_path = get_scheduler_db_path(project_root)
-    if record_id is None:
+    if record_id is None and record_execution:
         record_id = record_start(db_path, source_label, sources=sources)
     start_time = time.time()
+
+    def _close_record(finish: Any, *args: Any) -> None:
+        """Close this run's execution row, when this process keeps one."""
+        if record_id is not None:
+            finish(db_path, record_id, *args)
 
     def _progress(phase: str, message: str, **extra: Any) -> None:
         if write_progress:
@@ -167,12 +180,32 @@ def run_manual_sync(
                 message=message,
                 sources=sources,
                 source_label=source_label,
+                record_id=record_id,
                 started_at=datetime.fromtimestamp(start_time, tz=timezone.utc).isoformat(),
                 elapsed_seconds=round(time.time() - start_time, 1),
                 **extra,
             )
 
     _progress("starting", "Initializing sync")
+
+    def _stopped(source_name: Any = None) -> dict[str, Any]:
+        """Record a sync a signal stopped before it finished (a failed sync with a clear reason).
+
+        The source's own history entry (status "interrupted") is written by the runner; this adds
+        none, so a stopped sync has one entry. The status file and the execution record reach a
+        terminal state, so a poller does not treat the process as crashed.
+        """
+        where = f" (source '{source_name}')" if source_name else ""
+        msg = f"Sync stopped by a signal before it finished{where}"
+        _close_record(record_failure, msg)
+        _progress("failed", msg, error=msg)
+        return {
+            "record_id": record_id,
+            "status": "failed",
+            "duration_seconds": round(time.time() - start_time, 1),
+            "error": msg,
+            "interrupted": True,
+        }
 
     # --- OAuth validation (before lock) ---
     try:
@@ -189,7 +222,7 @@ def run_manual_sync(
             project_root, f"OAuth validation failed: {oauth_err.user_message}"
         )
         _write_failed_sync_history(project_root, sources, error_msg)
-        record_failure(db_path, record_id, error_msg)
+        _close_record(record_failure, error_msg)
         duration = round(time.time() - start_time, 1)
         _progress("failed", error_msg, error=error_msg)
         return {
@@ -217,7 +250,7 @@ def run_manual_sync(
             )
             logger.warning("manual_sync_no_sources", source_names=sources)
             _write_failed_sync_history(project_root, sources, msg)
-            record_failure(db_path, record_id, msg)
+            _close_record(record_failure, msg)
             duration = round(time.time() - start_time, 1)
             _progress("failed", msg, error=msg)
             return {
@@ -276,9 +309,12 @@ def run_manual_sync(
             sync_result.get("failed_sources", []) if isinstance(sync_result, dict) else []
         )
 
+        if isinstance(sync_result, dict) and sync_result.get("interrupted"):
+            return _stopped(sync_result.get("interrupted_source"))
+
         if _dbt_failed:
             error_msg = "dbt models failed"
-            record_failure(db_path, record_id, error_msg)
+            _close_record(record_failure, error_msg)
             _progress("failed", error_msg, rows_loaded=rows_loaded, dbt_error=True)
             return {
                 "record_id": record_id,
@@ -292,7 +328,7 @@ def run_manual_sync(
             error_msg = redact_project_text(
                 project_root, "; ".join(f["error"] for f in failed_sources if isinstance(f, dict))
             )
-            record_failure(db_path, record_id, error_msg)
+            _close_record(record_failure, error_msg)
             # Only meaningful when exactly one source is in this batch — jobs.py's scheduled-sync
             # loop is the only caller that relies on this key, and it always calls with a single
             # source. Do not extend this to multi-source batches without a real per-source schema
@@ -320,7 +356,7 @@ def run_manual_sync(
                 result["error_type"] = error_type
             return result
 
-        record_completion(db_path, record_id)
+        _close_record(record_completion)
         # Always write phase="completed" so poll_sync_status_blocking recognises
         # the terminal state.  The return dict carries the semantic status.
         msg = "Data loaded (dbt deferred)" if skip_dbt else "Sync completed successfully"
@@ -331,10 +367,13 @@ def run_manual_sync(
             "duration_seconds": duration,
             "rows_loaded": rows_loaded,
         }
+    except KeyboardInterrupt:
+        # A signal that reached this process outside a source's own handling (dbt, hooks, setup)
+        return _stopped()
     except Exception as exc:
         logger.warning("manual_sync_failed", error=str(exc), exc_info=True)
         error_msg = redact_project_text(project_root, str(exc))
-        record_failure(db_path, record_id, error_msg)
+        _close_record(record_failure, error_msg)
         _write_failed_sync_history(project_root, sources, error_msg)
 
         duration = round(time.time() - start_time, 1)
@@ -348,9 +387,13 @@ def run_manual_sync(
 
 
 if __name__ == "__main__":
+    from dango.ingestion.interrupts import sigterm_as_interrupt
     from dango.logging import configure_logging
+    from dango.utils.log_redaction import redact_standard_streams
+    from dango.utils.stdio import ensure_safe_stdio
 
-    configure_logging()
+    # Before any output: over SSH, or run by hand, nothing has set the stream encoding.
+    ensure_safe_stdio()
 
     if len(sys.argv) < 2:
         print(
@@ -361,19 +404,31 @@ if __name__ == "__main__":
 
     args: dict[str, Any] = json.loads(sys.argv[1])
     project_root = Path(args.get("project_root", "/srv/dango/project"))
-    result = run_manual_sync(
-        project_root=project_root,
-        sources=args["sources"],
-        full_refresh=args.get("full_refresh", False),
-        backfill_days=args.get("backfill_days"),
-        start_date=args.get("start_date"),
-        end_date=args.get("end_date"),
-        write_progress=args.get("write_progress", False),
-        source_label=args.get("source_label", "manual"),
-        skip_dbt=args.get("skip_dbt", False),
-        max_lock_wait=args.get("max_lock_wait", 0),
-        sync_id=args.get("sync_id"),
-        record_id=args.get("record_id"),
-        allow_empty_replace=args.get("allow_empty_replace", None),
-    )
-    print(json.dumps(result))
+    # Our stdout and stderr are the sync log file (or the SSH caller): mask secrets as written.
+    # Before configure_logging, so that its console handler writes through the masking stream.
+    out, err = redact_standard_streams(project_root)
+    configure_logging()
+    # A stop signal (scheduler timeout, ``dango stop``, a service restart) unwinds like Ctrl+C,
+    # so the lock, Metabase and pipeline state are dealt with before the process ends.
+    with sigterm_as_interrupt():
+        result = run_manual_sync(
+            project_root=project_root,
+            sources=args["sources"],
+            full_refresh=args.get("full_refresh", False),
+            backfill_days=args.get("backfill_days"),
+            start_date=args.get("start_date"),
+            end_date=args.get("end_date"),
+            write_progress=args.get("write_progress", False),
+            source_label=args.get("source_label", "manual"),
+            skip_dbt=args.get("skip_dbt", False),
+            max_lock_wait=args.get("max_lock_wait", 0),
+            sync_id=args.get("sync_id"),
+            record_id=args.get("record_id"),
+            allow_empty_replace=args.get("allow_empty_replace", None),
+            record_execution=args.get("record_execution", True),
+        )
+    out.finish()
+    err.finish()
+    # The result line goes to the stream as it was: its error text is already redacted, and a
+    # secret value that happens to occur in a field name must not break the caller's JSON.
+    print(json.dumps(result), file=sys.__stdout__)

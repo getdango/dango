@@ -17,6 +17,8 @@ from dango.exceptions import CloudProvisioningError
 from dango.platform.cloud.file_sync import REMOTE_PROJECT_DIR, SYNC_CONFIG_FILES, sync_project_files
 from dango.platform.cloud.ssh import CommandResult
 
+pytestmark = pytest.mark.usefixtures("rsync_available")
+
 _RSYNC = "dango.platform.cloud.file_sync._rsync_directory"
 
 

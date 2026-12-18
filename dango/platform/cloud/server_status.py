@@ -3,7 +3,7 @@
 Server status collection for Dango cloud deployments.
 
 Gathers system resource metrics (CPU, RAM, disk), service status, and
-application data (DuckDB size, sync history, versions) via SSH commands.
+application data (DuckDB size, versions) via SSH commands.
 All collection is fault-tolerant — missing data returns ``None`` fields,
 never raises.
 """
@@ -57,7 +57,6 @@ class ServerStatus:
     dango_version: str | None = None
     last_deploy: str | None = None
     last_backup: str | None = None
-    last_sync_per_source: dict[str, str] = field(default_factory=dict)
 
     # Deployment version info (from deployments.jsonl)
     deployed_git_commit: str | None = None
@@ -81,11 +80,9 @@ class ServerStatus:
 
 _DUCKDB_PATH = "/srv/dango/project/data/warehouse.duckdb"
 _VENV_PYTHON = "/srv/dango/venv/bin/python3"
-_SYNC_HISTORY = "/srv/dango/project/.dango/state/sync_history.jsonl"
 _DEPLOY_TIMESTAMP = "/srv/dango/project/.dango/state/deploy_timestamp"
 _DEPLOY_JOURNAL = "/srv/dango/project/.dango/state/deployments.jsonl"
 _BACKUP_DIR = "/srv/dango/backups/deploy"
-_SYNC_HISTORY_TAIL = 50  # Recent lines to read — sufficient for per-source latest timestamps
 
 
 def collect_server_status(ssh: Any, cloud_config: Any) -> ServerStatus:
@@ -116,7 +113,6 @@ def collect_server_status(ssh: Any, cloud_config: Any) -> ServerStatus:
         dango_version=_get_dango_version(ssh),
         last_deploy=_get_last_deploy(ssh),
         last_backup=_get_last_backup(ssh),
-        last_sync_per_source=_get_sync_history(ssh),
         deployed_git_commit=deploy_info.get("git_commit"),
         deployed_git_branch=deploy_info.get("git_branch"),
         deployed_at=deploy_info.get("deployed_at"),
@@ -305,9 +301,10 @@ def _get_services(ssh: Any) -> list[ServiceInfo]:
 
     for unit in ("dango-web", "caddy"):
         result = ssh.exec_command(f"systemctl is-active {unit} 2>/dev/null")
-        status = result.stdout.strip() if result.success else "not-found"
-        if not status:
-            status = "not-found"
+        # is-active prints the state and exits non-zero for every state but "active";
+        # exit 4 means there is no such unit (it still prints "inactive").
+        missing = result.exit_code == 4 or not result.stdout.strip()
+        status = "not-found" if missing else result.stdout.strip()
         services.append(ServiceInfo(name=unit, status=status))
 
     # Metabase runs as a Docker container — use docker ps with name filter
@@ -363,37 +360,20 @@ def _get_last_backup(ssh: Any) -> str | None:
     return str(result.stdout.strip())
 
 
-def _get_sync_history(ssh: Any) -> dict[str, str]:
-    """Parse per-source last sync timestamps from sync_history.jsonl."""
-    result = ssh.exec_command(
-        f"runuser -u dango -- tail -{_SYNC_HISTORY_TAIL} {_SYNC_HISTORY} 2>/dev/null"
-    )
-    if not result.success or not result.stdout.strip():
-        return {}
-    latest: dict[str, str] = {}
-    for line in result.stdout.strip().splitlines():
-        try:
-            entry: dict[str, Any] = json.loads(line)
-            source = entry.get("source", "")
-            timestamp = entry.get("timestamp", entry.get("completed_at", ""))
-            if source and timestamp:
-                latest[source] = timestamp
-        except (json.JSONDecodeError, TypeError, AttributeError):
-            continue
-    return latest
-
-
 # ---------------------------------------------------------------------------
 # PyPI version check (runs locally, not via SSH)
 # ---------------------------------------------------------------------------
 
 
-def check_latest_pypi_version(*, include_pre: bool = False) -> str | None:
+def check_latest_pypi_version(
+    *, include_pre: bool = False, certificate_hint: bool = False
+) -> str | None:
     """Check the latest ``getdango`` version on PyPI.
 
     Args:
         include_pre: If ``True``, include pre-release versions (alpha, beta, rc).
             When ``False`` (default), returns the latest stable version only.
+        certificate_hint: Print guidance when the failure is a certificate error.
 
     Returns the version string (e.g. ``"1.0.0"``) or ``None`` on any failure
     (network error, timeout, unexpected response format).
@@ -421,8 +401,12 @@ def check_latest_pypi_version(*, include_pre: bool = False) -> str | None:
                 # Fall through to stable version if no releases found
             version: str | None = data.get("info", {}).get("version")
             return version
-    except Exception:  # noqa: BLE001 — intentionally broad for resilience
-        pass
+    except Exception as exc:  # noqa: BLE001 — intentionally broad for resilience
+        if certificate_hint:
+            from dango.utils.tls_errors import is_certificate_error, print_certificate_guidance
+
+            if is_certificate_error(exc):
+                print_certificate_guidance()
     return None
 
 

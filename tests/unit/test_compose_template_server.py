@@ -6,13 +6,14 @@ Local compose render stays byte-identical; the server render is safe and keeps l
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
 from jinja2 import Environment, PackageLoader
 
-from dango.platform.cloud.server_compose import Layout, RenderError, quote_name, render_compose
+if TYPE_CHECKING:
+    from dango.platform.cloud.server_compose import Layout
 
 pytestmark = pytest.mark.unit
 
@@ -30,6 +31,8 @@ def local_render(name: str, ident: str = PIN_ID, mb: int = 3000, docs: int = 808
 
 
 def server_render(name: str, ident: str = PIN_ID, layout: Layout | None = None) -> dict[str, Any]:
+    from dango.platform.cloud.server_compose import Layout, quote_name, render_compose
+
     text = render_compose(layout or Layout(), 3000, 8081, quote_name(name), f'"{ident}"')
     parsed = yaml.safe_load(text)
     assert isinstance(parsed, dict)
@@ -45,6 +48,8 @@ def test_local_render_is_byte_identical_to_the_previous_output() -> None:
 
 
 def test_server_render_uses_absolute_long_bind_syntax_and_nothing_else() -> None:
+    from dango.platform.cloud.server_compose import Layout
+
     layout = Layout()
     data = server_render("my-project", layout=layout)
     mb, docs = data["services"]["metabase"], data["services"]["dbt-docs"]
@@ -103,6 +108,8 @@ def test_server_render_uses_absolute_long_bind_syntax_and_nothing_else() -> None
     ['a"\n    privileged: true', 'a"b', "a\\b", "a\nb", "a\tb", "a b", "a\x00b", "x" * 201, ""],
 )
 def test_unquotable_names_are_refused(name: str) -> None:
+    from dango.platform.cloud.server_compose import RenderError, quote_name
+
     with pytest.raises(RenderError):
         quote_name(name)
 

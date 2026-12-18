@@ -17,6 +17,7 @@ import yaml
 from dango.cli.commands import mcp_docs
 from dango.exceptions import DbtLockError
 from dango.utils import DbtLock
+from tests.factories.dbt_scaffold import write_dbt_scaffold
 
 PLACEHOLDER = "TODO: Add description\n(Auto-generated - edit in dbt/models/[layer]/schema.yml)"
 
@@ -157,7 +158,7 @@ class TestModelAndSourceDocs:
     def test_get_model_docs_reports_undocumented_and_in_warehouse(self, project: Path) -> None:
         result = mcp_docs.get_model_docs("fct_sales")
         assert result["layer"] == "marts"
-        assert result["docs_path"] == "dbt/models/marts/schema.yml"
+        assert Path(result["docs_path"]).as_posix() == "dbt/models/marts/schema.yml"
         in_wh = {c["name"]: c["in_warehouse"] for c in result["columns"]}
         assert in_wh == {"region": True, "total": True, "ghost": False}
         assert result["undocumented_columns"] == ["extra"]
@@ -343,7 +344,7 @@ class TestGenerateDocs:
 def test_dbt_subprocesses_do_not_inherit_stdin(tmp_path: Path) -> None:
     from dango import transformation
 
-    (tmp_path / "dbt").mkdir()
+    write_dbt_scaffold(tmp_path)
     ok = MagicMock(returncode=0, stdout="", stderr="")
     for call in (
         lambda: transformation.generate_dbt_docs(tmp_path),

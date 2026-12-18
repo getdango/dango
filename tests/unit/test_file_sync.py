@@ -229,16 +229,16 @@ class TestBuildRsyncSshArg:
 
     def test_contains_key_path(self):
         arg = _build_rsync_ssh_arg(Path("/home/user/.dango/ssh/key"), Path("/tmp/kh"))
-        assert '-i "/home/user/.dango/ssh/key"' in arg
+        assert f'-i "{Path("/home/user/.dango/ssh/key")}"' in arg
 
     def test_key_path_with_spaces(self):
         arg = _build_rsync_ssh_arg(Path("/home/John Doe/.dango/ssh/key"), Path("/tmp/kh"))
-        assert '-i "/home/John Doe/.dango/ssh/key"' in arg
+        assert f'-i "{Path("/home/John Doe/.dango/ssh/key")}"' in arg
 
     def test_enforces_host_key_checking(self):
         arg = _build_rsync_ssh_arg(Path("/tmp/key"), Path("/tmp/kh"))
         assert "StrictHostKeyChecking=yes" in arg
-        assert 'UserKnownHostsFile="/tmp/kh"' in arg
+        assert f'UserKnownHostsFile="{Path("/tmp/kh")}"' in arg
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +368,7 @@ class TestSyncProjectFiles:
             # -e flag with SSH key (quoted for paths with spaces)
             e_idx = cmd_list.index("-e")
             ssh_arg = cmd_list[e_idx + 1]
-            assert '-i "/tmp/test_key"' in ssh_arg
+            assert f'-i "{Path("/tmp/test_key")}"' in ssh_arg
 
     @patch("dango.platform.cloud.file_sync.shutil.which", return_value="/usr/bin/rsync")
     @patch("dango.platform.cloud.rsync_transport.subprocess.run")
@@ -521,6 +521,12 @@ class TestSyncProjectFiles:
 
 @pytest.mark.unit
 class TestMetabasePluginsSync:
+    @pytest.fixture(autouse=True)
+    def _rsync_on_path(self):
+        """These tests replace the rsync step; the check for the program itself must pass."""
+        with patch("dango.platform.cloud.file_sync.shutil.which", return_value="/usr/bin/rsync"):
+            yield
+
     def test_sync_config_files_contains_driver(self):
         """BUG-124: SYNC_CONFIG_FILES includes metabase-plugins entries."""
         local_paths = [entry[0] for entry in SYNC_CONFIG_FILES]

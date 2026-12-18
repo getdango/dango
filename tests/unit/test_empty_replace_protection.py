@@ -811,7 +811,7 @@ class TestSchemaInteraction:
         assert "if not uses_replace_mode:" in source
 
         staging_source = inspect.getsource(DltPipelineRunner._full_refresh_via_staging)
-        assert "DROP SCHEMA" in staging_source
+        assert "drop_refresh_staging_schemas(" in staging_source
 
     def test_merge_source_full_refresh_drops_schema(self, tmp_path):
         """Merge source full refresh delegates to _full_refresh_via_staging (updated
@@ -876,8 +876,7 @@ class TestSchemaInteraction:
                 "dango.ingestion.dlt_runner", fromlist=["DltPipelineRunner"]
             ).DltPipelineRunner._full_refresh_via_staging
         )
-        assert "DROP SCHEMA" in staging_source_code
-        assert "CASCADE" in staging_source_code
+        assert "drop_refresh_staging_schemas(" in staging_source_code
 
     def test_replace_source_full_refresh_skips_schema_drop(self, tmp_path):
         """Replace source full refresh does NOT call duckdb to drop schema."""
@@ -1354,8 +1353,8 @@ class TestDropSchemaPresent:
         )
 
         staging_source = inspect.getsource(DltPipelineRunner._full_refresh_via_staging)
-        assert "DROP SCHEMA" in staging_source, (
-            "_full_refresh_via_staging missing DROP SCHEMA CASCADE for staging cleanup"
+        assert "drop_refresh_staging_schemas(" in staging_source, (
+            "_full_refresh_via_staging missing the staging schema cleanup"
         )
 
 
@@ -1387,7 +1386,7 @@ class TestPerTableProtection:
             ),
             patch.object(runner, "_get_source_table_rows", side_effect=[pre_table, post_table]),
             patch.object(runner, "_backup_dlt_state", return_value=Path("/tmp/backup")),
-            patch.object(runner, "_restore_dlt_state") as mock_restore,
+            patch.object(runner, "_undo_this_run") as mock_restore,
             patch.object(runner, "_build_source_config", return_value={}),
             patch.object(runner, "_load_dlt_source") as mock_source,
             patch.object(runner, "_detect_write_disposition", return_value=True),
@@ -1637,7 +1636,7 @@ class TestPerTableProtection:
             patch.object(runner, "_get_source_total_rows", return_value=sum(pre_table.values())),
             patch.object(runner, "_get_source_table_rows", return_value=pre_table),
             patch.object(runner, "_backup_dlt_state", return_value=Path("/tmp/backup")),
-            patch.object(runner, "_restore_dlt_state") as mock_restore,
+            patch.object(runner, "_undo_this_run") as mock_restore,
             patch.object(runner, "_build_source_config", return_value={}),
             patch.object(runner, "_load_dlt_source") as mock_source,
             patch.object(runner, "_detect_write_disposition", return_value=True),
@@ -1689,7 +1688,7 @@ class TestPerTableProtection:
             ),
             patch.object(runner, "_get_source_table_rows", side_effect=[pre_table, post_table]),
             patch.object(runner, "_backup_dlt_state", return_value=Path("/tmp/backup")),
-            patch.object(runner, "_restore_dlt_state") as mock_restore,
+            patch.object(runner, "_undo_this_run") as mock_restore,
             patch.object(runner, "_detect_write_disposition", return_value=True),
             patch.object(runner, "_extract_load_stats", return_value={"rows_loaded": 1200}),
             patch.object(runner, "_load_with_lock", return_value=_mock_load_info(1200)),

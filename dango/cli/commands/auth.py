@@ -97,7 +97,7 @@ def auth_enable(ctx: click.Context) -> None:
 @click.pass_context
 def auth_disable(ctx: click.Context) -> None:
     """Disable authentication for this project."""
-    from dango.auth.admin import is_auth_enabled, set_auth_enabled
+    from dango.auth.admin import is_auth_enabled, set_auth_enabled, signin_stays_on
     from dango.cli.utils import (
         confirm,
         print_error,
@@ -112,7 +112,7 @@ def auth_disable(ctx: click.Context) -> None:
             print_error("Authentication cannot be disabled on a cloud server.")
             raise click.Abort()
         project_root = require_project_context(ctx)
-        if not is_auth_enabled(project_root):
+        if not (is_auth_enabled(project_root) or signin_stays_on(project_root)):
             print_info("Authentication is already disabled.")
             return
         if not confirm("Disabling auth removes all access control. Continue?"):
@@ -121,7 +121,9 @@ def auth_disable(ctx: click.Context) -> None:
         print_warning(
             "Authentication disabled for requests from this machine (same origin). "
             "User management still requires login. "
-            "Run 'dango auth enable' to turn it back on."
+            "Run 'dango auth enable' to turn it back on. "
+            "If 'dango web' or 'dango serve' is running, restart it so it listens only on "
+            "this computer."
         )
     except click.Abort:
         raise
@@ -169,7 +171,7 @@ def auth_add_user(
         else:
             from datetime import timedelta
 
-            from dango.auth.security import generate_invite_token
+            from dango.auth.security import generate_invite_token, invite_link
 
             raw_token, token_hash = generate_invite_token()
             user = User(
@@ -180,7 +182,7 @@ def auth_add_user(
                 invite_expires_at=datetime.now(timezone.utc) + timedelta(hours=72),
             )
             create_user(db_path, user)
-            invite_url = f"{base_url.rstrip('/')}/invite/{raw_token}"
+            invite_url = invite_link(base_url, raw_token)
             console.print(f"\n[green]User created:[/green] {user.email}")
             console.print(f"[bold]Invite link:[/bold] {invite_url}")
             console.print("[dim]Link expires in 72 hours. Share it securely.[/dim]\n")
@@ -265,12 +267,9 @@ def auth_list_users(ctx: click.Context) -> None:
 def auth_reset_password(ctx: click.Context, email: str) -> None:
     """Generate a new temporary password for a user."""
     from dango.auth.admin import format_credentials_panel
-    from dango.auth.database import (
-        get_user_by_email,
-        invalidate_all_user_sessions,
-        revoke_all_user_api_keys,
-    )
-    from dango.auth.security import generate_temp_password, set_password
+    from dango.auth.database import get_user_by_email
+    from dango.auth.password_reset import reset_user_password
+    from dango.auth.security import generate_temp_password, hash_password
     from dango.cli.utils import print_error
 
     try:
@@ -281,9 +280,8 @@ def auth_reset_password(ctx: click.Context, email: str) -> None:
             raise click.Abort()
 
         password = generate_temp_password()
-        set_password(user.email, password, db_path, must_change_password=True)
-        invalidate_all_user_sessions(db_path, user.id)
-        revoke_all_user_api_keys(db_path, user.id)
+        # One transaction: the password is shown only once all three changes are saved
+        reset_user_password(db_path, user.id, hash_password(password))
         console.print(format_credentials_panel(user.email, password, title="Password reset"))
         from dango.auth.audit import AuditEvent, log_auth_event
 
@@ -441,12 +439,12 @@ def auth_status(ctx: click.Context) -> None:
     """Show authentication status."""
     from rich.panel import Panel
 
-    from dango.auth.admin import get_auth_db_path, is_auth_enabled
+    from dango.auth.admin import get_auth_db_path, is_auth_enabled, signin_stays_on
     from dango.cli.utils import require_project_context
 
     try:
         project_root = require_project_context(ctx)
-        enabled = is_auth_enabled(project_root)
+        enabled = is_auth_enabled(project_root) or signin_stays_on(project_root)
         lines: list[str] = []
         if enabled:
             lines.append("[green]Authentication:[/green] Enabled")

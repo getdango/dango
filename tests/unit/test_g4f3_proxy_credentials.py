@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from dango.platform.cloud._server_templates import build_caddyfile, marimo_ws_block
+from dango.web.proxy_client import make_proxy_client
 from dango.web.routes.metabase_proxy import router as metabase_router
 
 _GET_MB_URL = "dango.web.routes.metabase_proxy._get_metabase_url"
@@ -113,7 +114,7 @@ def _metabase_app(tmp_path: Path, seen: list[httpx.Request]) -> FastAPI:
 
     app = FastAPI()
     app.state.project_root = tmp_path
-    app.state.http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app.state.http_client = make_proxy_client(transport=httpx.MockTransport(handler))
     user = MagicMock()
     user.email = "proxy@example.com"
 
@@ -163,25 +164,32 @@ def test_metabase_proxy_sends_no_cookie_without_a_metabase_session(tmp_path: Pat
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
-def test_api_health_is_get_only(tmp_path: Path, method: str) -> None:
-    """The unauthenticated health route reaches Metabase for GET only."""
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE"])
+def test_api_health_is_not_a_metabase_proxy_route(tmp_path: Path, method: str) -> None:
+    """/api/health is Dango's own route now: the Metabase proxy never forwards it."""
     seen: list[httpx.Request] = []
     client = TestClient(_metabase_app(tmp_path, seen), raise_server_exceptions=False)
     with patch(_GET_MB_URL, return_value="http://mb:3000"):
         resp = client.request(method, "/api/health", content=b"{}")
-        assert resp.status_code == 405
-        assert client.get("/api/health").status_code == 200
-    assert [r.method for r in seen] == ["GET"]
+    assert resp.status_code in (404, 405)
+    assert seen == []
 
 
 @pytest.mark.unit
 def test_dbt_docs_proxy_forwards_no_credentials() -> None:
+    from dango.auth.models import Role, User
     from dango.web.routes.dbt import router as dbt_router
 
     seen: list[httpx.Request] = []
     app = FastAPI()
     app.include_router(dbt_router)
+
+    @app.middleware("http")
+    async def _signed_in(request: Request, call_next: Any) -> Any:
+        # the docs proxy needs dbt.view: stand in for AuthMiddleware with a signed-in viewer
+        request.state.user = User(email="v@example.com", role=Role.VIEWER, password_hash="x")
+        return await call_next(request)
+
     client = TestClient(app, raise_server_exceptions=False)
     with patch("dango.web.routes.dbt.httpx.AsyncClient", _recording_client(seen)):
         resp = client.get(

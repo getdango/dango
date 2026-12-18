@@ -21,6 +21,7 @@ from dango.web.helpers import (
     load_sources_config,
     load_sync_history,
     mask_sensitive_config,
+    possible_duplicates_of,
 )
 from dango.web.models import SourceStatus, TableInfo
 
@@ -226,4 +227,5 @@ async def get_source_details(
         "tables": tables,
         "sync_mode": sync_mode,
         "lookback_days": lookback_days,
+        **possible_duplicates_of(source_name),
     }

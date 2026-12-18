@@ -32,12 +32,14 @@ from dango.notebooks.marimo_process import (
 )
 from dango.notebooks.protection import ensure_marimo_protected as ensure_marimo_protected
 from dango.platform import run_as
+from dango.utils import process_group
 from dango.utils.dango_db import connect
 from dango.utils.process import (
     is_process_running,
     read_pid_record,
     write_pid_record,
 )
+from dango.utils.stdio import utf8_stdio_env
 
 logger = logging.getLogger(__name__)
 
@@ -216,8 +218,8 @@ def _start_marimo_locked(
             launch.argv,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
-            env=launch.env,
+            **process_group.detach_kwargs(),
+            env=utf8_stdio_env(launch.env),
         )
 
         # Wait for Marimo to start responding (poll until ready, dead, or

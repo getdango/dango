@@ -12,6 +12,7 @@ import contextlib
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -40,9 +41,14 @@ from dango.platform.cloud.backup_fd_copy import (
     open_owned_dir,
 )
 from dango.platform.cloud.compose_helper import COMPOSE_DIR, HELPER_PATH, SRV_DIR
+from dango.platform.cloud.restore_source_locks import (
+    HOLDER_SCRIPT,
+    ServerSyncLocks,
+    hold_on_server,
+)
 from dango.platform.compose_exec import EXIT_BUSY, uses_helper
 from dango.platform.docker import get_compose_project_name
-from dango.utils.env_file import parse_env_file
+from dango.utils.env_file import parse_env_simple
 
 _logger = get_logger(__name__)
 
@@ -98,8 +104,12 @@ def _acquire_backup_lock() -> Any:
     return lock_fd
 
 
-def _run_local(args: list[str], *, step: str, timeout: int = 120) -> str:
-    """Run a command (argument list, no shell) locally, raising on failure. Returns stdout."""
+def _run_local(args: list[str], *, step: str, timeout: int | None = 120) -> str:
+    """Run a command (argument list, no shell) locally, raising on failure. Returns stdout.
+
+    ``timeout=None`` for a step that copies project data: it runs until it ends, since a time
+    limit would stop it on a large project and leave its ``cp`` running.
+    """
     try:
         result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -142,7 +152,7 @@ def _staged_auth_config_refused(staged_auth: Path) -> bool:
     return not auth_config_keeps_auth_on(text)
 
 
-def _run_builder_script(script: str, *, step: str, timeout: int = 120) -> str:
+def _run_builder_script(script: str, *, step: str, timeout: int | None = 120) -> str:
     """Run a script built by :mod:`backup_restore` under ``sh -c``, raising on failure.
 
     Those builders are shared with the SSH restore path, which needs one string, and
@@ -446,7 +456,7 @@ def read_env_values(
     regular file of at most *max_bytes* is read, and the open never blocks (a
     FIFO is refused). Any refusal returns ``{}``.
 
-    Standard library only, apart from :func:`parse_env_file`: ``migrate`` embeds
+    Standard library only, apart from :func:`parse_env_simple`: ``migrate`` embeds
     the source of both functions in a script that may run on a server with an
     older Dango version.
     """
@@ -471,7 +481,7 @@ def read_env_values(
         os.close(fd)
     if size > max_bytes:
         return {}
-    values = parse_env_file(b"".join(chunks).decode("utf-8", errors="replace"))
+    values = parse_env_simple(b"".join(chunks).decode("utf-8", errors="replace"))
     return {name: values[name] for name in names if values.get(name)}
 
 
@@ -768,7 +778,7 @@ def _create_local_archive(
             manifest_file.write(manifest_json)
     finally:
         if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
+            _remove_leftover_dir(staging)
         if not nothing_stopped:
             _start_services()
 
@@ -797,6 +807,12 @@ def _verify_upload(spaces_config: dict[str, Any], key: str, local_size: int) -> 
         return False
 
 
+_NO_SPACES_BUCKET = (
+    "no Spaces bucket is set on this server (SPACES_BUCKET in its .env). "
+    "Run 'dango remote backup enable' from your project to set one up"
+)
+
+
 def _load_spaces_config() -> dict[str, Any]:
     """Return the Spaces destination ``{bucket, region}`` this server uploads to.
 
@@ -809,10 +825,10 @@ def _load_spaces_config() -> dict[str, Any]:
         return validated_destination(env["SPACES_BUCKET"], env.get("SPACES_REGION"), source=".env")
     data = load_cloud_yml(PROJECT_DIR)
     if data is None:
-        raise CloudProvisioningError("cloud.yml not found — Spaces not configured")
+        raise CloudProvisioningError(_NO_SPACES_BUCKET)
     spaces = data.get("spaces")
     if not isinstance(spaces, dict) or not spaces.get("bucket"):
-        raise CloudProvisioningError("Spaces not configured in cloud.yml. Set spaces.bucket first.")
+        raise CloudProvisioningError(_NO_SPACES_BUCKET)
     return validated_destination(
         spaces["bucket"], spaces.get("region") or data.get("region"), source="cloud.yml"
     )
@@ -884,13 +900,14 @@ def _check_spaces_reuse(
     _warn_spaces_reuse(spaces_config, daily_ret, weekly_ret, monthly_ret)
     try:
         MARKER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MARKER_FILE.write_text(
+        _replace_file(
+            MARKER_FILE,
             json.dumps(
                 {
                     "initialized": True,
                     "timestamp": datetime.now(tz=timezone.utc).isoformat(),
                 }
-            )
+            ),
         )
     except OSError:  # noqa: BLE001
         pass  # Best-effort — never fail backup for marker file write
@@ -989,7 +1006,27 @@ def _write_health_status(success: bool, error: str | None = None) -> None:
             "last_error": error,
             "consecutive_failures": existing.get("consecutive_failures", 0) + 1,
         }
-    HEALTH_FILE.write_text(json.dumps(status, indent=2))
+    _replace_file(HEALTH_FILE, json.dumps(status, indent=2))
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """Write *text* to *path* through a temporary file and a rename (mode 0644).
+
+    A write cut off by a full disk or a kill leaves the previous file whole (never an empty or
+    half-written one) and removes the temporary file when it can.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _raise_system_exit_on_sigterm(_signum: int, _frame: object) -> None:
@@ -1030,7 +1067,7 @@ def _run_scheduled_backup() -> ScheduledBackupResult:
         try:
             spaces_config = _load_spaces_config()
         except CloudProvisioningError as exc:
-            result.warnings.append(f"Spaces not configured — local-only backup ({exc})")
+            result.warnings.append(f"Local-only backup, nothing uploaded: {exc}")
             _write_health_status(success=True)
             result.duration_seconds = round(time.monotonic() - start_time, 1)
             return result
@@ -1113,6 +1150,9 @@ def download_from_spaces(spaces_config: dict[str, Any], key: str, local_path: Pa
 def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
     """Download and restore a backup from Spaces. Stops/restarts services.
 
+    Refused, before anything is downloaded or stopped, while a sync runs; every source's sync
+    lock is held until the project is written.
+
     Returns the warnings (also printed to stderr); the client shows them after a successful
     restore.  An archive holding Metabase data is refused, before anything is stopped or changed,
     when the server has no Metabase volume.
@@ -1121,6 +1161,25 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
         raise CloudProvisioningError(
             f"{PROJECT_DIR} is a symlink; refusing to restore into it: nothing was restored"
         )
+    locks = hold_on_server(_sync_lock_holder_argv())
+    try:
+        return _restore_from_spaces(spaces_config, key, locks)
+    finally:
+        locks.release()
+
+
+def _sync_lock_holder_argv() -> list[str]:
+    """Start the lock holder as the service user, so root makes no lock file or folder."""
+    from dango.platform.cloud.backup_restore import SERVICE_USER
+
+    python = ["runuser", "-u", SERVICE_USER, "--", VENV_PYTHON, "-I"]
+    return [*python, "-c", HOLDER_SCRIPT, str(PROJECT_DIR)]
+
+
+def _restore_from_spaces(
+    spaces_config: dict[str, Any], key: str, locks: ServerSyncLocks
+) -> list[str]:
+    """The restore itself; the caller releases *locks* on every exit."""
     name = key.rsplit("/", 1)[-1]
     local_path = BACKUP_DIR / name
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -1140,11 +1199,12 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
         SANITIZED_METABASE_NAME,
         SERVICE_USER,
         UNSAFE_ARCHIVE_MESSAGE,
+        WAREHOUSE_FILE,
         clear_metabase_lock_state_cmd,
         hand_staging_to_service_user_cmd,
         restore_backup_dir_cmd,
         restore_file_cmd,
-        set_aside_pipeline_state_cmd,
+        restore_volume_file_cmd,
         unsafe_tar_members,
         unsafe_tree_entries,
         wal_sidecar_names,
@@ -1152,6 +1212,18 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
     from dango.platform.cloud.backup_restore_checks import (
         METABASE_VOLUME_MISSING,
         has_local_h2,
+    )
+    from dango.platform.cloud.restore_pipeline_state import (
+        DUPLICATE_ROWS_WARNING,
+        clear_restore_marker_cmd,
+        marker_left_warning,
+        marker_write_failed,
+        parse_marker_answer,
+        put_back_pipeline_state_cmd,
+        read_marker_cmd,
+        restore_marker_cmd,
+        rollback_target,
+        set_aside_pipeline_state_cmd,
     )
 
     # Refuse links and special files before touching anything (root reads staged files).
@@ -1167,6 +1239,7 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
         _run_local(
             ["tar", "-xzf", str(local_path), "-C", str(staging), *SAFE_EXTRACT_OPTIONS.split()],
             step="extract",
+            timeout=None,
         )
         # Re-check what was extracted (the archive file could change after the check).
         unsafe = unsafe_tree_entries(staging)
@@ -1177,12 +1250,14 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
             if metabase_vol is None:
                 raise CloudProvisioningError(METABASE_VOLUME_MISSING)
     except Exception:
-        shutil.rmtree(staging, ignore_errors=True)
+        _remove_leftover_dir(staging)
         raise
-    warnings: list[str] = []
+    warnings: list[str] = [locks.warning] if locks.warning else []
 
     copies_started = False
+    has_warehouse = False
     nothing_stopped = False
+    earlier: dict[str, Any] | None = None  # an earlier unfinished restore's marker
     try:
         try:
             _stop_services()
@@ -1212,29 +1287,64 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
 
         # The old notebooks/ is renamed into a directory no runner can reach, not deleted.
         kept_dir = _private_restore_dir("dango-restore-kept", service_write=True)
+        # Before the first project file changes: syncs are refused until the last step is done.
+        # This path takes no safety backup: an earlier unfinished restore's one stays named.
+        try:
+            earlier = parse_marker_answer(
+                _run_builder_script(read_marker_cmd(str(PROJECT_DIR)), step="restore_files")
+            )
+        except CloudProvisioningError:
+            earlier = None
+        marker = restore_marker_cmd(str(PROJECT_DIR), key, rollback_target(earlier, None))
+        try:
+            _run_builder_script(marker, step="restore_files")
+        except CloudProvisioningError as marker_exc:
+            raise CloudProvisioningError(marker_write_failed(marker_exc)) from marker_exc
         # Project files are written as the service user, which owns the project tree.
         copies_started = True
-        _run_builder_script(hand_staging_to_service_user_cmd(str(staging)), step="restore_files")
+        _run_builder_script(
+            hand_staging_to_service_user_cmd(str(staging)), step="restore_files", timeout=None
+        )
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        has_warehouse = (staging / WAREHOUSE_FILE).is_file()
         for db_path in DATABASE_FILES:
             if not (staging / db_path).exists():
                 continue
-            # A leftover live WAL would be replayed into the restored database.
-            # This path takes no safety backup, so keep it aside, not deleted.
+            # Copied next to itself and renamed into place, so a full disk never leaves it
+            # half-written.  A leftover live WAL would be replayed into the restored database:
+            # this path takes no safety backup, so it is kept aside (not deleted) just before
+            # the rename.  The staged copy is then removed, so the copy of data/ skips it.  The
+            # warehouse's dlt state is moved aside last, and put back if the rename fails.
+            keep: list[str] = []
+            undo: list[str] = []
+            kept_paths: list[str] = []
             for sidecar in wal_sidecar_names(db_path):
-                live = PROJECT_DIR / sidecar
-                if live.exists() or live.is_symlink():
-                    kept = f"{live}.pre-restore-{stamp}"
-                    _run_local(
-                        ["runuser", "-u", SERVICE_USER, "--", "mv", "-f", str(live), kept],
-                        step="restore_files",
-                    )
+                live = shlex.quote(str(PROJECT_DIR / sidecar))
+                kept = f"{PROJECT_DIR / sidecar}.pre-restore-{stamp}"
+                keep.append(
+                    f"if [ -e {live} ] || [ -L {live} ]; then"
+                    f" runuser -u {SERVICE_USER} -- mv -f {live} {shlex.quote(kept)}; fi"
+                )
+                kept_paths.append(kept)
+            if db_path == WAREHOUSE_FILE:
+                keep.append(set_aside_pipeline_state_cmd(str(PROJECT_DIR), stamp))
+                undo.append(put_back_pipeline_state_cmd(str(PROJECT_DIR)))
+            _run_builder_script(
+                restore_file_cmd(
+                    str(staging / db_path),
+                    str(PROJECT_DIR / db_path),
+                    ["k="],  # the put-back never reads a $k from elsewhere
+                    before_rename=keep,
+                    undo=undo,
+                    remove_source=True,
+                ),
+                step="restore_files",
+                timeout=None,
+            )
+            for kept in kept_paths:
+                if os.path.lexists(kept):
                     _logger.warning("restore_wal_kept", path=kept)
                     warnings.append(f"Live database WAL kept (no safety backup): {kept}")
-        _run_builder_script(
-            set_aside_pipeline_state_cmd(str(staging), str(PROJECT_DIR), stamp),
-            step="restore_files",
-        )
         skip_auth_config = _staged_auth_config_refused(staging / AUTH_CONFIG_FILE)
         if skip_auth_config:
             # A restore never turns authentication off on a server.
@@ -1242,20 +1352,27 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
             warnings.append(AUTH_CONFIG_SKIPPED_WARNING)
         for fpath in BACKUP_FILES:
             src = staging / fpath
-            if src.exists() and not (fpath == AUTH_CONFIG_FILE and skip_auth_config):
+            if fpath in DATABASE_FILES or (fpath == AUTH_CONFIG_FILE and skip_auth_config):
+                continue
+            if src.exists():
                 _run_builder_script(
                     restore_file_cmd(str(src), str(PROJECT_DIR / fpath)),
                     step="restore_files",
+                    timeout=None,
                 )
+        if has_warehouse:
+            warnings.append(DUPLICATE_ROWS_WARNING)
         if sanitized is not None:
             _run_builder_script(
                 restore_file_cmd(str(sanitized), str(PROJECT_DIR / METABASE_CONFIG_FILE)),
                 step="restore_files",
+                timeout=None,
             )
         for dpath in BACKUP_DIRS:
             _run_builder_script(
                 restore_backup_dir_cmd(str(staging), str(PROJECT_DIR), dpath, str(kept_dir)),
                 step="restore_dirs",
+                timeout=None,
             )
 
         # Root writes only the Metabase volume, and never through a symlink.
@@ -1269,36 +1386,60 @@ def restore_from_spaces(spaces_config: dict[str, Any], key: str) -> list[str]:
                         raise CloudProvisioningError(
                             f"Refusing to write through a symlink: {vol / h2}"
                         )
-                    _run_local(["cp", str(src), metabase_vol + "/"], step="restore_metabase")
+                    _run_builder_script(
+                        restore_volume_file_cmd(str(src), metabase_vol, h2),
+                        step="restore_metabase",
+                        timeout=None,
+                    )
                     h2_restored = True
         if h2_restored:
             # The restored Metabase database may hold unlocked connection details.
             _run_builder_script(
                 clear_metabase_lock_state_cmd(str(PROJECT_DIR)), step="restore_metabase"
             )
-        _run_local(["chown", "-R", "dango:dango", "/srv/dango/project"], step="fix_ownership")
+        _run_local(
+            ["chown", "-R", "dango:dango", "/srv/dango/project"], step="fix_ownership", timeout=None
+        )
         # the restore can recreate protected paths without their denials (services are stopped)
         from dango.platform.cloud import runner_reapply
 
         for note in runner_reapply.reapply_local():
             print(f"  Warning: {note}", file=sys.stderr)
             warnings.append(note)
-    except Exception:
+        try:
+            _run_builder_script(clear_restore_marker_cmd(str(PROJECT_DIR)), step="restore_files")
+        except CloudProvisioningError:
+            warnings.append(marker_left_warning(str(PROJECT_DIR)))
+    except Exception as exc:
         if copies_started:
             # A failed copy leaves a partial, root-owned restore; give it back to
             # the service user before services restart on it.
             with contextlib.suppress(Exception):  # best effort; keep the original error
-                subprocess.run(["chown", "-R", "dango:dango", "/srv/dango/project"], timeout=120)
+                subprocess.run(["chown", "-R", "dango:dango", "/srv/dango/project"], timeout=None)
             # notebooks/ may already be recreated without its ACL; put it back before services start
             from dango.platform.cloud import runner_reapply
 
             with contextlib.suppress(Exception):
                 runner_reapply.reapply_local()
+            from dango.platform.cloud.backup import RestoreFailedError
+
+            # The returned warnings are lost with this error: it carries the duplicates warning
+            # once the warehouse step got past its dlt state move (its staged copy is removed
+            # after the rename; the state is moved just before it).
+            state_moved = has_warehouse and (
+                not (staging / WAREHOUSE_FILE).exists()
+                or any((PROJECT_DIR / ".dlt").glob(f"pipelines.pre-restore-{stamp}*"))
+            )
+            # No safety backup here: the one an earlier unfinished restore recorded is named.
+            raise RestoreFailedError(
+                exc, rollback_target(earlier, None), duplicates=state_moved, syncs_refused=True
+            ) from exc
         raise
     finally:
         for leftover in (staging, private_dir, kept_dir):
             if leftover is not None:
-                shutil.rmtree(leftover, ignore_errors=True)
+                _remove_leftover_dir(leftover)
+        locks.release()  # the project is written: syncs may run once services start
         if not nothing_stopped:
             _start_services()
     return warnings
@@ -1331,9 +1472,20 @@ def _private_restore_dir(prefix: str, *, service_write: bool = False) -> Path:
         _run_local(["chown", f"root:{SERVICE_USER}", str(path)], step="restore_files")
         path.chmod(0o770 if service_write else 0o750)
     except Exception:
-        shutil.rmtree(path, ignore_errors=True)
+        _remove_leftover_dir(path)
         raise
     return path
+
+
+def _remove_leftover_dir(path: Path) -> None:
+    """Best-effort ``rmtree`` of a leftover; kept if something is mounted at or below it."""
+    from dango.platform.cloud import restore_rename
+
+    reason = restore_rename.kept_reason(str(path), restore_rename.MOUNT_TABLE)
+    if reason:
+        _logger.warning("leftover_directory_kept", path=str(path), reason=reason)
+        return
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def enable_scheduled_backup() -> bool:

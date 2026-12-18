@@ -38,6 +38,8 @@ from typing import Any
 
 from dango.exceptions import CloudError, CloudSSHError
 from dango.logging import get_logger
+from dango.platform.cloud.ssh_streams import read_streams
+from dango.utils.private_files import apply_private_mode, keep_private_copy
 
 _logger = get_logger(__name__)
 
@@ -360,6 +362,30 @@ class CommandResult:
 # ---------------------------------------------------------------------------
 
 
+class RemoteProcess:
+    """A command started by :meth:`SSHManager.start_command` that is still running."""
+
+    def __init__(self, stdin: Any, stdout: Any) -> None:
+        self._stdin = stdin
+        self._stdout = stdout
+
+    def readline(self) -> str:
+        """One line of its output; ``""`` at the end. Raises ``TimeoutError`` after the timeout."""
+        return str(self._stdout.readline())
+
+    def close_stdin(self) -> None:
+        """End its input, as a dropped connection would."""
+        self._stdin.channel.shutdown_write()
+
+    def wait(self, seconds: float) -> bool:
+        """True when it ended within *seconds*."""
+        return bool(self._stdin.channel.status_event.wait(seconds))
+
+    def close(self) -> None:
+        """Close the command's channel."""
+        self._stdin.channel.close()
+
+
 class SSHManager:
     """SSH key management and remote execution for Dango cloud deployments.
 
@@ -425,6 +451,11 @@ class SSHManager:
         written to ``key_path + ".pub"`` in OpenSSH format.  Parent
         directories are created automatically.
 
+        A non-empty private key already at ``key_path`` is copied to
+        ``backups/ssh-keys/`` beside it first; if that copy fails the key is
+        not touched.  On Windows POSIX mode bits are not enforced: the key is
+        protected only by the ACLs it inherits from its folder.
+
         Returns:
             The public key string (OpenSSH format, one line).
 
@@ -461,11 +492,16 @@ class SSHManager:
 
             self.key_path.parent.mkdir(parents=True, exist_ok=True)
 
+            kept = keep_private_copy(self.key_path)
+            if kept is not None:
+                _logger.info("ssh_previous_key_kept", path=str(kept))
+
             # Write with atomically correct permissions — avoids the TOCTOU
             # race between write_bytes() (0o644) and a subsequent chmod(0o600).
-            fd = os.open(str(self.key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+            fd = os.open(str(self.key_path), flags, 0o600)
             try:
-                os.fchmod(fd, 0o600)  # override umask
+                apply_private_mode(fd, 0o600)  # override umask
                 os.write(fd, private_pem)
             finally:
                 os.close(fd)
@@ -724,11 +760,8 @@ class SSHManager:
         effective_timeout = timeout if timeout is not None else self.command_timeout
 
         try:
-            stdin, stdout_chan, stderr_chan = self._client.exec_command(
-                command, timeout=effective_timeout
-            )
-            stdout_data = stdout_chan.read().decode("utf-8", errors="replace")
-            stderr_data = stderr_chan.read().decode("utf-8", errors="replace")
+            _stdin, stdout_chan, stderr_chan = self._open_command(command, effective_timeout)
+            stdout_data, stderr_data = read_streams(stdout_chan, stderr_chan, effective_timeout)
             exit_code: int = stdout_chan.channel.recv_exit_status()
         except pm.ChannelException as exc:
             raise CloudSSHError(f"SSH channel error: {exc}") from exc
@@ -750,6 +783,26 @@ class SSHManager:
             )
 
         return result
+
+    def _open_command(self, command: str, timeout: int) -> tuple[Any, Any, Any]:
+        """(stdin, stdout, stderr) of *command*, started on the connected host."""
+        streams: tuple[Any, Any, Any] = self._client.exec_command(command, timeout=timeout)
+        return streams
+
+    def start_command(self, command: str, timeout: int | None = None) -> RemoteProcess:
+        """Start *command* and return at once; its input stays open until the caller closes it.
+
+        Raises:
+            CloudSSHError: If not connected or the channel cannot be opened.
+        """
+        self._require_connected()
+        pm = _ensure_paramiko()
+        effective_timeout = timeout if timeout is not None else self.command_timeout
+        try:
+            stdin, stdout, _stderr = self._open_command(command, effective_timeout)
+        except (pm.SSHException, OSError) as exc:
+            raise CloudSSHError(f"SSH error: {exc}") from exc
+        return RemoteProcess(stdin, stdout)
 
     # ------------------------------------------------------------------
     # SFTP file transfer

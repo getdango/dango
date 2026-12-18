@@ -9,6 +9,7 @@ from typing import Any
 
 from dango.cli.commands.mcp_helpers import _get_project_root
 from dango.cli.commands.mcp_server import mcp
+from dango.utils.redact import load_secret_values, redact_nested, redact_project_text
 
 # All other dango.* imports are lazy (inside function bodies), and nothing here
 # may write to stdout: the server speaks JSON-RPC over stdio (see mcp_server.py).
@@ -35,6 +36,7 @@ def run_sync(
         source_name: Source to sync (as defined in sources.yml). Omit to sync all
             enabled sources. A named disabled source is skipped by the sync (a warning says so).
         full_refresh: If True, drop existing data and reload everything (default False).
+            Rows the source can no longer return are lost.
         since: Override start date, YYYY-MM-DD. Conflicts with backfill.
         until: Override end date, YYYY-MM-DD. Conflicts with backfill.
         backfill: Backfill the last N days, e.g. '7d', '2w', '1m' (d=days, w=weeks,
@@ -48,7 +50,10 @@ def run_sync(
 
     Returns dict with: status (completed/partial/failed/dry_run), the sync summary
     keys (success_count, failed_count, ...), warnings, metabase
-    (refreshed/not_running), or error.
+    (refreshed/not_running), or error. A source's rows_loaded is the number of rows in the
+    tables this sync loaded, counted after it (a table the sync wrote nothing to is not
+    counted), not the rows it added. status is "failed" also when the data loaded but the
+    dbt transform failed (transform_status "failed"; transform_error says why).
     """
     from datetime import datetime, timedelta
 
@@ -91,7 +96,9 @@ def run_sync(
     try:
         config = load_config(project_root)
     except Exception as e:
-        return {"error": f"Could not load project configuration: {e}"}
+        return {
+            "error": redact_project_text(project_root, f"Could not load project configuration: {e}")
+        }
 
     if source_name:
         source = config.sources.get_source(source_name)
@@ -131,7 +138,11 @@ def run_sync(
         if limit and src_type == "csv":
             warnings.append(f"'{src.name}' (csv) does not support limit — CSV loads all rows")
     if full_refresh:
-        warnings.append("Full refresh: existing data will be dropped and reloaded")
+        warnings.append(
+            "Full refresh: the tables each source loads will be dropped and reloaded; "
+            "tables it does not load stay untouched"
+        )
+        warnings.append("Rows the source can no longer return are lost.")
 
     if dry_run:
         return {
@@ -165,9 +176,18 @@ def run_sync(
                 "action": f"dango oauth {src.type.value}",
             }
         except Exception as e:
-            return {"status": "failed", "error": str(e), "source": src.name}
+            return {
+                "status": "failed",
+                "error": redact_project_text(project_root, str(e)),
+                "source": src.name,
+            }
 
     from dango.ingestion import run_sync as _run_sync
+    from dango.telemetry import refresh_dlt_telemetry
+
+    # This server runs syncs in its own long-lived process: a dlt telemetry opt-out made since
+    # an earlier sync must stop dlt's tracker now, not at the next restart.
+    refresh_dlt_telemetry(project_root)
 
     try:
         summary = _run_sync(
@@ -180,10 +200,16 @@ def run_sync(
             allow_schema_changes=allow_schema_changes,
             allow_empty_replace=allow_empty_replace,
         )
+    except KeyboardInterrupt:
+        # never let it reach the server's event loop
+        return {"status": "interrupted", "error": "Sync interrupted before it finished"}
     except Exception as e:
-        return {"status": "failed", "error": str(e)}
+        return {"status": "failed", "error": redact_project_text(project_root, str(e))}
     if not isinstance(summary, dict):
         return {"status": "completed"}
+    # failed_sources / results carry the raw failure text of each source: redact every string
+    redacted: dict[str, Any] = redact_nested(summary, load_secret_values(project_root))
+    summary = redacted
 
     failed_count = summary.get("failed_count", 0)
     if failed_count == 0:
@@ -202,7 +228,11 @@ def run_sync(
         except Exception:
             summary["metabase"] = "not_running"
 
-    if failed_count == 0:
+    if summary.get("interrupted"):
+        summary["status"] = "interrupted"
+    elif summary.get("transform_status") == "failed":
+        summary["status"] = "failed"  # the data loaded but dbt failed: `dango sync` exits 1 too
+    elif failed_count == 0:
         summary["status"] = "completed"
     elif summary.get("success_count", 0) == 0:
         summary["status"] = "failed"
@@ -234,13 +264,15 @@ def run_transform(select: str | None = None, full_refresh: bool = False) -> dict
 
     Returns dict with:
         status: "completed" or "failed".
-        output: dbt output, ANSI codes stripped, last 20 000 characters.
+        output: dbt output, ANSI codes stripped, secrets redacted, last 20 000 characters.
         results: summary of this build's run_results.json (null if dbt wrote none, e.g. a
             compile/parse error; `results_note` then explains): elapsed_seconds, counts
             (per status), nodes (every model/test/seed: name, resource_type, status,
             message, execution_time, failures) and failed (the nodes that errored or
             failed, with dbt's message saying why, e.g. which test failed).
-        post_build: model_status, schema_sync, metabase outcomes of the follow-up steps.
+        post_build: model_status, schema_sync, metabase outcomes of the follow-up steps
+            (schema_sync "error" plus schema_sync_unsaved, the models whose schema.yml could
+            not be saved, e.g. on a full disk; those files are unchanged).
         error: only when the call itself failed (e.g. dbt lock timeout).
     """
     project_root = _get_project_root()
@@ -290,7 +322,9 @@ def run_transform(select: str | None = None, full_refresh: bool = False) -> dict
         # JSON-RPC channel here — reroute to stderr.
         with contextlib.redirect_stdout(sys.stderr):
             post = finalize_dbt_build(project_root, success=success)
-        clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output)[-20000:]
+        plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output)
+        # redact before the cut: part of a secret must not survive it
+        clean = redact_project_text(project_root, plain)[-20000:]
         response: dict[str, Any] = {
             "status": "completed" if success else "failed",
             "output": clean,
@@ -304,7 +338,7 @@ def run_transform(select: str | None = None, full_refresh: bool = False) -> dict
             )
         return response
     except Exception as e:
-        return {"status": "failed", "error": str(e)}
+        return {"status": "failed", "error": redact_project_text(project_root, str(e))}
     finally:
         if lock._acquired:
             lock.release()
@@ -318,6 +352,8 @@ def run_doctor() -> list[dict[str, Any]]:
     long-lived and the user may have just set a key.
 
     Returns list of dicts with: source, type, status (ok/missing/expired), detail.
+    If the project .env cannot be read, the list holds one entry (source ".env", status
+    "unknown") whose detail says why.
     """
     project_root = _get_project_root()
     # Correction (coordinating-chat pre-dispatch verification, 2026-09-03):
@@ -326,5 +362,18 @@ def run_doctor() -> list[dict[str, Any]]:
     # function directly — verified by reading it). Already returns the
     # exact list[dict[str, Any]] shape this tool's docstring promises.
     from dango.ingestion.credential_health import get_cached_credential_health
+    from dango.utils.project_env import EnvFileError
 
-    return get_cached_credential_health(project_root, refresh=True)
+    try:
+        return get_cached_credential_health(project_root, refresh=True)
+    except EnvFileError as e:
+        # Same list shape; one entry says why no source could be checked.
+        return [
+            {
+                "source": ".env",
+                "type": "env_file",
+                "auth_type": "env",
+                "status": "unknown",
+                "detail": redact_project_text(project_root, str(e)),
+            }
+        ]

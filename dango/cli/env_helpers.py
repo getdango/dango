@@ -7,15 +7,29 @@ import os
 import platform
 import subprocess
 from pathlib import Path
-from uuid import uuid4
 
 import click
 from rich.console import Console
+
+from dango.config.transaction import config_transaction, write_config_text
+from dango.utils.project_env import read_env_text
 
 console = Console()
 
 
 def create_env_template(
+    env_file: Path, env_vars: list[dict[str, str]], backup: bool = True
+) -> None:
+    """Create or update .env with templates for the variables, under the config lock.
+
+    Reads the file, adds what is missing and writes it back with no other change in between
+    (see ``_create_env_template`` for what is written).
+    """
+    with config_transaction(env_file.parent):
+        _create_env_template(env_file, env_vars, backup)
+
+
+def _create_env_template(
     env_file: Path, env_vars: list[dict[str, str]], backup: bool = True
 ) -> None:
     """
@@ -32,7 +46,7 @@ def create_env_template(
 
     # Read existing content (or start with header for new file)
     if env_file.exists():
-        original_content = env_file.read_text()
+        original_content = read_env_text(env_file)
         existing_lines = original_content.splitlines()
     else:
         original_content = ""
@@ -47,7 +61,7 @@ def create_env_template(
         backup_file = env_file.with_suffix(".env.backup")
         # Owner-only: the backup holds the previous .env credentials
         fd = os.open(backup_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(original_content)
         # O_CREAT mode is ignored when the file pre-existed with wider permissions
         os.chmod(backup_file, 0o600)
@@ -91,28 +105,14 @@ def create_env_template(
             new_content.append(f"{var_name}=")
             new_content.append("")  # Blank line
 
-    # Atomic write: temp file + rename
+    # Atomic write, owner-only: .env holds credentials
     if new_content or not env_file.exists():
-        temp_file = env_file.with_name(f"{env_file.name}.{uuid4().hex}.tmp")
+        text = ("\n".join(existing_lines) if existing_lines else "") + (
+            "\n".join(new_content) if new_content else ""
+        )
         try:
-            # Write combined content to temp file, owner-only from creation: .env holds credentials
-            fd = os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as f:
-                if existing_lines:
-                    f.write("\n".join(existing_lines))
-                if new_content:
-                    f.write("\n".join(new_content))
-
-            # Atomic rename
-            temp_file.replace(env_file)
-
+            write_config_text(env_file.parent, env_file, text, private=True, comment_copy=False)
         except Exception as e:
-            # Clean up temp file and restore original if it existed
-            try:
-                if temp_file.exists():
-                    temp_file.unlink()
-            except Exception:  # noqa: BLE001
-                pass
             raise Exception(f"Failed to update .env file: {e}") from e
 
 
@@ -132,7 +132,7 @@ def validate_env_file(env_file: Path, required_vars: list[str]) -> tuple[bool, l
 
     # Parse .env file
     env_values = {}
-    for line in env_file.read_text().splitlines():
+    for line in read_env_text(env_file).splitlines():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
@@ -221,7 +221,7 @@ def guide_env_setup(
     questions = [
         Confirm("open_file", message="Would you like me to open .env in your editor?", default=True)
     ]
-    answers = prompt(questions, theme=GreenPassion())
+    answers = prompt(questions, theme=GreenPassion(), raise_keyboard_interrupt=True)
 
     if answers and answers["open_file"]:
         if open_file_in_default_app(env_file):
@@ -279,8 +279,8 @@ def handle_validation_result(
     for var in missing_vars:
         console.print(f"  • {var}")
 
-    console.print(f"\n[bold]Note:[/bold] Source '{source_name}' has been saved to sources.yml")
-    console.print("However, it won't work until you add valid credentials.\n")
+    console.print(f"\n[bold]Note:[/bold] Source '{source_name}' is not saved yet. If you skip")
+    console.print("validation it is saved, but won't work until you add valid credentials.\n")
 
     # Offer retry
     questions = [
@@ -323,6 +323,6 @@ def handle_validation_result(
 
     else:  # Cancel
         console.print("\n[red]Source setup cancelled[/red]")
-        console.print("The source config was saved but is incomplete.")
-        console.print("To remove it, edit .dango/sources.yml\n")
+        console.print("The source was not added to .dango/sources.yml.")
+        console.print("Your .env file was kept; to retry, run: [bold]dango source add[/bold]\n")
         return False

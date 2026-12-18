@@ -16,6 +16,8 @@ from click.testing import CliRunner
 from dango.cli.commands import orphan_notice
 from dango.exceptions import CloudAPIError, CloudAuthError
 
+pytestmark = pytest.mark.usefixtures("rsync_available")
+
 _HINT = "delete them in the DigitalOcean console"
 _WARNING = "DigitalOcean has"
 

@@ -24,14 +24,6 @@ _AS_DANGO = "runuser -u dango --"
 
 @pytest.mark.unit
 class TestStatusReadsRunAsDango:
-    def test_sync_history_read_as_dango(self) -> None:
-        from dango.platform.cloud.server_status import _get_sync_history
-
-        ssh = MagicMock()
-        ssh.exec_command.return_value = CommandResult(stdout="", stderr="", exit_code=0)
-        _get_sync_history(ssh)
-        assert ssh.exec_command.call_args[0][0].startswith(_AS_DANGO)
-
     def test_duckdb_size_read_as_dango(self) -> None:
         from dango.platform.cloud.server_status import _get_duckdb_size
 

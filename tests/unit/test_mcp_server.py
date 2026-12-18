@@ -9,6 +9,7 @@ See tests/unit/test_mcp_setup.py for `mcp setup`/`status`/`remove`.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -367,7 +368,7 @@ class TestGetProjectRoot:
         bad_path.mkdir()
         monkeypatch.setenv("DANGO_PROJECT_ROOT", str(bad_path))
 
-        with pytest.raises(RuntimeError, match=str(bad_path)):
+        with pytest.raises(RuntimeError, match=re.escape(repr(str(bad_path))[1:-1])):
             _get_project_root()
 
     def test_falls_back_to_cwd_when_env_var_unset(

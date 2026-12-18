@@ -9,8 +9,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
+
+from dango.config.transaction import config_transaction, write_config_text
 
 console = Console()
 
@@ -37,34 +40,39 @@ class OAuthHelper:
             value: Value to save
             comment: Optional comment to add above the variable
         """
-        # Read existing .env if it exists
-        env_lines = []
-        if self.env_file.exists():
-            with open(self.env_file) as f:
-                env_lines = f.readlines()
+        with config_transaction(self.project_root):  # read, change and write as one step
+            env_lines: list[str] = []
+            if self.env_file.exists():
+                with open(self.env_file, encoding="utf-8") as f:
+                    env_lines = f.readlines()
 
-        # Remove existing key if present
-        new_lines: list[str] = []
-        skip_next = False
-        for i, line in enumerate(env_lines):
-            if skip_next:
-                skip_next = False
-                continue
-            if line.strip().startswith(f"{key}="):
-                # Skip this line and any comment above it
-                if i > 0 and env_lines[i - 1].strip().startswith("#"):
-                    new_lines.pop()  # Remove comment line
-                continue
-            new_lines.append(line)
+            # Remove existing key if present
+            new_lines: list[str] = []
+            skip_next = False
+            for i, line in enumerate(env_lines):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if line.strip().startswith(f"{key}="):
+                    # Skip this line and any comment above it
+                    if i > 0 and env_lines[i - 1].strip().startswith("#"):
+                        new_lines.pop()  # Remove comment line
+                    continue
+                new_lines.append(line)
 
-        # Add new key-value pair
-        if comment:
-            new_lines.append(f"# {comment}\n")
-        new_lines.append(f"{key}={value}\n")
+            # Add new key-value pair
+            if comment:
+                new_lines.append(f"# {comment}\n")
+            new_lines.append(f"{key}={value}\n")
 
-        # Write back to .env
-        with open(self.env_file, "w") as f:
-            f.writelines(new_lines)
+            # Owner-only, replaced atomically (a .env holds credentials)
+            write_config_text(
+                self.project_root,
+                self.env_file,
+                "".join(new_lines),
+                private=True,
+                comment_copy=False,
+            )
 
         console.print(f"[green]✓[/green] Saved {key} to .env")
 
@@ -73,7 +81,7 @@ class OAuthHelper:
         if not self.env_file.exists():
             return None
 
-        with open(self.env_file) as f:
+        with open(self.env_file, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line.startswith(f"{key}="):
@@ -181,7 +189,7 @@ class FacebookOAuthHelper(OAuthHelper):
             console.print("\n[yellow]Authentication cancelled[/yellow]")
             return False
         except Exception as e:
-            console.print(f"\n[red]✗ Error: {e}[/red]")
+            console.print(f"\n[red]✗ Error: {escape(str(e))}[/red]")
             return False
 
     def _exchange_token(self, short_token: str, app_id: str, app_secret: str) -> str | None:
@@ -226,7 +234,7 @@ class FacebookOAuthHelper(OAuthHelper):
             console.print("Install with: pip install requests")
             return None
         except Exception as e:
-            console.print(f"[red]✗ Token exchange error: {e}[/red]")
+            console.print(f"[red]✗ Token exchange error: {escape(str(e))}[/red]")
             return None
 
 
@@ -314,7 +322,7 @@ class GoogleOAuthHelper(OAuthHelper):
 
             # Read and validate JSON
             try:
-                with open(creds_path_obj) as f:
+                with open(creds_path_obj, encoding="utf-8") as f:
                     creds_data = json.load(f)
 
                 # Check if it's service account or OAuth client
@@ -388,7 +396,7 @@ class GoogleOAuthHelper(OAuthHelper):
             console.print("\n[yellow]Authentication cancelled[/yellow]")
             return False
         except Exception as e:
-            console.print(f"\n[red]✗ Error: {e}[/red]")
+            console.print(f"\n[red]✗ Error: {escape(str(e))}[/red]")
             return False
 
 
@@ -420,7 +428,7 @@ def check_token_expiry(project_root: Path, source_type: str) -> str | None:
         return None
 
     # Read .env file
-    with open(env_file) as f:
+    with open(env_file, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             # Check for expiry comments

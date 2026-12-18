@@ -4,6 +4,7 @@ Configuration management commands (validate, show).
 """
 
 import click
+from rich.markup import escape
 
 from dango.cli import console
 
@@ -73,7 +74,7 @@ def config_validate(ctx: click.Context) -> None:
                 dbt_errors = []
                 for sources_file in sources_files:
                     try:
-                        with open(sources_file) as f:
+                        with open(sources_file, encoding="utf-8") as f:
                             data = yaml.safe_load(f)
 
                         # Basic validation
@@ -135,8 +136,10 @@ def config_validate(ctx: click.Context) -> None:
             console.print("[dim]Fix errors and run 'dango config validate' again[/dim]")
             raise click.Abort()
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -167,7 +170,7 @@ def config_show(ctx: click.Context) -> None:
 
         # Show project.yml
         if loader.project_file.exists():
-            with open(loader.project_file) as f:
+            with open(loader.project_file, encoding="utf-8") as f:
                 project_yaml = f.read()
 
             console.print("[bold cyan]project.yml:[/bold cyan]")
@@ -177,7 +180,7 @@ def config_show(ctx: click.Context) -> None:
 
         # Show sources.yml
         if loader.sources_file.exists():
-            with open(loader.sources_file) as f:
+            with open(loader.sources_file, encoding="utf-8") as f:
                 sources_yaml = f.read()
 
             console.print("[bold cyan]sources.yml:[/bold cyan]")
@@ -189,7 +192,7 @@ def config_show(ctx: click.Context) -> None:
 
         # Show schedules.yml
         if loader.schedules_file.exists():
-            with open(loader.schedules_file) as f:
+            with open(loader.schedules_file, encoding="utf-8") as f:
                 schedules_yaml = f.read()
 
             console.print("[bold cyan]schedules.yml:[/bold cyan]")
@@ -200,7 +203,7 @@ def config_show(ctx: click.Context) -> None:
         # Show monitors.yml
         monitors_file = loader.dango_dir / "monitors.yml"
         if monitors_file.exists():
-            with open(monitors_file) as f:
+            with open(monitors_file, encoding="utf-8") as f:
                 monitors_yaml = f.read()
 
             console.print("[bold cyan]monitors.yml:[/bold cyan]")
@@ -208,8 +211,10 @@ def config_show(ctx: click.Context) -> None:
             console.print(syntax)
             console.print()
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

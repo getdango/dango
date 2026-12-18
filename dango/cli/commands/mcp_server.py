@@ -28,7 +28,6 @@ import json
 from typing import Any
 
 import click
-from fastmcp import FastMCP
 
 from dango.cli.commands.mcp_helpers import (
     _connect_readonly_with_retry,
@@ -36,8 +35,16 @@ from dango.cli.commands.mcp_helpers import (
     _get_project_root,
     _get_query_timeout_seconds,
     _infer_layer,
+    _safe_error,
     _validate_select_only,
+    fastmcp_without_dotenv,
 )
+from dango.utils.duckdb_lock_text import describe_error
+
+# fastmcp reads ./.env when it is imported; a stray non-UTF-8 file there must not break
+# every `dango` command (see fastmcp_without_dotenv).
+with fastmcp_without_dotenv():
+    from fastmcp import FastMCP
 
 mcp = FastMCP(
     "dango",
@@ -80,7 +87,9 @@ _MAX_QUERY_SQL_LENGTH = 102_400
 async def list_sources() -> list[dict[str, Any]]:
     """List all configured data sources with their sync status and row counts.
 
-    Returns a list of dicts with: name, type, enabled, last_sync, rows, status.
+    Returns a list of dicts with: name, type, enabled, last_sync, rows, status,
+    possible_duplicates (tables whose rows may be loaded twice, or None) and
+    possible_duplicates_message (what to check, and how to clear the warning).
     """
     project_root = _get_project_root()
     from dango.web.app import app as web_app
@@ -125,6 +134,8 @@ async def list_sources() -> list[dict[str, Any]]:
                 "last_sync": status.last_sync,
                 "rows": status.row_count,
                 "status": status.status,
+                "possible_duplicates": status.possible_duplicates,
+                "possible_duplicates_message": status.possible_duplicates_message,
             }
         )
     return results
@@ -162,7 +173,7 @@ def get_catalog(source_filter: str | None = None) -> dict[str, Any]:
 
         return {"tables_by_schema": catalog, "total": sum(len(v) for v in catalog.values())}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(describe_error(e, project_root))}
 
 
 @mcp.tool()
@@ -180,7 +191,7 @@ def get_lineage(model_name: str | None = None) -> dict[str, Any]:
         return {"error": "No dbt manifest found. Run dango run first."}
 
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         nodes = manifest.get("nodes", {})
         sources = manifest.get("sources", {})
 
@@ -222,7 +233,7 @@ def get_lineage(model_name: str | None = None) -> dict[str, Any]:
             ],
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -237,7 +248,7 @@ def list_models() -> list[dict[str, Any]]:
         return [{"error": "No manifest found. Run dango run first."}]
 
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         return [
             {
                 "name": n["name"],
@@ -249,7 +260,7 @@ def list_models() -> list[dict[str, Any]]:
             if n.get("resource_type") == "model"
         ]
     except Exception as e:
-        return [{"error": str(e)}]
+        return [{"error": _safe_error(e)}]
 
 
 @mcp.tool()
@@ -267,7 +278,7 @@ def get_model_sql(model_name: str) -> dict[str, Any]:
         return {"error": "No manifest found. Run dango run first."}
 
     try:
-        manifest = json.loads(manifest_path.read_text())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         node = next(
             (n for n in manifest.get("nodes", {}).values() if n.get("name") == model_name),
             None,
@@ -276,10 +287,12 @@ def get_model_sql(model_name: str) -> dict[str, Any]:
             return {"error": f"Model '{model_name}' not found"}
 
         sql_path = project_root / "dbt" / node.get("original_file_path", "")
-        sql = sql_path.read_text() if sql_path.exists() else node.get("raw_code", "")
+        sql = (
+            sql_path.read_text(encoding="utf-8") if sql_path.exists() else node.get("raw_code", "")
+        )
         return {"name": model_name, "sql": sql, "path": str(sql_path)}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -307,7 +320,7 @@ async def query(sql: str, row_limit: int = 500) -> dict[str, Any]:
     try:
         _validate_select_only(sql)
     except ValueError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
     row_limit = min(row_limit, 500) if row_limit > 0 else 500
 
@@ -326,7 +339,7 @@ async def query(sql: str, row_limit: int = 500) -> dict[str, Any]:
     try:
         conn = await asyncio.to_thread(_connect_readonly_with_retry, db_path)
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(describe_error(e, project_root))}
 
     # asyncio.to_thread cannot forcibly stop a worker thread once it has
     # started executing — a plain asyncio.wait_for() around it only stops
@@ -351,7 +364,7 @@ async def query(sql: str, row_limit: int = 500) -> dict[str, Any]:
             pass  # already reporting the timeout below regardless of how the interrupted query unwound
         return {"error": f"Query timed out after {timeout_seconds} seconds"}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
     finally:
         if task.done():
             await asyncio.to_thread(conn.close)
@@ -370,8 +383,10 @@ def get_sync_history(source_name: str | None = None, limit: int = 10) -> list[di
             recent entries across all configured sources.
         limit: Number of recent records to return (default 10).
 
-    Returns list of dicts with: source, status, rows_processed, duration_seconds,
-    timestamp, full_refresh.
+    Returns list of dicts with: source, status, rows_processed (rows in the tables this
+    sync loaded, counted after it; a table the sync wrote nothing to is not counted, so
+    this can be lower than what the source holds), duration_seconds, timestamp,
+    full_refresh.
     """
     project_root = _get_project_root()
     from dango.utils.sync_history import load_sync_history
@@ -391,7 +406,7 @@ def get_sync_history(source_name: str | None = None, limit: int = 10) -> list[di
         combined.sort(key=lambda h: h.get("timestamp") or "", reverse=True)
         return combined[:limit]
     except Exception as e:
-        return [{"error": str(e)}]
+        return [{"error": _safe_error(e)}]
 
 
 # ── Setup + status commands ───────────────────────────────────────────────────

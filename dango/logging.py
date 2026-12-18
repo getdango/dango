@@ -3,6 +3,8 @@
 Structured logging infrastructure for Dango (structlog + stdlib integration).
 
 Provides JSON-formatted file logging and human-readable console logging.
+Secrets are masked in every record written to ``dango.log``
+(``dango.utils.log_redaction``); the console handler is left as it is.
 Wraps stdlib logging so existing ``logging.getLogger(__name__)`` calls in
 web/app.py and metabase.py automatically produce structured output once
 ``configure_logging()`` has been called.
@@ -39,6 +41,7 @@ from structlog.contextvars import (
 import dango
 
 __all__ = [
+    "close_file_handlers",
     "configure_logging",
     "get_logger",
     "bind_contextvars",
@@ -130,6 +133,7 @@ def configure_logging(
     log_dir: Path | None = None,
     json_console: bool = False,
     console_level: str | None = None,
+    file_logging: bool = True,
 ) -> None:
     """Configure structured logging for Dango.
 
@@ -146,6 +150,8 @@ def configure_logging(
         console_level: Logging level for console output only. Defaults to
             ``"WARNING"`` so that sync progress lines are not printed to the
             terminal. The file handler continues to use *log_level*.
+        file_logging: If False, no log file is created: console logging only. Used when
+            there is no project to log into (the working directory is not a project).
     """
     level = _resolve_log_level(log_level)
     resolved_console_level = _resolve_log_level(console_level or "WARNING")
@@ -158,12 +164,18 @@ def configure_logging(
         else:
             log_dir = Path.cwd() / ".dango" / "logs"
 
+    # Imported here: dango.utils modules use this module to log.
+    from dango.utils.log_redaction import redaction_processor
+
+    # The project whose secret values dango.log must not hold (patterns only when unknown).
+    project_root = log_dir.parent.parent if log_dir.parts[-2:] == (".dango", "logs") else None
+
     # --- Build handlers ---
     handlers: dict[str, dict] = {}
     shared_processors = _build_shared_processors()
 
     # File handler — JSON output
-    file_handler_ok = _setup_file_handler(handlers, log_dir, level)
+    file_handler_ok = _setup_file_handler(handlers, log_dir, level) if file_logging else True
 
     # Console handler — human-readable or JSON
     if json_console:
@@ -189,6 +201,15 @@ def configure_logging(
                     "()": structlog.stdlib.ProcessorFormatter,
                     "processors": [
                         structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                        structlog.processors.JSONRenderer(),
+                    ],
+                    "foreign_pre_chain": shared_processors,
+                },
+                "file_json": {
+                    "()": structlog.stdlib.ProcessorFormatter,
+                    "processors": [
+                        structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+                        redaction_processor(project_root),
                         structlog.processors.JSONRenderer(),
                     ],
                     "foreign_pre_chain": shared_processors,
@@ -220,6 +241,11 @@ def configure_logging(
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=False,
     )
+
+    # httpx logs every request address at INFO ("HTTP Request: POST <url>"); a webhook address
+    # carries its secret in the path, so request lines are not logged (warnings and errors are).
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     # Bind version at process start — static for the lifetime of the process.
     bind_contextvars(dango_version=dango.__version__)
@@ -254,7 +280,7 @@ def _setup_file_handler(
 
     handlers["file"] = {
         "()": _DangoFileHandler,
-        "formatter": "json",
+        "formatter": "file_json",
         "filename": str(log_file),
         "when": "midnight",
         "backupCount": _DEFAULT_BACKUP_COUNT,
@@ -263,6 +289,19 @@ def _setup_file_handler(
         "encoding": "utf-8",
     }
     return True
+
+
+def close_file_handlers() -> None:
+    """Detach and close Dango's log file handlers.
+
+    Releases the open ``dango.log`` so its directory can be deleted (Windows
+    refuses to delete an open file). Console logging is left in place.
+    """
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if isinstance(handler, _DangoFileHandler):
+            root.removeHandler(handler)
+            handler.close()
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

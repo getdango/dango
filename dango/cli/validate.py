@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -38,10 +39,15 @@ def _file_access_subject(error: str) -> str | None:
     return None
 
 
+# dbt imports dbt-core and the adapter on every start: ~1.5 s warm and ~3.5 s with a cold bytecode
+# cache on a fast Apple Silicon Mac, so a slow runner or a virus scan can pass 5 s.
+DBT_VERSION_TIMEOUT_SECONDS = 30
+
+
 class ValidationResult:
     """Result of a validation check"""
 
-    def __init__(self, name: str, status: str, message: str = ""):
+    def __init__(self, name: str, status: str, message: str = "", command: str = ""):
         """
         Initialize validation result
 
@@ -49,10 +55,12 @@ class ValidationResult:
             name: Name of check
             status: Status (pass, warn, fail)
             message: Additional message
+            command: Shell command the user can run to fix it (printed unwrapped below the table)
         """
         self.name = name
         self.status = status  # pass, warn, fail
         self.message = message
+        self.command = command
 
     def __repr__(self):
         return f"ValidationResult({self.name}, {self.status})"
@@ -89,10 +97,16 @@ class ProjectValidator:
         if display:
             console.print("[bold cyan]🔍 Validating Dango Project[/bold cyan]\n")
 
-        # Run all checks
+        # Run all checks (scaffold first: later checks may create what it looks for)
+        self._check_scaffold()
         self._check_project_structure()
         self._check_config_files()
         self._check_data_sources()
+        self._check_source_names()
+        self._check_source_keys()
+        self._check_file_dates()
+        self._check_dataset_collisions()
+        self._check_orphaned_staging()
         self._check_custom_sources()  # Check for unreferenced custom sources
         self._check_oauth_credentials()  # NEW: OAuth validation
         if include_connectivity:
@@ -177,7 +191,7 @@ class ProjectValidator:
                 )
             except Exception as e:
                 self.results.append(
-                    ValidationResult("Config: sources.yml", "fail", f"Invalid YAML: {str(e)[:100]}")
+                    ValidationResult("Config: sources.yml", "fail", self._sources_problem(e))
                 )
         else:
             self.results.append(
@@ -186,6 +200,28 @@ class ProjectValidator:
                     "warn",
                     "No sources configured. Run 'dango source add' to add sources.",
                 )
+            )
+
+    def _sources_problem(self, error: Exception) -> str:
+        """Why sources.yml is invalid: the plain-words problems when they can be found."""
+        from dango.config.source_checks import describe_sources_errors, load_raw_source_entries
+
+        try:
+            entries = load_raw_source_entries(self.project_root)
+            problems = describe_sources_errors({"sources": entries or []})
+        except Exception:
+            problems = []
+        if problems:
+            return escape("; ".join(problems)[:400])
+        return f"Invalid YAML: {str(error)[:100]}"
+
+    def _check_file_dates(self):
+        """Warn about ambiguous dates the last syncs of file sources found."""
+        from dango.ingestion.csv_date_notices import recent_date_warnings
+
+        for name, warnings in recent_date_warnings(self.project_root).items():
+            self.results.append(
+                ValidationResult(f"Dates: {escape(name)}", "warn", escape(" ".join(warnings)))
             )
 
     def _check_data_sources(self):
@@ -214,6 +250,109 @@ class ProjectValidator:
         except Exception as e:
             self.results.append(
                 ValidationResult("Data Sources", "fail", f"Error checking sources: {str(e)[:100]}")
+            )
+
+    def _check_source_names(self):
+        """Fail on duplicate source names; the config loader refuses them too."""
+        from dango.config.source_checks import (
+            duplicate_names_message,
+            duplicate_source_names,
+            entry_names,
+            load_raw_source_entries,
+        )
+
+        entries = load_raw_source_entries(self.project_root)
+        duplicates = duplicate_source_names(entry_names(entries or []))
+        if duplicates:
+            self.results.append(
+                ValidationResult(
+                    "Source names", "fail", escape(duplicate_names_message(duplicates))
+                )
+            )
+
+    def _check_source_keys(self):
+        """Warn about keys inside a source block that Dango does not know (they are ignored)."""
+        from dango.config.source_checks import load_raw_source_entries, unknown_source_keys
+
+        for name, keys in unknown_source_keys(
+            load_raw_source_entries(self.project_root) or []
+        ).items():
+            self.results.append(
+                ValidationResult(
+                    f"Source keys: {escape(name)}",
+                    "warn",
+                    f"Unknown key(s) ignored: {escape(', '.join(keys))}. "
+                    "Check the spelling in .dango/sources.yml.",
+                )
+            )
+
+    def _check_dataset_collisions(self):
+        """Warn when sources collide in a staging schema, or share a dataset or pipeline name."""
+        from dango.config.source_checks import refresh_staging_collisions, staging_collisions
+        from dango.ingestion.shared_dataset import shared_dataset_warnings, shared_pipeline_warnings
+
+        try:
+            sources = ConfigLoader(self.project_root).load_sources_config().sources
+        except Exception:
+            return  # the source checks above already report an unreadable sources.yml
+        for name, other, schema in staging_collisions(sources):
+            self.results.append(
+                ValidationResult(
+                    f"Dataset: {escape(name)}",
+                    "warn",
+                    f"Source '{escape(name)}' loads into the schema {escape(schema)}, which dlt "
+                    f"also uses for the merge-staging tables of source '{escape(other)}'. "
+                    f"dlt empties same-named tables there after every sync of '{escape(other)}', "
+                    f"so `dango sync` refuses to sync '{escape(other)}' until one of the two "
+                    "sources is renamed (or given another dataset_name).",
+                )
+            )
+        for name, other, schema in refresh_staging_collisions(sources):
+            self.results.append(
+                ValidationResult(
+                    f"Dataset: {escape(name)}",
+                    "warn",
+                    f"Source '{escape(name)}' loads into the schema {escape(schema)}, where a "
+                    f"full refresh of source '{escape(other)}' stages its merge and append tables "
+                    f"and which it then drops, so `dango sync {escape(other)} --full-refresh` is "
+                    "refused until one of the two sources is renamed (or given another "
+                    "dataset_name).",
+                )
+            )
+
+        for name, message in shared_dataset_warnings(sources):
+            self.results.append(
+                ValidationResult(f"Dataset: {escape(name)}", "warn", escape(message))
+            )
+        for name, message in shared_pipeline_warnings(sources):
+            self.results.append(
+                ValidationResult(f"Pipeline: {escape(name)}", "warn", escape(message))
+            )
+
+    def _check_orphaned_staging(self):
+        """Warn about generated staging files whose source is no longer configured."""
+        from dango.config.source_checks import (
+            delete_command,
+            entry_names,
+            find_orphaned_staging_files,
+            load_raw_source_entries,
+        )
+
+        entries = load_raw_source_entries(self.project_root)
+        if entries is None:
+            return  # no readable sources.yml: cannot tell which sources are configured
+        orphans = find_orphaned_staging_files(self.project_root, entry_names(entries))
+        if orphans:
+            self.results.append(
+                ValidationResult(
+                    "Staging files",
+                    "warn",
+                    "Generated files for sources no longer in sources.yml: "
+                    f"{escape(', '.join(p.as_posix() for p in orphans))}. "
+                    "Nothing is deleted automatically; the command to remove them is printed "
+                    "below the table.",
+                    command=delete_command(orphans),
+                )
             )
 
     def _check_custom_sources(self):
@@ -350,7 +489,22 @@ class ProjectValidator:
 
             for result in results:
                 source_type = result.source_type
-                if result.valid:
+                if result.valid and result.error_code in ("network_error", "server_error"):
+                    # Treated as valid so a sync is not blocked, but the provider never
+                    # confirmed the credential: not a pass.
+                    reason = (
+                        "could not reach provider"
+                        if result.error_code == "network_error"
+                        else "provider returned a server error"
+                    )
+                    self.results.append(
+                        ValidationResult(
+                            f"Connectivity: {source_type}",
+                            "warn",
+                            f"API connection not checked ({reason}). Syncs are not blocked.",
+                        )
+                    )
+                elif result.valid:
                     info = result.account_info or ""
                     self.results.append(
                         ValidationResult(
@@ -379,46 +533,35 @@ class ProjectValidator:
 
     def _check_env_vars(self):
         """Check that environment variables referenced in sources.yml are set."""
-        import os
-
-        from dango.ingestion.sources.registry import get_source_metadata
+        from dango.ingestion.sources.setup_lifecycle import credential_requirements
+        from dango.utils.project_env import EnvFileError, read_env
 
         try:
             loader = ConfigLoader(self.project_root)
             config = loader.load_config()
             sources = config.sources.sources
 
-            # Load .env for checking (don't override existing vars)
-            env_file = self.project_root / ".env"
-            if env_file.exists():
-                from dotenv import dotenv_values
-
-                dot_env = dotenv_values(env_file)
-            else:
-                dot_env = {}
+            # An unreadable .env is reported once, up front, whatever the sources need
+            read_env(self.project_root)
 
             for source in sources:
-                metadata = get_source_metadata(source.type.value)
-                if not metadata:
-                    continue
-
-                # Check required secret params (env vars)
-                for param in metadata.get("required_params", []):
-                    if param.get("type") != "secret":
+                # The variable the source really uses (its own name for it, else the derived
+                # default), exactly as the setup and runner paths resolve it
+                for req in credential_requirements(self.project_root, source):
+                    if req.kind != "env_var":
                         continue
-                    env_var = param.get("env_var", "")
-                    if not env_var:
-                        continue
-                    if not os.environ.get(env_var) and env_var not in dot_env:
-                        self.results.append(
-                            ValidationResult(
-                                f"Env: {source.name}",
-                                "warn",
-                                f"Environment variable {env_var} not set. "
-                                f"Sync will fail at runtime.",
-                            )
+                    self.results.append(
+                        ValidationResult(
+                            f"Env: {source.name}",
+                            "warn",
+                            f"Environment variable {req.name} not set. Sync will fail at runtime."
+                            if req.detail.startswith("Set ")
+                            else f"{req.detail}. Sync will fail at runtime.",
                         )
+                    )
 
+        except EnvFileError as e:
+            self.results.append(ValidationResult("Env Vars", "fail", escape(str(e))))
         except Exception as e:
             self.results.append(
                 ValidationResult(
@@ -427,6 +570,30 @@ class ProjectValidator:
                     f"Error checking env vars: {str(e)[:100]}",
                 )
             )
+
+    def _check_scaffold(self):
+        """Rows for the scaffold files init writes that no other check covers"""
+        from dango.cli import scaffold
+
+        report = scaffold.check_scaffold(self.project_root, "validate")
+        problems = {p.item.path: ("warn", p.message) for p in report.missing}
+        problems.update({p.item.path: ("fail", p.message) for p in report.unreadable})
+        for item in scaffold.SCAFFOLD_ITEMS:
+            # dbt_project.yml and profiles.yml have their own "dbt: ..." rows
+            if "validate" not in item.commands or item.action in (
+                scaffold.REQUIRED,
+                scaffold.GENERATE,
+            ):
+                continue
+            status, message = problems.get(item.path, ("pass", ""))
+            self.results.append(ValidationResult(f"Scaffold: {item.path}", status, message))
+
+    def _missing_profiles_problem(self):
+        """The scaffold check's entry for a missing dbt/profiles.yml, or None when it is there."""
+        from dango.cli import scaffold
+
+        report = scaffold.check_scaffold(self.project_root, "validate")
+        return next((p for p in report.missing if p.item.path == scaffold.PROFILES_PATH), None)
 
     def _check_dbt_setup(self):
         """Check if dbt is properly configured"""
@@ -437,12 +604,18 @@ class ProjectValidator:
         else:
             self.results.append(ValidationResult("dbt: dbt_project.yml", "fail", "File not found"))
 
-        # Check profiles.yml
+        # Check profiles.yml: a git clone has none (Dango's .gitignore lists it), and `dango sync`
+        # and `dango run` recreate it, so a missing one is a warning when it can be recreated
         profiles_yml = self.project_root / "dbt" / "profiles.yml"
         if profiles_yml.exists():
             self.results.append(ValidationResult("dbt: profiles.yml", "pass"))
         else:
-            self.results.append(ValidationResult("dbt: profiles.yml", "fail", "File not found"))
+            problem = self._missing_profiles_problem()
+            if problem is None:  # gone between the two checks: report it plainly
+                self.results.append(ValidationResult("dbt: profiles.yml", "fail", "File not found"))
+            else:
+                status = "warn" if problem.regenerable else "fail"
+                self.results.append(ValidationResult("dbt: profiles.yml", status, problem.message))
 
         # Check if dbt models exist
         staging_dir = self.project_root / "dbt" / "models" / "staging"
@@ -475,6 +648,22 @@ class ProjectValidator:
         if not dbt_dir.exists():
             return
 
+        if not (dbt_dir / "dbt_project.yml").is_file() or not (dbt_dir / "profiles.yml").is_file():
+            problem = self._missing_profiles_problem()
+            if (dbt_dir / "dbt_project.yml").is_file() and problem and problem.regenerable:
+                status, text = (
+                    "warn",
+                    "Skipped: dbt/profiles.yml is missing. Run 'dango run' (it recreates the "
+                    "file), then validate again.",
+                )
+            else:
+                status, text = (
+                    "fail",
+                    "Skipped: dbt project files are missing (see the checks above).",
+                )
+            self.results.append(ValidationResult("dbt: Model validation", status, text))
+            return
+
         try:
             # Run dbt parse to validate all models
             result = subprocess.run(
@@ -492,6 +681,8 @@ class ProjectValidator:
                 timeout=60,
                 stdin=subprocess.DEVNULL,
                 env=_dbt_telemetry_env(),
+                encoding="utf-8",
+                errors="replace",
             )
 
             if result.returncode == 0:
@@ -733,11 +924,14 @@ class ProjectValidator:
                     )
 
             except Exception as e:
-                self.results.append(
-                    ValidationResult(
-                        "Database: DuckDB", "fail", f"Cannot open database: {str(e)[:100]}"
-                    )
+                from dango.utils.duckdb_lock_text import describe_error, is_duckdb_lock_error
+
+                detail = (
+                    describe_error(e, self.project_root)
+                    if is_duckdb_lock_error(e)
+                    else f"Cannot open database: {str(e)[:100]}"
                 )
+                self.results.append(ValidationResult("Database: DuckDB", "fail", detail))
         else:
             self.results.append(
                 ValidationResult(
@@ -747,7 +941,11 @@ class ProjectValidator:
 
     def _check_dependencies(self):
         """Check if required Python packages are installed"""
-        from dango.transformation import _get_dbt_executable
+        from dango.transformation import (
+            _dbt_telemetry_env,
+            _get_dbt_executable,
+            installed_dbt_version,
+        )
 
         required_packages = [
             ("duckdb", "DuckDB"),
@@ -780,19 +978,34 @@ class ProjectValidator:
                     )
                 )
 
-        # Check dbt CLI
+        # Check dbt CLI. `dbt --help` proves the executable starts and is purely local;
+        # `dbt --version` also asks PyPI for the latest dbt versions (two requests).
         try:
             result = subprocess.run(
-                [_get_dbt_executable(), "--version"], capture_output=True, text=True, timeout=5
+                [_get_dbt_executable(), "--help"],
+                env=_dbt_telemetry_env(),
+                capture_output=True,
+                text=True,
+                timeout=DBT_VERSION_TIMEOUT_SECONDS,
+                encoding="utf-8",
+                errors="replace",
             )
             if result.returncode == 0:
-                # Extract version from output
-                version_line = result.stdout.split("\n")[0]
-                self.results.append(ValidationResult("CLI: dbt", "pass", version_line))
+                self.results.append(ValidationResult("CLI: dbt", "pass", installed_dbt_version()))
             else:
                 self.results.append(ValidationResult("CLI: dbt", "fail", "dbt command failed"))
         except FileNotFoundError:
             self.results.append(ValidationResult("CLI: dbt", "fail", "dbt not found in PATH"))
+        except subprocess.TimeoutExpired:
+            self.results.append(
+                ValidationResult(
+                    "CLI: dbt",
+                    "fail",
+                    f"dbt --help timed out after {DBT_VERSION_TIMEOUT_SECONDS} seconds. "
+                    "A first run or a busy disk can be slow: run 'dango validate' again, and if "
+                    "it persists check that dbt starts quickly in this environment.",
+                )
+            )
         except Exception as e:
             self.results.append(
                 ValidationResult("CLI: dbt", "fail", f"Error checking dbt: {str(e)[:100]}")
@@ -835,6 +1048,8 @@ class ProjectValidator:
                 capture_output=True,
                 text=True,
                 timeout=10,
+                encoding="utf-8",
+                errors="replace",
             )
             if result.returncode != 0:
                 return  # git command failed — skip silently
@@ -892,7 +1107,7 @@ class ProjectValidator:
             try:
                 import yaml
 
-                data = yaml.safe_load(schema_file.read_text()) or {}
+                data = yaml.safe_load(schema_file.read_text(encoding="utf-8")) or {}
             except Exception:
                 continue
 
@@ -1004,6 +1219,12 @@ class ProjectValidator:
                 table.add_row(clean_name, status_str, result.message)
 
             console.print(table)
+
+            for result in results:
+                if result.command:
+                    console.print("To remove these files, run this from the project folder:")
+                    for line in result.command.splitlines():
+                        console.print(f"  {line}", markup=False, highlight=False, soft_wrap=True)
 
         # Overall summary
         summary = self._create_summary()

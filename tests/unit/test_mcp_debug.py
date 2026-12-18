@@ -6,7 +6,6 @@ Tests for the read-only MCP debugging tools (dango/cli/commands/mcp_debug.py).
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import os
 import sys
@@ -15,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from dango.cli.commands import mcp_debug
+from tests.factories.dlt_state_projects import record_tables
 
 
 @pytest.fixture
@@ -223,6 +223,8 @@ class TestPlatformStatus:
 @pytest.mark.skipif(sys.platform == "win32", reason="flock probe is POSIX-only")
 class TestLockStatus:
     def test_lock_status_detects_held_lock(self, tmp_path: Path) -> None:
+        import fcntl
+
         state = tmp_path / ".dango" / "state"
         state.mkdir(parents=True)
         lock = state / "dbt.lock"
@@ -263,6 +265,7 @@ class TestWarehouseHealth:
         conn = duckdb.connect(str(project / "data" / "warehouse.duckdb"))
         conn.execute("CREATE SCHEMA raw_ghost")
         conn.execute("CREATE TABLE raw_ghost.t AS SELECT 1 AS a")
+        record_tables(conn, "raw_ghost")
         conn.close()
         result = mcp_debug.get_warehouse_health()
         assert {"schema": "raw_ghost", "table": "t", "rows": "1 rows"} in result["orphaned_tables"]

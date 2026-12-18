@@ -37,6 +37,11 @@ def _ok(*_a: object, **_k: object) -> SimpleNamespace:
 
 @pytest.mark.unit
 class TestGetDbtExecutable:
+    @pytest.fixture(autouse=True)
+    def _no_installed_script(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """No dbt-core script outside the interpreter's folder (its own tests cover that)."""
+        monkeypatch.setattr("dango.transformation._installed_dbt_script", lambda _name: None)
+
     def test_prefers_sibling_of_interpreter(self, venv_bin: Path) -> None:
         assert _get_dbt_executable() == str(venv_bin / DBT_NAME)
 
@@ -64,6 +69,8 @@ class TestCallSitesUseResolvedDbt:
 
         project = tmp_path / "proj"
         (project / "dbt").mkdir(parents=True)
+        for scaffold_file in ("dbt_project.yml", "profiles.yml"):
+            (project / "dbt" / scaffold_file).write_text("", encoding="utf-8")
         calls: list[list[str]] = []
 
         def fake_run(cmd: list[str], *a: object, **k: object) -> SimpleNamespace:
@@ -106,6 +113,8 @@ class TestCallSitesUseResolvedDbt:
 
         project = tmp_path / "proj"
         (project / "dbt").mkdir(parents=True)
+        for scaffold_file in ("dbt_project.yml", "profiles.yml"):
+            (project / "dbt" / scaffold_file).write_text("", encoding="utf-8")
         calls: list[list[str]] = []
 
         def fake_run(cmd: list[str], *a: object, **k: object) -> SimpleNamespace:
@@ -117,9 +126,9 @@ class TestCallSitesUseResolvedDbt:
             validator._validate_dbt_models()
             validator._check_dependencies()
 
-        heads = {c[1]: c[0] for c in calls if len(c) > 1 and c[1] in ("parse", "--version")}
+        heads = {c[1]: c[0] for c in calls if len(c) > 1 and c[1] in ("parse", "--help")}
         assert heads.get("parse") == str(venv_bin / DBT_NAME)
-        assert heads.get("--version") == str(venv_bin / DBT_NAME)
+        assert heads.get("--help") == str(venv_bin / DBT_NAME)
 
     def test_watcher_command_uses_venv_dbt(self, venv_bin: Path, tmp_path: Path) -> None:
         from dango.platform.local.watcher_runner import run_dbt_command

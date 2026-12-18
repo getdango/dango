@@ -25,6 +25,7 @@ _RUN_MODEL = "/api/dbt/models/orders/run"
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AuthProject:
     monkeypatch.delenv("DANGO_CLOUD_MODE", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     (tmp_path / "home").mkdir()
     p = AuthProject(tmp_path / "proj")
     p.create_db()

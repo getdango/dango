@@ -56,6 +56,7 @@ def dashboard_provision(
     from rich.panel import Panel
     from rich.table import Table
 
+    from dango.platform.common.printed_errors import error_lines
     from dango.visualization import provision_dashboard
 
     project_root = ctx.obj["project_root"]
@@ -138,7 +139,7 @@ def dashboard_provision(
 
             credentials_file = project_root / ".dango" / "metabase.yml"
             if credentials_file.exists():
-                stored = yaml.safe_load(credentials_file.read_text())
+                stored = yaml.safe_load(credentials_file.read_text(encoding="utf-8"))
                 database_id = (stored or {}).get("database", {}).get("id")
         except Exception:  # noqa: BLE001
             pass
@@ -203,10 +204,11 @@ def dashboard_provision(
                 console.print()
 
             # Show errors if any
-            if result["errors"]:
+            warnings = error_lines(project_root, result.get("errors"))
+            if warnings:
                 console.print("[yellow]⚠️  Warnings:[/yellow]")
-                for error in result["errors"]:
-                    console.print(f"  • {error}")
+                for line in warnings:
+                    console.print(f"  • {line}")
                 console.print()
 
             # Next steps
@@ -219,10 +221,11 @@ def dashboard_provision(
         else:
             console.print("[red]❌ Dashboard provisioning failed[/red]\n")
 
-            if result["errors"]:
+            failures = error_lines(project_root, result.get("errors"))
+            if failures:
                 console.print("[red]Errors:[/red]")
-                for error in result["errors"]:
-                    console.print(f"  • {error}")
+                for line in failures:
+                    console.print(f"  • {line}")
                 console.print()
 
             console.print("[yellow]Troubleshooting:[/yellow]")
@@ -239,8 +242,10 @@ def dashboard_provision(
     except KeyboardInterrupt:
         console.print("\n[yellow]Provisioning cancelled[/yellow]")
         raise click.Abort() from None
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"\n[red]Error:[/red] {e}")
+        console.print(f"\n[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

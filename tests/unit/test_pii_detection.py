@@ -121,6 +121,7 @@ class TestGetAnalyzer:
         try:
             with (
                 patch(f"{_PII}._analyzer", None),
+                patch("urllib.request.urlretrieve") as mock_get,  # never the real network
                 patch("subprocess.check_call") as mock_pip,
                 patch("presidio_analyzer.AnalyzerEngine", return_value=mock_analyzer),
                 patch(
@@ -132,6 +133,7 @@ class TestGetAnalyzer:
                 # spacy.cli.download is NOT called (removed: it calls sys.exit)
                 mock_spacy.cli.download.assert_not_called()
                 # urllib + pip install fallback used instead
+                mock_get.assert_called_once()
                 mock_pip.assert_called_once()
                 assert result is mock_analyzer
         finally:
@@ -147,6 +149,7 @@ class TestGetAnalyzer:
         try:
             with (
                 patch(f"{_PII}._analyzer", None),
+                patch("urllib.request.urlretrieve"),  # never the real network
                 patch("subprocess.check_call", side_effect=RuntimeError("pip failed")),
             ):
                 result = _get_analyzer()

@@ -12,15 +12,19 @@ import sys
 from pathlib import Path
 
 import click
+from rich.markup import escape
 
 from dango.cli import console
 from dango.cli.utils import safe_confirm
+from dango.utils.redact import redact_patterns
+from dango.utils.stdio import utf8_stdio_env
+from dango.utils.tls_errors import is_certificate_error_text, print_certificate_guidance
 
 _VERSION_CACHE_TTL = 86400  # 24 hours in seconds
 _NEGATIVE_CACHE_TTL = 300  # 5 minutes — avoid hammering a down PyPI
 
 
-def get_latest_version_cached(project_root: Path) -> str | None:
+def get_latest_version_cached(project_root: Path, *, force_refresh: bool = False) -> str | None:
     """Check PyPI for the latest getdango version, with 24h file cache.
 
     Returns the latest version string, or ``None`` if the check fails.
@@ -28,6 +32,9 @@ def get_latest_version_cached(project_root: Path) -> str | None:
 
     Negative results (PyPI unreachable) are cached for 5 minutes to avoid
     repeated slow network calls on every ``dango status`` invocation.
+
+    ``force_refresh`` (``dango upgrade``) ignores the cache and always asks PyPI. A successful
+    answer refreshes the cache; a failed one leaves it as it was.
     """
     import json
     from datetime import datetime, timezone
@@ -35,9 +42,9 @@ def get_latest_version_cached(project_root: Path) -> str | None:
     cache_path = project_root / ".dango" / "state" / "version_check.json"
 
     # Try cache first
-    if cache_path.exists():
+    if cache_path.exists() and not force_refresh:
         try:
-            data = json.loads(cache_path.read_text())
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
             checked_at = datetime.fromisoformat(data["checked_at"])
             age = (datetime.now(timezone.utc) - checked_at).total_seconds()
             cached_version: str | None = data.get("version")
@@ -50,7 +57,9 @@ def get_latest_version_cached(project_root: Path) -> str | None:
     # Fetch from PyPI
     from dango.platform.cloud.server_status import check_latest_pypi_version
 
-    latest = check_latest_pypi_version()
+    latest = check_latest_pypi_version(certificate_hint=True)
+    if latest is None and force_refresh:
+        return None  # keep the cached answer for the passive update notice
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(
@@ -59,11 +68,49 @@ def get_latest_version_cached(project_root: Path) -> str | None:
                     "version": latest,
                     "checked_at": datetime.now(timezone.utc).isoformat(),
                 }
-            )
+            ),
+            encoding="utf-8",
+            newline="\n",
         )
     except OSError:
         pass  # Non-critical — can't write cache
     return latest
+
+
+_ACCESS_MARKERS = ("winerror 5", "winerror 32", "access is denied", "errno 13", "permission denied")
+
+
+def _is_access_error(text: str) -> bool:
+    """True when pip's output reports a permission or locked-file failure."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in _ACCESS_MARKERS)
+
+
+def _pip_command(target_version: str) -> str:
+    """The pip command for Dango's own interpreter (not whichever ``python`` is first on PATH)."""
+    return f'"{sys.executable}" -m pip install getdango=={target_version}'
+
+
+def _print_access_guidance(target_version: str) -> None:
+    """Manual steps after pip could not write files (a locked ``dango.exe`` on Windows)."""
+    if sys.platform == "win32":
+        console.print()
+        console.print("[bold]The running dango.exe cannot be replaced while it is in use.[/bold]")
+        console.print(
+            "  1. Run [cyan]dango stop[/cyan] and close other dango, Marimo and web windows."
+        )
+        console.print("  2. Open a new terminal and run:")
+        console.print(f"     [cyan]{escape(_pip_command(target_version))}[/cyan]")
+        console.print("  3. Run [cyan]dango start[/cyan] (it applies any pending migrations).")
+    else:
+        console.print()
+        console.print(
+            "[bold]pip could not write to this Python environment (permission problem).[/bold]"
+        )
+        console.print(
+            "  Use the virtual environment Dango was installed in, or fix the permissions, "
+            "then run the upgrade again."
+        )
 
 
 #: Pre-upgrade safety copies kept in ``.dango/backups/`` (oldest removed first).
@@ -120,8 +167,13 @@ def _pre_upgrade_safety_copy(project_root: Path) -> Path:
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         raise
-    copies = sorted(p for p in backups.glob("pre-upgrade-*") if p.is_dir())
-    for old in copies[:-_SAFETY_COPIES_KEPT]:
+    # Only generated names (timestamp, optional random suffix) are ever pruned, never a
+    # directory the user made, and the copy just made is never pruned.
+    generated = re.compile(r"pre-upgrade-\d{8}T\d{6}Z(-[0-9a-f]{6})?")
+    copies = sorted(
+        p for p in backups.iterdir() if p.is_dir() and p != dest and generated.fullmatch(p.name)
+    )
+    for old in copies[: max(0, len(copies) - (_SAFETY_COPIES_KEPT - 1))]:
         shutil.rmtree(old, ignore_errors=True)
     return dest
 
@@ -132,7 +184,7 @@ def _validate_version(version_str: str) -> None:
     Raises:
         click.BadParameter: If the version string is invalid.
     """
-    if not re.match(r"^\d+\.\d+\.\d+$", version_str):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version_str):
         raise click.BadParameter(
             f"Invalid version: {version_str!r}. Expected format: X.Y.Z (e.g. 1.2.3)"
         )
@@ -168,7 +220,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
     # Determine target version
     if target_version is None:
         console.print("[bold]Checking for updates...[/bold]")
-        latest = get_latest_version_cached(project_root)
+        latest = get_latest_version_cached(project_root, force_refresh=True)
         if latest is None:
             console.print(
                 "[red]Error:[/red] Could not determine latest version from PyPI.\n"
@@ -200,6 +252,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
     try:
         subprocess.run(
             [sys.executable, "-m", "pip", "--version"],
+            env=utf8_stdio_env(),
             capture_output=True,
             check=True,
             timeout=10,
@@ -247,7 +300,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
         safety = _pre_upgrade_safety_copy(project_root)
     except OSError as exc:
         console.print(
-            f"[red]Error:[/red] Could not create the pre-upgrade safety copy of .dango/: {exc}\n"
+            f"[red]Error:[/red] Could not create the pre-upgrade safety copy of .dango/: {escape(str(exc))}\n"
             "Upgrade aborted; nothing was changed."
         )
         raise click.Abort() from exc
@@ -255,14 +308,22 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
 
     # Run pip install
     console.print()
+    if sys.platform == "win32":
+        console.print(
+            "[dim]Windows: if pip reports 'Access is denied', close other dango windows and "
+            f"run '{escape(_pip_command(target_version))}' from a new terminal.[/dim]"
+        )
     console.print(f"[bold]Installing getdango=={target_version}...[/bold]")
 
     try:
         pip_result = subprocess.run(
             [sys.executable, "-m", "pip", "install", f"getdango=={target_version}", "--quiet"],
+            env=utf8_stdio_env(),
             capture_output=True,
             text=True,
             timeout=300,
+            encoding="utf-8",
+            errors="replace",
         )
     except subprocess.TimeoutExpired as exc:
         console.print("[red]Error:[/red] pip install timed out after 5 minutes.")
@@ -270,10 +331,14 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
 
     if pip_result.returncode != 0:
         console.print("[red]Error:[/red] pip install failed.")
-        stderr = pip_result.stderr.strip()
+        stderr = redact_patterns(pip_result.stderr.strip())
         if stderr:
             for line in stderr.splitlines()[-5:]:
-                console.print(f"  [dim]{line}[/dim]")
+                console.print(f"  [dim]{escape(line)}[/dim]")
+        if is_certificate_error_text(stderr):
+            print_certificate_guidance(console)
+        elif _is_access_error(stderr):
+            _print_access_guidance(target_version)
         raise SystemExit(1)
 
     console.print(f"  [green]Installed getdango=={target_version}[/green]")
@@ -294,7 +359,7 @@ def upgrade(ctx: click.Context, target_version: str | None, yes: bool) -> None:
                         f"  [green]Applied {len(applied)} migration(s) to {db_name}[/green]"
                     )
     except Exception as exc:
-        console.print(f"[red]Migration error:[/red] {exc}")
+        console.print(f"[red]Migration error:[/red] {escape(str(exc))}")
         console.print(
             "\n[yellow]The package was upgraded but migrations failed.[/yellow]\n"
             f"The databases and config from before the upgrade are in {safety.relative_to(project_root)}.\n"

@@ -10,11 +10,14 @@ always restarts services and releases the lock.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 import platform
 import re
 import shlex
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -26,6 +29,12 @@ from dango.logging import get_logger
 from dango.platform.cloud import compose_helper as ch
 from dango.platform.cloud import deploy_lock_cmds as lock_cmds
 from dango.platform.cloud.project_files import read_project_file
+from dango.platform.cloud.service_guard import (
+    ServiceGuard,
+    ServiceGuardFiredError,
+    fired_in,
+    step_running_outside_web,
+)
 
 logger = get_logger(__name__)
 
@@ -65,6 +74,10 @@ def _render_needed(synced_files: list[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+class DeployLockHeldError(CloudProvisioningError):
+    """The deploy lock is held, so this push changed nothing on the server."""
+
+
 @dataclass(frozen=True)
 class DeployLock:
     """Metadata about an active deploy lock."""
@@ -74,6 +87,11 @@ class DeployLock:
     expires_at: str
     #: False when the lock file exists but could not be parsed (treated as held).
     readable: bool = True
+    #: The local process that holds the lock and its start time (None when not recorded or
+    #: malformed, e.g. a lock written by an older client), and a hash naming its computer.
+    client_pid: int | None = None
+    client_started: float | None = None
+    client_host: str | None = None
 
 
 @dataclass
@@ -114,6 +132,40 @@ def _get_deployer_identity() -> str:
     return f"{user}@{host}"
 
 
+def _client_host_id() -> str:
+    """A short hash naming this computer (two computers can share ``user@hostname``)."""
+    return hashlib.sha256(f"{uuid.getnode():012x}".encode()).hexdigest()[:16]
+
+
+def _positive_number(value: Any, kind: type) -> Any:
+    """*value* if it is a positive *kind* (int, or float which also accepts int), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float) if kind is float else int):
+        return None
+    return kind(value) if value > 0 else None
+
+
+def _held_by_ended_local_push(lock: DeployLock) -> bool | None:
+    """Whether the lock's holder is a push from this computer whose process has ended.
+
+    None when the lock is not provably from this computer (another user or computer, or no
+    process record); False when that process is still running or cannot be checked.
+    """
+    if (
+        lock.deployer != _get_deployer_identity()
+        or lock.client_host != _client_host_id()
+        or lock.client_pid is None
+        or lock.client_started is None
+    ):
+        return None
+    from dango.utils.process import get_process_start_time, pid_alive
+
+    if not pid_alive(lock.client_pid):
+        return True
+    started = get_process_start_time(lock.client_pid)
+    # A different start time means the PID now belongs to another process.
+    return started is not None and abs(started - lock.client_started) >= 1.0
+
+
 def _check_existing_lock(ssh: SSHManager) -> DeployLock | None:
     """Read the deploy lock file from the remote server.
 
@@ -132,10 +184,14 @@ def _check_existing_lock(ssh: SSHManager) -> DeployLock | None:
         data = json.loads(result.stdout.strip())
         if not isinstance(data, dict):
             raise ValueError("lock file is not a JSON object")
+        host = data.get("client_host")
         return DeployLock(
             deployer=str(data.get("deployer", "unknown")),
             started_at=str(data.get("started_at", "")),
             expires_at=str(data.get("expires_at", "")),
+            client_pid=_positive_number(data.get("client_pid"), int),
+            client_started=_positive_number(data.get("client_started"), float),
+            client_host=host if isinstance(host, str) else None,
         )
     except ValueError:  # includes json.JSONDecodeError
         # Fail safe: an unreadable lock file may belong to a running deploy.
@@ -178,7 +234,11 @@ def _is_lock_expired(lock: DeployLock, file_age_seconds: float | None = None) ->
 
 
 def _acquire_lock(
-    ssh: SSHManager, *, force: bool = False, lock_json_out: list[str] | None = None
+    ssh: SSHManager,
+    *,
+    force: bool = False,
+    lock_json_out: list[str] | None = None,
+    notes: list[str] | None = None,
 ) -> DeployLock:
     """Acquire the deploy lock on the remote server.
 
@@ -190,28 +250,56 @@ def _acquire_lock(
         force: Override any existing lock.
         lock_json_out: Receives the lock file content before it is written, so the caller
             can remove the file if it is interrupted before it holds the returned lock.
+        notes: Receives a line when the lock of an ended push from this computer is taken over.
+
+    A lock held by a push from this same computer whose process has ended (its client died)
+    is taken over without *force*; one whose process still runs is refused.
 
     Returns:
         The newly created :class:`DeployLock`.
 
     Raises:
-        CloudProvisioningError: If a valid lock exists and *force* is False,
-            or if another deployer grabbed the lock concurrently.
+        DeployLockHeldError: If a valid lock exists and *force* is False.
+        CloudProvisioningError: If another deployer grabbed the lock concurrently.
     """
     existing = _check_existing_lock(ssh)
     if existing is not None:
         if not force and not existing.readable:
-            raise CloudProvisioningError(
+            raise DeployLockHeldError(
                 f"Deploy lock {DEPLOY_LOCK_PATH} is unreadable or was not created by this "
                 "Dango (corrupt, or left by an older version), so another deploy may be running. "
                 "Use --force to override, or remove it on the server."
             )
         if not force and not _is_lock_expired(existing, _lock_file_age_seconds(ssh)):
-            raise CloudProvisioningError(
-                f"Deploy lock held by {existing.deployer} "
-                f"(started {existing.started_at}). "
-                "Use --force to override."
-            )
+            held = f"Deploy lock held by {existing.deployer} (started {existing.started_at})"
+            ended = _held_by_ended_local_push(existing)
+            if ended is False:
+                raise DeployLockHeldError(
+                    f"{held}: a push from this computer is still running "
+                    f"(process {existing.client_pid}). Wait for it to finish."
+                )
+            if ended is None:
+                expiry = (
+                    f"at {existing.expires_at}"
+                    if existing.expires_at
+                    else "30 minutes after it started"
+                )
+                raise DeployLockHeldError(
+                    f"{held}. Another push may be running. If it was interrupted, "
+                    "`dango remote status` shows whether the site is stopped, and the lock "
+                    f"expires {expiry}. Use --force to override if no push is running."
+                )
+            if step_running_outside_web(ssh):
+                raise DeployLockHeldError(
+                    f"{held}: that push from this computer has ended, but a Dango step is still "
+                    "running on the server (for example its dbt run, or a scheduled backup). "
+                    "Try again when it has finished; `dango remote status` shows the server."
+                )
+            if notes is not None:
+                notes.append(
+                    "An earlier push from this computer did not finish (its process has "
+                    "ended); this push took over its deploy lock."
+                )
         # Remove stale or force-overridden lock before creating new one
         ssh.exec_command(lock_cmds.remove_cmd(DEPLOY_LOCK_PATH))  # cleanup: silent OK
 
@@ -223,11 +311,17 @@ def _acquire_lock(
         started_at=now.isoformat(),
         expires_at=expires.isoformat(),
     )
+    from dango.utils.process import get_process_start_time
+
     lock_json = json.dumps(
         {
             "deployer": lock.deployer,
             "started_at": lock.started_at,
             "expires_at": lock.expires_at,
+            # lets a later push from this computer tell a dead holder from a running one
+            "client_pid": os.getpid(),
+            "client_started": get_process_start_time(os.getpid()),
+            "client_host": _client_host_id(),
         }
     )
 
@@ -411,8 +505,12 @@ def _run_remote_dbt(
     ssh: SSHManager,
     subcommand: str,
     extra_args: str = "",
+    guard: ServiceGuard | None = None,
 ) -> Any:
     """Run a dbt command on the remote server as the ``dango`` user.
+
+    With *guard*, the check for a site restart runs in the same server command, and a
+    restart raises ``ServiceGuardFiredError`` before dbt runs.
 
     Returns:
         ``CommandResult`` from the SSH command.
@@ -427,7 +525,12 @@ def _run_remote_dbt(
     )
     if extra_args:
         cmd = f"{cmd} {extra_args}"
-    return ssh.exec_command(cmd, timeout=600)
+    if guard is None:
+        return ssh.exec_command(cmd, timeout=600)
+    result = ssh.exec_command(guard.guarded(cmd), timeout=600)
+    if fired_in(result):
+        raise ServiceGuardFiredError
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +672,7 @@ def push_deploy(
 
     # --- Full deploy ---
     lock: DeployLock | None = None
+    guard: ServiceGuard | None = None
     attempted_lock_json: list[str] = []
     services_stopped = False
     deploy_succeeded = False
@@ -578,7 +682,9 @@ def push_deploy(
         try:
             # Step 1: Acquire deploy lock
             _notify(on_progress, "acquire_lock", "running")
-            lock = _acquire_lock(ssh, force=force, lock_json_out=attempted_lock_json)
+            lock = _acquire_lock(
+                ssh, force=force, lock_json_out=attempted_lock_json, notes=warnings
+            )
             _notify(on_progress, "acquire_lock", "done")
 
             # An older client does not know the compose helper: say so before it changes anything.
@@ -587,6 +693,12 @@ def push_deploy(
 
             if notice := client_version_notice(ssh, local_client_version()):
                 warnings.append(notice)
+
+            # From here the services are stopped: if this client dies, the guard starts them
+            # again on the server.  Completed steps (this push's and its backup's) re-arm it.
+            guard = ServiceGuard(ssh, warnings)
+            guard.arm()
+            on_progress = guard.watch(on_progress)
 
             # Step 2: Stop dango-web BEFORE backup (DuckDB single-writer).
             # Backup will also stop services (web already stopped = noop,
@@ -698,7 +810,7 @@ def push_deploy(
             all_changed = sync_result.added_models + sync_result.changed_models
             if sync_result.has_macro_changes or force_rebuild:
                 _notify(on_progress, "dbt_run", "running")
-                run_result = _run_remote_dbt(ssh, "run")
+                run_result = _run_remote_dbt(ssh, "run", guard=guard)
                 if run_result.success:
                     models_rebuilt = [
                         "(full rebuild — macros changed)"
@@ -714,7 +826,7 @@ def push_deploy(
                 _validate_model_names(all_changed)
                 _notify(on_progress, "dbt_run", "running")
                 select_arg = " ".join(all_changed)
-                run_result = _run_remote_dbt(ssh, "run", f"--select {select_arg}")
+                run_result = _run_remote_dbt(ssh, "run", f"--select {select_arg}", guard=guard)
                 if run_result.success:
                     models_rebuilt = list(all_changed)
                 else:
@@ -757,7 +869,11 @@ def push_deploy(
                             render=_render_needed(sync_result.synced_files),
                             warnings=warnings,
                         )
+                        if guard is not None:
+                            guard.disarm()
                     _notify(on_progress, "start_services", "done")
+                elif guard is not None:
+                    guard.disarm()  # ended before anything was stopped
             finally:
                 if lock is not None:
                     _release_lock(ssh)

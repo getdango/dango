@@ -1026,6 +1026,11 @@ async function triggerFullRefresh(sourceName) {
         return;
     }
 
+    // A full refresh can lose rows, so one click on the menu item must not start it
+    if (!confirm(`Full refresh of "${sourceName}"?\n\nThe tables this source loads are replaced with what the source returns now. Rows the source can no longer return are lost.`)) {
+        return;
+    }
+
     try {
         activeSyncs.set(sourceName, Date.now());
         updateSourceStatus(sourceName, 'syncing');
@@ -2331,6 +2336,17 @@ async function openSourceDetail(sourceName) {
             document.getElementById('detail-error-alert')?.classList.add('hidden');
         }
 
+        // Saved warning that some rows may be loaded twice (plain text, never HTML)
+        const duplicatesText = details.possible_duplicates_message || '';
+        const duplicatesMessage = document.getElementById('detail-duplicates-message');
+        if (duplicatesMessage) {
+            duplicatesMessage.textContent = duplicatesText;
+        }
+        const duplicatesAlert = document.getElementById('detail-duplicates-alert');
+        if (duplicatesAlert) {
+            duplicatesAlert.classList.toggle('hidden', !duplicatesText);
+        }
+
         // Display configuration with custom rendering for different source types
         const configElement = document.getElementById('detail-config');
         if (!configElement) {
@@ -2386,6 +2402,14 @@ function closeSourceDetail() {
     document.getElementById('source-detail-modal')?.classList.add('hidden');
 }
 
+// Badge for a sync history entry. A status not listed here is shown as a failure.
+function syncStatusBadge(status) {
+    if (status === 'success') return { short: 'OK', long: 'Success', classes: 'bg-green-100 text-green-800' };
+    if (status === 'partial') return { short: 'Partial', long: 'Partial', classes: 'bg-yellow-100 text-yellow-800' };
+    if (status === 'interrupted') return { short: 'Interrupted', long: 'Interrupted', classes: 'bg-gray-100 text-gray-800' };
+    return { short: 'Fail', long: 'Failed', classes: 'bg-red-100 text-red-800' };
+}
+
 async function openSyncHistory(sourceName) {
     const modal = document.getElementById('sync-history-modal');
     if (!modal) {
@@ -2422,16 +2446,13 @@ async function openSyncHistory(sourceName) {
 
         if (tbody) {
             tbody.innerHTML = history.map(entry => {
-                const statusClass = entry.status === 'success'
-                    ? 'bg-green-100 text-green-800'
-                    : 'bg-red-100 text-red-800';
-                const statusLabel = entry.status === 'success' ? 'OK' : 'Fail';
+                const badge = syncStatusBadge(entry.status);
                 const duration = entry.duration_seconds != null ? entry.duration_seconds.toFixed(1) + 's' : '-';
                 const rows = entry.rows_processed != null ? entry.rows_processed.toLocaleString() : '-';
                 const time = formatRelativeTime(entry.timestamp);
                 return `<tr class="border-t border-gray-100">
                     <td class="px-4 py-2 text-sm text-gray-600">${time}</td>
-                    <td class="px-4 py-2"><span class="px-2 py-0.5 text-xs font-medium rounded-full ${statusClass}">${statusLabel}</span></td>
+                    <td class="px-4 py-2"><span class="px-2 py-0.5 text-xs font-medium rounded-full ${badge.classes}">${badge.short}</span></td>
                     <td class="px-4 py-2 text-sm text-gray-600">${escapeHtml(duration)}</td>
                     <td class="px-4 py-2 text-sm text-gray-600">${escapeHtml(rows)}</td>
                 </tr>`;
@@ -2471,9 +2492,8 @@ function renderSourceHistory(history) {
 
     tbody.innerHTML = history.map(entry => {
         const timestamp = new Date(entry.timestamp).toLocaleString();
-        const statusBadge = entry.status === 'success'
-            ? '<span class="px-2 py-1 text-xs rounded-full bg-green-100 text-green-800">Success</span>'
-            : '<span class="px-2 py-1 text-xs rounded-full bg-red-100 text-red-800">Failed</span>';
+        const badge = syncStatusBadge(entry.status);
+        const statusBadge = `<span class="px-2 py-1 text-xs rounded-full ${badge.classes}">${badge.long}</span>`;
 
         const duration = entry.duration_seconds
             ? `${entry.duration_seconds}s`
@@ -2497,6 +2517,18 @@ function renderSourceHistory(history) {
                     <td colspan="4" class="px-4 py-2 text-sm text-red-700">
                         <strong>Error:</strong>
                         <pre class="log-message mt-1">${escapeHtml(entry.error_message)}</pre>
+                    </td>
+                </tr>
+            `;
+        }
+
+        // The data loaded, but its staging models could not be generated
+        if (entry.staging_error) {
+            rowContent += `
+                <tr class="bg-yellow-50">
+                    <td colspan="4" class="px-4 py-2 text-sm text-yellow-800">
+                        <strong>Data loaded, but staging models were not generated:</strong>
+                        <pre class="log-message mt-1">${escapeHtml(entry.staging_error)}</pre>
                     </td>
                 </tr>
             `;

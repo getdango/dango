@@ -6,10 +6,8 @@ dbt model endpoints and dbt docs proxy.
 import asyncio
 import logging
 import subprocess
-import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
@@ -18,6 +16,7 @@ from fastapi.responses import Response
 from dango.auth.audit import AuditEvent, log_auth_event
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
+from dango.utils.redact import redact_project_text
 from dango.validation import validate_identifier
 from dango.web.helpers import get_dbt_manifest, get_dbt_models, get_project_root
 from dango.web.routes.websocket import ws_manager
@@ -109,12 +108,14 @@ async def run_dbt_model(
 
 async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
     """Run dbt model in background."""
+    from dango.transformation.dbt_profile import ensure_profiles_quietly
     from dango.utils import DbtLock, DbtLockError
     from dango.utils.dbt_status import update_model_status
 
     start_time = time.time()
     project_root = get_project_root()
     dbt_dir = project_root / "dbt"
+    ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
     # Try to acquire lock before running dbt
     lock = None
@@ -142,15 +143,13 @@ async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
         logger.warning(f"Could not acquire dbt lock for {model_name}: {e}")
         return
 
-    from dango.transformation import _dbt_telemetry_env
+    from dango.transformation import _dbt_telemetry_env, _get_dbt_executable
     from dango.utils.activity_log import log_activity
 
     log_activity(project_root, "info", f"dbt:{model_name}", f"dbt run started: {model_name}")
 
     # Get dbt executable path (from venv or system PATH)
-    python_bin_dir = Path(sys.executable).parent
-    dbt_path = python_bin_dir / "dbt"
-    dbt_cmd = str(dbt_path) if dbt_path.exists() else "dbt"
+    dbt_cmd = _get_dbt_executable()
 
     try:
         # Build the dbt command
@@ -197,6 +196,8 @@ async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
             text=True,
             timeout=300,  # 5 minute timeout
             env=_dbt_telemetry_env(),
+            encoding="utf-8",
+            errors="replace",
         )
 
         duration = time.time() - start_time
@@ -245,7 +246,9 @@ async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
                 )
         else:
             # Failed
-            error_msg = result.stderr or result.stdout or "Unknown error"
+            error_msg = redact_project_text(
+                project_root, result.stderr or result.stdout or "Unknown error"
+            )
             log_activity(
                 project_root,
                 "error",
@@ -280,14 +283,17 @@ async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
         )
     except Exception as e:
         log_activity(
-            project_root, "error", f"dbt:{model_name}", f"Model '{model_name}' failed: {e!s:.200}"
+            project_root,
+            "error",
+            f"dbt:{model_name}",
+            f"Model '{model_name}' failed: {redact_project_text(project_root, str(e))[:200]}",
         )
         logger.error(f"Error running dbt model {model_name}: {e}")
         await ws_manager.broadcast(
             {
                 "event": "dbt_run_failed",
                 "source": f"dbt:{model_name}",
-                "message": f"Model '{model_name}' failed: {str(e)}",
+                "message": f"Model '{model_name}' failed: {redact_project_text(project_root, str(e))}",
                 "timestamp": datetime.now(tz=timezone.utc).isoformat(),
             },
             log=False,
@@ -307,11 +313,16 @@ async def run_dbt_model_task(model_name: str, cascade: bool) -> None:
 
 @router.get("/manifest.json")
 @router.get("/catalog.json")
-async def dbt_docs_assets(request: Request) -> Response:
+async def dbt_docs_assets(
+    request: Request,
+    user: User = Depends(require_permission("dbt.view")),
+) -> Response:
     """Proxy dbt docs JSON assets.
 
     dbt docs JavaScript loads these files using absolute paths,
-    so we need to proxy them from the nginx container.
+    so we need to proxy them from the nginx container. They hold model code and column
+    names, so they need ``dbt.view`` like the other dbt routes (with sign-in off, only a
+    local same-origin request passes).
     """
     dbt_docs_url = "http://localhost:8081"
     target_url = f"{dbt_docs_url}{request.url.path}"
@@ -336,11 +347,15 @@ async def dbt_docs_assets(request: Request) -> Response:
 
 @router.api_route("/dbt-docs/{path:path}", methods=["GET"])
 @router.api_route("/dbt-docs", methods=["GET"])
-async def dbt_docs_proxy(request: Request, path: str = "") -> Response:
+async def dbt_docs_proxy(
+    request: Request,
+    path: str = "",
+    user: User = Depends(require_permission("dbt.view")),
+) -> Response:
     """Reverse proxy for dbt docs with nav bar injection.
 
     Routes all requests to http://localhost:8081 and automatically
-    injects Dango nav bar into HTML responses.
+    injects Dango nav bar into HTML responses. Needs ``dbt.view`` (see ``dbt_docs_assets``).
     """
     dbt_docs_url = "http://localhost:8081"
 

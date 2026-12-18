@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
 from rich.markup import escape
@@ -92,9 +92,11 @@ def deploy(  # noqa: PLR0913
     if ctx.invoked_subcommand is not None:
         return
 
-    from dango.cli.utils import require_project_context
+    from dango.cli.utils import require_project_context, require_push_platform
 
     project_root: Path = require_project_context(ctx)
+    if not reconnect:
+        require_push_platform()  # native Windows: refuse before any key or server is made
 
     # --- Existing deployment guard ---
     if not reconnect:
@@ -215,7 +217,7 @@ def _handle_reconnect(project_root: Path, ip: str | None) -> None:
     try:
         ssh.connect(ip, username="root")
     except Exception as exc:
-        console.print(f"[red]Error:[/red] SSH connection failed: {exc}")
+        console.print(f"[red]Error:[/red] SSH connection failed: {escape(str(exc))}")
         raise SystemExit(1) from exc
 
     try:
@@ -224,7 +226,7 @@ def _handle_reconnect(project_root: Path, ip: str | None) -> None:
         except CloudProvisioningError as exc:
             console.print(
                 "[red]Error:[/red] Server is not a Dango deployment or the project file "
-                f"is unreadable: {exc}"
+                f"is unreadable: {escape(str(exc))}"
             )
             raise SystemExit(1) from exc
         head = "\n".join(project_yml.splitlines()[:5])
@@ -455,7 +457,7 @@ def _compute_ssh_fingerprint(public_key_path: Path) -> str | None:
     try:
         import base64
 
-        content = public_key_path.read_text().strip()
+        content = public_key_path.read_text(encoding="utf-8").strip()
         parts = content.split()
         if len(parts) < 2:
             return None
@@ -499,7 +501,11 @@ def deploy_destroy(
     and optionally the Spaces bucket.  Spaces buckets are preserved by
     default — use ``--delete-spaces`` to remove them.
 
-    For BYOS: optionally stops remote services and removes local cloud.yml.
+    For BYOS: stops and removes the Dango services and files on the server, then
+    removes the local cloud.yml.  Nothing is deleted while something is mounted
+    under /srv/dango or the dango user's home.  If the Docker teardown fails, or
+    containers or volumes of this project are still there afterwards, the server
+    files are kept.  cloud.yml is kept whenever the server cleanup did not finish.
     Local SSH keys and project files are never deleted.
 
     Use --force to skip confirmation prompts.
@@ -523,6 +529,50 @@ def deploy_destroy(
         _destroy_byos(cloud_cfg, project_root, force)
     else:
         _destroy_do(cloud_cfg, project_root, force, should_delete_spaces, keep_ssh_key)
+
+
+_SERVER_GONE_HINT = "If the server no longer exists, delete .dango/cloud.yml yourself."
+
+
+def _print_plain(text: str) -> None:
+    """Print server-derived text literally and unwrapped, so paths stay whole."""
+    console.print(escape(text), highlight=False, soft_wrap=True)
+
+
+def _stop_incomplete(hint: str = "") -> NoReturn:
+    """End a BYOS destroy that did not finish: say so, keep cloud.yml, exit non-zero."""
+    _print_plain(
+        "The destroy is not complete, so .dango/cloud.yml was kept. "
+        "When the problem is fixed, run `dango deploy destroy` again."
+    )
+    if hint:
+        _print_plain(hint)
+    raise click.Abort()
+
+
+def _stop_for_mounts(reasons: list[str], done: str) -> NoReturn:
+    """Refuse to delete server files that may reach into a mounted filesystem."""
+    console.print("[red]Error:[/red] Server files cannot be removed safely:")
+    for reason in reasons:
+        _print_plain(f"  {reason}")
+    _print_plain(done)
+    _print_plain(
+        "Unmount any mount point named above on the server (if it is busy, stop dango-web and "
+        "the Dango containers first). If a mount holds Dango's project files (for example "
+        "/srv/dango itself), remove the Dango containers and volumes with Docker first: "
+        "destroy cannot remove them once those files are unmounted."
+    )
+    _stop_incomplete()
+
+
+def _require_removed(result: Any, what: str, done: str) -> None:
+    """Stop the destroy if deleting *what* on the server failed."""
+    if result.exit_code != 0:
+        console.print("[red]Error:[/red] A server cleanup step failed.")
+        detail = " ".join(result.stderr.split())[:300]
+        _print_plain(f"Could not remove {what} (exit {result.exit_code}) {detail}")
+        _print_plain(done)
+        _stop_incomplete()
 
 
 def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
@@ -566,6 +616,7 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             raise SystemExit(1)
 
     # --- Clean up remote server ---
+    from dango.platform.cloud import destroy_guard, destroy_leftovers, destroy_teardown
     from dango.platform.cloud.ssh import SSHManager
 
     key_path = _resolve_key_path(cloud_cfg, project_root)
@@ -574,46 +625,32 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
         try:
             ssh.connect(cloud_cfg.droplet_ip)
 
+            # 0. Look for mounts before anything is stopped or deleted
+            if refusals := destroy_guard.mount_refusals(ssh):
+                _stop_for_mounts(refusals, "Nothing on the server was stopped or deleted.")
+
             # 1. Stop dango-web (the unit is only removed once the Docker teardown succeeded,
             #    so a failed teardown can be undone by starting it again)
             console.print("Stopping dango-web service...")
             ssh.exec_command("systemctl stop dango-web 2>/dev/null || true", timeout=15)
 
-            # 2. Stop and remove Docker containers, volumes, images
-            _server_project_dir = "/srv/dango/project"
-            from dango.platform.cloud.backup import (
-                DOCKER_BUSY_MESSAGE,
-                get_remote_compose_project_name,
-                helper_branch_active,
-                root_helper_timeout,
-            )
-            from dango.platform.cloud.compose_helper import server_compose_cmd
-            from dango.platform.compose_exec import EXIT_BUSY
-
-            _proj_name = get_remote_compose_project_name(ssh, _server_project_dir)
+            # 2. Stop and remove Docker containers, volumes, images; check nothing is left
             console.print("Stopping Docker services...")
-            down = ssh.exec_command(
-                server_compose_cmd(
-                    "destroy",
-                    legacy=(
-                        f"cd {_server_project_dir} && "
-                        f"COMPOSE_PROJECT_NAME={_proj_name} docker compose down --volumes "
-                        "--rmi local 2>/dev/null || true"
-                    ),
-                ),
-                timeout=root_helper_timeout("destroy") if helper_branch_active(ssh) else 120,
-            )
-            if down.exit_code != 0:
-                # Compose did not finish: leave the server files and the local config for a
-                # retry, and start dango-web again (its unit is still installed).
+            teardown = destroy_teardown.run_teardown(ssh, project_root)
+            if teardown.unfinished:
+                # Leave the server files and the local config for a retry, and start
+                # dango-web again (its unit is still installed).
                 ssh.exec_command("systemctl start dango-web 2>/dev/null || true", timeout=15)
-                detail = (
-                    DOCKER_BUSY_MESSAGE
-                    if down.exit_code == EXIT_BUSY
-                    else f"The Docker teardown failed (exit {down.exit_code}); retry later."
+                console.print("[red]Error:[/red] The Docker teardown is not finished.")
+                for line in teardown.unfinished:
+                    _print_plain(line)
+                _print_plain("dango-web was started again.")
+                _stop_incomplete()
+            if not teardown.ran:
+                console.print(
+                    "No Docker teardown to run (Docker or Dango's compose files are not on "
+                    "the server)."
                 )
-                console.print(f"[red]Error:[/red] {detail} dango-web was started again.")
-                raise click.Abort()
 
             # 2b. Remove the dango-web unit
             ssh.exec_command("systemctl disable dango-web 2>/dev/null || true", timeout=10)
@@ -622,12 +659,30 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
                 timeout=10,
             )
 
-            # 3. Remove all Dango files
+            # 3. Remove all Dango files (checked again: the teardown above can take minutes)
+            ran = "the Docker teardown ran" if teardown.ran else "no Docker teardown was needed"
+            done = f"dango-web was stopped and removed, and {ran}."
+            if reason := destroy_guard.server_root_refusal(ssh):
+                _stop_for_mounts([reason], f"{done} Nothing under /srv/dango was deleted.")
             console.print("Removing server files...")
-            ssh.exec_command("rm -rf /srv/dango", timeout=30)
+            removed = ssh.exec_command(destroy_guard.REMOVE_SERVER_ROOT_CMD, timeout=30)
+            _require_removed(removed, "/srv/dango", done)
 
-            # 4. Remove dango system user
-            ssh.exec_command("userdel -r dango 2>/dev/null || true", timeout=10)
+            # 4. Remove dango system user and its home
+            done = f"{done} /srv/dango was removed."
+            if reason := destroy_guard.home_refusal(ssh):
+                _stop_for_mounts([reason], f"{done} The dango user and its home were kept.")
+            removed = ssh.exec_command(destroy_guard.REMOVE_USER_CMD, timeout=10)
+            _require_removed(removed, "the dango user and its home", done)
+
+            # 4b. Remove what setup installed outside /srv/dango: backup timer, sudoers rules,
+            #     compose helper, runner users and their network rules
+            done = f"{done} The dango user and its home were removed."
+            removed = ssh.exec_command(destroy_leftovers.REMOVE_LEFTOVERS_CMD, timeout=60)
+            _require_removed(removed, "the backup timer, sudoers rules and runner users", done)
+            for note in (removed.stdout or "").splitlines():
+                if note.strip():
+                    _print_plain(f"Note: {note.strip()}")
 
             # 5. Remove Caddy config
             ssh.exec_command(
@@ -640,15 +695,14 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             raise
         except Exception as exc:
             console.print(
-                f"[yellow]Warning:[/yellow] Could not fully clean up remote server: {exc}"
+                f"[red]Error:[/red] Could not clean up the remote server: {escape(str(exc))}"
             )
-            console.print("[dim]You may need to SSH in and clean up manually.[/dim]")
+            _stop_incomplete(_SERVER_GONE_HINT)
         finally:
             ssh.disconnect()
     else:
-        console.print(
-            "[yellow]Warning:[/yellow] SSH key not found — could not clean up remote server."
-        )
+        console.print("[red]Error:[/red] SSH key not found. Nothing was done on the server.")
+        _stop_incomplete(_SERVER_GONE_HINT)
 
     # Remove local config
     cloud_yml = project_root / ".dango" / "cloud.yml"
@@ -657,7 +711,9 @@ def _destroy_byos(cloud_cfg: Any, project_root: Path, force: bool) -> None:
             cloud_yml.unlink()
             console.print("[green]Removed[/green] .dango/cloud.yml")
         except OSError as exc:
-            console.print(f"[yellow]Warning:[/yellow] Could not remove cloud.yml: {exc}")
+            console.print(
+                f"[yellow]Warning:[/yellow] Could not remove cloud.yml: {escape(str(exc))}"
+            )
 
     console.print("\n[green]BYOS deployment destroyed.[/green]")
     console.print(
@@ -750,7 +806,7 @@ def _destroy_do(
             console.print("[green]Deleted[/green] droplet.")
         except Exception as exc:
             errors.append(f"Droplet: {exc}")
-            console.print(f"[red]Failed[/red] to delete droplet: {exc}")
+            console.print(f"[red]Failed[/red] to delete droplet: {escape(str(exc))}")
 
     # 2. Delete firewall
     if cloud_cfg.firewall_id:
@@ -759,7 +815,7 @@ def _destroy_do(
             console.print("[green]Deleted[/green] firewall.")
         except Exception as exc:
             errors.append(f"Firewall: {exc}")
-            console.print(f"[red]Failed[/red] to delete firewall: {exc}")
+            console.print(f"[red]Failed[/red] to delete firewall: {escape(str(exc))}")
 
     # 3. Delete SSH key from DO
     if not keep_ssh_key:
@@ -904,7 +960,9 @@ def _offer_backup_download(cloud_cfg: Any, project_root: Path) -> None:
                 ssh.download_file(remote_path, local_path)
                 console.print(f"[green]Downloaded[/green] backup to {local_path}")
             except Exception as exc:
-                console.print(f"[yellow]Warning:[/yellow] Failed to download backup: {exc}")
+                console.print(
+                    f"[yellow]Warning:[/yellow] Failed to download backup: {escape(str(exc))}"
+                )
         elif spaces_latest:
             _download_from_spaces(cloud_cfg, project_root, spaces_latest)
     finally:
@@ -948,7 +1006,9 @@ def _download_from_spaces(cloud_cfg: Any, project_root: Path, backup_name: str) 
         local_path.write_bytes(data)
         console.print(f"[green]Downloaded[/green] backup to {local_path}")
     except Exception as exc:
-        console.print(f"[yellow]Warning:[/yellow] Failed to download Spaces backup: {exc}")
+        console.print(
+            f"[yellow]Warning:[/yellow] Failed to download Spaces backup: {escape(str(exc))}"
+        )
 
 
 def _delete_ssh_key(
@@ -964,7 +1024,7 @@ def _delete_ssh_key(
             console.print("[green]Deleted[/green] SSH key from DigitalOcean.")
         except Exception as exc:
             errors.append(f"SSH key: {exc}")
-            console.print(f"[red]Failed[/red] to delete SSH key: {exc}")
+            console.print(f"[red]Failed[/red] to delete SSH key: {escape(str(exc))}")
         return
 
     # Fallback: find key by fingerprint
@@ -993,7 +1053,7 @@ def _delete_ssh_key(
         )
     except Exception as exc:
         errors.append(f"SSH key: {exc}")
-        console.print(f"[red]Failed[/red] to delete SSH key: {exc}")
+        console.print(f"[red]Failed[/red] to delete SSH key: {escape(str(exc))}")
 
 
 def _delete_spaces_bucket(cloud_cfg: Any, errors: list[str]) -> None:
@@ -1019,4 +1079,4 @@ def _delete_spaces_bucket(cloud_cfg: Any, errors: list[str]) -> None:
         console.print("[green]Deleted[/green] Spaces bucket.")
     except Exception as exc:
         errors.append(f"Spaces: {exc}")
-        console.print(f"[red]Failed[/red] to delete Spaces bucket: {exc}")
+        console.print(f"[red]Failed[/red] to delete Spaces bucket: {escape(str(exc))}")

@@ -24,7 +24,7 @@ from dango.platform.cloud import backup
 from dango.platform.cloud.ssh import CommandResult
 from tests.factories.backup_shell import run_spaces_restore
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("rsync_available")]
 
 BRACKETS = "notebooks/a[/] and [bold]x[/bold]"
 _LOADER = "dango.config.loader.ConfigLoader"

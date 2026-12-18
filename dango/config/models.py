@@ -3,13 +3,24 @@
 Pydantic models for configuration validation.
 """
 
+import math
 import uuid
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from .source_paths import portable_directory
 
 
 class DeduplicationStrategy(str, Enum):
@@ -147,6 +158,40 @@ class CSVSourceConfig(BaseModel):
         default=None,
         description="Optional notes about how to regenerate this CSV data (e.g., script to run, export steps)",
     )
+    date_format: str | None = Field(
+        default=None,
+        description=(
+            "How dates such as 03/04/2026 are written in these files, as a strptime layout "
+            "(e.g. '%d/%m/%Y' day first, '%m/%d/%Y' month first, '%d/%m/%y' two-digit year). "
+            "Unset: DuckDB guesses per file"
+        ),
+    )
+    timestamp_format: str | None = Field(
+        default=None,
+        description=(
+            "How date-and-time values are written, as a strptime layout "
+            "(e.g. '%d/%m/%Y %H:%M:%S' or '%m/%d/%Y %I:%M %p'). Unset: DuckDB guesses per file"
+        ),
+    )
+
+    @field_validator("date_format")
+    @classmethod
+    def _check_date_format(cls, value: str | None) -> str | None:
+        from dango.config.date_formats import validated_format
+
+        return validated_format(value, "date", "date_format")
+
+    @field_validator("timestamp_format")
+    @classmethod
+    def _check_timestamp_format(cls, value: str | None) -> str | None:
+        from dango.config.date_formats import validated_format
+
+        return validated_format(value, "timestamp", "timestamp_format")
+
+    @field_serializer("directory", when_used="json")
+    def _write_portable_directory(self, value: Path) -> str:
+        """Store a relative directory with ``/`` so the file reads the same on every computer."""
+        return portable_directory(value)
 
 
 class LocalFilesSourceConfig(CSVSourceConfig):
@@ -364,6 +409,17 @@ class DltNativeConfig(BaseModel):
         default=None, description="Custom dataset name (defaults to source name)"
     )
 
+    @field_validator("pipeline_name")
+    @classmethod
+    def validate_pipeline_name(cls, v: str | None) -> str | None:
+        """The pipeline name becomes a directory name: it must be a single path component."""
+        if v:
+            from dango.utils.safe_names import contained_child, reject_backup_shaped_name
+
+            contained_child(Path("."), v, "pipeline_name")
+            reject_backup_shaped_name(v, "pipeline_name")
+        return v
+
 
 class DataSource(BaseModel):
     """Data source definition"""
@@ -425,14 +481,30 @@ class DataSource(BaseModel):
             raise ValueError(
                 f"Source name '{v}' is invalid. Use only lowercase letters, numbers, and underscores (no hyphens)."
             )
-        return v.lower()  # Also enforce lowercase
+        from dango.utils.safe_names import reject_backup_shaped_name
+
+        return reject_backup_shaped_name(v.lower(), "source name")  # Also enforce lowercase
 
 
 class SourcesConfig(BaseModel):
     """sources.yml configuration"""
 
+    # A validation error would otherwise print the end of the whole config (it can hold a
+    # pasted secret); the message already names the field and the problem.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     version: str = "1.0"
     sources: list[DataSource] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def reject_duplicate_names(self) -> "SourcesConfig":
+        """Source names are unique (case-insensitive): a repeated name shares one set of tables."""
+        from dango.config.source_checks import duplicate_names_message, duplicate_source_names
+
+        duplicates = duplicate_source_names(s.name for s in self.sources)
+        if duplicates:
+            raise ValueError(duplicate_names_message(duplicates))
+        return self
 
     def get_source(self, name: str) -> DataSource | None:
         """Get source by name"""
@@ -498,6 +570,39 @@ class PlatformSettings(BaseModel):
         default=None,
         description="Number of uvicorn workers for dango serve (default: 1 for both local and cloud)",
     )
+
+    # Minimum free disk space a sync needs before it starts
+    min_free_disk_gb: float = Field(
+        default=5.0,
+        description=(
+            "Minimum free disk space in GB required before a sync starts. A safety margin "
+            "for the DuckDB file plus dlt staging. 0 disables the check; fractions such as "
+            "0.5 are allowed."
+        ),
+    )
+
+    @field_validator("min_free_disk_gb", mode="before")
+    @classmethod
+    def _validate_min_free_disk_gb(cls, value: object) -> float:
+        """Accept a finite number of GB that is 0 or more; reject anything else, naming the key."""
+        candidate = value
+        if isinstance(candidate, str):
+            # Like the other platform keys: accept "2" and exponent forms PyYAML leaves as text
+            try:
+                candidate = float(candidate.strip())
+            except ValueError:
+                candidate = None
+        number = (
+            float(candidate)
+            if isinstance(candidate, (int, float)) and not isinstance(candidate, bool)
+            else None
+        )
+        if number is None or not math.isfinite(number) or number < 0:
+            raise ValueError(
+                "platform.min_free_disk_gb must be a number of GB that is 0 or more "
+                f"(0 disables the check, 0.5 is allowed); got {value!r}"
+            )
+        return number
 
 
 class RateLimitGroupConfig(BaseModel):

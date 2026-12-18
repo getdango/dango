@@ -226,6 +226,7 @@ This document describes the **target v1 architecture**. Not-yet-implemented feat
 |------|-------------|
 | `__init__.py` | `run_dbt_models()`, `generate_dbt_docs()` — subprocess calls to dbt CLI with 5-min/60s timeouts |
 | `generator.py` | `DbtModelGenerator` — auto-generates `stg_*.sql` models and `sources.yml` per data source. Supports 4 dedup strategies (none, latest_only, append_only, scd_type2). |
+| `sources_file.py` | Appends tables that appear later to an unedited `sources_<source>.yml`; for an edited one, reports the tables to add and no new staging model is written for them. |
 
 **Public API:** `run_dbt_models(project_root, select)`, `generate_dbt_docs(project_root)`
 
@@ -412,6 +413,7 @@ This document describes the **target v1 architecture**. Not-yet-implemented feat
 | `utils.py` | CLI display helpers (`print_error`, `print_success`, `require_project_context`) |
 | `helpers/port_manager.py` | Port checking utilities |
 | `helpers/process_manager.py` | FastAPI server process management + PID file helpers |
+| `helpers/start_guard.py` | What a failed `dango start` says, and stopping only what it started |
 | `db_helpers.py` | Database inspection helpers |
 | `env_helpers.py` | Environment setup helpers |
 | `schema_manager.py` | Schema management |
@@ -626,7 +628,10 @@ ingestion/dlt_runner.py: run_sync()
       → _run_profiling(project_root, sources)
           → Column stats (row count, null %, distinct count) cached in dango.db
       → _enrich_staging_tests(project_root, sources)
-          → Adds not_null dbt tests to columns with 0% null rate
+          → Adds not_null dbt tests to columns with 0% null rate: blocking on key columns (id/uuid/key),
+            severity: warn on every other column (inferred from a sample). Only touches a stg_<source>.yml
+            whose SHA-256 still matches .dango/state/staging_yaml_hashes.json (written by the generator
+            and by this hook); a user-edited file or one with no record is never rewritten
       → _run_pii_scan(project_root, sources)
           → governance/pii_detector.py: scan_sources_for_pii()
           → PII findings stored in dango.db, webhook if configured

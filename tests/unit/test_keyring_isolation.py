@@ -83,4 +83,5 @@ def test_home_is_isolated(tmp_path_factory):
 @pytest.mark.parametrize("override", ["/explicit/home"])
 def test_test_can_still_override_home(monkeypatch, override):
     monkeypatch.setenv("HOME", override)
+    monkeypatch.setenv("USERPROFILE", override)
     assert Path.home() == Path(override)

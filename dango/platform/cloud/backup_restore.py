@@ -11,12 +11,18 @@ must clear for a database.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shlex
 import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from dango.platform.cloud.restore_rename import (
+    MOUNT_TABLE,
+    RENAME_COMMAND,
+    SAME_FILESYSTEM_ERROR,
+)
+from dango.platform.cloud.ssh_streams import keepalive
 
 if TYPE_CHECKING:
     from dango.platform.cloud.ssh import SSHManager
@@ -56,8 +62,11 @@ def copy_dir_cmd(src: str, dest: str) -> str:
 SERVICE_USER = "dango"
 #: Owner a symlinked ``data`` directory's target must have for a backup to follow it.
 BACKUP_SOURCE_OWNER = SERVICE_USER
-#: Name patterns left out of backups: database WALs and temporary files/directories.
-BACKUP_EXCLUDES = ("*.wal", "*.tmp", ".tmp")
+#: Suffix of the copy a restore writes next to a file before renaming it into place.
+RESTORE_TMP_SUFFIX = ".restore-tmp"
+#: Name patterns left out of backups: database WALs and temporary files/directories (including the
+#: partial copy a killed or failed restore can leave behind).
+BACKUP_EXCLUDES = ("*.wal", "*.tmp", ".tmp", f"*{RESTORE_TMP_SUFFIX}")
 #: Backed-up directory that may be a symlink (e.g. to block storage) owned by the service user.
 LINKABLE_DATA_DIR = "data"
 #: Prefix of the lines the backup copy step prints for each entry it skipped.
@@ -164,29 +173,10 @@ def auth_config_keeps_auth_on(text: str) -> bool:
     return isinstance(data, dict) and data.get("enabled") is True
 
 
-#: The warehouse; restoring it makes the live local dlt state stale (see :func:`set_aside_pipeline_state_cmd`).
+#: The warehouse; restoring it makes the live local dlt state stale (``restore_pipeline_state``).
 WAREHOUSE_FILE = "data/warehouse.duckdb"
-#: Project-relative dlt local state, left out of backups and re-derived from the warehouse.
+#: Project-relative dlt local state, left out of backups; not rebuilt from the warehouse.
 PIPELINE_STATE_DIR = ".dlt/pipelines"
-
-
-def set_aside_pipeline_state_cmd(staging: str, project_dir: str, stamp: str) -> str:
-    """Shell step moving the live dlt state aside when the archive carries a warehouse.
-
-    dlt adopts the warehouse's stored state only when it is at least as new as the local
-    state; stale local state would skip the rows loaded since the backup.  With the local
-    state gone, dlt re-derives it from the restored warehouse.  Moved (not deleted) so
-    nothing is lost, and numbered if the target is taken; runs as the service user.  The
-    server sets ``DLT_DATA_DIR`` to the project's ``.dlt``, so this is where dlt keeps it.
-    """
-    live = shlex.quote(f"{project_dir}/{PIPELINE_STATE_DIR}")
-    kept = shlex.quote(f"{project_dir}/.dlt/pipelines.pre-restore-{stamp}")
-    return (
-        f"if [ -f {shlex.quote(f'{staging}/{WAREHOUSE_FILE}')} ] &&"
-        f" {{ [ -e {live} ] || [ -L {live} ]; }}; then"
-        f' k={kept}; i=0; while [ -e "$k" ] || [ -L "$k" ]; do i=$((i+1)); k={kept}-$i; done;'
-        f' {AS_SERVICE_USER} mv -f {live} "$k"; fi'
-    )
 
 
 #: Largest ``auth.yml`` a server restore will check and restore (larger is refused).
@@ -219,28 +209,52 @@ def hand_staging_to_service_user_cmd(staging: str) -> str:
     )
 
 
-def restore_file_cmd(src: str, dest: str, before: list[str] | None = None) -> str:
-    """Shell step restoring file *src* to project path *dest* as the service user.
+def restore_file_cmd(
+    src: str,
+    dest: str,
+    before: list[str] | None = None,
+    *,
+    before_rename: list[str] | None = None,
+    undo: list[str] | None = None,
+    remove_source: bool = False,
+) -> str:
+    """Shell step restoring file *src* to project path *dest* as the service user, whole or not at all.
 
-    Writes are bounded by the service user's own permissions, so a symlink it planted
-    cannot redirect them.  *before* holds shell commands run first, only when *src* exists.
+    The copy goes to ``<dest>.restore-tmp`` and is renamed over *dest* only once complete, so a
+    full disk or a kill never leaves *dest* half-written; a failed copy removes the temporary
+    file.  A symlinked *dest* is followed (as the old copy in place did): its target is replaced
+    and the link kept.  A directory at *dest* fails the step.  Writes are bounded by the service
+    user's own permissions.  *before* runs first, only when *src* exists; *before_rename* runs
+    once the copy is complete (WAL sidecars are cleared there, so a failed copy keeps them);
+    *undo* runs when that or the rename fails.  *remove_source* deletes the staged *src*
+    afterwards, so a later copy of its directory does not write it again in place.
     """
-    q_dest = shlex.quote(dest)
+    q_src = shlex.quote(src)
+    user = AS_SERVICE_USER
+    target = (
+        f"t={shlex.quote(dest)}"
+        f' && if [ -L "$t" ]; then t=$({user} readlink -f "$t") && [ -n "$t" ]; fi'
+        f' && if [ -d "$t" ]; then echo "Refusing to replace a directory: $t" >&2; false; fi'
+        f' && tmp="$t{RESTORE_TMP_SUFFIX}"'
+    )
+    write = " && ".join(
+        [f'{user} cp {q_src} "$tmp"', *(before_rename or []), f'{user} mv -f "$tmp" "$t"']
+    )
     steps = [
         *(before or []),
-        f"{AS_SERVICE_USER} mkdir -p {shlex.quote(dest.rsplit('/', 1)[0])}",
-        f"{AS_SERVICE_USER} cp {shlex.quote(src)} {q_dest}",
+        f"{user} mkdir -p {shlex.quote(dest.rsplit('/', 1)[0])}",
+        target,
+        f'{user} rm -f "$tmp"',
+        f'{{ {write} || {{ {user} rm -f "$tmp"; {"; ".join([*(undo or []), "false"])}; }}; }}',
     ]
-    return f"if [ -f {shlex.quote(src)} ]; then {' && '.join(steps)}; fi"
+    if remove_source:
+        steps.append(f"{user} rm -f {q_src}")
+    return f"if [ -f {q_src} ]; then {' && '.join(steps)}; fi"
 
 
 #: Project directories a restore replaces instead of merging into: a restricted runner can
 #: write them, so a merge could follow a link it planted and overwrite another file.
 REPLACE_ON_RESTORE = ("notebooks",)
-SAME_FILESYSTEM_ERROR = (
-    "restore refused: the project directory and the restore holding area are on different "
-    "filesystems, so the old directory cannot be moved aside by a rename"
-)
 
 
 def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | None = None) -> str:
@@ -249,9 +263,10 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
     Merges by default.  With *replace*, the old *dest* is renamed to *kept* (a path that does
     not exist yet, in a directory runners cannot reach; a symlinked *dest* is renamed as a
     link, never followed), then *dest* is recreated and filled.  A rename needs no access to
-    the contents, so nothing a runner planted inside can block it.  If the copy fails the
-    old directory is put back.  The caller removes *kept* and re-applies any ACL the new
-    directory lost.
+    the contents, so nothing a runner planted inside can block it; where a rename is not
+    possible, or something is mounted inside *dest*, the step fails with nothing changed
+    (see ``restore_rename``).  If the copy fails the old directory is put back.  The caller
+    removes *kept* and re-applies any ACL the new directory lost.
     """
     q_dest = shlex.quote(dest)
     q_src = shlex.quote(src)
@@ -267,10 +282,12 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
             f' = "$({AS_SERVICE_USER} stat -c %d {q_kept_dir})" ]'
         )
         refuse = f"echo {shlex.quote(SAME_FILESYSTEM_ERROR)} >&2; false"
-        # A rename across filesystems degrades to copy-then-delete, which a runner can interrupt.
+        move = f"{AS_SERVICE_USER} {RENAME_COMMAND}"
+        # An early refusal by device number; the rename itself also refuses across mounts.
         aside = (
             f"if [ -e {q_dest} ] || [ -L {q_dest} ]; then"
-            f" {{ {same_fs} || {{ {refuse}; }}; }} && {AS_SERVICE_USER} mv {q_dest} {q_kept}; fi"
+            f" {{ {same_fs} || {{ {refuse}; }}; }}"
+            f" && {move} {q_dest} {q_kept} {shlex.quote(MOUNT_TABLE)}; fi"
         )
         # Runner-planted read-only or mode-000 directories in the archive must not block the copy.
         fill = (
@@ -280,9 +297,9 @@ def restore_dir_cmd(src: str, dest: str, *, replace: bool = False, kept: str | N
         # The half-copied directory is renamed aside, never emptied in place: a rename does
         # not depend on what the directory contains.
         undo = (
-            f"{{ {AS_SERVICE_USER} mv {q_dest} {q_failed};"
+            f"{{ {move} {q_dest} {q_failed};"
             f" if {{ [ -e {q_kept} ] || [ -L {q_kept} ]; }} && [ ! -e {q_dest} ] && [ ! -L {q_dest} ];"
-            f" then {AS_SERVICE_USER} mv {q_kept} {q_dest}; fi; false; }}"
+            f" then {move} {q_kept} {q_dest}; fi; false; }}"
         )
         steps = [aside, f"{{ {fill} || {undo}; }}"]
     else:
@@ -356,14 +373,30 @@ def clear_metabase_lock_state_cmd(project_dir: str) -> str:
 
 
 def restore_volume_file_cmd(src: str, volume: str, name: str) -> str:
-    """Shell step copying *src* into a root-written volume; refuses symlinked destinations."""
+    """Shell step copying *src* into a root-written volume; refuses symlinked destinations.
+
+    Copied to ``<name>.restore-tmp`` and renamed into place, so a full disk (or Metabase started
+    mid-copy) never finds the file half-written; the copy gets the old file's owner and mode (else
+    the volume's owner), since Metabase writes it as its own user.  A directory there is refused.
+    """
     dest = f"{volume}/{name}"
-    q_vol, q_dest = shlex.quote(volume), shlex.quote(dest)
+    q_vol, q_dest, q_tmp = (
+        shlex.quote(volume),
+        shlex.quote(dest),
+        shlex.quote(f"{dest}.restore-tmp"),
+    )
     refusal = shlex.quote(f"Refusing to write through a symlink: {dest}")
+    not_a_file = shlex.quote(f"Refusing to replace a directory: {dest}")
+    keep_owner = (
+        f"if [ -e {q_dest} ]; then chown --reference={q_dest} {q_tmp}"
+        f" && chmod --reference={q_dest} {q_tmp}; else chown --reference={q_vol} {q_tmp}; fi"
+    )
     return (
         f"if [ -f {shlex.quote(src)} ]; then"
         f" if [ -L {q_vol} ] || [ -L {q_dest} ]; then echo {refusal} >&2; false;"
-        f" else cp {shlex.quote(src)} {q_dest}; fi; fi"
+        f" elif [ -d {q_dest} ]; then echo {not_a_file} >&2; false;"
+        f" else rm -f {q_tmp} && {{ {{ cp {shlex.quote(src)} {q_tmp} && {{ {keep_owner}; }}"
+        f" && mv -f {q_tmp} {q_dest}; }} || {{ rm -f {q_tmp}; false; }}; }}; fi; fi"
     )
 
 
@@ -426,8 +459,10 @@ def extract_checked_archive(
     q_staging = shlex.quote(staging)
     try:
         result = ssh.exec_command(
-            f"mkdir -p {q_staging} && tar -xzf {shlex.quote(archive_path)} -C {q_staging}"
-            f" {SAFE_EXTRACT_OPTIONS}",
+            keepalive(
+                f"mkdir -p {q_staging} && tar -xzf {shlex.quote(archive_path)} -C {q_staging}"
+                f" {SAFE_EXTRACT_OPTIONS}"
+            ),
             timeout=300,
         )
         if not result.success:
@@ -458,6 +493,7 @@ def extract_checked_archive(
                 "nothing was restored"
             )
     except BaseException:
-        with contextlib.suppress(Exception):  # cleanup: best effort, keep the original error
-            ssh.exec_command(f"rm -rf {q_staging}")
+        from dango.platform.cloud.backup import _remove_leftovers
+
+        _remove_leftovers(ssh, [staging])  # best effort; never replaces the original error
         raise

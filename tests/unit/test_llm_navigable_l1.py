@@ -43,25 +43,25 @@ class TestCreateClaudeMd:
 
     def test_claude_md_not_overwritten(self, tmp_path: Path) -> None:
         claude_path = tmp_path / "CLAUDE.md"
-        claude_path.write_text("# User-edited content\n\nDo not touch.\n")
+        claude_path.write_text("# User-edited content\n\nDo not touch.\n", encoding="utf-8")
 
         initializer = ProjectInitializer(tmp_path)
         initializer._create_claude_md(_make_config())
 
-        assert claude_path.read_text() == "# User-edited content\n\nDo not touch.\n"
+        assert claude_path.read_text(encoding="utf-8") == "# User-edited content\n\nDo not touch.\n"
 
     def test_claude_md_contains_project_name(self, tmp_path: Path) -> None:
         initializer = ProjectInitializer(tmp_path)
         initializer._create_claude_md(_make_config())
 
-        content = (tmp_path / "CLAUDE.md").read_text()
+        content = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
         assert "Test Project" in content
 
     def test_claude_md_contains_data_layers(self, tmp_path: Path) -> None:
         initializer = ProjectInitializer(tmp_path)
         initializer._create_claude_md(_make_config())
 
-        content = (tmp_path / "CLAUDE.md").read_text()
+        content = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
         assert "staging.*" in content
         assert "intermediate.*" in content
         assert "marts.*" in content
@@ -72,7 +72,7 @@ class TestCreateClaudeMd:
         initializer = ProjectInitializer(tmp_path)
         initializer._create_claude_md(_make_config())
 
-        content = (tmp_path / "CLAUDE.md").read_text()
+        content = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
         assert "## Data sources" not in content
         assert "## dbt models" not in content
         assert "list_sources()" in content
@@ -94,18 +94,18 @@ class TestCreateAgentsMd:
         initializer = ProjectInitializer(tmp_path)
         initializer._create_claude_md(_make_config())
 
-        claude_content = (tmp_path / "CLAUDE.md").read_text()
-        agents_content = (tmp_path / "AGENTS.md").read_text()
+        claude_content = (tmp_path / "CLAUDE.md").read_text(encoding="utf-8")
+        agents_content = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
         assert claude_content == agents_content
 
     def test_agents_md_not_overwritten(self, tmp_path: Path) -> None:
         agents_path = tmp_path / "AGENTS.md"
-        agents_path.write_text("# User-edited content\n\nDo not touch.\n")
+        agents_path.write_text("# User-edited content\n\nDo not touch.\n", encoding="utf-8")
 
         initializer = ProjectInitializer(tmp_path)
         initializer._create_claude_md(_make_config())
 
-        assert agents_path.read_text() == "# User-edited content\n\nDo not touch.\n"
+        assert agents_path.read_text(encoding="utf-8") == "# User-edited content\n\nDo not touch.\n"
 
     def test_agents_md_created_independently_of_claude_md_existing(self, tmp_path: Path) -> None:
         """If CLAUDE.md already exists (so _create_claude_md returns early per its
@@ -113,7 +113,7 @@ class TestCreateAgentsMd:
         created — the early return on an existing CLAUDE.md exits the whole method
         before either file is touched. This documents that behavior explicitly."""
         claude_path = tmp_path / "CLAUDE.md"
-        claude_path.write_text("# Pre-existing\n")
+        claude_path.write_text("# Pre-existing\n", encoding="utf-8")
 
         initializer = ProjectInitializer(tmp_path)
         initializer._create_claude_md(_make_config())

@@ -17,7 +17,6 @@ Registered as a subgroup of ``remote`` in ``remote.py`` via
 
 from __future__ import annotations
 
-import contextlib
 import json
 import shlex
 import uuid
@@ -42,6 +41,7 @@ from dango.platform.cloud.backup_restore_checks import (
     spaces_restore_script,
 )
 from dango.platform.cloud.runtime_ownership import ROOT_PYTHON
+from dango.platform.cloud.ssh_streams import keepalive
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -539,7 +539,7 @@ def _print_post_restore_credential_guidance() -> None:
     console.print("To reconnect your data sources:")
     console.print("  [bold]dango oauth setup[/bold]              (for OAuth sources)")
     console.print(
-        "  [bold]dango remote env set KEY VALUE[/bold]  (for server environment variables)"
+        "  [bold]dango remote env set KEY=VALUE[/bold]  (for server environment variables)"
     )
     console.print("  [bold]dango remote backup download --from-server[/bold]  (save a local copy)")
 
@@ -599,8 +599,12 @@ def backup_restore(ctx: click.Context, source: str, yes: bool, from_local: bool)
 
         with Status("[bold blue]Restoring from Spaces backup...", console=console):
             # Run restore on the server
+            # 900 s of silence at most: the server prints a blank line every 30 s while it works.
             result = ssh.exec_command(
-                f"{ROOT_PYTHON} -c {shlex.quote(spaces_restore_script(key))}", timeout=900
+                # From /: root's Python never imports from the working directory.
+                "cd / && "
+                + keepalive(f"{ROOT_PYTHON} -c {shlex.quote(spaces_restore_script(key))}"),
+                timeout=900,
             )
 
         if result.success:
@@ -631,6 +635,8 @@ def backup_restore(ctx: click.Context, source: str, yes: bool, from_local: bool)
                 remote_report.line(result.stderr.strip(), "")
             raise SystemExit(1)
     except SystemExit:
+        raise
+    except click.Abort:
         raise
     except Exception as exc:
         remote_report.error(exc)
@@ -665,7 +671,11 @@ def _backup_restore_from_local(ctx: click.Context, source: str, yes: bool) -> No
                 console.print("[yellow]Restore cancelled.[/yellow]")
                 return
 
-        from dango.platform.cloud.backup import make_private_dir, restore_from_archive
+        from dango.platform.cloud.backup import (
+            _remove_leftovers,
+            make_private_dir,
+            restore_from_archive,
+        )
 
         # Root-only directory: the archive holds auth.db (and secrets), so no running
         # restricted user may read it while it waits for the restore.
@@ -696,6 +706,8 @@ def _backup_restore_from_local(ctx: click.Context, source: str, yes: bool) -> No
             _print_post_restore_credential_guidance()
     except SystemExit:
         raise
+    except click.Abort:
+        raise
     except Exception as exc:
         remote_report.error(exc)
         raise SystemExit(1) from exc
@@ -703,8 +715,7 @@ def _backup_restore_from_local(ctx: click.Context, source: str, yes: bool) -> No
         # Remove the whole upload directory (best-effort: SSH may already be dead; a
         # directory a dead client leaves behind is swept by the next backup or restore)
         if upload_dir:
-            with contextlib.suppress(Exception):
-                ssh.exec_command(f"rm -rf {shlex.quote(upload_dir)}")
+            _remove_leftovers(ssh, [upload_dir])
         ssh.disconnect()
 
 
@@ -722,7 +733,8 @@ def backup_verify_metabase(ctx: click.Context, source: str | None) -> None:
     With SOURCE: downloads the archive from Spaces and checks for Metabase
     H2 database files without full extraction.
 
-    Without SOURCE: checks the live Metabase /api/health endpoint via SSH.
+    Without SOURCE: checks the live server's /api/health via SSH and reads the Metabase
+    component it reports.
 
     Examples:
       dango remote backup verify-metabase backup-20260224-143000.tar.gz
@@ -732,7 +744,7 @@ def backup_verify_metabase(ctx: click.Context, source: str | None) -> None:
         # Offline mode: download archive from Spaces, check members
         _verify_metabase_archive(ctx, source)
     else:
-        # Live mode: SSH to server, check /api/health
+        # Live mode: SSH to server, read the metabase component of /api/health
         _verify_metabase_live(ctx)
 
 
@@ -793,11 +805,26 @@ def _verify_metabase_live(ctx: click.Context) -> None:
         with Status("[bold blue]Checking live Metabase health...", console=console):
             result = ssh.exec_command("curl -sf http://localhost:8800/api/health", timeout=15)
 
-        if result.success:
+        from dango.platform.cloud.backup import metabase_component_state
+
+        if not result.success:
+            console.print(
+                "[red]FAIL[/red]: /api/health did not answer (Dango, or on older servers "
+                "Metabase, is not responding). Check 'dango remote status' for more details."
+            )
+            return
+        state = metabase_component_state(result.stdout)
+        if state is None or state == "ok":
+            # No component state: an older server proxies Metabase's own /api/health.
             console.print("[green]PASS[/green]: Metabase is responding on /api/health.")
+        elif state == "starting":
+            console.print(
+                "[red]FAIL[/red]: Dango is up but Metabase is still starting. "
+                "Wait a minute and run this again."
+            )
         else:
             console.print(
-                "[red]FAIL[/red]: Metabase is not responding. "
+                "[red]FAIL[/red]: Dango is up but Metabase is not responding. "
                 "Check 'dango remote status' for more details."
             )
     except Exception as exc:

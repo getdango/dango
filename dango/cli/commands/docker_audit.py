@@ -32,10 +32,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import click
+from rich.markup import escape
 from rich.table import Table
 
 from dango.cli import console
-from dango.cli.utils import safe_confirm
+from dango.cli.utils import class_for_missing_dir, current_compose_project, safe_confirm
+from dango.utils.docker_hints import docker_state, docker_unreachable_note
 
 # Docker Compose's default naming conventions (live-verified against Docker
 # 28.5.1 / Compose v2.40.2 with a scratch compose project — see PR
@@ -87,6 +89,8 @@ def _list_dango_containers() -> list[dict[str, str]]:
             capture_output=True,
             text=True,
             timeout=10,
+            encoding="utf-8",
+            errors="replace",
         )
         if result.returncode != 0:
             return []
@@ -117,6 +121,8 @@ def _list_dango_volumes() -> list[str]:
             capture_output=True,
             text=True,
             timeout=10,
+            encoding="utf-8",
+            errors="replace",
         )
         if result.returncode != 0:
             return []
@@ -157,6 +163,8 @@ def _get_volume_labels(names: list[str]) -> dict[str, tuple[str | None, str | No
             capture_output=True,
             text=True,
             timeout=10,
+            encoding="utf-8",
+            errors="replace",
         )
         if result.returncode != 0:
             return {}
@@ -194,6 +202,8 @@ def _list_dango_images() -> list[str]:
             capture_output=True,
             text=True,
             timeout=10,
+            encoding="utf-8",
+            errors="replace",
         )
         if result.returncode != 0:
             return []
@@ -225,7 +235,7 @@ def _project_from_resource_name(name: str) -> str | None:
     return None
 
 
-def _build_groups() -> list[ResourceGroup]:
+def _build_groups(current_project: str | None = None) -> list[ResourceGroup]:
     """Collect every dango-* Docker resource machine-wide, grouped by
     compose project name, and classify each group.
 
@@ -239,9 +249,11 @@ def _build_groups() -> list[ResourceGroup]:
         an identity collision (two different directories' containers
         sharing one Compose project name at different points in time)
         -> "needs_attention".
+      - The ``current_project`` group is always "live": its id survives a directory move.
       - Containers exist with exactly one working_dir value:
           - that directory no longer exists on disk -> "orphaned" (safe to
-            offer for cleanup)
+            offer for cleanup), or "needs_attention" if the group owns a
+            ``*_metabase-data`` volume, labelled or not (a real project's data)
           - that directory exists on disk -> "live" (a real project;
             display only, never offer to remove it)
     """
@@ -281,13 +293,16 @@ def _build_groups() -> list[ResourceGroup]:
             _get(project).images.append(i)
 
     for g in groups.values():
-        if not g.containers:
+        if current_project is not None and g.project == current_project:
+            g.classification = "live"
+        elif not g.containers:
             g.classification = "needs_attention"
         elif len(g.working_dirs) > 1:
             g.classification = "needs_attention"
         else:
             working_dir = g.working_dirs[0]
-            g.classification = "orphaned" if not Path(working_dir).exists() else "live"
+            gone = not Path(working_dir).exists()
+            g.classification = class_for_missing_dir(g.project_id, g.volumes) if gone else "live"
 
     return sorted(groups.values(), key=lambda g: g.project)
 
@@ -305,6 +320,8 @@ def _remove_group(group: ResourceGroup) -> None:
                 capture_output=True,
                 text=True,
                 timeout=30,
+                encoding="utf-8",
+                errors="replace",
             )
             if result.returncode == 0:
                 console.print(
@@ -317,12 +334,19 @@ def _remove_group(group: ResourceGroup) -> None:
                     f"{group.project}: {result.stderr.strip()}"
                 )
         except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-            console.print(f"[red]✗[/red] Failed to remove containers for {group.project}: {e}")
+            console.print(
+                f"[red]✗[/red] Failed to remove containers for {group.project}: {escape(str(e))}"
+            )
 
     for vol in group.volumes:
         try:
             result = subprocess.run(
-                ["docker", "volume", "rm", vol], capture_output=True, text=True, timeout=30
+                ["docker", "volume", "rm", vol],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                encoding="utf-8",
+                errors="replace",
             )
             if result.returncode == 0:
                 console.print(f"[green]✓[/green] Removed volume {vol}")
@@ -331,12 +355,17 @@ def _remove_group(group: ResourceGroup) -> None:
                     f"[yellow]![/yellow] Could not remove volume {vol}: {result.stderr.strip()}"
                 )
         except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-            console.print(f"[red]✗[/red] Failed to remove volume {vol}: {e}")
+            console.print(f"[red]✗[/red] Failed to remove volume {vol}: {escape(str(e))}")
 
     for img in group.images:
         try:
             result = subprocess.run(
-                ["docker", "rmi", img], capture_output=True, text=True, timeout=30
+                ["docker", "rmi", img],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                encoding="utf-8",
+                errors="replace",
             )
             if result.returncode == 0:
                 console.print(f"[green]✓[/green] Removed image {img}")
@@ -345,7 +374,7 @@ def _remove_group(group: ResourceGroup) -> None:
                     f"[yellow]![/yellow] Could not remove image {img}: {result.stderr.strip()}"
                 )
         except (subprocess.TimeoutExpired, FileNotFoundError) as e:
-            console.print(f"[red]✗[/red] Failed to remove image {img}: {e}")
+            console.print(f"[red]✗[/red] Failed to remove image {img}: {escape(str(e))}")
 
 
 _STATUS_STYLE = {
@@ -370,7 +399,7 @@ def docker_audit(yes: bool, dry_run: bool) -> None:
     than guessing from names or hashes.
 
     \b
-      - Orphaned:        working directory no longer exists — safe to clean.
+      - Orphaned:        working directory gone and no Metabase volume — safe to clean.
       - Needs attention: ambiguous (no container to verify against, or
                           conflicting working_dir labels under one project
                           name) — never auto-cleaned, investigate manually.
@@ -389,9 +418,10 @@ def docker_audit(yes: bool, dry_run: bool) -> None:
     """
     console.print("🍡 [bold]Docker resource audit[/bold]\n")
 
-    groups = _build_groups()
+    groups = _build_groups(current_compose_project())
     if not groups:
-        console.print("[green]No dango-* Docker resources found on this machine.[/green]")
+        note = docker_unreachable_note(docker_state(), "nothing was checked")
+        console.print(note or "[green]No dango-* Docker resources found on this machine.[/green]")
         return
 
     table = Table(title="Dango Docker resources", show_header=True, header_style="bold cyan")

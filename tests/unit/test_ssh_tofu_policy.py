@@ -126,7 +126,7 @@ class TestTolerantKnownHostsLoading:
             policy.missing_host_key(MagicMock(), _HOST, paramiko.ECDSAKey.generate(bits=256))
         assert log.warning.call_count == 1
         text = repr(log.warning.call_args)
-        assert str(kh) in text
+        assert str(kh).replace("\\", "\\\\") in text  # repr doubles Windows backslashes
         for lineno in ("2", "3", "4"):
             assert lineno in text
         assert "AAAA" not in text and "not*valid" not in text  # no key material

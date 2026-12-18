@@ -67,9 +67,9 @@ def _try_service_account_auth(source_type: str, project_root: Path) -> bool:
 
     # Read and parse JSON
     try:
-        key_data = json.loads(key_path.read_text())
+        key_data = json.loads(key_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeDecodeError) as e:
-        console.print(f"\n[red]✗ Failed to read JSON key: {e}[/red]\n")
+        console.print(f"\n[red]✗ Failed to read JSON key: {escape(str(e))}[/red]\n")
         raise click.Abort() from e
 
     # Validate JSON structure
@@ -188,6 +188,8 @@ def oauth_list(ctx: click.Context) -> None:
         console.print("\n[dim]To re-authenticate: dango oauth <source_type>[/dim]")
         console.print("[dim]To remove: dango oauth remove <source_type>[/dim]\n")
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -268,6 +270,8 @@ def oauth_status(ctx: click.Context) -> None:
                     f"    [cyan]Re-authenticate: dango oauth refresh {cred.source_type}[/cyan]\n"
                 )
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -325,6 +329,8 @@ def oauth_remove(ctx: click.Context, source_type: str) -> None:
             console.print("\n[red]✗ Failed to remove OAuth credential[/red]\n")
             raise click.Abort()
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -398,6 +404,8 @@ def oauth_refresh(ctx: click.Context, source_type: str) -> None:
         console.print("\n[green]✓ OAuth credential refreshed successfully[/green]")
         console.print(f"[dim]  New credential: {new_oauth_name}[/dim]\n")
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -441,6 +449,8 @@ def oauth_facebook_ads(ctx: click.Context) -> None:
             console.print("[red]Authentication failed[/red]")
             raise click.Abort()
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -488,6 +498,8 @@ def oauth_google_sheets(ctx: click.Context) -> None:
             f"See: {escape('https://console.cloud.google.com/apis/credentials/consent')}[/dim]"
         )
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -535,6 +547,8 @@ def oauth_google_analytics(ctx: click.Context) -> None:
             f"See: {escape('https://console.cloud.google.com/apis/credentials/consent')}[/dim]"
         )
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -579,6 +593,8 @@ def oauth_google_ads(ctx: click.Context) -> None:
             f"See: {escape('https://console.cloud.google.com/apis/credentials/consent')}[/dim]"
         )
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -606,19 +622,16 @@ def oauth_check(ctx: click.Context) -> None:
     """
     import os
 
-    from dotenv import load_dotenv
-
     from dango.oauth.storage import OAuthStorage
+    from dango.utils.project_env import load_env
 
     from ..utils import require_project_context
 
     try:
         project_root = require_project_context(ctx)
 
-        # Load .env
-        env_file = project_root / ".env"
-        if env_file.exists():
-            load_dotenv(env_file)
+        # Load .env (an unreadable file stops the command with one message below)
+        load_env(project_root)
 
         console.print("\n[bold cyan]OAuth Configuration Check[/bold cyan]\n")
 
@@ -748,6 +761,8 @@ def oauth_check(ctx: click.Context) -> None:
 
         console.print("")
 
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
@@ -776,19 +791,19 @@ def oauth_setup(ctx: click.Context, provider: str) -> None:
     """
     import os
 
-    from dotenv import load_dotenv, set_key
     from rich.panel import Panel
     from rich.prompt import Confirm
+
+    from dango.utils.project_env import load_env, set_env_value
 
     from ..utils import require_project_context
 
     try:
         project_root = require_project_context(ctx)
 
-        # Load existing .env
+        # Load existing .env (an unreadable file stops the command with one message below)
         env_file = project_root / ".env"
-        if env_file.exists():
-            load_dotenv(env_file)
+        load_env(project_root)
 
         console.print(f"\n[bold cyan]OAuth Setup Wizard: {provider.title()}[/bold cyan]\n")
         console.print("[dim]Press Ctrl+C at any time to cancel[/dim]\n")
@@ -910,7 +925,7 @@ def oauth_setup(ctx: click.Context, provider: str) -> None:
             env_file.touch()
 
         for env_var, value in credentials.items():
-            set_key(str(env_file), env_var, value)
+            set_env_value(env_file, env_var, value)
 
         console.print(
             f"\n[green]✓ {config['display_name']} OAuth credentials saved to .env[/green]"
@@ -929,6 +944,8 @@ def oauth_setup(ctx: click.Context, provider: str) -> None:
     except KeyboardInterrupt:
         console.print("\n[yellow]Setup cancelled[/yellow]")
         raise click.Abort() from None
+    except click.Abort:
+        raise
     except Exception as e:
         console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode

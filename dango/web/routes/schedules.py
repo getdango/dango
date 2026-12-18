@@ -109,7 +109,8 @@ def _get_source_errors(
         if match:
             errors[source_name] = {
                 "status": match.get("status", "unknown"),
-                "error": match.get("error"),
+                # load_sync_history has already redacted every ``error*`` field
+                "error": match.get("error_message"),
             }
     return errors or None
 
@@ -309,8 +310,8 @@ async def internal_scheduler_status(request: Request) -> Any:
     if client_host not in ("127.0.0.1", "::1"):
         return JSONResponse(status_code=403, content={"error": "Localhost only"})
 
-    # Local mode allows any CORS origin, so a web page in the user's browser (or a
-    # DNS-rebinding host) could otherwise read this unauthenticated response.
+    # A web page in the user's browser (or a DNS-rebinding host) must not read this
+    # unauthenticated response, whatever the CORS policy is.
     # Browsers always send Origin on cross-origin fetches; the CLI/MCP clients never do.
     if request.headers.get("origin"):
         return JSONResponse(status_code=403, content={"error": "Localhost only"})

@@ -14,6 +14,8 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
+from dango.platform.cloud.restore_source_locks import UNSUPPORTED_WARNING
+
 #: Metabase's database files inside an archive (relative to its top-level directory).
 H2_FILES = ("metabase/metabase.db.mv.db", "metabase/metabase.db.trace.db")
 #: Start of each line a server-side restore prints for a warning (the client shows only these).
@@ -46,6 +48,13 @@ def spaces_restore_script(key: str) -> str:
         "except Exception as exc:\n"
         f"    print({RESTORE_ERROR_PREFIX!r} + ' '.join(str(exc).split()))\n"
         "    sys.exit(1)\n"
+        # An older server's restore does not look for running syncs: say so.
+        "try:\n"
+        "    from dango.ingestion import source_lock\n"
+        "except ImportError:\n"
+        f"    print({RESTORE_WARNING_PREFIX + UNSUPPORTED_WARNING!r})\n"
+        "except Exception:\n"
+        "    pass\n"
         # After a successful restore: the secret names the archive lists (never a reason to fail).
         "try:\n"
         "    from dango.platform.cloud.backup_destination import secrets_marker_line\n"

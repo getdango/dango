@@ -131,7 +131,7 @@ class TestPushKeepsCloudAuthTimeouts:
         ssh, _ = _push(tmp_path, b"auth:\n  enabled: true\n")
         before = yaml.safe_load(ssh.uploaded[REMOTE_YML])
         script = _build_auth_timeout_script()
-        script = script.replace("/srv/dango/project", str(tmp_path / "srv"))
+        script = script.replace("/srv/dango/project", (tmp_path / "srv").as_posix())
         server = tmp_path / "srv" / ".dango"
         server.mkdir(parents=True)
         (server / "project.yml").write_bytes(ssh.uploaded[REMOTE_YML])

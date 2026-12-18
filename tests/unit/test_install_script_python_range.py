@@ -23,7 +23,7 @@ def _make_path(tmp_path: Path, stubs: dict[str, str]) -> str:
     (bindir / "cut").symlink_to(cut)
     for name, version in stubs.items():
         stub = bindir / name
-        stub.write_text(f"#!/bin/bash\necho {version}\n")
+        stub.write_text(f"#!/bin/bash\necho {version}\n", encoding="utf-8")
         stub.chmod(0o755)
     return str(bindir)
 
@@ -81,14 +81,14 @@ def test_python313_preferred_over_older(tmp_path: Path) -> None:
 
 def test_no_stale_python_range_text() -> None:
     for path in (INSTALL_SH, INSTALL_PS1):
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         assert "3.13+ not yet supported" not in text, path.name
         assert "3.10-3.12" not in text, path.name
         assert "Version: 0.1.0" not in text, path.name
 
 
 def test_install_ps1_accepts_313() -> None:
-    text = INSTALL_PS1.read_text()
+    text = INSTALL_PS1.read_text(encoding="utf-8")
     assert (
         '$commands = @("python3.13", "python3.12", "python3.11", "python3", "python", "py")' in text
     )

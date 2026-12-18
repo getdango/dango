@@ -3,13 +3,16 @@
 FastAPI server process management and PID file helpers.
 """
 
+import contextlib
 import subprocess
 import time
 from pathlib import Path
 
 import psutil
 from rich.console import Console
+from rich.markup import escape
 
+from dango.utils import process_group
 from dango.utils.process import (
     PidRecord,
     is_process_running,
@@ -17,6 +20,7 @@ from dango.utils.process import (
     read_pid_record,
     write_pid_record,
 )
+from dango.utils.stdio import utf8_stdio_env
 
 from .port_manager import check_port_in_use, get_process_using_port
 
@@ -109,6 +113,17 @@ def remove_pid_file(project_root: Path) -> None:
         pass
 
 
+class ServerAlreadyRunningError(RuntimeError):
+    """``web.pid`` names a live server, so ``start_fastapi_server`` started nothing."""
+
+    def __init__(self, pid: int) -> None:
+        super().__init__(
+            f"FastAPI server is already running (PID {pid}).\n"
+            "Stop it with 'dango stop' or check status with 'dango status'"
+        )
+        self.pid = pid
+
+
 def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 8080) -> int | None:
     """
     Start FastAPI server in background.
@@ -122,6 +137,7 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
         PID of started process, or None if failed
 
     Raises:
+        ServerAlreadyRunningError: ``web.pid`` names a live server
         RuntimeError: If port is already in use or server fails to start
     """
     import sys
@@ -131,10 +147,7 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
     if existing_record and is_process_running(
         existing_record.pid, expected_start_time=existing_record.start_time
     ):
-        raise RuntimeError(
-            f"FastAPI server is already running (PID {existing_record.pid}).\n"
-            f"Stop it with 'dango stop' or check status with 'dango status'"
-        )
+        raise ServerAlreadyRunningError(existing_record.pid)
 
     # Clean up stale PID file if exists
     if existing_record:
@@ -163,19 +176,20 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
 
     try:
         # Open log file
-        log_handle = open(log_file, "w")  # noqa: SIM115
+        log_handle = open(log_file, "w", encoding="utf-8", newline="\n")  # noqa: SIM115
 
         # Pass project root via env var so the uvicorn worker can resolve it
         import os
 
         env = {**os.environ, "DANGO_PROJECT_ROOT": str(project_root)}
 
-        # Start uvicorn server
+        # Start uvicorn through dango.web.uvicorn_masked: the server's output is web.log, so the
+        # project's secrets are masked in it as it is written
         proc = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
-                "uvicorn",
+                "dango.web.uvicorn_masked",
                 "dango.web.app:app",
                 "--host",
                 host,
@@ -185,19 +199,27 @@ def start_fastapi_server(project_root: Path, host: str = "0.0.0.0", port: int = 
                 "info",
             ],
             cwd=project_root,
-            env=env,
+            env=utf8_stdio_env(env),
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,  # Detach from parent session
+            **process_group.detach_kwargs(),  # Detach from parent session
         )
+
+        # Record the PID at once, so that an interrupt during the wait below does not leave
+        # a server `dango stop` cannot find. Best effort: it is written again afterwards.
+        with contextlib.suppress(Exception):
+            write_pid_file(project_root, proc.pid)
 
         # Give server a moment to start
         time.sleep(2)
 
         # Check if process is still running
         if proc.poll() is not None:
-            # Process exited immediately, something went wrong
+            # Process exited immediately, something went wrong. Remove only our own record.
+            record = read_pid_record_for_project(project_root)
+            if record is not None and record.pid == proc.pid:
+                remove_pid_file(project_root)
             log_handle.close()
             raise RuntimeError(f"FastAPI server failed to start. Check logs at {log_file}")
 
@@ -269,7 +291,12 @@ def stop_fastapi_server(project_root: Path, verbose: bool = True) -> bool:
 
         # Find processes using this port
         result = subprocess.run(
-            ["lsof", "-ti", f":{port}"], capture_output=True, text=True, timeout=5
+            ["lsof", "-ti", f":{port}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            encoding="utf-8",
+            errors="replace",
         )
 
         if result.returncode == 0 and result.stdout.strip():
@@ -290,6 +317,8 @@ def stop_fastapi_server(project_root: Path, verbose: bool = True) -> bool:
                         capture_output=True,
                         text=True,
                         timeout=2,
+                        encoding="utf-8",
+                        errors="replace",
                     )
 
                     if cmd_result.returncode == 0:
@@ -322,7 +351,7 @@ def stop_fastapi_server(project_root: Path, verbose: bool = True) -> bool:
                                 if verbose:
                                     console.print(
                                         f"  [yellow]⚠[/yellow] Could not verify CWD for "
-                                        f"PID {proc_pid}: {e}"
+                                        f"PID {proc_pid}: {escape(str(e))}"
                                     )
                         else:
                             other_pids.append((proc_pid, cmd_line))
@@ -379,7 +408,7 @@ def stop_fastapi_server(project_root: Path, verbose: bool = True) -> bool:
 
     except Exception as e:
         if verbose:
-            console.print(f"[yellow]Warning:[/yellow] Could not check port: {e}")
+            console.print(f"[yellow]Warning:[/yellow] Could not check port: {escape(str(e))}")
         return False
 
     return False

@@ -92,8 +92,10 @@ def test_replace_command_is_valid_dash_and_runs_as_service_user() -> None:
         assert cmd.count(tool) == cmd.count(f"{br.AS_SERVICE_USER} {tool}") == 1, tool
     # every mutation runs as the service user; the old directory is renamed, never emptied in place
     assert "rm -rf /p/notebooks/" not in cmd and "rm -rf /p/notebooks &&" not in cmd
-    assert cmd.count(" mv ") == cmd.count(f"{br.AS_SERVICE_USER} mv ") == 3
-    assert f"{br.AS_SERVICE_USER} mv /p/notebooks /k/notebooks" in cmd
+    assert " mv " not in cmd
+    moves = f"{br.AS_SERVICE_USER} {br.RENAME_COMMAND} "
+    assert cmd.count("python3") == cmd.count(moves) == 3
+    assert f"{moves}/p/notebooks /k/notebooks" in cmd
     assert " -T" not in cmd
 
 
@@ -366,7 +368,7 @@ def test_failed_copy_over_poisoned_tree_puts_old_notebooks_back(tmp_path: Path) 
 def test_undo_never_empties_the_failed_directory_in_place() -> None:
     cmd = br.restore_backup_dir_cmd("/s", "/p", "notebooks", "/k")
     assert "rm " not in cmd
-    assert f"{br.AS_SERVICE_USER} mv /p/notebooks /k/notebooks.failed" in cmd
+    assert f"{br.AS_SERVICE_USER} {br.RENAME_COMMAND} /p/notebooks /k/notebooks.failed" in cmd
 
 
 def test_different_filesystem_is_refused_before_anything_changes(tmp_path: Path) -> None:
@@ -387,7 +389,8 @@ def test_filesystem_check_is_rendered_as_service_user_before_the_move() -> None:
     cmd = br.restore_backup_dir_cmd("/s", "/p", "notebooks", "/k")
     assert f"{br.AS_SERVICE_USER} stat -c %d /p/notebooks" in cmd
     assert f"{br.AS_SERVICE_USER} stat -c %d /k" in cmd
-    assert cmd.index("stat -c %d") < cmd.index(f"{br.AS_SERVICE_USER} mv /p/notebooks /k/notebooks")
+    move = f"{br.AS_SERVICE_USER} {br.RENAME_COMMAND} /p/notebooks /k/notebooks"
+    assert cmd.index("stat -c %d") < cmd.index(move)
 
 
 def test_same_filesystem_and_missing_notebooks_pass_the_check(tmp_path: Path) -> None:

@@ -22,6 +22,8 @@ from dango.web import helpers
 
 pytestmark = pytest.mark.unit
 
+_UTF8 = {"encoding": "utf-8", "errors": "replace"}
+
 SINCE = "2026-10-20T12:34:56.123456+00:00"
 
 
@@ -41,7 +43,7 @@ def test_log_ready_polls_docker_logs() -> None:
     assert calls(run) == [
         (
             ["docker", "logs", "--since", SINCE, "c-1"],
-            {"capture_output": True, "text": True, "timeout": 5},
+            {"capture_output": True, "text": True, **_UTF8, "timeout": 5},
         )
     ]
 
@@ -50,7 +52,7 @@ def test_refresh_uses_docker_ps_then_docker_restart(tmp_path: Path) -> None:
     root = tmp_path / "p"
     (root / ".dango").mkdir(parents=True)
     name = "dango-test-metabase-1"
-    ran = [MagicMock(stdout=f"{name}\n"), MagicMock(returncode=0, stderr="")]
+    ran = [MagicMock(returncode=0, stdout=f"{name}\n"), MagicMock(returncode=0, stderr="")]
     with (
         patch("dango.platform.docker.get_compose_project_name", return_value="dango-test"),
         patch.object(mb.subprocess, "run", side_effect=ran) as run,
@@ -63,11 +65,11 @@ def test_refresh_uses_docker_ps_then_docker_restart(tmp_path: Path) -> None:
     got = calls(run)
     assert got[0] == (
         ["docker", "ps", "--filter", f"name={name}", "--format", "{{.Names}}"],
-        {"capture_output": True, "text": True, "timeout": 5},
+        {"capture_output": True, "text": True, **_UTF8, "timeout": 5},
     )
     assert got[1] == (
         ["docker", "restart", name],
-        {"capture_output": True, "text": True, "timeout": 30},
+        {"capture_output": True, "text": True, **_UTF8, "timeout": 30},
     )
     assert ready.call_args.args[0] == name
 
@@ -79,7 +81,7 @@ def test_service_check_uses_docker_ps() -> None:
     assert calls(run) == [
         (
             ["docker", "ps", "--filter", "name=metabase", "--format", "{{.Status}}"],
-            {"capture_output": True, "text": True, "timeout": 10},
+            {"capture_output": True, "text": True, **_UTF8, "timeout": 10},
         )
     ]
 
@@ -100,6 +102,8 @@ def test_h2_size_runs_compose_exec_in_the_named_project(tmp_path: Path) -> None:
             {
                 "capture_output": True,
                 "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
                 "timeout": 5,
                 "cwd": tmp_path,
                 "env": {**os.environ, "COMPOSE_PROJECT_NAME": "dango-test"},
@@ -134,7 +138,7 @@ def test_admin_repair_docker_calls_keep_argv_env_and_timeouts(tmp_path: Path) ->
         ["docker", "ps", "-q"]
         + ["--filter", "label=com.docker.compose.project=dango-test"]
         + ["--filter", "label=com.docker.compose.service=metabase"],
-        {"capture_output": True, "text": True, "timeout": 30, "check": False},
+        {"capture_output": True, "text": True, **_UTF8, "timeout": 30, "check": False},
     )
 
 

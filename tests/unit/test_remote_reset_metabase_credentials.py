@@ -42,6 +42,7 @@ class _FakeSSH:
         self.commands.append(command)
         rules: list[tuple[Callable[[str], bool], CommandResult]] = [
             (lambda c: "MetabaseCredentialStore" in c, CommandResult(self._id_output, "", 0)),
+            (lambda c: "docker volume inspect" in c, CommandResult("", "no such volume", 1)),
             (
                 lambda c: c == "systemctl start dango-web",
                 CommandResult("", "", 0 if self._start_ok else 1),

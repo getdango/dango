@@ -6,13 +6,23 @@ Manages shared nginx instance for clean URLs across multiple Dango projects. Arc
 from __future__ import annotations
 
 import json
-import os
 import socket
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from dango.utils.atomic_files import write_text_atomic
+from dango.utils.process import pid_alive
+from dango.utils.safe_names import contained_child
+
+
+def _run_text(argv: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run a command and capture its output as UTF-8 text (undecodable bytes replaced)."""
+    return subprocess.run(
+        argv, capture_output=True, text=True, check=check, encoding="utf-8", errors="replace"
+    )
 
 
 class NetworkConfig:
@@ -33,7 +43,7 @@ class NetworkConfig:
         self.logs_dir = self.shared_nginx_dir / "logs"
 
         # Ensure directories exist
-        self.dango_home.mkdir(exist_ok=True)
+        self.dango_home.mkdir(parents=True, exist_ok=True)
         self.shared_nginx_dir.mkdir(exist_ok=True)
         self.sites_dir.mkdir(exist_ok=True)
         self.logs_dir.mkdir(exist_ok=True)
@@ -43,14 +53,13 @@ class NetworkConfig:
         if not self.routing_file.exists():
             return {"version": "1.0", "port": 80, "projects": {}, "next_available_port": 8800}
 
-        with open(self.routing_file) as f:
+        with open(self.routing_file, encoding="utf-8") as f:
             result: dict[str, Any] = json.load(f)
             return result
 
     def save_routing(self, routing: dict[str, Any]) -> None:
         """Save routing.json"""
-        with open(self.routing_file, "w") as f:
-            json.dump(routing, f, indent=2)
+        write_text_atomic(self.routing_file, json.dumps(routing, indent=2))
 
     def allocate_port(self) -> int:
         """
@@ -251,19 +260,23 @@ server {{
     def write_base_config(self) -> None:
         """Write base nginx.conf"""
         config = self.generate_base_config()
-        with open(self.nginx_conf, "w") as f:
+        with open(self.nginx_conf, "w", encoding="utf-8", newline="\n") as f:
             f.write(config)
+
+    def _site_conf(self, project_name: str) -> Path:
+        """Site config path for *project_name*, always directly inside ``sites_dir``."""
+        return contained_child(self.config.sites_dir, f"{project_name}.conf", "project name")
 
     def write_project_config(self, project_name: str, domain: str, backend_port: int) -> None:
         """Write project-specific nginx site config"""
         config = self.generate_project_config(project_name, domain, backend_port)
-        site_conf = self.config.sites_dir / f"{project_name}.conf"
-        with open(site_conf, "w") as f:
+        site_conf = self._site_conf(project_name)
+        with open(site_conf, "w", encoding="utf-8", newline="\n") as f:
             f.write(config)
 
     def remove_project_config(self, project_name: str) -> None:
         """Remove project nginx site config"""
-        site_conf = self.config.sites_dir / f"{project_name}.conf"
+        site_conf = self._site_conf(project_name)
         if site_conf.exists():
             site_conf.unlink()
 
@@ -273,12 +286,11 @@ server {{
             return False
 
         try:
-            with open(self.nginx_pid) as f:
+            with open(self.nginx_pid, encoding="utf-8") as f:
                 pid = int(f.read().strip())
 
-            # Check if process exists
-            os.kill(pid, 0)
-            return True
+            # Check if process exists (os.kill(pid, 0) is not a probe on Windows)
+            return pid_alive(pid)
         except (OSError, ValueError):
             return False
 
@@ -303,9 +315,7 @@ server {{
 
         # Start nginx
         try:
-            subprocess.run(
-                ["nginx", "-c", str(self.nginx_conf)], capture_output=True, text=True, check=True
-            )
+            _run_text(["nginx", "-c", str(self.nginx_conf)], check=True)
             return True, "nginx started successfully"
         except subprocess.CalledProcessError as e:
             return False, f"Failed to start nginx: {e.stderr}"
@@ -326,7 +336,7 @@ server {{
             return True, "nginx not running"
 
         try:
-            with open(self.nginx_pid) as f:
+            with open(self.nginx_pid, encoding="utf-8") as f:
                 pid = int(f.read().strip())
 
             import psutil
@@ -347,12 +357,7 @@ server {{
             return self.start()
 
         try:
-            subprocess.run(
-                ["nginx", "-s", "reload", "-c", str(self.nginx_conf)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
+            _run_text(["nginx", "-s", "reload", "-c", str(self.nginx_conf)], check=True)
             return True, "nginx reloaded"
         except subprocess.CalledProcessError as e:
             return False, f"Failed to reload nginx: {e.stderr}"
@@ -383,15 +388,14 @@ class HostsManager:
     def backup_hosts(self) -> None:
         """Backup /etc/hosts before first modification"""
         if not self.backup_file.exists():
-            with open(self.HOSTS_FILE) as f:
+            with open(self.HOSTS_FILE, encoding="utf-8") as f:
                 content = f.read()
-            with open(self.backup_file, "w") as f:
-                f.write(content)
+            write_text_atomic(self.backup_file, content)
 
     def get_dango_domains(self) -> list[str]:
         """Get list of domains currently in /etc/hosts"""
         try:
-            with open(self.HOSTS_FILE) as f:
+            with open(self.HOSTS_FILE, encoding="utf-8") as f:
                 lines = f.readlines()
 
             in_section = False
@@ -427,7 +431,7 @@ class HostsManager:
         self.backup_hosts()
 
         try:
-            with open(self.HOSTS_FILE) as f:
+            with open(self.HOSTS_FILE, encoding="utf-8") as f:
                 content = f.read()
 
             # Check if domain already exists
@@ -451,13 +455,11 @@ class HostsManager:
 
             # Write back (requires sudo)
             temp_file = self.config.dango_home / "hosts-temp"
-            with open(temp_file, "w") as f:
+            with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
                 f.write(new_content)
 
             # Use sudo to copy
-            result = subprocess.run(
-                ["sudo", "cp", str(temp_file), str(self.HOSTS_FILE)], capture_output=True, text=True
-            )
+            result = _run_text(["sudo", "cp", str(temp_file), str(self.HOSTS_FILE)])
 
             temp_file.unlink()
 
@@ -472,7 +474,7 @@ class HostsManager:
     def remove_domain(self, domain: str) -> tuple[bool, str]:
         """Remove domain from /etc/hosts"""
         try:
-            with open(self.HOSTS_FILE) as f:
+            with open(self.HOSTS_FILE, encoding="utf-8") as f:
                 lines = f.readlines()
 
             new_lines = []
@@ -481,12 +483,10 @@ class HostsManager:
                     new_lines.append(line)
 
             temp_file = self.config.dango_home / "hosts-temp"
-            with open(temp_file, "w") as f:
+            with open(temp_file, "w", encoding="utf-8", newline="\n") as f:
                 f.writelines(new_lines)
 
-            result = subprocess.run(
-                ["sudo", "cp", str(temp_file), str(self.HOSTS_FILE)], capture_output=True, text=True
-            )
+            result = _run_text(["sudo", "cp", str(temp_file), str(self.HOSTS_FILE)])
 
             temp_file.unlink()
 

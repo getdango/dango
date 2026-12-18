@@ -15,7 +15,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from dango.platform.cloud import scheduled_backup as sb
 from tests.factories.backup_shell import run_spaces_restore
 
 _MODULE = "dango.platform.cloud.scheduled_backup"
@@ -29,6 +28,8 @@ _HOSTILE = [
 
 
 def _compose_calls(name: str) -> list[Any]:
+    from dango.platform.cloud import scheduled_backup as sb
+
     with (
         patch(f"{_MODULE}.get_compose_project_name", return_value=name),
         patch("subprocess.run") as mock_run,
@@ -43,6 +44,8 @@ class TestScheduledBackupComposeQuoting:
     """The compose project name (from the server's project.yml) is one environment value."""
 
     def test_scheduled_backup_passes_compose_project_in_env(self) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         calls = _compose_calls("dango-ab12cd34")
         assert len(calls) == 2
         for call in calls:
@@ -69,6 +72,8 @@ class TestScheduledBackupComposeQuoting:
 
     @pytest.mark.parametrize("name", _HOSTILE)
     def test_scheduled_backup_hostile_project_name_is_one_value(self, name: str) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         for call in _compose_calls(name):
             assert call.kwargs["env"]["COMPOSE_PROJECT_NAME"] == name
             # Nothing from the hostile value became another argument.
@@ -103,12 +108,17 @@ class TestScheduledBackupVolumePathQuoting:
             tmp_path, tmp_path / "project", content.name, metabase_vol=vol
         )
 
-        cps = [e[len("run: ") :] for e in events if e.startswith("run: cp ") and "mv.db" in e]
+        # copied next to itself and renamed into place (restore_volume_file_cmd)
+        cps = [e[len("run: ") :] for e in events if e.startswith("run: ") and " mv.db" not in e]
+        cps = [c for c in cps if "metabase.db.mv.db.restore-tmp" in c]
         assert len(cps) == 1
         tokens = shlex.split(cps[0])
-        assert tokens[0] == "cp"
-        assert tokens[1].endswith("/metabase/metabase.db.mv.db")
-        assert tokens[2] == str(vol) + "/"
+        cp = tokens.index("cp")
+        assert tokens[cp + 1].endswith("/metabase/metabase.db.mv.db")
+        assert tokens[cp + 2] == f"{vol}/metabase.db.mv.db.restore-tmp"
+        mv = tokens.index("mv")
+        assert tokens[mv + 1 : mv + 3] == ["-f", tokens[cp + 2]]
+        assert tokens[mv + 3].rstrip(";") == f"{vol}/metabase.db.mv.db"  # shlex keeps the ";"
         assert (vol / "metabase.db.mv.db").read_text() == "h2-archive"
 
     def test_spaces_restore_clears_metabase_lock_markers(self, tmp_path: Path) -> None:
@@ -132,6 +142,8 @@ class TestScheduledBackupVolumePathQuoting:
         assert (state / "other_marker").read_text() == "keep\n"
 
     def test_backup_side_copy_survives_quote_in_volume_path(self, tmp_path: Path) -> None:
+        from dango.platform.cloud import scheduled_backup as sb
+
         vol = tmp_path / "it's a vol"
         vol.mkdir()
         (vol / "metabase.db.mv.db").write_text("h2")
@@ -194,6 +206,8 @@ class TestScheduledBackupCommandsExecuted:
         import os
         import subprocess as real_subprocess
 
+        from dango.platform.cloud import scheduled_backup as sb
+
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir()
         stub = bin_dir / "docker"
@@ -254,7 +268,7 @@ class TestScheduledBackupRestoreQuoting:
         assert re.fullmatch(r".*/dango-restore-staging-[^/]+", extract[4])
         assert "--no-same-permissions" in extract
         # Project files are copied as the service user; every path stays one token.
-        copies = [t for t in runs if "cp" in t and str(project / first) + ";" in t]
+        copies = [t for t in runs if "cp" in t and f"t={project / first}" in t]
         assert copies
         cp_at = copies[0].index("cp")
         assert copies[0][cp_at - 4 : cp_at] == ["runuser", "-u", "dango", "--"]

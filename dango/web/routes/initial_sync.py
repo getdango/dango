@@ -30,6 +30,7 @@ from dango.auth.audit import AuditEvent, log_auth_event
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
 from dango.utils.redact import redact_error_fields, redact_project_text
 from dango.web.helpers import get_project_root
 from dango.web.routes.websocket import ws_manager
@@ -97,7 +98,7 @@ def _save_state() -> None:
     """Persist current state to disk."""
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_sync_state.to_dict(), indent=2))
+    write_text_atomic(path, json.dumps(_sync_state.to_dict(), indent=2))
 
 
 def _load_state() -> None:
@@ -108,7 +109,7 @@ def _load_state() -> None:
         return
 
     try:
-        data: dict[str, Any] = json.loads(path.read_text())
+        data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
         _sync_state = InitialSyncState(
             phase=SyncPhase(data.get("phase", "idle")),
             total_sources=data.get("total_sources", 0),
@@ -159,7 +160,7 @@ def _validate_deploy_token(token: str) -> bool:
     if not token_path.exists():
         return False
 
-    stored = token_path.read_text().strip()
+    stored = token_path.read_text(encoding="utf-8").strip()
     if not hmac.compare_digest(token, stored):
         return False
 
@@ -282,7 +283,7 @@ async def _run_initial_sync(project_root: Path, sources: list[dict[str, str]]) -
         # dbt docs
         _sync_state.phase = SyncPhase.DBT_DOCS
         await _save_and_broadcast()
-        _generate_dbt_docs(project_root)
+        await asyncio.to_thread(_generate_dbt_docs, project_root)
 
         # Metabase refresh
         _sync_state.phase = SyncPhase.METABASE
@@ -295,31 +296,28 @@ async def _run_initial_sync(project_root: Path, sources: list[dict[str, str]]) -
 
 
 async def _sync_single_source(project_root: Path, source_name: str) -> None:
-    """Sync a single source using the existing run_sync pipeline.
+    """Sync one source in a sync subprocess under the web limit (``sync_deadline``).
 
-    DbtLock is handled inside dlt_runner.py around pipeline.load() and dbt
-    transforms only, not across the entire sync.
+    Raises RuntimeError with the reason when the source did not sync (its data or dbt failed, or
+    it ran past the limit and was stopped with everything it started).
     """
     from dango.config.helpers import load_config
-    from dango.ingestion import run_sync
+    from dango.platform.sync_deadline import run_web_sync
 
     config = load_config(project_root)
-    source_config = config.sources.get_source(source_name)
-    if source_config is None:
+    if config.sources.get_source(source_name) is None:
         raise ValueError(f"Source '{source_name}' not found in config")
-    result = run_sync(project_root=project_root, sources=[source_config])
-    # Check if any sources actually failed
-    failed = result.get("failed_sources", [])
-    if failed:
-        raise RuntimeError(failed[0].get("error", "Sync failed"))
+    error = await run_web_sync(project_root, source_name, "initial_sync")
+    if error is not None:
+        raise RuntimeError(error)
 
 
 def _generate_dbt_docs(project_root: Path) -> None:
     """Generate dbt documentation after sync."""
     try:
-        from dango.transformation import generate_dbt_docs
+        from dango.transformation.docs_locked import generate_dbt_docs_locked
 
-        generate_dbt_docs(project_root)
+        generate_dbt_docs_locked(project_root, source="initial_sync")
     except Exception:
         logger.warning("initial_sync_dbt_docs_failed", exc_info=True)
 

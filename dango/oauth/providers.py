@@ -3,16 +3,18 @@
 Provider-specific OAuth flows for data sources.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode
 
 import requests
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 
 from dango.oauth import OAuthManager
+from dango.oauth.exchange_error import exchange_error
 from dango.oauth.storage import OAuthCredential, OAuthStorage
 
 console = Console()
@@ -110,7 +112,12 @@ class GoogleOAuthProvider(BaseOAuthProvider):
         """
         import os
 
-        from dotenv import load_dotenv
+        from dango.utils.project_env import (
+            EnvFileError,
+            load_env,
+            set_env_value,
+            unset_env_value,
+        )
 
         try:
             console.print(
@@ -119,14 +126,14 @@ class GoogleOAuthProvider(BaseOAuthProvider):
 
             # Try to load credentials from .env first
             env_file = self.project_root / ".env"
-            load_dotenv(env_file, override=True)
+            load_env(self.project_root, override=True)
             client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
             client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
 
             # Debug: check if .env exists and has the keys
             if not client_id and env_file.exists():
                 # Try reading directly from file as fallback
-                with open(env_file) as f:
+                with open(env_file, encoding="utf-8") as f:
                     for line in f:
                         line = line.strip()
                         if line.startswith("GOOGLE_CLIENT_ID="):
@@ -156,15 +163,13 @@ class GoogleOAuthProvider(BaseOAuthProvider):
                             "   [yellow]Check your credentials at: https://console.cloud.google.com/apis/credentials[/yellow]"
                         )
                         if Confirm.ask("\n[cyan]Re-enter credentials?[/cyan]", default=False):
-                            from dotenv import unset_key
-
                             client_id = ""
                             client_secret = ""
                             os.environ.pop("GOOGLE_CLIENT_ID", None)
                             os.environ.pop("GOOGLE_CLIENT_SECRET", None)
                             if env_file.exists():
-                                unset_key(str(env_file), "GOOGLE_CLIENT_ID")
-                                unset_key(str(env_file), "GOOGLE_CLIENT_SECRET")
+                                unset_env_value(env_file, "GOOGLE_CLIENT_ID")
+                                unset_env_value(env_file, "GOOGLE_CLIENT_SECRET")
                             continue
                 else:
                     # Show setup instructions only if credentials not found
@@ -269,13 +274,11 @@ class GoogleOAuthProvider(BaseOAuthProvider):
                 # Clear cached credentials and loop back to the credential prompt
                 # so the user can re-enter immediately without a second prompt.
                 if "action" in oauth_response:
-                    from dotenv import unset_key
-
                     os.environ.pop("GOOGLE_CLIENT_ID", None)
                     os.environ.pop("GOOGLE_CLIENT_SECRET", None)
                     if env_file.exists():
-                        unset_key(str(env_file), "GOOGLE_CLIENT_ID")
-                        unset_key(str(env_file), "GOOGLE_CLIENT_SECRET")
+                        unset_env_value(env_file, "GOOGLE_CLIENT_ID")
+                        unset_env_value(env_file, "GOOGLE_CLIENT_SECRET")
                     console.print(
                         "\n[yellow]Cleared cached credentials. Please enter new OAuth credentials.[/yellow]\n"
                     )
@@ -307,12 +310,10 @@ class GoogleOAuthProvider(BaseOAuthProvider):
             # Token exchange validates the client_id/secret against Google's endpoint.
             # If invalid, we never reach this point and bad credentials are not persisted.
             if client_id and client_secret:
-                from dotenv import set_key
-
                 if not env_file.exists():
                     env_file.touch()
-                set_key(str(env_file), "GOOGLE_CLIENT_ID", client_id)
-                set_key(str(env_file), "GOOGLE_CLIENT_SECRET", client_secret)
+                set_env_value(env_file, "GOOGLE_CLIENT_ID", client_id)
+                set_env_value(env_file, "GOOGLE_CLIENT_SECRET", client_secret)
                 console.print("[dim]Saved credentials to .env for future use[/dim]")
 
             # Fetch user info to get email (identifier)
@@ -416,6 +417,9 @@ class GoogleOAuthProvider(BaseOAuthProvider):
         except KeyboardInterrupt:
             console.print("\n[yellow]Authentication cancelled[/yellow]")
             return None
+        except EnvFileError as e:
+            console.print(f"\n[red]✗ {escape(str(e))}[/red]")
+            return None
         except Exception as e:
             console.print(f"\n[red]✗ Error: {e}[/red]")
             import traceback
@@ -465,9 +469,9 @@ class GoogleOAuthProvider(BaseOAuthProvider):
             return tokens
 
         except requests.exceptions.RequestException as e:
-            console.print(f"[red]✗ Token exchange failed: {e}[/red]")
-            if hasattr(e.response, "text"):
-                console.print(f"[red]Response: {e.response.text}[/red]")
+            # print the status code and Google's own error only, never the raw response body
+            reason = exchange_error(e, "Google", secrets=(client_secret, code))
+            console.print(f"[red]✗ Token exchange failed: {escape(reason)}[/red]")
             return None
 
     def _fetch_user_info(self, access_token: str) -> dict[str, Any] | None:
@@ -575,7 +579,9 @@ class FacebookOAuthProvider(BaseOAuthProvider):
                             if new_token:
                                 # Update credentials with new token and expiry
                                 existing_cred.credentials["access_token"] = new_token
-                                existing_cred.expires_at = datetime.now() + timedelta(days=60)
+                                existing_cred.expires_at = datetime.now(
+                                    tz=timezone.utc
+                                ) + timedelta(days=60)
                                 existing_cred.created_at = datetime.now()
 
                                 if self.oauth_storage.save(existing_cred):
@@ -686,7 +692,7 @@ class FacebookOAuthProvider(BaseOAuthProvider):
 
             # Create OAuth credential with metadata
             # Store app_id and app_secret to enable auto-extend in future
-            expires_at = datetime.now() + timedelta(days=60)
+            expires_at = datetime.now(tz=timezone.utc) + timedelta(days=60)
             oauth_cred = OAuthCredential(
                 source_type="facebook_ads",
                 provider="facebook_ads",
@@ -756,7 +762,8 @@ class FacebookOAuthProvider(BaseOAuthProvider):
                 return None
 
         except requests.exceptions.RequestException as e:
-            console.print(f"[red]✗ Token exchange failed: {e}[/red]")
-            if hasattr(e.response, "text"):
-                console.print(f"[red]Response: {e.response.text}[/red]")
+            # requests' error text holds the request URL, which carries the app secret and the
+            # token: print the status code and Facebook's own message only
+            reason = exchange_error(e, "Facebook", secrets=(app_secret, short_token))
+            console.print(f"[red]✗ Token exchange failed: {escape(reason)}[/red]")
             return None

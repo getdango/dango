@@ -6,7 +6,6 @@ Backups cover every user-writable project path (or exclude it on purpose), skip 
 from __future__ import annotations
 
 import getpass
-import resource
 import shutil
 import signal
 import sqlite3
@@ -301,6 +300,8 @@ _WRITABLE_TREES = ("dbt/models", "scripts", "custom_sources", "notebooks", "data
 @pytest.fixture
 def bounded_writes() -> Iterator[None]:
     """Cap file writes at 64 MB so a creator reading a device fails fast instead of filling the disk."""
+    import resource
+
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     previous = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     limit = 64 * 1024 * 1024

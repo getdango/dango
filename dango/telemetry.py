@@ -70,6 +70,17 @@ _CI_ENV_VARS = (
 _TRUTHY_ENV_VALUES = ("1", "t", "true", "y", "yes")
 _FALSY_ENV_VALUES = ("0", "f", "false", "n", "no")
 
+# dlt's own on/off variable (RuntimeConfiguration.dlthub_telemetry) and the
+# marker holding the value Dango last wrote to it. `apply_dlt_telemetry_env`
+# writes the variable from the machine config, so a falsy value found there is
+# the user's explicit opt-out only if it is not the value Dango wrote itself;
+# without the marker, a "false" Dango wrote while the config said off would
+# keep dlt telemetry off after the user turned it back on (and would reach
+# child processes the same way). The marker is an env var so it travels with
+# the variable it describes.
+_DLT_ENV_VAR = "RUNTIME__DLTHUB_TELEMETRY"
+_DLT_ENV_WRITTEN_MARKER = "DANGO_DLT_TELEMETRY_ENV_WRITTEN"
+
 
 def is_ci() -> bool:
     """Detect whether the process is running inside a known CI environment.
@@ -92,6 +103,28 @@ def is_ci() -> bool:
     return False
 
 
+def _env_opts_out_of_telemetry(tool_env_var: str | None = None) -> bool:
+    """Return True if the process env holds a telemetry opt-out.
+
+    ``DO_NOT_TRACK`` set to a truthy value or ``DANGO_TELEMETRY`` set to a
+    falsy value is an opt-out. With ``tool_env_var`` (a third-party tool's own
+    on/off variable, e.g. ``RUNTIME__DLTHUB_TELEMETRY``), that variable set to
+    a falsy value counts too, unless Dango itself put that value there (see
+    `apply_dlt_telemetry_env`). Only opt-outs are read: a truthy
+    ``DANGO_TELEMETRY`` or tool variable never counts as an opt-in, and the
+    result is per process, never written to disk.
+    """
+    if os.environ.get("DO_NOT_TRACK", "").strip().lower() in _TRUTHY_ENV_VALUES:
+        return True
+    if os.environ.get("DANGO_TELEMETRY", "").strip().lower() in _FALSY_ENV_VALUES:
+        return True
+    if tool_env_var is not None:
+        value = os.environ.get(tool_env_var)
+        if value is not None and value != os.environ.get(_DLT_ENV_WRITTEN_MARKER):
+            return value.strip().lower() in _FALSY_ENV_VALUES
+    return False
+
+
 def is_telemetry_enabled() -> bool:
     """Check whether telemetry is enabled, honouring every opt-out signal.
 
@@ -105,9 +138,7 @@ def is_telemetry_enabled() -> bool:
     Returns:
         True if telemetry may be sent, False if any opt-out applies.
     """
-    if os.environ.get("DO_NOT_TRACK", "").strip().lower() in _TRUTHY_ENV_VALUES:
-        return False
-    if os.environ.get("DANGO_TELEMETRY", "").strip().lower() in _FALSY_ENV_VALUES:
+    if _env_opts_out_of_telemetry():
         return False
     if is_ci():
         return False
@@ -116,7 +147,7 @@ def is_telemetry_enabled() -> bool:
         try:
             import yaml
 
-            with open(_GLOBAL_CONFIG_FILE) as f:
+            with open(_GLOBAL_CONFIG_FILE, encoding="utf-8") as f:
                 config_data: dict[str, Any] = yaml.safe_load(f) or {}
             if config_data.get("telemetry") is False:
                 return False
@@ -125,7 +156,7 @@ def is_telemetry_enabled() -> bool:
 
     if _IDENTITY_FILE.is_file():
         try:
-            with open(_IDENTITY_FILE) as f:
+            with open(_IDENTITY_FILE, encoding="utf-8") as f:
                 identity_data: dict[str, Any] = json.load(f)
             if identity_data.get("enabled") is False:
                 return False
@@ -142,7 +173,7 @@ def _read_global_config() -> dict[str, Any]:
     try:
         import yaml
 
-        with open(_GLOBAL_CONFIG_FILE) as f:
+        with open(_GLOBAL_CONFIG_FILE, encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     except Exception:
         return {}
@@ -167,10 +198,13 @@ def _write_global_config_key(key: str, value: Any) -> bool:
         _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         import yaml
 
+        from dango.utils.atomic_files import write_text_atomic
+
         data = _read_global_config()
         data[key] = value
-        with open(_GLOBAL_CONFIG_FILE, "w") as f:
-            yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+        write_text_atomic(
+            _GLOBAL_CONFIG_FILE, yaml.dump(data, default_flow_style=False, sort_keys=False)
+        )
         return True
     except Exception:
         return False
@@ -227,7 +261,7 @@ def _read_legacy_dlt_toml_opt_out(project_root: Path) -> bool | None:
     try:
         import tomlkit
 
-        doc = tomlkit.parse(config_path.read_text())
+        doc = tomlkit.parse(config_path.read_text(encoding="utf-8"))
         runtime = doc.get("runtime")
         if runtime is None or "dlthub_telemetry" not in runtime:
             return None
@@ -237,7 +271,13 @@ def _read_legacy_dlt_toml_opt_out(project_root: Path) -> bool | None:
 
 
 def get_dlt_telemetry_state(project_root: Path | None = None) -> bool:
-    """Return dlt's current opt-in state per ~/.dango/config.yml (default: on).
+    """Return dlt's effective opt-in state: env opt-outs, then ~/.dango/config.yml (default: on).
+
+    Any env opt-out turns dlt telemetry off for this process, before the
+    config file or a legacy file is read: ``DO_NOT_TRACK`` truthy,
+    ``DANGO_TELEMETRY`` falsy, or ``RUNTIME__DLTHUB_TELEMETRY`` already set to
+    a falsy value. An env value never turns on what the config turned off,
+    and the env check never writes the config file.
 
     Machine-level (1.0.8-OPS-2), matching `get_dbt_telemetry_state()` —
     moved off project-level `.dlt/config.toml` (which was git-tracked by
@@ -262,6 +302,9 @@ def get_dlt_telemetry_state(project_root: Path | None = None) -> bool:
             a legacy opt-out to migrate on first read. Not required for
             subsequent reads once the global key exists.
     """
+    if _env_opts_out_of_telemetry(_DLT_ENV_VAR):
+        return False
+
     data = _read_global_config()
     if "dlt_telemetry" in data:
         return bool(data["dlt_telemetry"])
@@ -273,6 +316,52 @@ def get_dlt_telemetry_state(project_root: Path | None = None) -> bool:
             return False
 
     return True
+
+
+def apply_dlt_telemetry_env(project_root: Path | None = None) -> None:
+    """Put dlt's effective telemetry state into its own env var for this process.
+
+    dlt reads ``RUNTIME__DLTHUB_TELEMETRY`` from ``os.environ`` when it
+    resolves its runtime configuration, so the state from
+    `get_dlt_telemetry_state()` (env opt-outs, then the machine config) is
+    written there as ``"true"`` or ``"false"``. A falsy value the user already
+    set is never replaced by ``"true"``. When Dango writes the value itself it
+    also records it in a marker variable so a later call, here or in a child
+    process, can tell Dango's own value from the user's; the user's own
+    opt-out leaves no marker.
+
+    dlt caches whether telemetry has started per process, so this only
+    affects dlt pipelines created after the first call.
+    """
+    user_opt_out = _env_opts_out_of_telemetry(_DLT_ENV_VAR)
+    value = "true" if get_dlt_telemetry_state(project_root) else "false"
+    os.environ[_DLT_ENV_VAR] = value
+    if user_opt_out:
+        os.environ.pop(_DLT_ENV_WRITTEN_MARKER, None)
+    else:
+        os.environ[_DLT_ENV_WRITTEN_MARKER] = value
+
+
+def refresh_dlt_telemetry(project_root: Path | None = None) -> None:
+    """Apply the current dlt telemetry state to a long-running process before it runs dlt again.
+
+    dlt starts its usage statistics once per process and keeps sending them after the user
+    turns them off. A process that runs syncs in-process for a long time (the MCP server)
+    calls this before each sync: it writes the env value (`apply_dlt_telemetry_env`) and,
+    when telemetry is now off and dlt already started it, stops dlt's tracker. dlt then
+    starts it again from the current configuration (off) the next time it would send.
+    Turning telemetry back on needs no action here. Never raises.
+    """
+    try:
+        apply_dlt_telemetry_env(project_root)
+        if get_dlt_telemetry_state(project_root):
+            return
+        from dlt.common.runtime import telemetry as dlt_telemetry
+
+        if dlt_telemetry.is_telemetry_started():
+            dlt_telemetry.stop_telemetry()
+    except Exception:  # noqa: BLE001 - telemetry handling must never break a sync
+        pass
 
 
 def set_dlt_telemetry_state(enabled: bool) -> None:
@@ -306,9 +395,11 @@ def set_metabase_telemetry_intent(project_root: Path, enabled: bool) -> bool:
         True if the file was written, False on any failure (never raises).
     """
     try:
+        from dango.utils.atomic_files import write_text_atomic
+
         state_file = project_root / ".dango" / "metabase_telemetry_state"
         state_file.parent.mkdir(parents=True, exist_ok=True)
-        state_file.write_text("true" if enabled else "false")
+        write_text_atomic(state_file, "true" if enabled else "false")
         return True
     except OSError:
         return False
@@ -350,7 +441,7 @@ def has_recorded_consent() -> bool:
     """
     try:
         if _IDENTITY_FILE.is_file():
-            with open(_IDENTITY_FILE) as f:
+            with open(_IDENTITY_FILE, encoding="utf-8") as f:
                 data: dict[str, Any] = json.load(f)
             return "enabled" in data
     except Exception:
@@ -369,7 +460,7 @@ def _get_or_create_uuid() -> str:
     """
     try:
         if _IDENTITY_FILE.is_file():
-            with open(_IDENTITY_FILE) as f:
+            with open(_IDENTITY_FILE, encoding="utf-8") as f:
                 data: dict[str, Any] = json.load(f)
             existing = data.get("uuid")
             if existing:
@@ -383,13 +474,14 @@ def _get_or_create_uuid() -> str:
         existing_data: dict[str, Any] = {}
         if _IDENTITY_FILE.is_file():
             try:
-                with open(_IDENTITY_FILE) as f:
+                with open(_IDENTITY_FILE, encoding="utf-8") as f:
                     existing_data = json.load(f)
             except Exception:
                 existing_data = {}
         existing_data["uuid"] = new_uuid
-        with open(_IDENTITY_FILE, "w") as f:
-            json.dump(existing_data, f, indent=2)
+        from dango.utils.atomic_files import write_text_atomic
+
+        write_text_atomic(_IDENTITY_FILE, json.dumps(existing_data, indent=2))
     except Exception:
         pass
     return new_uuid
@@ -412,13 +504,14 @@ def set_telemetry_enabled(enabled: bool) -> None:
         data: dict[str, Any] = {}
         if _IDENTITY_FILE.is_file():
             try:
-                with open(_IDENTITY_FILE) as f:
+                with open(_IDENTITY_FILE, encoding="utf-8") as f:
                     data = json.load(f)
             except Exception:
                 data = {}
         data["enabled"] = enabled
-        with open(_IDENTITY_FILE, "w") as f:
-            json.dump(data, f, indent=2)
+        from dango.utils.atomic_files import write_text_atomic
+
+        write_text_atomic(_IDENTITY_FILE, json.dumps(data, indent=2))
     except Exception:
         pass
 

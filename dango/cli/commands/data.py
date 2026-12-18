@@ -3,9 +3,19 @@
 Database management commands (db status, db clean) and project validation.
 """
 
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import click
+from rich.markup import escape
 
 from dango.cli import console
+from dango.utils.error_text import rich_error_text
+
+if TYPE_CHECKING:
+    from dango.config import DangoConfig
 
 
 @click.group()
@@ -88,17 +98,54 @@ def db_status(ctx: click.Context) -> None:
                     actual_raw_tables[schema] = set()
                 actual_raw_tables[schema].add(table)
 
+        # Raw tables are classified by the scan `dango db clean` uses, so the two always agree
+        from dango.utils.orphan_scan import scan_orphans
+
+        scan = scan_orphans(duckdb_path, config)
+        orphan_keys = {(s, t) for s, t, _size in scan.orphans}
+
         configured_tables = []
         orphaned_tables = []
+        leftover_notes: list[str] = []  # tables a stopped or earlier full refresh left
+        from dango.ingestion.refresh_leftovers import leftover_note
+
+        present = {(s.casefold(), t.casefold()) for s, t, _size in result}
 
         for schema, table, size in result:
-            if is_table_configured(
-                schema, table, schema_to_tables, source_to_schema, actual_raw_tables
-            ):
-                if not table.startswith("_dlt_"):
+            if schema == "raw" or (schema.startswith("raw") and len(schema) > 3):
+                if schema.casefold() in scan.kept_schemas:
+                    continue  # reported below: its owner is unclear, `db clean` leaves it alone
+                if (schema, table) in scan.kept_tables:
+                    continue  # reported below: nothing shows Dango created it
+                is_configured = (schema, table) not in orphan_keys
+                # Not `raw`/`raw_*` and no source claims it (say `rawhistory`): not Dango's to list
+                if not (schema == "raw" or schema.startswith("raw_")) and not is_table_configured(
+                    schema, table, schema_to_tables, source_to_schema, actual_raw_tables
+                ):
+                    continue
+            else:
+                is_configured = is_table_configured(
+                    schema, table, schema_to_tables, source_to_schema, actual_raw_tables
+                )
+            if is_configured:
+                live = (schema.casefold(), schema[4:].casefold()) in present
+                note = leftover_note(project_root, schema, table, live)
+                if note:
+                    leftover_notes.append(note)
+                    configured_tables.append((schema, table, size, "⚠️"))
+                elif not table.startswith("_dlt_"):
                     configured_tables.append((schema, table, size, "✅"))
             else:
                 orphaned_tables.append((schema, table, size))
+
+        for line in scan.kept:
+            # a line that already says what `db clean` will do later gets no second verdict
+            note = (
+                line if "'dango db clean'" in line else f"{line} 'dango db clean' will not drop it."
+            )
+            console.print(f"[yellow]{escape(note)}[/yellow]", highlight=False)
+        if scan.kept:
+            console.print()
 
         # Display configured tables
         if configured_tables:
@@ -112,6 +159,10 @@ def db_status(ctx: click.Context) -> None:
                 table.add_row(schema, name, size, status)
 
             console.print(table)
+            console.print()
+        for note in leftover_notes:
+            console.print(f"[yellow]⚠️  {escape(note)}[/yellow]", highlight=False)
+        if leftover_notes:
             console.print()
 
         # Display orphaned tables
@@ -128,12 +179,26 @@ def db_status(ctx: click.Context) -> None:
             console.print(table)
             console.print()
             console.print("[yellow]⚠️  Found orphaned tables (no source config)[/yellow]")
-            console.print("Run 'dango db clean' to remove them")
+            # `db clean` scans only raw schemas, so it is not promised for `staging` ones
+            staging = sum(1 for schema, _name, _size in orphaned_tables if schema == "staging")
+            if not staging:
+                console.print("Run 'dango db clean' to remove them")
+            else:
+                if staging < len(orphaned_tables):
+                    console.print("Run 'dango db clean' to remove the raw tables listed above")
+                console.print(
+                    "'dango db clean' does not remove the staging tables listed above; "
+                    "they stay unless you drop them with a DuckDB client"
+                )
         else:
             console.print("[green]✅ No orphaned tables found[/green]")
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(
+            f"[red]Error:[/red] {rich_error_text((ctx.obj or {}).get('project_root'), e)}"
+        )
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -141,6 +206,83 @@ def db_status(ctx: click.Context) -> None:
 
             console.print(traceback.format_exc())
         raise click.Abort() from e
+
+
+def _report_orphaned_staging(project_root: Path, config: DangoConfig) -> None:
+    """List generated staging files whose source is no longer configured (never deletes)."""
+    from dango.config.source_checks import delete_command, find_orphaned_staging_files
+
+    orphans = find_orphaned_staging_files(project_root, [s.name for s in config.sources.sources])
+    if not orphans:
+        return
+    console.print()
+    console.print(
+        "[yellow]Generated dbt files for sources that are no longer configured "
+        "(not deleted):[/yellow]"
+    )
+    for path in orphans:
+        console.print(f"  {path.as_posix()}", markup=False, highlight=False, soft_wrap=True)
+    console.print("To remove them, run this from the project folder:")
+    for line in delete_command(orphans).splitlines():
+        console.print(f"  {line}", markup=False, highlight=False, soft_wrap=True)
+
+
+def _clear_local_pipeline_states(
+    project_root: Path,
+    config: DangoConfig,
+    pipelines_by_schema: dict[str, set[str]],
+    state_dropped: set[str],
+) -> None:
+    """Remove the local dlt state of pipelines whose warehouse state table was just dropped.
+
+    A name a configured source still uses stays, and so does a directory created in another
+    project folder (said in one line). Best effort, never raises.
+    """
+    try:
+        from dango.ingestion.pipeline_cleanup import (
+            drop_local_pipeline_state,
+            names_to_clear,
+            state_note,
+        )
+
+        for name in names_to_clear(pipelines_by_schema, state_dropped, config.sources.sources):
+            drop = drop_local_pipeline_state(name, project_root)
+            note = state_note(name, drop)
+            if note:
+                console.print(f"[dim]{escape(note)}[/dim]", highlight=False)
+    except Exception:
+        return
+
+
+def _report_copies(project_root: Path, copies: dict[tuple[str, str], Path]) -> None:
+    """Where the copies of the dropped tables are, and how to load one back."""
+    from dango.ingestion.orphan_drop import COPIES_ALIAS
+    from dango.validation import quote_identifier
+
+    if not copies:
+        return
+    folder = next(iter(copies.values())).parent
+    try:
+        shown = folder.relative_to(project_root).as_posix()
+    except ValueError:
+        shown = str(folder)
+    (schema, table), path = next(iter(copies.items()))
+    literal = str(path).replace("'", "''")
+    alias = quote_identifier(COPIES_ALIAS)
+    name = f"{quote_identifier(schema)}.{quote_identifier(table)}"
+    statement = (
+        f"ATTACH '{literal}' AS {alias} (READ_ONLY); "
+        f"CREATE SCHEMA IF NOT EXISTS {quote_identifier(schema)}; "
+        f"CREATE TABLE {name} AS SELECT * FROM {alias}.{name}; "
+        f"DETACH {alias};"
+    )
+    console.print()
+    console.print(
+        f"A copy of each dropped table was saved in {escape(shown)} (one DuckDB file, "
+        f"{escape(path.name)}, with the same schema and table names). To load one back, run on "
+        f"data/warehouse.duckdb: {escape(statement)} Delete the folder when you no longer need it.",
+        highlight=False,
+    )
 
 
 @db.command("clean")
@@ -151,13 +293,13 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
     Remove orphaned tables from DuckDB.
 
     Orphaned tables are tables that exist in DuckDB but have no corresponding
-    source configuration in .dango/sources.yml
+    source configuration in .dango/sources.yml. A copy of each table is saved
+    to .dango/db-clean-copies/ before it is dropped.
 
     Examples:
       dango db clean          Remove orphaned tables (with confirmation)
       dango db clean --yes    Remove without confirmation
     """
-    import duckdb
     from rich.prompt import Confirm
 
     from dango.config import get_config
@@ -173,15 +315,20 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
 
         if not duckdb_path.exists():
             console.print("[yellow]⚠️  No database found[/yellow]")
+            _report_orphaned_staging(project_root, config)
             return
 
         # Find orphaned tables using shared detection logic
-        from dango.utils.db_health import find_orphaned_tables
+        from dango.utils.orphan_scan import scan_orphans
 
-        orphaned_tables = find_orphaned_tables(duckdb_path, config)
+        scan = scan_orphans(duckdb_path, config)
+        orphaned_tables = scan.orphans
+        for line in scan.kept:  # unclear owner, or no proof Dango created it: never dropped
+            console.print(f"[yellow]{escape(line)} Not dropped.[/yellow]", highlight=False)
 
         if not orphaned_tables:
             console.print("[green]✅ No orphaned tables found[/green]")
+            _report_orphaned_staging(project_root, config)
             return
 
         # Show orphaned tables
@@ -191,103 +338,87 @@ def db_clean(ctx: click.Context, yes: bool) -> None:
 
         console.print()
 
+        from dango.ingestion.pipeline_cleanup import (
+            names_to_clear,
+            read_state_names,
+            will_be_removed,
+        )
+
+        state_schemas = [
+            schema
+            for schema, table, _size in orphaned_tables
+            if table == "_dlt_pipeline_state" and schema.startswith("raw_")
+        ]
+        pipelines_by_schema = read_state_names(duckdb_path, state_schemas)
+        planned = [
+            name
+            for name in names_to_clear(pipelines_by_schema, state_schemas, config.sources.sources)
+            if will_be_removed(name, project_root)
+        ]
+        if planned:
+            console.print("[yellow]Local sync state that will also be removed:[/yellow]")
+            for name in planned:
+                console.print(f"  - {escape(name)}", highlight=False)
+            console.print()
+
+        console.print(
+            "[dim]A copy of each table is saved to .dango/db-clean-copies/ before it is "
+            "dropped.[/dim]"
+        )
+        console.print()
+
         # Confirm deletion
         if not yes:
             if not Confirm.ask("Remove these orphaned tables?"):
                 console.print("[yellow]Cancelled[/yellow]")
                 return
 
-        # Open a write connection for the DROP phase
-        conn = duckdb.connect(str(duckdb_path))
+        # One transaction: an interrupted clean changes nothing
+        from dango.ingestion.orphan_drop import drop_orphans
 
-        # Drop orphaned tables
-        dropped_count = 0
-        orphaned_sources = set()  # Track orphaned source names for metadata cleanup
+        names = [source.name for source in config.sources.sources]
+        result = drop_orphans(duckdb_path, orphaned_tables, names, project_root=project_root)
 
-        for schema, table, _size in orphaned_tables:
-            try:
-                conn.execute(f"DROP TABLE IF EXISTS {schema}.{table}")
-                console.print(f"[green]✓[/green] Dropped {schema}.{table}")
-                dropped_count += 1
+        for schema, table, error in result.failed:
+            console.print(f"[red]✗[/red] Failed to drop {schema}.{table}: {escape(str(error))}")
+            console.print(f"  Nothing in {schema} was dropped.")
+            from dango.exceptions import is_debug_mode
 
-                # Track orphaned source name
-                if schema == "raw":
-                    # Single-resource source: table name is source name
-                    orphaned_sources.add(table)
-                elif schema.startswith("raw_"):
-                    # Multi-resource source: schema name contains source name (raw_sourcename)
-                    source_name = schema[4:]  # Remove 'raw_' prefix
-                    orphaned_sources.add(source_name)
+            if is_debug_mode():
+                import traceback
 
-            except Exception as e:
-                console.print(f"[red]✗[/red] Failed to drop {schema}.{table}: {e}")
-                from dango.exceptions import is_debug_mode
+                console.print("".join(traceback.format_exception(error)))
+        for schema, table in result.dropped:
+            console.print(f"[green]✓[/green] Dropped {schema}.{table}")
+        if result.history:
+            console.print()
+            console.print("[dim]Cleaning metadata...[/dim]")
+            for name, count in result.history.items():
+                console.print(f"[green]✓[/green] Cleaned metadata for '{name}' ({count} entries)")
 
-                if is_debug_mode():
-                    import traceback
+        _report_copies(project_root, result.copies)
 
-                    console.print(traceback.format_exc())
+        dropped_count = len(result.dropped)
+        state_dropped = {
+            schema
+            for schema, table in result.dropped
+            if schema in pipelines_by_schema and table == "_dlt_pipeline_state"
+        }
 
-        # Clean up metadata for orphaned sources (only if metadata table exists)
-        if orphaned_sources:
-            # Check if metadata table exists (only created for CSV sources)
-            _row = conn.execute("""
-                    SELECT COUNT(*) FROM information_schema.tables
-                    WHERE table_name = '_dango_file_metadata'
-                """).fetchone()
-            metadata_table_exists = (_row[0] if _row else 0) > 0
-
-            if metadata_table_exists:
-                console.print()
-                console.print("[dim]Cleaning metadata...[/dim]")
-
-                metadata_cleaned = 0
-                for source_name in orphaned_sources:
-                    try:
-                        # Count entries first
-                        _row = conn.execute(
-                            """
-                            SELECT COUNT(*) FROM _dango_file_metadata
-                            WHERE source_name = ?
-                        """,
-                            [source_name],
-                        ).fetchone()
-                        count = _row[0] if _row else 0
-
-                        if count > 0:
-                            # Delete entries
-                            conn.execute(
-                                """
-                                DELETE FROM _dango_file_metadata
-                                WHERE source_name = ?
-                            """,
-                                [source_name],
-                            )
-
-                            console.print(
-                                f"[green]✓[/green] Cleaned metadata for '{source_name}' ({count} entries)"
-                            )
-                            metadata_cleaned += 1
-                    except Exception as e:
-                        console.print(
-                            f"[yellow]⚠[/yellow] Could not clean metadata for '{source_name}': {e}"
-                        )
-                        from dango.exceptions import is_debug_mode
-
-                        if is_debug_mode():
-                            import traceback
-
-                            console.print(traceback.format_exc())
-
-        conn.close()
+        _clear_local_pipeline_states(project_root, config, pipelines_by_schema, state_dropped)
 
         console.print()
         console.print(
             f"[green]✅ Removed {dropped_count}/{len(orphaned_tables)} orphaned table(s)[/green]"
         )
+        _report_orphaned_staging(project_root, config)
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(
+            f"[red]Error:[/red] {rich_error_text((ctx.obj or {}).get('project_root'), e)}"
+        )
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -334,8 +465,12 @@ def validate(ctx: click.Context) -> None:
         raise click.Abort() from None
     except SystemExit:
         raise  # Re-raise SystemExit
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(
+            f"[red]Error:[/red] {rich_error_text((ctx.obj or {}).get('project_root'), e)}"
+        )
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

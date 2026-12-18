@@ -7,13 +7,12 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
-import glob
 import posixpath
 import shutil
 from pathlib import Path
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings
+from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings, _safe_error
 from dango.cli.commands.mcp_server import mcp
 
 _FILE_SUFFIXES = {".csv", ".json", ".jsonl", ".ndjson", ".parquet"}
@@ -80,6 +79,15 @@ def _result_dict(r: Any, status: str, extra_files: list[str] | None = None) -> d
     }
 
 
+_DATE_NOTE = (
+    "Dates such as 03/04/2026 are ambiguous (day and month both 12 or below, two-digit years, "
+    "or files that disagree): DuckDB guesses per file and the sync warns. When the files have "
+    "them, ask the user how they are written and set date_format (and timestamp_format for "
+    "date-and-time columns) in config, e.g. '%d/%m/%Y' or '%m/%d/%Y'. Values that do not match "
+    "then fail that file with a reason; ISO dates (2026-06-05) need no setting."
+)
+
+
 @mcp.tool()
 def list_source_types() -> list[dict[str, Any]]:
     """List all available source types in the Dango registry.
@@ -131,8 +139,8 @@ def get_source_setup_schema(source_type: str) -> dict[str, Any]:
             elif source_type == "local_files":
                 schema["note"] = (
                     "To import a local file, pass file_path to create_source and omit "
-                    "'directory': the file is copied to data/uploads/<source_name>/."
-                )
+                    "'directory': the file is copied to data/uploads/<source_name>/. "
+                ) + _DATE_NOTE
             return schema
         except SourceSetupError as e:
             return _service_error(e)
@@ -246,7 +254,7 @@ def create_source(
             _undo_copy(copied, made_dir)
             raise
     except Exception as e:  # noqa: BLE001
-        return {"error": f"create_source failed: {type(e).__name__}: {e}"}
+        return {"error": f"create_source failed: {type(e).__name__}: {_safe_error(e)}"}
     return _with_git_warning(_result_dict(result, "created", extra), project_root)
 
 
@@ -290,7 +298,7 @@ def update_source(
         except SourceSetupError as e:
             return _service_error(e)
     except Exception as e:  # noqa: BLE001
-        return {"error": f"update_source failed: {type(e).__name__}: {e}"}
+        return {"error": f"update_source failed: {type(e).__name__}: {_safe_error(e)}"}
     return _with_git_warning(_result_dict(r, "updated"), project_root)
 
 
@@ -310,7 +318,7 @@ def set_source_enabled(source_name: str, enabled: bool) -> dict[str, Any]:
         except SourceSetupError as e:
             return _service_error(e)
     except Exception as e:  # noqa: BLE001
-        return {"error": f"set_source_enabled failed: {type(e).__name__}: {e}"}
+        return {"error": f"set_source_enabled failed: {type(e).__name__}: {_safe_error(e)}"}
     result = {
         "status": ("enabled" if enabled else "disabled") if changed else "unchanged",
         "source_name": source_name,
@@ -336,8 +344,16 @@ def remove_source(source_name: str, dry_run: bool = False, force: bool = False) 
         except SourceSetupError as e:
             return _service_error(e)
     except Exception as e:  # noqa: BLE001
-        return {"error": f"remove_source failed: {type(e).__name__}: {e}"}
+        return {"error": f"remove_source failed: {type(e).__name__}: {_safe_error(e)}"}
     result = dataclasses.asdict(r)
+    if r.files_failed:
+        failed = [w for w in r.warnings if w.startswith("Could not remove ")]
+        result["error"] = (
+            "Source removed from sources.yml, but staging files could not be deleted: "
+            + "; ".join(failed)
+        )
+        result["errors"] = failed
+        return _with_git_warning(result, project_root)
     return result if dry_run else _with_git_warning(result, project_root)
 
 
@@ -351,7 +367,8 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
     tokens against the provider (API-key/database sources are not contacted: the first
     run_sync is the real test).
 
-    Returns dict with: source_name, type, enabled, ready, issues, files_found, checks.
+    Returns dict with: source_name, type, enabled, ready, issues, files_found, date_warnings
+    (ambiguous dates the last sync found in a file source with no date_format set), checks.
     """
     project_root = _get_project_root()
     try:
@@ -371,13 +388,12 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
         if st in ("local_files", "csv") and block is not None:
             directory = project_root / block.directory
             from dango.ingestion.csv_loader import SUPPORTED_READ_FUNCTIONS
+            from dango.ingestion.file_listing import list_source_files
 
-            # glob.glob (not Path.glob) so dotfiles are skipped exactly like the loader
+            # The loader's own listing, so the count is what a sync would load
             files_found = (
-                sum(
-                    1
-                    for f in glob.glob(str(directory / block.file_pattern))
-                    if Path(f).suffix.lower() in SUPPORTED_READ_FUNCTIONS
+                len(
+                    list_source_files(directory, block.file_pattern, SUPPORTED_READ_FUNCTIONS).files
                 )
                 if directory.is_dir()
                 else 0
@@ -393,7 +409,7 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
         # pydantic's str(e) embeds input_value, which can be a pasted secret
         from pydantic import ValidationError
 
-        detail = "invalid config" if isinstance(e, ValidationError) else str(e)
+        detail = "invalid config" if isinstance(e, ValidationError) else _safe_error(e)
         return {"error": f"validate_source failed: {type(e).__name__}: {detail}"}
     return {
         "source_name": source_name,
@@ -402,12 +418,19 @@ def validate_source(source_name: str, check_connectivity: bool = False) -> dict[
         "ready": not issues,
         "issues": issues,
         "files_found": files_found,
+        "date_warnings": _date_warnings(project_root, source_name),
         "checks": {
             "configuration": config_ok,
             "credentials_present": not cred_issues,
             "connectivity": "oauth_only" if check_connectivity else "not_checked",
         },
     }
+
+
+def _date_warnings(project_root: Path, source_name: str) -> list[str]:
+    from dango.ingestion.csv_date_notices import recent_date_warnings
+
+    return recent_date_warnings(project_root).get(source_name, [])
 
 
 def _connectivity_issues(source_type: str, project_root: Path) -> list[str]:

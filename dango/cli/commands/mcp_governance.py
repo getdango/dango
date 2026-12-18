@@ -8,8 +8,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings
+from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings, _safe_error
 from dango.cli.commands.mcp_server import mcp
+from dango.utils.duckdb_lock_text import describe_error
 
 _MAX_ROWS = 500
 
@@ -81,7 +82,7 @@ def get_schema_drift(
         )
         return {"events": events, "needs_attention": get_sources_needing_attention(project_root)}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -109,7 +110,7 @@ def accept_schema_drift(source: str) -> dict[str, Any]:
             result["git_warning"] = warnings
         return result
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -134,7 +135,7 @@ def get_pii_findings(
         )
         return {"findings": _effective(rows, get_pii_overrides(project_root))}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -178,7 +179,12 @@ def scan_pii(source: str, table_name: str | None = None) -> dict[str, Any]:
                 return {"error": f"Table '{table_name}' not found in raw_{source}"}
             discovered = [table_name]
         if pii_detector._get_analyzer() is None:
-            return {"error": "PII scanning unavailable: spaCy model could not be loaded"}
+            from dango.utils.spacy_model import spacy_install_command
+
+            return {
+                "error": "PII scanning unavailable: the spaCy model en_core_web_sm is missing. "
+                f"Install it with: {spacy_install_command()}"
+            }
         findings: list[dict[str, Any]] = []
         counts: dict[str, int] = {}
         for t in discovered:
@@ -187,7 +193,7 @@ def scan_pii(source: str, table_name: str | None = None) -> dict[str, Any]:
             findings.extend(found)
         return {"tables": counts, "findings": findings}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(describe_error(e, project_root))}
 
 
 @mcp.tool()
@@ -201,7 +207,7 @@ def list_pii_overrides(source: str | None = None) -> dict[str, Any]:
             return err
         return {"overrides": get_pii_overrides(project_root, source=source)}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -234,7 +240,7 @@ def set_pii_override(
             "pii_status": "pii",
         }
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
 
 @mcp.tool()
@@ -263,4 +269,4 @@ def delete_pii_override(source: str, table_name: str, column_name: str) -> dict[
         _delete(project_root, source, table_name, column_name)
         return {"status": "deleted"}
     except Exception as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}

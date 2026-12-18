@@ -17,6 +17,7 @@ import ast
 import base64
 import importlib
 import re
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -89,13 +90,13 @@ def _get_sqlite_checkpoint_script() -> str:
 
 
 # All scripts with their source locations for error messages.
-_ALL_SCRIPTS: list[tuple[str, str]] = [
-    ("deploy_provision.py:_build_admin_script", _get_admin_script()),
-    ("deploy_provision.py:_build_auth_timeout_script", _get_auth_timeout_script()),
-    ("migrate.py:_build_spaces_upload_script", _get_spaces_upload_script()),
-    ("migrate.py:_build_spaces_download_script", _get_spaces_download_script()),
-    ("backup.py:_checkpoint_duckdb", _get_duckdb_checkpoint_script()),
-    ("backup.py:_checkpoint_auth_db", _get_sqlite_checkpoint_script()),
+_ALL_SCRIPTS: list[tuple[str, Callable[[], str]]] = [
+    ("deploy_provision.py:_build_admin_script", _get_admin_script),
+    ("deploy_provision.py:_build_auth_timeout_script", _get_auth_timeout_script),
+    ("migrate.py:_build_spaces_upload_script", _get_spaces_upload_script),
+    ("migrate.py:_build_spaces_download_script", _get_spaces_download_script),
+    ("backup.py:_checkpoint_duckdb", _get_duckdb_checkpoint_script),
+    ("backup.py:_checkpoint_auth_db", _get_sqlite_checkpoint_script),
 ]
 
 
@@ -109,24 +110,26 @@ class TestRemoteScriptCompilation:
     """Verify all remote Python scripts compile via ast.parse()."""
 
     @pytest.mark.parametrize(
-        ("label", "script"),
+        ("label", "build"),
         _ALL_SCRIPTS,
         ids=[s[0] for s in _ALL_SCRIPTS],
     )
-    def test_script_compiles(self, label: str, script: str) -> None:
+    def test_script_compiles(self, label: str, build: Callable[[], str]) -> None:
         """Script must be valid Python syntax."""
+        script = build()
         try:
             ast.parse(script)
         except SyntaxError as exc:
             pytest.fail(f"Script from {label} has syntax error: {exc}")
 
     @pytest.mark.parametrize(
-        ("label", "script"),
+        ("label", "build"),
         _ALL_SCRIPTS,
         ids=[s[0] for s in _ALL_SCRIPTS],
     )
-    def test_script_base64_roundtrip(self, label: str, script: str) -> None:
+    def test_script_base64_roundtrip(self, label: str, build: Callable[[], str]) -> None:
         """Script survives base64 encode/decode (matches deploy pattern)."""
+        script = build()
         encoded = base64.b64encode(script.encode()).decode()
         decoded = base64.b64decode(encoded).decode()
         assert decoded == script, f"Base64 roundtrip failed for {label}"
@@ -150,12 +153,13 @@ class TestRemoteScriptImports:
         return results
 
     @pytest.mark.parametrize(
-        ("label", "script"),
+        ("label", "build"),
         _ALL_SCRIPTS,
         ids=[s[0] for s in _ALL_SCRIPTS],
     )
-    def test_dango_imports_resolve(self, label: str, script: str) -> None:
+    def test_dango_imports_resolve(self, label: str, build: Callable[[], str]) -> None:
         """Every ``from dango.x import y`` in remote scripts must resolve."""
+        script = build()
         imports = self._extract_dango_imports(script)
         for module_path, names in imports:
             # Verify the module itself is importable

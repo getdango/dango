@@ -101,6 +101,13 @@ def _save_schedules_yaml(project_root: Path, data: dict[str, Any]) -> None:
     loader.save_yaml(data, project_root / ".dango" / "schedules.yml")
 
 
+def _schedules_lock(project_root: Path) -> Any:
+    """The config lock: hold it from re-reading schedules.yml to saving it (never over a prompt)."""
+    from dango.config.loader import ConfigLoader
+
+    return ConfigLoader(project_root).config_lock()
+
+
 def _find_schedule(schedules: list[dict[str, Any]], name: str) -> tuple[int, dict[str, Any]] | None:
     """Return (index, schedule_dict) for a schedule by name, or ``None``."""
     for i, sched in enumerate(schedules):
@@ -509,24 +516,25 @@ def _toggle_schedule(ctx: click.Context, name: str, *, enable: bool) -> None:
     from dango.cli.utils import require_project_context
 
     project_root = require_project_context(ctx)
-    data = _load_schedules_yaml(project_root)
-    schedules = data.get("schedules", [])
-
-    result = _find_schedule(schedules, name)
-    if result is None:
-        console.print(f"[red]Error:[/red] Schedule '{name}' not found.")
-        raise click.Abort()
-
-    _, sched = result
-    current = sched.get("enabled", True)
     action = "enabled" if enable else "disabled"
+    with _schedules_lock(project_root):
+        data = _load_schedules_yaml(project_root)
+        schedules = data.get("schedules", [])
 
-    if current == enable:
-        console.print(f"[blue]Schedule '{name}' is already {action}.[/blue]")
-        return
+        result = _find_schedule(schedules, name)
+        if result is None:
+            console.print(f"[red]Error:[/red] Schedule '{name}' not found.")
+            raise click.Abort()
 
-    sched["enabled"] = enable
-    _save_schedules_yaml(project_root, data)
+        _, sched = result
+        current = sched.get("enabled", True)
+
+        if current == enable:
+            console.print(f"[blue]Schedule '{name}' is already {action}.[/blue]")
+            return
+
+        sched["enabled"] = enable
+        _save_schedules_yaml(project_root, data)
     console.print(f"[green]Schedule '{name}' {action}.[/green]")
     _try_reload_running_scheduler(project_root)
 
@@ -879,7 +887,7 @@ def schedule_add(ctx: click.Context) -> None:
                 console.print("[red]Please select at least one source.[/red]")
         if not sources:
             console.print("[red]Error:[/red] Sync schedules require at least one source.")
-            return
+            raise click.Abort()
     elif sched_type == "script":
         # Discover .py files in scripts/ directory (reuses shared discovery)
         from dango.web.routes.scripts_helpers import _discover_scripts
@@ -914,15 +922,19 @@ def schedule_add(ctx: click.Context) -> None:
                 script_full = scripts_dir_path / script_name
                 if script_full.exists():
                     console.print(f"[red]scripts/{script_name} already exists.[/red]")
-                    return
-                script_full.write_text(_SCRIPT_TEMPLATE.format(script_name=Path(script_name).stem))
+                    raise click.Abort()
+                script_full.write_text(
+                    _SCRIPT_TEMPLATE.format(script_name=Path(script_name).stem),
+                    encoding="utf-8",
+                    newline="\n",
+                )
                 console.print(f"[green]✓ Created scripts/{script_name}[/green]")
                 script_path = script_name
             else:
                 console.print(
                     "[red]No Python scripts found in scripts/ directory.[/red] Add a .py file first."
                 )
-                return
+                raise click.Abort()
         else:
             answers = inquirer.prompt(
                 [
@@ -1063,8 +1075,15 @@ def schedule_add(ctx: click.Context) -> None:
         console.print(f"  Notify on: {', '.join(notify_on)}")
     console.print()
 
-    schedules.append(entry)
-    _save_schedules_yaml(project_root, data)
+    # Read again under the lock: another command may have saved since the prompts began
+    with _schedules_lock(project_root):
+        data = _load_schedules_yaml(project_root)
+        schedules = data.setdefault("schedules", [])
+        if _find_schedule(schedules, name) is not None:
+            console.print(f"[red]Error:[/red] Schedule '{name}' already exists.")
+            raise click.Abort()
+        schedules.append(entry)
+        _save_schedules_yaml(project_root, data)
     console.print(f"[green]Schedule '{name}' added.[/green]")
     _try_reload_running_scheduler(project_root)
 
@@ -1100,9 +1119,17 @@ def schedule_remove(ctx: click.Context, name: str, yes: bool) -> None:
             console.print("[dim]Cancelled.[/dim]")
             return
 
-    schedules.pop(idx)
-    data["schedules"] = schedules
-    _save_schedules_yaml(project_root, data)
+    # Read again under the lock: another command may have saved since the question
+    with _schedules_lock(project_root):
+        data = _load_schedules_yaml(project_root)
+        schedules = data.get("schedules", [])
+        found = _find_schedule(schedules, name)
+        if found is None:
+            console.print(f"[red]Error:[/red] Schedule '{name}' not found.")
+            raise click.Abort()
+        schedules.pop(found[0])
+        data["schedules"] = schedules
+        _save_schedules_yaml(project_root, data)
     console.print(f"[green]Schedule '{name}' removed.[/green]")
     _try_reload_running_scheduler(project_root)
 

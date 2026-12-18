@@ -5,6 +5,7 @@ Tests for dango.web.routes.secrets — secrets management API endpoints.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -288,8 +289,9 @@ class TestEnvFileHelpers:
         _write_env_file(tmp_path, {"KEY": "VALUE"})
         env_file = tmp_path / ".env"
         assert env_file.exists()
-        mode = env_file.stat().st_mode & 0o777
-        assert mode == 0o600
+        if os.name != "nt":  # Windows has no POSIX mode bits
+            mode = env_file.stat().st_mode & 0o777
+            assert mode == 0o600
 
     def test_roundtrip(self, tmp_path):
         from dango.web.routes.secrets import _write_env_file, read_env_file

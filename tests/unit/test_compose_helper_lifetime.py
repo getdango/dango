@@ -13,7 +13,6 @@ from pathlib import Path
 import pytest
 
 from dango.platform.cloud import compose_helper as ch
-from dango.platform.cloud import server_compose as sc
 from tests.factories.compose_helper_sh import Runner, Tree, make_tree, runner_session
 
 pytestmark = pytest.mark.unit
@@ -101,6 +100,8 @@ def test_trap_is_installed_before_the_job_starts_and_wait_has_no_pid_probe() -> 
 
 
 def test_rendered_entrypoint_chowns_the_metabase_volume_before_dropping_privileges() -> None:
+    from dango.platform.cloud import server_compose as sc
+
     text = sc.render_entrypoint().decode()
     ids = f"{ch.METABASE_ID}:{ch.METABASE_ID}"
     assert f"chown -R {ids} /metabase-data" in text

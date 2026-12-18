@@ -51,7 +51,7 @@ def investment_desk_prices_daily(
         yield {}
 """
     filepath = tmp_path / "investment_desk_prices_daily.py"
-    filepath.write_text(content)
+    filepath.write_text(content, encoding="utf-8")
     return filepath
 
 
@@ -77,7 +77,7 @@ def prices_latest(tickers, fetched_at):
     yield {}
 '''
     filepath = tmp_path / "investment_desk_prices_latest.py"
-    filepath.write_text(content)
+    filepath.write_text(content, encoding="utf-8")
     return filepath
 
 
@@ -100,7 +100,7 @@ def badang_labs_negative_keywords():
         yield {}
 '''
     filepath = tmp_path / "badang_labs_negative_keywords.py"
-    filepath.write_text(content)
+    filepath.write_text(content, encoding="utf-8")
     return filepath
 
 
@@ -115,7 +115,7 @@ def helper_function():
     return 42
 '''
     filepath = tmp_path / "helpers.py"
-    filepath.write_text(content)
+    filepath.write_text(content, encoding="utf-8")
     return filepath
 
 
@@ -123,7 +123,7 @@ def helper_function():
 def syntax_error_file(tmp_path: Path) -> Path:
     """A Python file with a syntax error."""
     filepath = tmp_path / "broken.py"
-    filepath.write_text("this is not valid python {{{")
+    filepath.write_text("this is not valid python {{{", encoding="utf-8")
     return filepath
 
 
@@ -307,7 +307,7 @@ def hidden_source():
     """Should not be discovered."""
     pass
 '''
-        (tmp_path / "_hidden.py").write_text(content)
+        (tmp_path / "_hidden.py").write_text(content, encoding="utf-8")
 
         result = discover_custom_sources(tmp_path)
         assert "hidden_source" not in result

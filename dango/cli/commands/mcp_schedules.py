@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings
+from dango.cli.commands.mcp_helpers import _get_project_root, _git_warnings, _safe_error
 from dango.cli.commands.mcp_server import mcp
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -103,7 +103,10 @@ def _activate(project_root: Path, schedule_name: str | None = None) -> dict[str,
             timeout=5,
         )
     except Exception as e:  # noqa: BLE001
-        return {"activation": "reload_failed", "activation_detail": f"Reload request failed: {e}"}
+        return {
+            "activation": "reload_failed",
+            "activation_detail": f"Reload request failed: {_safe_error(e)}",
+        }
     if resp.status_code == 200:
         result: dict[str, Any] = {
             "activation": "reloaded",
@@ -135,6 +138,13 @@ def _check_timezone(timezone: str) -> str | None:
     except Exception:  # noqa: BLE001
         return f"Unknown timezone: '{timezone}'"
     return None
+
+
+def _config_lock(project_root: Path) -> Any:
+    """The config lock, held from reading schedules.yml to saving it (parallel calls keep each other)."""
+    from dango.config.loader import ConfigLoader
+
+    return ConfigLoader(project_root).config_lock()
 
 
 def _check_sources(project_root: Path, sources: list[str]) -> str | None:
@@ -199,7 +209,7 @@ def _fmt_error(e: Exception) -> str:
     from pydantic import ValidationError
 
     if not isinstance(e, ValidationError):
-        return str(e)
+        return _safe_error(e)
     parts = []
     for err in e.errors():
         msg = str(err.get("msg", "")).removeprefix("Value error, ")
@@ -238,7 +248,7 @@ def list_schedules() -> dict[str, Any]:
     try:
         schedules = load_schedules_config(project_root).schedules
     except ConfigValidationError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
 
     running = _server_running(project_root)
     api = _scheduler_status(project_root) if running else None
@@ -289,22 +299,23 @@ def add_schedule(
 
     project_root = _get_project_root()
     try:
-        schedules = list(load_schedules_config(project_root).schedules)
-        if _find(schedules, schedule_name) is not None:
-            return {"error": f"Schedule '{schedule_name}' already exists"}
-        if tz_err := _check_timezone(timezone):
-            return {"error": tz_err}
-        if src_err := _check_sources(project_root, sources):
-            return {"error": src_err}
-        new = ScheduleConfig(
-            name=schedule_name,
-            cron=cron,
-            sources=sources,
-            timezone=timezone,
-            type=ScheduleType.SYNC_ONLY if skip_dbt else ScheduleType.SYNC,
-            enabled=True,
-        )
-        err, warnings = _save_validated(project_root, [*schedules, new], schedule_name)
+        with _config_lock(project_root):
+            schedules = list(load_schedules_config(project_root).schedules)
+            if _find(schedules, schedule_name) is not None:
+                return {"error": f"Schedule '{schedule_name}' already exists"}
+            if tz_err := _check_timezone(timezone):
+                return {"error": tz_err}
+            if src_err := _check_sources(project_root, sources):
+                return {"error": src_err}
+            new = ScheduleConfig(
+                name=schedule_name,
+                cron=cron,
+                sources=sources,
+                timezone=timezone,
+                type=ScheduleType.SYNC_ONLY if skip_dbt else ScheduleType.SYNC,
+                enabled=True,
+            )
+            err, warnings = _save_validated(project_root, [*schedules, new], schedule_name)
     except (ValidationError, ValueError, ConfigError) as e:
         return {"error": _fmt_error(e)}
     if err:
@@ -341,31 +352,32 @@ def update_schedule(
 
     project_root = _get_project_root()
     try:
-        schedules = list(load_schedules_config(project_root).schedules)
-        idx = _find(schedules, schedule_name)
-        if idx is None:
-            return _not_found(schedule_name)
-        if cron is None and sources is None and timezone is None and skip_dbt is None:
-            return {"error": "Nothing to update"}
-        old = schedules[idx]
-        changes: dict[str, Any] = {}
-        if cron is not None:
-            changes["cron"] = cron
-        if sources is not None:
-            if src_err := _check_sources(project_root, sources):
-                return {"error": src_err}
-            changes["sources"] = sources
-        if timezone is not None:
-            if tz_err := _check_timezone(timezone):
-                return {"error": tz_err}
-            changes["timezone"] = timezone
-        if skip_dbt is not None:
-            if old.type not in (ScheduleType.SYNC, ScheduleType.SYNC_ONLY):
-                return {"error": "skip_dbt only applies to sync schedules"}
-            changes["type"] = ScheduleType.SYNC_ONLY if skip_dbt else ScheduleType.SYNC
-        new = _rebuild(old, **changes)
-        schedules[idx] = new
-        err, warnings = _save_validated(project_root, schedules, schedule_name)
+        with _config_lock(project_root):
+            schedules = list(load_schedules_config(project_root).schedules)
+            idx = _find(schedules, schedule_name)
+            if idx is None:
+                return _not_found(schedule_name)
+            if cron is None and sources is None and timezone is None and skip_dbt is None:
+                return {"error": "Nothing to update"}
+            old = schedules[idx]
+            changes: dict[str, Any] = {}
+            if cron is not None:
+                changes["cron"] = cron
+            if sources is not None:
+                if src_err := _check_sources(project_root, sources):
+                    return {"error": src_err}
+                changes["sources"] = sources
+            if timezone is not None:
+                if tz_err := _check_timezone(timezone):
+                    return {"error": tz_err}
+                changes["timezone"] = timezone
+            if skip_dbt is not None:
+                if old.type not in (ScheduleType.SYNC, ScheduleType.SYNC_ONLY):
+                    return {"error": "skip_dbt only applies to sync schedules"}
+                changes["type"] = ScheduleType.SYNC_ONLY if skip_dbt else ScheduleType.SYNC
+            new = _rebuild(old, **changes)
+            schedules[idx] = new
+            err, warnings = _save_validated(project_root, schedules, schedule_name)
     except (ValidationError, ValueError, ConfigError) as e:
         return {"error": _fmt_error(e)}
     if err:
@@ -393,28 +405,31 @@ def set_schedule_enabled(schedule_name: str, enabled: bool) -> dict[str, Any]:
 
     project_root = _get_project_root()
     try:
-        schedules = list(load_schedules_config(project_root).schedules)
-        idx = _find(schedules, schedule_name)
-        if idx is None:
-            return _not_found(schedule_name)
-        old = schedules[idx]
-        if old.enabled == enabled:
-            return {
-                "status": "unchanged",
-                "schedule": _schedule_dict(old),
-                **_activate(project_root, schedule_name),
-            }
-        new = _rebuild(old, enabled=enabled)
-        schedules[idx] = new
-        warnings: list[str] = []
-        if enabled:
-            err, warnings = _save_validated(project_root, schedules, schedule_name)
-            if err:
-                return {"error": err}
-        else:
-            save_schedules_config(project_root, SchedulesConfig(schedules=schedules))
+        with _config_lock(project_root):
+            schedules = list(load_schedules_config(project_root).schedules)
+            idx = _find(schedules, schedule_name)
+            if idx is None:
+                return _not_found(schedule_name)
+            old = schedules[idx]
+            unchanged = old.enabled == enabled
+            warnings: list[str] = []
+            if not unchanged:
+                new = _rebuild(old, enabled=enabled)
+                schedules[idx] = new
+                if enabled:
+                    err, warnings = _save_validated(project_root, schedules, schedule_name)
+                    if err:
+                        return {"error": err}
+                else:
+                    save_schedules_config(project_root, SchedulesConfig(schedules=schedules))
     except (ValidationError, ValueError, ConfigError) as e:
         return {"error": _fmt_error(e)}
+    if unchanged:  # the request to the running server is made after the lock is let go
+        return {
+            "status": "unchanged",
+            "schedule": _schedule_dict(old),
+            **_activate(project_root, schedule_name),
+        }
     return _success(project_root, "enabled" if enabled else "disabled", new, warnings)
 
 
@@ -432,14 +447,15 @@ def remove_schedule(schedule_name: str) -> dict[str, Any]:
 
     project_root = _get_project_root()
     try:
-        schedules = list(load_schedules_config(project_root).schedules)
-        idx = _find(schedules, schedule_name)
-        if idx is None:
-            return _not_found(schedule_name)
-        del schedules[idx]
-        save_schedules_config(project_root, SchedulesConfig(schedules=schedules))
+        with _config_lock(project_root):
+            schedules = list(load_schedules_config(project_root).schedules)
+            idx = _find(schedules, schedule_name)
+            if idx is None:
+                return _not_found(schedule_name)
+            del schedules[idx]
+            save_schedules_config(project_root, SchedulesConfig(schedules=schedules))
     except ConfigError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
     result: dict[str, Any] = {"status": "removed", "schedule_name": schedule_name}
     result.update(_activate(project_root))
     if git_warning := _git_warnings(project_root):
@@ -462,5 +478,5 @@ def reload_schedules() -> dict[str, Any]:
     try:
         load_schedules_config(project_root)
     except ConfigError as e:
-        return {"error": str(e)}
+        return {"error": _safe_error(e)}
     return {"status": "ok", **_activate(project_root)}

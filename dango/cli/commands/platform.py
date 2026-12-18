@@ -4,12 +4,19 @@ Platform lifecycle commands (start, stop, status) and port helpers.
 """
 
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import click
+from rich.markup import escape
 
 from dango.cli import console
 from dango.logging import get_logger
+from dango.platform.common.printed_errors import error_items, printable_error_text
+from dango.utils.docker_hints import (
+    DockerNotAvailableError,
+    docker_binary_present,
+    docker_guidance_lines,
+)
 
 logger = get_logger(__name__)
 
@@ -81,7 +88,12 @@ def _check_docker_ports(platform_config: object) -> None:
             process_info = None
             try:
                 result = subprocess.run(
-                    ["lsof", "-ti", f":{port}"], capture_output=True, text=True, timeout=2
+                    ["lsof", "-ti", f":{port}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    encoding="utf-8",
+                    errors="replace",
                 )
 
                 if result.returncode == 0 and result.stdout.strip():
@@ -93,6 +105,8 @@ def _check_docker_ports(platform_config: object) -> None:
                         capture_output=True,
                         text=True,
                         timeout=2,
+                        encoding="utf-8",
+                        errors="replace",
                     )
 
                     if cmd_result.returncode == 0:
@@ -119,7 +133,11 @@ def _check_docker_ports(platform_config: object) -> None:
         )
         console.print("[bold]Other options:[/bold]\n")
         console.print("[bold]Option 1:[/bold] Stop the conflicting process(es)")
-        console.print(f"  [cyan]lsof -ti :{conflicts[0][0]} | xargs kill -9[/cyan]\n")
+        from dango.cli.helpers.start_guard import port_cleanup_lines
+
+        for line in port_cleanup_lines([conflicts[0][0]]):
+            console.print(f"  [cyan]{line}[/cyan]")
+        console.print()
 
         console.print("[bold]Option 2:[/bold] Change ports in [cyan].dango/project.yml[/cyan]")
         console.print("  [dim]platform:[/dim]")
@@ -130,11 +148,40 @@ def _check_docker_ports(platform_config: object) -> None:
         raise click.Abort()
 
 
+def _abort_port_in_use_without_lookup(project_root: Path, port: int) -> NoReturn:
+    """Abort `start` on a busy port when `lsof`/`ps` cannot run (Windows); stop nothing.
+
+    Only ``web.pid`` with a matching process start time counts as this project's own server.
+    """
+    from dango.cli.helpers.process_manager import read_pid_record_for_project
+    from dango.cli.helpers.start_guard import print_server_already_running
+    from dango.utils.process import is_process_running
+
+    record = read_pid_record_for_project(project_root)
+    if (
+        record is not None
+        and record.start_time is not None
+        and is_process_running(record.pid, expected_start_time=record.start_time)
+    ):
+        print_server_already_running(record.pid)
+    else:
+        console.print(
+            f"[red]Error:[/red] Port {port} is in use, "
+            "and Dango could not identify the program using it."
+        )
+        console.print(
+            "Nothing was stopped. Close that program (it may be another project's Dango), "
+            "or set a different [cyan]platform.port[/cyan] in .dango/project.yml."
+        )
+    console.print()
+    raise click.Abort()
+
+
 def print_collection_repair(console_out: Any, import_result: dict[str, Any] | None) -> None:
     """State what collection import/repair did; silent when nothing needed doing."""
     repair = (import_result or {}).get("collection_repair") or {}
     for action in repair.get("planned") or []:
-        console_out.print(f"[dim]Would {action}[/dim]")
+        console_out.print(f"[dim]Would {escape(str(action))}[/dim]")
     archived = repair.get("archived", 0)
     if archived:
         report = repair.get("report_path") or ".dango/state/metabase_collection_repair.json"
@@ -163,6 +210,36 @@ def _print_metabase_skipped(setup_result: dict[str, Any]) -> None:
         "[dim]  To fix: dango auth add-user you@yourcompany.com --role admin --password[/dim]"
     )
     console.print("[dim]  then: DANGO_ADMIN_EMAIL=you@yourcompany.com dango start[/dim]")
+
+
+def _load_project_env_or_abort(project_root: Path) -> None:
+    """Load the project ``.env`` for ``dango start``; a file that cannot be read aborts."""
+    from dango.platform.common.startup_prologue import (
+        LOCAL_START_RESERVED_ENV,
+        LOCAL_START_RESERVED_PREFIXES,
+        describe_env_load_error,
+        load_project_env,
+    )
+
+    env_file = escape(str(project_root / ".env"))
+    try:
+        ignored = load_project_env(
+            project_root,
+            skip=LOCAL_START_RESERVED_ENV,
+            skip_prefixes=LOCAL_START_RESERVED_PREFIXES,
+        )
+    except (UnicodeDecodeError, ValueError, OSError) as exc:
+        reason, hint = describe_env_load_error(exc, "start")
+        console.print(f"[red]Cannot read {env_file}:[/red] {escape(reason)}")
+        if hint:
+            console.print(f"[dim]{escape(hint)}[/dim]")
+        raise click.Abort() from exc
+    if ignored:
+        console.print(
+            f"[dim]Ignoring {', '.join(ignored)} in .env: 'dango start' does not take these "
+            "from the file (set them in your shell if you need them).[/dim]"
+        )
+        console.print()
 
 
 @click.command()
@@ -198,7 +275,16 @@ def start(ctx: click.Context, yes: bool) -> None:
         start_docker_services,
     )
 
-    from ..helpers.process_manager import start_fastapi_server
+    from ..helpers.process_manager import ServerAlreadyRunningError, start_fastapi_server
+    from ..helpers.start_guard import (
+        StartedServices,
+        abort_if_server_running,
+        abort_if_warehouse_locked,
+        port_cleanup_lines,
+        print_server_already_running,
+        roll_back_started,
+    )
+    from ..scaffold import enforce_scaffold
     from ..utils import check_v01x_project, require_project_context
 
     check_v01x_project()
@@ -206,23 +292,26 @@ def start(ctx: click.Context, yes: bool) -> None:
     console.print("🍡 [bold]Starting Dango Platform...[/bold]")
     console.print()
 
+    started = StartedServices()  # what a failure below may stop again
+    project_root = Path()  # replaced below, before anything can be started
     try:
         project_root = require_project_context(ctx)
+
+        # Load .env first: the server, scheduler and scripts started below inherit it.
+        _load_project_env_or_abort(project_root)
+
+        enforce_scaffold(project_root, "start", assume_yes=yes)
 
         # Detect stale PID file from a previous crash
         from ..helpers.process_manager import read_pid_file, remove_pid_file
 
         stale_pid = read_pid_file(project_root)
         if stale_pid is not None:
-            import os
+            from dango.utils.process import pid_alive
 
-            try:
-                os.kill(stale_pid, 0)
-                # Process is alive — existing server running, port check will catch it
-            except ProcessLookupError:
-                # Process is dead (ESRCH) — stale PID file
-                # Note: PermissionError (EPERM) means the process exists but is
-                # owned by another user — let the port-conflict check handle it.
+            # Alive (including another user's process, EPERM): an existing server may be
+            # running, the port check will catch it. Dead: stale PID file.
+            if not pid_alive(stale_pid):
                 console.print("  Server was stopped. Restarting...")
                 remove_pid_file(project_root)
                 console.print()
@@ -253,7 +342,7 @@ def start(ctx: click.Context, yes: bool) -> None:
             from dango.exceptions import VersionMismatchError
 
             if isinstance(version_exc, VersionMismatchError):
-                console.print(f"[red]❌ DuckDB version mismatch:[/red] {version_exc}")
+                console.print(f"[red]❌ DuckDB version mismatch:[/red] {escape(str(version_exc))}")
                 raise click.Abort() from version_exc
             raise
 
@@ -272,7 +361,7 @@ def start(ctx: click.Context, yes: bool) -> None:
             from dango.exceptions import MigrationError
 
             if isinstance(migration_exc, MigrationError):
-                console.print(f"[red]Migration error:[/red] {migration_exc}")
+                console.print(f"[red]Migration error:[/red] {escape(str(migration_exc))}")
                 raise click.Abort() from migration_exc
             raise
 
@@ -283,7 +372,11 @@ def start(ctx: click.Context, yes: bool) -> None:
             console.print("[yellow]⚠[/yellow] Removed stale dbt lock from crashed process")
 
         # Ensure all dbt schemas exist (for Metabase visibility)
-        ensure_dbt_schemas(project_root)
+        try:
+            ensure_dbt_schemas(project_root)
+        except Exception as schema_exc:
+            abort_if_warehouse_locked(schema_exc, project_root)
+            raise
 
         # Get port from config
         port = platform_config.port
@@ -297,6 +390,10 @@ def start(ctx: click.Context, yes: bool) -> None:
         port_available = sock.connect_ex(("127.0.0.1", port)) != 0
         sock.close()
 
+        if port_available:
+            # The server may be running on another port (platform.port was changed).
+            abort_if_server_running(project_root)
+
         if not port_available:
             # Port is in use - check if it's a zombie Dango process
             console.print(f"[yellow]⚠[/yellow]  Port {port} is already in use")
@@ -304,9 +401,17 @@ def start(ctx: click.Context, yes: bool) -> None:
 
             # Try to find and kill zombie processes
             try:
-                result = subprocess.run(
-                    ["lsof", "-ti", f":{port}"], capture_output=True, text=True, timeout=5
-                )
+                try:
+                    result = subprocess.run(
+                        ["lsof", "-ti", f":{port}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                except OSError:
+                    _abort_port_in_use_without_lookup(project_root, port)
 
                 if result.returncode == 0 and result.stdout.strip():
                     pids = result.stdout.strip().split("\n")
@@ -339,6 +444,8 @@ def start(ctx: click.Context, yes: bool) -> None:
                                 capture_output=True,
                                 text=True,
                                 timeout=2,
+                                encoding="utf-8",
+                                errors="replace",
                             )
 
                             if cmd_result.returncode == 0:
@@ -356,6 +463,8 @@ def start(ctx: click.Context, yes: bool) -> None:
                                         foreign_dango_pids.append((proc_pid, cmd_line))
                                 else:
                                     other_pids.append((proc_pid, cmd_line))
+                        except OSError:  # `ps` cannot run
+                            _abort_port_in_use_without_lookup(project_root, port)
                         except (ValueError, Exception):
                             continue
 
@@ -519,6 +628,8 @@ def start(ctx: click.Context, yes: bool) -> None:
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 if result.returncode == 0 and result.stdout.strip():
                     container_ids = [c for c in result.stdout.strip().split("\n") if c]
@@ -553,13 +664,23 @@ def start(ctx: click.Context, yes: bool) -> None:
                 console.print(f"[green]✓[/green] DuckDB driver ready ({driver_size_mb}MB)")
                 console.print()
         except RuntimeError as e:
-            from dango.utils.driver import DriverFilesystemError, DriverIntegrityError
+            from dango.utils.driver import (
+                DriverCertificateError,
+                DriverFilesystemError,
+                DriverIntegrityError,
+            )
+            from dango.utils.tls_errors import print_certificate_guidance
 
             if isinstance(e, DriverIntegrityError):
                 console.print("[red]❌ DuckDB driver integrity verification failed[/red]")
             elif isinstance(e, DriverFilesystemError):
                 console.print("[red]❌ Could not write the DuckDB driver locally[/red]")
-                console.print(f"  {e}")
+                console.print(f"  {escape(str(e))}")
+            elif isinstance(e, DriverCertificateError):
+                console.print(
+                    "[red]❌ DuckDB driver download failed certificate verification[/red]"
+                )
+                print_certificate_guidance(console)
             else:
                 console.print("[red]❌ Failed to download DuckDB driver[/red]")
             console.print()
@@ -568,6 +689,8 @@ def start(ctx: click.Context, yes: bool) -> None:
             console.print("[bold]To fix:[/bold]")
             if isinstance(e, DriverFilesystemError):
                 console.print("  1. Check that metabase-plugins/ is writable by your user")
+            elif isinstance(e, DriverCertificateError):
+                console.print("  1. Follow the certificate guidance above")
             else:
                 console.print("  1. Check your internet connection")
             console.print("  2. Try running '[cyan]dango start[/cyan]' again")
@@ -580,25 +703,33 @@ def start(ctx: click.Context, yes: bool) -> None:
         # Start Docker services (Metabase, dbt-docs) — includes daemon check + port check
         console.print("[cyan]Starting Docker services...[/cyan]")
         try:
+            started.containers = True  # set first: a failure part-way leaves containers
             start_docker_services(project_root)
             console.print("[green]✓[/green] Docker services started")
         except RuntimeError as e:
             err_msg = str(e)
-            if "Docker daemon is not running" in err_msg:
-                console.print("[red]❌ Error: Docker daemon is not running[/red]")
+            if isinstance(e, DockerNotAvailableError) or "Docker daemon is not running" in err_msg:
+                binary_present = (
+                    e.binary_present if isinstance(e, DockerNotAvailableError) else True
+                )
+                console.print(
+                    "[red]❌ Error: Docker is not available[/red]"
+                    if not binary_present
+                    else "[red]❌ Error: Docker daemon is not running[/red]"
+                )
                 console.print()
                 console.print("Dango requires Docker to run Metabase and other services.")
                 console.print()
-                console.print("[bold]Please start Docker Desktop first:[/bold]")
-                console.print("  1. Open Docker Desktop application")
-                console.print("  2. Wait for it to fully start (whale icon in menu bar)")
-                console.print("  3. Run '[cyan]dango start[/cyan]' again")
+                for line in docker_guidance_lines(binary_present=binary_present):
+                    console.print(f"  {escape(line)}")
+                console.print("  Then run '[cyan]dango start[/cyan]' again.")
             elif "ports are still in use" in err_msg:
                 console.print("[red]❌ Error: Required ports are still in use[/red]")
                 console.print()
                 console.print("[bold]Manual cleanup required:[/bold]")
-                console.print(f"  lsof -ti:{platform_config.metabase_port} | xargs kill -9")
-                console.print(f"  lsof -ti:{platform_config.dbt_docs_port} | xargs kill -9")
+                docker_ports = [platform_config.metabase_port, platform_config.dbt_docs_port]
+                for line in port_cleanup_lines(docker_ports):
+                    console.print(f"  {line}")
             else:
                 console.print("[red]❌ Docker services failed to start[/red]")
                 console.print()
@@ -715,18 +846,16 @@ def start(ctx: click.Context, yes: bool) -> None:
                     )
                 metabase_configured = True
             else:
-                # Partial success (DuckDB connected, non-critical errors)
-                console.print("[red]✗[/red] Metabase setup failed")
-                if setup_result.get("errors"):
-                    for error in setup_result["errors"]:
-                        console.print(f"[red]  • {error}[/red]")
-                console.print()
-                console.print(
-                    "[yellow]⚠ Metabase partially configured (DuckDB connected, but setup incomplete)[/yellow]"
+                # Setup did not finish; the platform still starts. The report says whether
+                # the warehouse connection succeeded (it does not always).
+                from dango.platform.common.metabase_setup_report import (
+                    metabase_setup_failure_lines,
                 )
-                console.print(
-                    f"[dim]  You can manually complete setup at http://localhost:{platform_config.metabase_port}[/dim]"
-                )
+
+                for line in metabase_setup_failure_lines(
+                    project_root, setup_result, platform_config.metabase_port
+                ):
+                    console.print(line)
                 metabase_configured = True  # Allow platform to start
         except RuntimeError as e:
             # Metabase setup raised — stop Docker and show troubleshooting
@@ -770,13 +899,14 @@ def start(ctx: click.Context, yes: bool) -> None:
                 elif import_result.get("skipped"):
                     console.print("[dim]✓ All dashboards already imported[/dim]")
                 print_collection_repair(console, import_result)
-                if import_result.get("errors"):
+                import_errors = error_items(import_result.get("errors"))
+                if import_errors:
                     console.print(
                         f"[yellow]⚠[/yellow]  Dashboard import incomplete: "
-                        f"{import_result['errors'][0]}"
+                        f"{printable_error_text(project_root, import_errors[0])}"
                     )
         except Exception as e:
-            console.print(f"[yellow]⚠[/yellow]  Dashboard import failed: {e}")
+            console.print(f"[yellow]⚠[/yellow]  Dashboard import failed: {escape(str(e))}")
 
         console.print()
 
@@ -785,13 +915,19 @@ def start(ctx: click.Context, yes: bool) -> None:
         fastapi_pid = None
         try:
             fastapi_pid = start_fastapi_server(project_root, host="127.0.0.1", port=port)
+            started.web = True
             console.print(f"[green]✓[/green] Web UI started (PID {fastapi_pid})")
             console.print()
+        except ServerAlreadyRunningError as e:
+            # Recorded by another start while this one ran: it is using the containers.
+            print_server_already_running(e.pid)
+            console.print()
+            raise click.Abort() from e
         except RuntimeError as e:
             # FastAPI failed - roll back Docker services
             from dango.platform import DockerManager
 
-            console.print(f"[red]❌ Web UI failed to start:[/red] {e}")
+            console.print(f"[red]❌ Web UI failed to start:[/red] {escape(str(e))}")
             console.print()
             console.print("[yellow]Rolling back: Stopping Docker services...[/yellow]")
             DockerManager(project_root).stop_services()
@@ -823,6 +959,7 @@ def start(ctx: click.Context, yes: bool) -> None:
 
                 stop_file_watcher(project_root)  # Clean up any orphaned watcher
                 watcher_pid = start_file_watcher(project_root)
+                started.watcher = True
                 console.print(f"[green]✓[/green] File watcher started (PID {watcher_pid})")
 
                 # Show what's being watched
@@ -836,7 +973,7 @@ def start(ctx: click.Context, yes: bool) -> None:
                 console.print()
             except RuntimeError as e:
                 # File watcher is non-critical - platform still works without it
-                console.print(f"[yellow]⚠[/yellow]  File watcher failed to start: {e}")
+                console.print(f"[yellow]⚠[/yellow]  File watcher failed to start: {escape(str(e))}")
                 from dango.exceptions import is_debug_mode
 
                 if is_debug_mode():
@@ -971,31 +1108,11 @@ def start(ctx: click.Context, yes: bool) -> None:
         console.print()
         raise click.Abort() from e
     except Exception as e:
-        # Unexpected error - roll back everything
+        # Unexpected error - undo what this run started
         console.print()
-        console.print(f"[red]❌ Unexpected error:[/red] {e}")
+        console.print(f"[red]❌ Unexpected error:[/red] {escape(str(e))}")
         console.print()
-        console.print("[yellow]Rolling back: Stopping all services...[/yellow]")
-
-        # Try to clean up what we can
-        try:
-            # Stop FastAPI if it was started
-            from dango.platform.watcher_lifecycle import stop_file_watcher
-
-            from ..helpers.process_manager import stop_fastapi_server
-
-            stop_fastapi_server(project_root, verbose=False)
-            stop_file_watcher(project_root)
-
-            # Stop Docker services
-            from dango.platform import DockerManager
-
-            DockerManager(project_root).stop_services()
-        except Exception:
-            logger.debug("rollback_cleanup_failed", exc_info=True)
-
-        console.print()
-        console.print("[bold]All services have been stopped.[/bold]")
+        roll_back_started(project_root, started)
         console.print()
         from dango.exceptions import is_debug_mode
 
@@ -1027,7 +1144,7 @@ def stop(ctx: click.Context, stop_all: bool) -> None:
 
     from dango.config import ConfigLoader
     from dango.exceptions import DockerIdentityCollisionError, format_structured_error
-    from dango.platform import DockerManager
+    from dango.platform import DockerManager, compose_exec
     from dango.platform.network import NetworkConfig
 
     from ..helpers.process_manager import stop_fastapi_server
@@ -1040,7 +1157,13 @@ def stop(ctx: click.Context, stop_all: bool) -> None:
     if stop_all:
         # Create a dummy manager just to call the global cleanup method
         manager = DockerManager(Path.cwd())
-        manager.stop_all_dango_containers(all_projects=True)
+        note = _docker_not_reachable_note(manager, compose_exec.uses_helper(), nothing_stopped=True)
+        if note:
+            console.print(note)
+            console.print()
+            return
+        if not manager.stop_all_dango_containers(all_projects=True):
+            raise click.Abort()
         console.print()
         console.print("[green]✅ Stopped all Dango containers[/green]")
         console.print()
@@ -1085,11 +1208,14 @@ def stop(ctx: click.Context, stop_all: bool) -> None:
 
         # Stop Docker services
         manager = DockerManager(project_root)
-        docker_success = manager.stop_services()
-        if not docker_success:
+        note = _docker_not_reachable_note(manager, compose_exec.uses_helper())
+        if note:
+            console.print(note)
+        elif not manager.stop_services():
             console.print(
                 "[yellow]Warning:[/yellow] Some Docker services may not have stopped cleanly"
             )
+            raise click.Abort()
 
         # Update project status in routing registry
         net_config = NetworkConfig()
@@ -1110,8 +1236,10 @@ def stop(ctx: click.Context, stop_all: bool) -> None:
         )
         console.print(f"[red]Error:[/red]\n{msg}")
         raise click.Abort() from e
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -1119,6 +1247,20 @@ def stop(ctx: click.Context, stop_all: bool) -> None:
 
             console.print(traceback.format_exc())
         raise click.Abort() from e
+
+
+def _docker_not_reachable_note(
+    manager: Any, helper: bool, nothing_stopped: bool = False
+) -> str | None:
+    """One dim line when Docker is missing or its daemon is down (nothing to stop), else None."""
+    if helper:
+        return None
+    if not docker_binary_present():
+        tail = "nothing was stopped" if nothing_stopped else "Docker services were not checked"
+        return f"[dim]Docker is not available (no 'docker' command found), so {tail}.[/dim]"
+    if not manager.is_docker_daemon_running():
+        return "[dim]Docker is not running, so no Dango containers are running.[/dim]"
+    return None
 
 
 def _find_mcp_server_process(project_root: Path) -> int | None:
@@ -1290,6 +1432,8 @@ def status(ctx: click.Context) -> None:
                     capture_output=True,
                     text=True,
                     timeout=5,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 state = systemd_result.stdout.strip()
                 if state == "active":
@@ -1376,6 +1520,24 @@ def status(ctx: click.Context) -> None:
         except Exception:
             logger.debug("oauth_token_display_failed", exc_info=True)
 
+        from .source_duplicates import print_duplicate_warnings
+
+        print_duplicate_warnings(project_root)
+
+        # Ambiguous dates the last syncs found in file sources that declare no format
+        try:
+            from dango.ingestion.csv_date_notices import recent_date_warnings
+
+            date_notices = recent_date_warnings(project_root)
+            if date_notices:
+                console.print("[bold yellow]Dates that can be read two ways[/bold yellow]")
+                for notice_list in date_notices.values():
+                    for notice in notice_list:
+                        console.print(f"  [yellow]⚠[/yellow] {escape(notice)}")
+                console.print()
+        except Exception:
+            logger.debug("date_notice_display_failed", exc_info=True)
+
         # Print quick start commands
         any_running = fastapi_status["running"] or bool(docker_statuses)
         if not any_running:
@@ -1434,8 +1596,10 @@ def status(ctx: click.Context) -> None:
         except Exception:  # noqa: BLE001
             logger.debug("version_check_failed", exc_info=True)
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

@@ -12,8 +12,11 @@ from pathlib import Path
 
 import click
 import yaml
+from rich.markup import escape
 
 from dango.cli import console
+from dango.config.comment_backup import CommentCopyError, keep_comment_copy
+from dango.utils.atomic_files import write_text_atomic
 
 # dbt identifier rules: start with a letter/underscore, then letters/digits/underscores.
 _VALID_DBT_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -102,16 +105,22 @@ def seed_add(ctx: click.Context, path: str) -> None:
                         proj_seeds = seeds_cfg.setdefault(project_name, {})
                         if proj_seeds.get("+schema") != "seeds":
                             proj_seeds["+schema"] = "seeds"
-                            with open(dbt_project_path, "w", encoding="utf-8") as f:
-                                yaml.safe_dump(
-                                    dbt_data, f, default_flow_style=False, allow_unicode=True
-                                )
+                            text = yaml.safe_dump(
+                                dbt_data, default_flow_style=False, allow_unicode=True
+                            )
+                            keep_comment_copy(dbt_project_path, text)
+                            write_text_atomic(dbt_project_path, text)
                             schema_configured = True
                         else:
                             schema_configured = True
+            except CommentCopyError as e:
+                console.print(
+                    f"[yellow]⚠[/yellow] {escape(str(e))} "
+                    "Seed will be added, but schema config skipped."
+                )
             except yaml.YAMLError as e:
                 console.print(
-                    f"[yellow]⚠[/yellow] Failed to parse dbt_project.yml: {e}. "
+                    f"[yellow]⚠[/yellow] Failed to parse dbt_project.yml: {escape(str(e))}. "
                     "Seed will be added, but schema config skipped."
                 )
         else:
@@ -139,7 +148,7 @@ def seed_add(ctx: click.Context, path: str) -> None:
     except click.Abort:
         raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -181,5 +190,5 @@ def seed_list(ctx: click.Context) -> None:
     except click.Abort:
         raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise click.Abort() from e

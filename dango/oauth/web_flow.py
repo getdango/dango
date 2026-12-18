@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 import requests
 
 from dango.logging import get_logger
+from dango.oauth.exchange_error import response_error_text
 
 logger = get_logger(__name__)
 
@@ -128,7 +129,7 @@ def exchange_google_code(
         )
     except requests.RequestException as exc:
         raise OAuthFlowError(
-            f"Failed to contact Google token endpoint: {exc}",
+            f"Failed to contact Google token endpoint ({type(exc).__name__}).",
             provider="google",
         ) from exc
 
@@ -136,7 +137,7 @@ def exchange_google_code(
         logger.warning(
             "google_token_exchange_failed",
             status=resp.status_code,
-            body=resp.text[:500],
+            error=response_error_text(resp, secrets=(client_secret, code)),
         )
         raise OAuthFlowError(
             "Google token exchange failed. Please try again.",
@@ -167,7 +168,7 @@ def fetch_google_user_info(access_token: str) -> dict[str, Any]:
         )
     except requests.RequestException as exc:
         raise OAuthFlowError(
-            f"Failed to fetch Google user info: {exc}",
+            f"Failed to fetch Google user info ({type(exc).__name__}).",
             provider="google",
         ) from exc
 
@@ -252,7 +253,7 @@ def exchange_facebook_code(
         )
     except requests.RequestException as exc:
         raise OAuthFlowError(
-            f"Failed to contact Facebook token endpoint: {exc}",
+            f"Failed to contact Facebook token endpoint ({type(exc).__name__}).",
             provider="facebook",
         ) from exc
 
@@ -260,7 +261,7 @@ def exchange_facebook_code(
         logger.warning(
             "facebook_token_exchange_failed",
             status=resp.status_code,
-            body=resp.text[:500],
+            error=response_error_text(resp, secrets=(client_secret, code)),
         )
         raise OAuthFlowError(
             "Facebook token exchange failed. Please try again.",
@@ -289,7 +290,7 @@ def exchange_facebook_code(
         )
     except requests.RequestException as exc:
         raise OAuthFlowError(
-            f"Failed to exchange for long-lived Facebook token: {exc}",
+            f"Failed to exchange for long-lived Facebook token ({type(exc).__name__}).",
             provider="facebook",
         ) from exc
 
@@ -297,7 +298,7 @@ def exchange_facebook_code(
         logger.warning(
             "facebook_long_lived_exchange_failed",
             status=resp2.status_code,
-            body=resp2.text[:500],
+            error=response_error_text(resp2, secrets=(client_secret, short_token)),
         )
         raise OAuthFlowError(
             "Failed to obtain long-lived Facebook token.",
@@ -305,4 +306,9 @@ def exchange_facebook_code(
         )
 
     result: dict[str, Any] = resp2.json()
+    if not result.get("access_token"):
+        raise OAuthFlowError(
+            "Facebook did not return a long-lived access token.",
+            provider="facebook",
+        )
     return result

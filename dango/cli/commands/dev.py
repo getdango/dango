@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import click
+from rich.markup import escape
 from rich.table import Table
 
 from dango.cli import console
@@ -40,7 +41,7 @@ def _read_dbt_profile_name(project_root: Path) -> str:
         # Use PyYAML (available via dbt dependency) for reliable parsing
         import yaml
 
-        with open(dbt_project_path) as f:
+        with open(dbt_project_path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
         profile_name: str = data["profile"]
         return profile_name
@@ -101,15 +102,12 @@ def _create_dev_profile(dev_dir: Path, profile_name: str, dev_db_path: Path) -> 
         f"      path: {dev_db_path}\n"
         f"      schema: main\n"
         f"      threads: 4\n"
-        f"      extensions:\n"
-        f"        - httpfs\n"
-        f"        - parquet\n"
         f"      settings:\n"
         f"        memory_limit: 4GB\n"
         f"        threads: 4\n"
     )
     profiles_path = dev_dir / "profiles.yml"
-    profiles_path.write_text(profiles_content)
+    profiles_path.write_text(profiles_content, encoding="utf-8", newline="\n")
     return profiles_path
 
 
@@ -156,7 +154,7 @@ def _parse_run_results(project_root: Path) -> list[dict[str, Any]]:
         return []
 
     try:
-        with open(run_results_path) as f:
+        with open(run_results_path, encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
         return []
@@ -375,7 +373,7 @@ def dev(ctx: click.Context, select: str | None, show_diff: bool) -> None:
         console.print("\n[yellow]Cancelled.[/yellow]")
         raise click.Abort() from None
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -419,7 +417,7 @@ def dev_clean(ctx: click.Context) -> None:
         console.print("\n[yellow]Cancelled.[/yellow]")
         raise click.Abort() from None
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from dango.platform.cloud.runner_scripts import RUNNER_USERS, q
+from dango.platform.cloud.runner_scripts import RUNNER_USERS, SRV_DIR, q, runner_account_check
 
 __all__ = [
     "DEFAULT_PATHS",
@@ -31,6 +31,10 @@ __all__ = [
 ]
 
 _USERS = " ".join(RUNNER_USERS)
+#: Loop line (``$u`` set): skip a runner name whose account is not one setup created
+#: (``runner_scripts.runner_account_check``, defined by the cleanup loops). Setup refuses such an
+#: account and never runs code as it, so its processes, jobs and home are left alone.
+RUNNER_ACCOUNT_OR_SKIP = '  dango_runner "$u" || continue'
 _DENY_FILES = ("cron.deny", "at.deny")
 #: Relative to a runner home: what a nologin user could use to start code on its own.
 _HOME_UNITS = (
@@ -79,6 +83,9 @@ class PersistencePaths:
     linger_dir: str = "/var/lib/systemd/linger"
     cron_spool: str = "/var/spool/cron/crontabs"
     at_spool: str = "/var/spool/cron/atjobs"
+    #: Where the runner homes are, and the ``passwd`` the runner-account check reads
+    srv_dir: str = SRV_DIR
+    etc: str = "/etc"
 
 
 DEFAULT_PATHS = PersistencePaths()
@@ -218,8 +225,9 @@ def cleanup_before_kill(paths: PersistencePaths = DEFAULT_PATHS) -> str:
     """Shell lines (a ``for`` over both runners): drop crontab, at jobs and lingering first."""
     return "\n".join(
         [
+            runner_account_check(paths.srv_dir, paths.etc),
             f"for u in {_USERS}; do",
-            '  getent passwd "$u" >/dev/null 2>&1 || continue',
+            RUNNER_ACCOUNT_OR_SKIP,
             "  " + _jobs_cleanup(paths),
             "done",
         ]
@@ -230,8 +238,9 @@ def cleanup_after_kill(paths: PersistencePaths = DEFAULT_PATHS) -> str:
     """Shell lines run once no runner process exists: repeat the job cleanup, clear the home entries."""
     return "\n".join(
         [
+            runner_account_check(paths.srv_dir, paths.etc),
             f"for u in {_USERS}; do",
-            '  getent passwd "$u" >/dev/null 2>&1 || continue',
+            RUNNER_ACCOUNT_OR_SKIP,
             "  " + _jobs_cleanup(paths),
             _home_cleanup(),
             "done",

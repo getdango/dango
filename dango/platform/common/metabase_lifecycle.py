@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,11 @@ logger = logging.getLogger(__name__)
 #: queued helper call behind.
 STOP_TIMEOUT = 90
 START_TIMEOUT = 150
+
+
+def _stop_marker(project_root: Path, pid: int) -> Path:
+    """File saying process *pid* stopped Metabase and has not started it again."""
+    return project_root / ".dango" / "state" / f"metabase_stopped_{pid}"
 
 
 def stop_metabase_for_writes(project_root: Path, force: bool = False) -> bool:
@@ -45,6 +51,13 @@ def stop_metabase_for_writes(project_root: Path, force: bool = False) -> bool:
 
     try:
         from dango.platform.compose_exec import run_compose
+
+        try:  # written first: a process ended during the stop still leaves it
+            marker = _stop_marker(project_root, os.getpid())
+            marker.parent.mkdir(exist_ok=True)
+            marker.touch()
+        except OSError:
+            logger.debug("metabase_stop_marker_not_written", exc_info=True)
 
         result = run_compose(project_root, "stop", "metabase", timeout=STOP_TIMEOUT)
         if result.returncode != 0:
@@ -77,8 +90,27 @@ def start_metabase_after_writes(project_root: Path) -> bool:
     try:
         from dango.platform.compose_exec import run_compose
 
-        run_compose(project_root, "start", "metabase", timeout=START_TIMEOUT)
+        result = run_compose(project_root, "start", "metabase", timeout=START_TIMEOUT)
+        if result.returncode == 0:
+            try:
+                _stop_marker(project_root, os.getpid()).unlink(missing_ok=True)
+            except OSError:
+                logger.debug("metabase_stop_marker_not_removed", exc_info=True)
         return True
     except Exception:
         logger.warning("metabase_start_after_writes_failed", exc_info=True)
         return False
+
+
+def restore_metabase_stopped_by(project_root: Path, pids: Iterable[int]) -> bool:
+    """Start Metabase if one of these ended processes stopped it and never started it.
+
+    For a sync that had to be stopped from outside: it may not have reached its own
+    ``start_metabase_after_writes()``. Returns ``True`` when a start was made.
+    """
+    markers = [m for m in (_stop_marker(project_root, pid) for pid in pids) if m.exists()]
+    if not markers or not start_metabase_after_writes(project_root):
+        return False
+    for marker in markers:
+        marker.unlink(missing_ok=True)
+    return True

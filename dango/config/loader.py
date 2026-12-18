@@ -5,16 +5,27 @@ Handles loading and validation of YAML configuration files.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
 from pydantic import ValidationError
 
+from dango.config.transaction import config_transaction, write_config_text
 from dango.exceptions import format_structured_error
 
+from .comment_backup import CommentCopyError
+from .dropped_keys import known_project_data, known_sources_data, unknown_keys_dropped_from
 from .exceptions import ConfigError, ConfigNotFoundError, ConfigValidationError
-from .models import CloudConfig, DangoConfig, ProjectContext, SourcesConfig
+from .models import (
+    CloudConfig,
+    DangoConfig,
+    PlatformSettings,
+    ProjectContext,
+    SourcesConfig,
+)
+from .source_paths import read_directory
 
 if TYPE_CHECKING:
     from .schedules import SchedulesConfig
@@ -94,7 +105,7 @@ class ConfigLoader:
             )
 
         try:
-            with open(file_path) as f:
+            with open(file_path, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
                 return data or {}
         except yaml.YAMLError as e:
@@ -110,6 +121,15 @@ class ConfigLoader:
                     suggested_fix="Validate the file with a YAML linter or restore from a backup",
                 ),
             ) from e
+        except UnicodeDecodeError as e:
+            raise ConfigError(
+                f"{file_path} is not valid UTF-8; re-save it as UTF-8",
+                user_message=format_structured_error(
+                    what_failed=f"Cannot read {file_path}: the file is not valid UTF-8",
+                    causes=["The file was saved in another encoding (for example Windows cp1252)"],
+                    suggested_fix="Re-save the file as UTF-8 in your editor and try again",
+                ),
+            ) from e
         except Exception as e:
             raise ConfigError(
                 f"Error reading {file_path}: {e}",
@@ -120,36 +140,43 @@ class ConfigLoader:
                 ),
             ) from e
 
-    def save_yaml(self, data: dict[str, Any], file_path: Path) -> None:
+    def config_lock(self) -> AbstractContextManager[bool]:
+        """Hold the project's configuration lock; see ``dango.config.transaction``.
+
+        Wrap a read-modify-write of a config file in it, so another process's change made in
+        between is not saved over. ``save_yaml`` takes it too; one thread may nest the two.
+        """
+        return config_transaction(self.project_root)
+
+    def save_yaml(
+        self, data: dict[str, Any], file_path: Path, *, dropped_keys: list[str] | None = None
+    ) -> None:
         """
         Save dict as YAML file atomically.
 
-        Uses temp file + atomic rename to prevent data loss if write fails.
+        Written by ``write_config_text``: a uniquely named temp file and an atomic rename under
+        the config lock, so two writers never share a temp file and a failed write never damages
+        the file. A file whose comments the rewrite would drop is copied first, and so is one
+        whose settings *dropped_keys* names.
 
         Args:
             data: Data to save
             file_path: Output file path
+            dropped_keys: Settings of the file this save drops (see ``dropped_keys.py``)
         """
-        # Ensure parent directory exists
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Write to temp file first (atomic operation)
-        temp_path = file_path.with_suffix(file_path.suffix + ".tmp")
-
         try:
-            with open(temp_path, "w") as f:
-                yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False, indent=2)
-
-            # Atomic rename (overwrites destination on POSIX systems)
-            temp_path.replace(file_path)
-
+            text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False, indent=2)
+            # Replaces a read-only file too, as this method always has
+            write_config_text(
+                self.project_root,
+                file_path,
+                text,
+                allow_read_only=True,
+                dropped_keys=dropped_keys,
+            )
+        except CommentCopyError:
+            raise
         except Exception as e:
-            # Clean up temp file if it exists
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:  # noqa: BLE001
-                pass
             raise ConfigError(f"Error writing {file_path}: {e}") from e
 
     def load_project_context(self) -> ProjectContext:
@@ -212,6 +239,15 @@ class ConfigLoader:
                 },
             )
 
+        for source in sources.sources:
+            for block in (source.csv, source.local_files):
+                if block is None:
+                    continue
+                stored = str(block.directory)
+                read = read_directory(self.project_root, stored)
+                if read != stored:
+                    block.directory = Path(read)
+
         return sources
 
     def load_schedules_config(self) -> SchedulesConfig:
@@ -230,6 +266,37 @@ class ConfigLoader:
 
         return load_schedules_config(self.project_root)
 
+    def _parse_platform_settings(self, data: dict) -> PlatformSettings:
+        """Validate the ``platform:`` section of project.yml data."""
+        section = data.get("platform")
+        if section is None:
+            section = {}
+        if not isinstance(section, dict):
+            raise ConfigValidationError(
+                f"Invalid platform configuration in {self.project_file}: the 'platform' section "
+                f"must be a mapping of settings (for example 'port: 8800'), got {section!r}"
+            )
+        try:
+            return PlatformSettings(**section)
+        except ValidationError as e:
+            raise ConfigValidationError(
+                f"Invalid platform configuration in {self.project_file}:\n{e}"
+            ) from e
+
+    def load_platform_settings(self) -> PlatformSettings:
+        """
+        Load only the ``platform:`` section of project.yml.
+
+        Unlike ``load_config()`` this does not read sources.yml, so a caller that
+        needs one platform setting (for example the sync preflight) is not
+        affected by problems elsewhere in the configuration.
+
+        Raises:
+            ConfigNotFoundError: If project.yml doesn't exist
+            ConfigValidationError: If a platform setting is invalid
+        """
+        return self._parse_platform_settings(self.load_yaml(self.project_file))
+
     def load_config(self) -> DangoConfig:
         """
         Load complete Dango configuration.
@@ -246,9 +313,9 @@ class ConfigLoader:
 
         # Load platform, auth, and api settings from project.yml
         data = self.load_yaml(self.project_file)
-        from dango.config.models import ApiConfig, AuthConfig, PlatformSettings
+        from dango.config.models import ApiConfig, AuthConfig
 
-        platform = PlatformSettings(**data.get("platform", {}))
+        platform = self._parse_platform_settings(data)
         auth = AuthConfig(**data.get("auth", {}))
         api = ApiConfig(**data.get("api", {}))
 
@@ -274,12 +341,19 @@ class ConfigLoader:
             data["auth"] = existing_auth
         if existing_api:
             data["api"] = existing_api
-        self.save_yaml(data, self.project_file)
+        self._save_keeping_unknown(data, self.project_file, known_project_data)
 
     def save_sources_config(self, sources: SourcesConfig) -> None:
         """Save sources config to sources.yml"""
         data = sources.model_dump(mode="json", exclude_none=True)
-        self.save_yaml(data, self.sources_file)
+        self._save_keeping_unknown(data, self.sources_file, known_sources_data)
+
+    def _save_keeping_unknown(self, data: dict[str, Any], file_path: Path, read_known: Any) -> None:
+        """``save_yaml``, with a copy of the file first when the save drops settings Dango does not
+        know (A14: the wizard and other model-based saves rewrite the whole file)."""
+        with self.config_lock():
+            dropped = unknown_keys_dropped_from(file_path, read_known, data)
+            self.save_yaml(data, file_path, dropped_keys=dropped)
 
     def save_config(self, config: DangoConfig) -> None:
         """Save complete configuration"""
@@ -299,7 +373,7 @@ class ConfigLoader:
         default_api = ApiConfig().model_dump(mode="json", exclude_none=False)
         if api_data != default_api:
             data["api"] = api_data
-        self.save_yaml(data, self.project_file)
+        self._save_keeping_unknown(data, self.project_file, known_project_data)
 
         # Save sources separately
         self.save_sources_config(config.sources)
@@ -342,10 +416,12 @@ class ConfigLoader:
             return None
 
         try:
-            with open(self.cloud_file) as f:
+            with open(self.cloud_file, encoding="utf-8") as f:
                 import yaml
 
                 data: dict = yaml.safe_load(f) or {}
+        except UnicodeDecodeError as e:
+            raise ConfigError(f"{self.cloud_file} is not valid UTF-8; re-save it as UTF-8") from e
         except Exception as e:
             raise ConfigError(f"Error reading {self.cloud_file}: {e}") from e
 

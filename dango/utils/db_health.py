@@ -4,6 +4,7 @@ DuckDB Health Monitoring and Disk Space Utilities.
 """
 
 import logging
+import math
 import shutil
 import subprocess
 import time
@@ -23,13 +24,14 @@ logger = logging.getLogger(__name__)
 console = Console()
 
 
-def check_disk_space(project_root: Path, min_free_gb: int = 5) -> bool:
+def check_disk_space(project_root: Path, min_free_gb: float = 5) -> bool:
     """
     Check disk space before sync to prevent corruption
 
     Args:
         project_root: Path to project root directory
-        min_free_gb: Minimum required free space in GB (default: 5GB)
+        min_free_gb: Minimum required free space in GB (default: 5GB); 0 disables the
+            check. The sync preflight passes ``platform.min_free_disk_gb`` here.
 
     Returns:
         True if disk space is sufficient
@@ -37,6 +39,9 @@ def check_disk_space(project_root: Path, min_free_gb: int = 5) -> bool:
     Raises:
         DiskSpaceError: If free space is below minimum
     """
+    if min_free_gb <= 0:
+        return True
+
     try:
         disk_usage = shutil.disk_usage(project_root)
         free_gb = disk_usage.free / (1024**3)
@@ -44,11 +49,14 @@ def check_disk_space(project_root: Path, min_free_gb: int = 5) -> bool:
         # Critical: Less than minimum required
         if free_gb < min_free_gb:
             raise DiskSpaceError(
-                f"Insufficient disk space: {free_gb:.1f}GB free (minimum {min_free_gb}GB required)"
+                f"Insufficient disk space: {math.floor(free_gb * 100) / 100:.2f}GB free "
+                f"(minimum {min_free_gb:g}GB required). The minimum is a safety margin for "
+                "the DuckDB file plus dlt staging; change it with "
+                "`platform.min_free_disk_gb` in .dango/project.yml (0 disables the check)."
             )
 
-        # Warning: Less than 10GB (could become critical during sync)
-        if free_gb < 10:
+        # Warning: less than twice the minimum (10GB with the default 5GB minimum)
+        if free_gb < 2 * min_free_gb:
             console.print(f"[yellow]⚠️  Low disk space: {free_gb:.1f}GB free[/yellow]")
             console.print("[yellow]   Consider freeing up space before large syncs[/yellow]")
 
@@ -415,6 +423,8 @@ def get_component_disk_usage(project_root: Path) -> dict[str, Any]:
                 timeout=5,
                 cwd=project_root,
                 env={**os.environ, "COMPOSE_PROJECT_NAME": get_compose_project_name(project_root)},
+                encoding="utf-8",
+                errors="replace",
             )
         if proc.returncode == 0 and proc.stdout.strip().isdigit():
             metabase_info["size_mb"] = round(int(proc.stdout.strip()) / (1024**2), 2)
@@ -518,9 +528,11 @@ def build_schema_table_mapping(
 ) -> tuple[dict[str, set[str]], dict[str, str]]:
     """Build mapping of schemas to expected tables based on source configurations.
 
-    All sources use the pattern:
-      - Schema: raw_{source_name} (e.g., raw_stripe_test, raw_orders)
-      - Tables: endpoint/resource names from config
+    A source's schema is the one the runner loads it into (``dango.config.source_datasets``):
+    ``raw_{source_name}`` unless a ``dlt_native`` source sets ``dataset_name``, plus the name dlt
+    rewrites it to. Schema names are lower case. An empty table set means the source owns the
+    whole schema (it lists no tables); when several sources share a schema, one that lists no
+    tables makes the whole schema configured.
 
     Args:
         config: Dango configuration with source definitions
@@ -530,35 +542,24 @@ def build_schema_table_mapping(
           - schema_to_tables: Dict[schema_name, Set[table_names]]
           - source_to_schema: Dict[source_name, schema_name]
     """
+    from dango.config.source_datasets import schemas_of, tables_of
 
-    schema_to_tables: dict[str, set[str]] = {}
     source_to_schema: dict[str, str] = {}
+    owned: dict[str, set[str]] = {}
+    whole: set[str] = set()
 
     for source in config.sources.sources:
-        source_name = source.name.lower()
-        schema_name = f"raw_{source_name}"
-        source_to_schema[source_name] = schema_name
-
-        source_config = getattr(source, source.type.value, None)
-        if source_config:
-            source_dict = source_config.model_dump() if hasattr(source_config, "model_dump") else {}
-            endpoints = (
-                source_dict.get("endpoints")
-                or source_dict.get("resources")
-                or source_dict.get("tables")
-            )
-            if endpoints:
-                if schema_name not in schema_to_tables:
-                    schema_to_tables[schema_name] = set()
-                for endpoint in endpoints:
-                    schema_to_tables[schema_name].add(endpoint.lower())
+        schemas = schemas_of(source)
+        tables = tables_of(source)
+        source_to_schema[source.name.lower()] = schemas[0]
+        for schema in schemas:
+            owned.setdefault(schema, set())
+            if tables is None:
+                whole.add(schema)
             else:
-                if schema_name not in schema_to_tables:
-                    schema_to_tables[schema_name] = set()
-        else:
-            if schema_name not in schema_to_tables:
-                schema_to_tables[schema_name] = set()
+                owned[schema] |= tables
 
+    schema_to_tables = {schema: set() if schema in whole else t for schema, t in owned.items()}
     return schema_to_tables, source_to_schema
 
 
@@ -581,23 +582,29 @@ def is_table_configured(
     Returns:
         True if table is configured, False if orphaned
     """
-    # dlt internal staging schemas
-    if schema.endswith("_staging"):
-        base_schema = schema.removesuffix("_staging")
-        return base_schema in schema_to_tables
+    key = schema.casefold()
+    claimed = key in schema_to_tables
+
+    # dlt internal staging schemas (a dataset a source claims by that name is not one)
+    if key.endswith("_staging") and not claimed:
+        return key.removesuffix("_staging") in schema_to_tables
 
     # dlt internal tables
     if table.startswith("_dlt_"):
-        if schema.startswith("raw_"):
-            return schema in schema_to_tables
+        if key.startswith("raw_"):
+            return claimed
         return True
 
-    # Raw tables: check schema-specific expected tables
-    if schema.startswith("raw_"):
-        expected_in_schema = schema_to_tables.get(schema, set())
+    # Raw tables: check schema-specific expected tables (dlt names child tables parent__child).
+    # A schema a source claims is a raw schema whatever its spelling (`rawdata` matches `raw_%`).
+    if key == "raw" or key.startswith("raw_") or claimed:
+        expected_in_schema = schema_to_tables.get(key, set())
         if not expected_in_schema:
-            return schema in schema_to_tables
-        return table in expected_in_schema
+            return claimed
+        table_key = table.casefold()
+        return table_key in expected_in_schema or any(
+            table_key.startswith(f"{name}__") for name in expected_in_schema
+        )
 
     # Staging tables
     elif schema == "staging":
@@ -625,39 +632,10 @@ def is_table_configured(
 def find_orphaned_tables(duckdb_path: Path, config: "DangoConfig") -> list[tuple[str, str, str]]:
     """Find tables in DuckDB with no matching source config.
 
-    Returns list of (schema, table, size_str) for orphaned tables.
+    Returns list of (schema, table, size_str) for orphaned tables. A schema whose owner is unclear,
+    or a table nothing shows Dango created, is not listed
+    (``dango.utils.orphan_scan.scan_orphans`` also returns why it was kept).
     """
-    conn = duckdb.connect(str(duckdb_path), config={"access_mode": "read_only"})
-    try:
-        tables = conn.execute("""
-            SELECT table_schema, table_name
-            FROM information_schema.tables
-            WHERE table_schema = 'raw' OR table_schema LIKE 'raw_%'
-            ORDER BY table_schema, table_name
-        """).fetchall()
+    from dango.utils.orphan_scan import scan_orphans
 
-        result: list[tuple[str, str, str]] = []
-        for schema, table in tables:
-            try:
-                row = conn.execute(f'SELECT COUNT(*) FROM "{schema}"."{table}"').fetchone()
-                count = row[0] if row else 0
-                result.append((schema, table, f"{count:,} rows"))
-            except Exception:
-                result.append((schema, table, "Error"))
-
-        schema_to_tables_map, source_to_schema_map = build_schema_table_mapping(config)
-
-        actual_raw_tables: dict[str, set[str]] = {}
-        for schema, table, _ in result:
-            if schema.startswith("raw_") and not table.startswith("_dlt_"):
-                actual_raw_tables.setdefault(schema, set()).add(table)
-
-        return [
-            (schema, table, size)
-            for schema, table, size in result
-            if not is_table_configured(
-                schema, table, schema_to_tables_map, source_to_schema_map, actual_raw_tables
-            )
-        ]
-    finally:
-        conn.close()
+    return scan_orphans(duckdb_path, config).orphans

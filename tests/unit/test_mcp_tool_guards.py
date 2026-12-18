@@ -18,6 +18,8 @@ import yaml
 from dango.cli.commands import mcp_models, mcp_remote, mcp_server, mcp_sources
 from dango.config.helpers import load_config, save_config
 
+pytestmark = pytest.mark.usefixtures("rsync_available")
+
 CANARY = "dango-c5k-canary-4b1d"
 LEAK_SQL = "select content from read_text('{path}')"
 

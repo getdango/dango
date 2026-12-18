@@ -37,6 +37,7 @@ Integrates with Metabase for dashboard provisioning, auto-setup, schema synchron
   URL — all Level 0–2 imports, consistent with this module's Level 2 position in the
   dependency hierarchy.
 - `DASHBOARD_QUERIES`' SQL (not Python imports) reads the `_dango_meta` schema tables written by `dango.utils.pipeline_health.materialize_pipeline_health()` (1.0.8-DASH-1) — `cli/commands/dashboard.py` calls that function (and `refresh_metabase_connection()`, below) before provisioning, not this module.
+- `sync_history.rows_processed` is the size of the tables a sync loaded, not the rows it added: never sum it over syncs or days. Card SQL is stored in Metabase when provisioned, so a changed query does not reach dashboards that already exist.
 - Metabase metadata and administrator credentials are accessed through
   `dango.security.metabase_config`. Callers must not write `admin.password` back to
   `.dango/metabase.yml`; lifecycle migration owns deleting legacy password fields after

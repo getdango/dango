@@ -100,6 +100,11 @@ def effective_timeout(verb: str, timeout: float, *, helper: bool) -> float:
     return max(timeout, min_caller_timeout(verb))
 
 
+def _text_decoding(text: bool | None) -> dict[str, Any]:
+    """Decoding for text-mode output: UTF-8, undecodable bytes replaced (output is displayed)."""
+    return {"encoding": "utf-8", "errors": "replace"} if text else {}
+
+
 def _local_run(
     project_root: Path, verb: str, args: Sequence[str], timeout: float, opts: dict[str, Any]
 ) -> subprocess.CompletedProcess[Any]:
@@ -119,6 +124,7 @@ def _local_run(
     kwargs["capture_output"] = True
     if opts.get("text") is not None:
         kwargs["text"] = opts["text"]
+        kwargs.update(_text_decoding(opts["text"]))
     argv = [*compose_cmd, "-f", str(project_root / "docker-compose.yml"), *tokens, *args]
     return subprocess.run(argv, timeout=timeout, env=env, **kwargs)
 
@@ -135,7 +141,10 @@ class _Watch:
     def __enter__(self) -> _Watch:
         if threading.current_thread() is not threading.main_thread():
             return self
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        # SIGHUP does not exist on Windows
+        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if sig is None:
+                continue
             previous = signal.getsignal(sig)
             if previous == signal.SIG_IGN:
                 continue
@@ -174,6 +183,7 @@ def _helper_run(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=text,
+            **_text_decoding(text),
         )
         watch.proc = proc
         if watch.hit:
@@ -238,7 +248,8 @@ def _project_mb_version(path: Path) -> str | None:
     be a regular file, and at most 64 KiB are read.  Present but unusable is an error.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -320,6 +331,8 @@ def render(project_root: Path, config: Any, *, force_helper: bool = False) -> No
         text=True,
         timeout=effective_timeout("render", 0, helper=True),
         check=False,
+        encoding="utf-8",
+        errors="replace",
     )
     if done.returncode == EXIT_BUSY:
         raise ComposeBusy(done.stderr.strip() or "dango-compose: busy")

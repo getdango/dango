@@ -49,7 +49,7 @@ class TestMarkerRecord:
         wanted = [ln for ln in lines if ln.startswith(("S_C=", "C=")) or "printf '%s, " in ln]
         assert len(wanted) == 3, wanted
         body = "\n".join(wanted).replace("{tmp}", str(out))
-        body = re.sub(r">\s*\S*\.disabled\.tmp", f">{out}", body)
+        body = re.sub(r">\s*\S*\.disabled\.tmp", lambda _: f">{out}", body)
         env = {**os.environ, "SSH_CLIENT": "198.51.100.7 5555 22"}
         proc = subprocess.run(
             ["sh", "-eu", "-c", body], env=env, capture_output=True, text=True, check=False

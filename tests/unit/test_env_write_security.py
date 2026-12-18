@@ -49,7 +49,7 @@ class TestEnvWriteSecurity:
         env_file = tmp_path / ".env"
         env_file.write_bytes(b"DUMMY_SECRET=dummy-value\n")
 
-        with patch("pathlib.Path.replace", side_effect=OSError("boom")):
+        with patch("os.replace", side_effect=OSError("boom")):
             with pytest.raises(Exception, match="Failed to update .env file"):
                 create_env_template(env_file, VARS, backup=False)
 

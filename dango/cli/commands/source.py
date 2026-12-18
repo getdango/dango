@@ -5,16 +5,24 @@ Data source management commands (add, list, remove) and sync.
 
 import re
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import click
+from rich.markup import escape
 
 from dango.cli import console
-from dango.cli.utils import safe_confirm
+from dango.cli.utils import safe_confirm, stdin_is_interactive
 from dango.config.helpers import (
     check_unreferenced_custom_sources,
     format_unreferenced_sources_warning,
 )
+from dango.utils.docker_hints import (
+    DOCKER_UNAVAILABLE_ERROR,
+    metabase_skip_reported,
+    note_metabase_skipped,
+)
+from dango.utils.duckdb_lock_text import is_duckdb_lock_error
+from dango.utils.error_text import rich_error_text
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -48,6 +56,18 @@ def _parse_duration(value: str) -> int:
     if amount <= 0:
         raise click.BadParameter("Duration must be a positive number.")
     return amount * _DURATION_MULTIPLIERS[unit]
+
+
+def _exit_interrupted() -> NoReturn:
+    """Say the sync was interrupted and exit 130 (128 + SIGINT, the shell convention).
+
+    A script can tell an unfinished sync from a successful one. Used both for a
+    ``KeyboardInterrupt`` raised outside a source and for the ``interrupted`` flag that
+    ``run_sync`` sets in its summary.
+    """
+    console.print("\n[yellow]Sync interrupted — progress saved.[/yellow]")
+    console.print("[green]Resume with the same command.[/green]")
+    raise click.exceptions.Exit(130)
 
 
 def _source_supports_date_range(source_type: str) -> bool:
@@ -108,7 +128,7 @@ def source_add(ctx: click.Context) -> None:
     project_root = ctx.obj.get("project_root")
     if not project_root:
         console.print("[red]❌ Not in a dango project directory[/red]")
-        return
+        raise click.Abort()
 
     # Run wizard
     success = add_source(project_root)
@@ -137,26 +157,27 @@ def source_edit(ctx: click.Context, name: str | None) -> None:
     project_root = ctx.obj.get("project_root")
     if not project_root:
         console.print("[red]Not in a dango project directory[/red]")
-        return
+        raise click.Abort()
 
     sources_file = Path(project_root) / ".dango" / "sources.yml"
     if not sources_file.exists():
         console.print("[red]No sources.yml found[/red]")
         console.print("[dim]Run 'dango source add' first[/dim]")
-        return
+        raise click.Abort()
 
     # If a name is given, validate it exists
     if name:
+        source_names: list[str] | None = None
         try:
-            data = yaml.safe_load(sources_file.read_text()) or {}
+            data = yaml.safe_load(sources_file.read_text(encoding="utf-8")) or {}
             source_names = [s.get("name") for s in data.get("sources", []) if s.get("name")]
-            if name not in source_names:
-                console.print(f"[red]Error:[/red] Source '{name}' not found")
-                if source_names:
-                    console.print(f"[dim]Available sources: {', '.join(source_names)}[/dim]")
-                return
         except Exception:
             pass  # Fall through to editor
+        if source_names is not None and name not in source_names:
+            console.print(f"[red]Error:[/red] Source '{name}' not found")
+            if source_names:
+                console.print(f"[dim]Available sources: {', '.join(source_names)}[/dim]")
+            raise click.Abort()
 
     import os
 
@@ -168,7 +189,7 @@ def source_edit(ctx: click.Context, name: str | None) -> None:
         console.print("[dim]Tip: Set $EDITOR to open in your preferred editor[/dim]")
         return
 
-    original = sources_file.read_text()
+    original = sources_file.read_text(encoding="utf-8")
     edited = click.edit(original, extension=".yml")
 
     if edited is None:
@@ -195,13 +216,53 @@ def source_edit(ctx: click.Context, name: str | None) -> None:
 
     # Validate YAML syntax
     try:
-        yaml.safe_load(edited)
+        parsed = yaml.safe_load(edited)
     except yaml.YAMLError as e:
-        console.print(f"[red]Invalid YAML:[/red] {e}")
-        console.print("[yellow]Changes NOT saved.[/yellow]")
-        return
+        from dango.utils.yaml_errors import yaml_error_text
 
-    sources_file.write_text(edited)
+        # not str(e): it quotes the line, which can hold a password typed into the file
+        console.print(f"[red]Invalid YAML:[/red] {escape(yaml_error_text(e))}")
+        console.print("[yellow]Changes NOT saved.[/yellow]")
+        raise click.Abort() from e
+
+    # Validate the schema the loader will apply, so a bad edit never replaces a working file
+    from dango.config.source_checks import describe_sources_errors
+
+    problems = describe_sources_errors(parsed)
+    if problems:
+        console.print("[red]sources.yml is not valid:[/red]")
+        for problem in problems:
+            console.print(f"  - {escape(problem)}")
+        console.print("[yellow]Changes NOT saved.[/yellow] The original sources.yml is unchanged.")
+        raise click.Abort()
+
+    # The editor may have been open a long time: save only if no other command changed the file
+    # meanwhile (the lock is not held while the editor is open). If one did, keep the edit apart.
+    import time
+
+    from dango.config.transaction import config_transaction, write_config_text
+
+    with config_transaction(project_root):
+        if sources_file.read_text(encoding="utf-8") == original:
+            write_config_text(project_root, sources_file, edited, comment_copy=False)
+            changed_meanwhile = None
+        else:
+            changed_meanwhile = sources_file.with_name(
+                f"sources.yml.edited-{time.strftime('%Y%m%d-%H%M%S')}"
+            )
+            write_config_text(project_root, changed_meanwhile, edited, comment_copy=False)
+    if changed_meanwhile is not None:
+        console.print(
+            "[red]sources.yml changed while you were editing[/red] (another command saved it)."
+        )
+        console.print(
+            "[yellow]Your edit was NOT applied.[/yellow] It is saved in "
+            f"{escape(str(changed_meanwhile))}. Compare it with sources.yml and copy your "
+            "change over.",
+            soft_wrap=True,
+            highlight=False,
+        )
+        raise click.Abort()
     console.print("[green]sources.yml updated[/green]")
 
     if name:
@@ -261,6 +322,7 @@ def source_list(ctx: click.Context, enabled_only: bool) -> None:
         # 2. _dango_file_metadata table in main schema (for CSV sources)
         last_sync_times: dict[str, datetime] = {}
         row_counts: dict[str, int] = {}
+        warehouse_busy = False
         duckdb_path = project_root / "data" / "warehouse.duckdb"
         if duckdb_path.exists():
             try:
@@ -335,9 +397,10 @@ def source_list(ctx: click.Context, enabled_only: bool) -> None:
                             pass
                 finally:
                     conn.close()
-            except Exception:
+            except Exception as exc:
                 # If we can't read metadata, just skip - last_sync will show "never"
-                pass
+                # (or "busy" when another Dango process holds the warehouse)
+                warehouse_busy = is_duckdb_lock_error(exc)
 
         # Build sync mode lookup from registry capabilities
         from dango.ingestion.sources.registry import get_source_capabilities
@@ -387,6 +450,8 @@ def source_list(ctx: click.Context, enabled_only: bool) -> None:
                     last_sync = f"{diff.days}d ago"
                 else:
                     last_sync = last_sync_dt.strftime("%Y-%m-%d")
+            elif warehouse_busy:
+                last_sync = "[yellow]busy[/yellow]"
             else:
                 last_sync = "[dim]never[/dim]"
 
@@ -396,6 +461,11 @@ def source_list(ctx: click.Context, enabled_only: bool) -> None:
 
         console.print(table)
         console.print()
+        if warehouse_busy:
+            console.print(
+                "[dim]Last Sync and Rows are unavailable while another Dango process is using "
+                "the warehouse.[/dim]"
+            )
 
         # Summary
         enabled_count = sum(1 for s in config.sources.sources if s.enabled)
@@ -404,8 +474,10 @@ def source_list(ctx: click.Context, enabled_only: bool) -> None:
             f"[dim]Total: {total_count} sources ({enabled_count} enabled, {total_count - enabled_count} disabled)[/dim]"
         )
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -432,6 +504,7 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
     from rich.prompt import Confirm
 
     from dango.config import get_config
+    from dango.ingestion.sources.kept_data import PREFIX
     from dango.ingestion.sources.setup_lifecycle import remove_source
     from dango.ingestion.sources.setup_schema import SourceSetupError
 
@@ -479,7 +552,7 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
                     "(the next 'dango run' fails until they are updated or removed).[/yellow]"
                 )
             console.print("[dim]Note: This does NOT delete data from DuckDB[/dim]")
-            console.print("[dim]      Use 'dango db clean' afterwards to remove data[/dim]\n")
+            console.print("[dim]      What stays is listed after removal[/dim]\n")
 
             if not Confirm.ask(f"Remove source '{source_name}'?"):
                 console.print("[yellow]Cancelled[/yellow]")
@@ -488,6 +561,11 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
         result = remove_source(project_root, source_name, force=True)
         if result.config_toml_section_removed:
             console.print("[green]✓[/green] Cleaned up .dlt/config.toml")
+        if result.pipeline_state_cleared:
+            console.print(
+                f"[dim]Cleared the local sync state for '{escape(source_name)}' "
+                "(no data left in the warehouse)[/dim]"
+            )
         if result.files_removed:
             console.print(
                 f"[green]✓[/green] Removed {len(result.files_removed)} dbt staging file(s)"
@@ -497,17 +575,33 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
                 f"[green]✓[/green] Removed {len(result.monitors_removed)} analysis monitor(s)"
             )
         for warning in result.warnings:
-            if not warning.startswith("Warehouse data is not deleted"):
-                console.print(f"[yellow]⚠️  {warning}[/yellow]")
+            if not warning.startswith(PREFIX):
+                console.print(f"[yellow]⚠️  {escape(warning)}[/yellow]")
+        if result.files_failed:
+            console.print(
+                f"[red]Source '{escape(source_name)}' was removed from sources.yml, but "
+                f"{len(result.files_failed)} staging file(s) could not be removed: "
+                f"{escape(', '.join(result.files_failed))}.[/red]"
+            )
+            console.print("[dim]Delete them manually, then run 'dango run'.[/dim]")
+            if result.env_vars_matching:
+                console.print(
+                    "[dim]These variables in .env were not touched; remove them by hand if "
+                    f"unwanted: {escape(', '.join(result.env_vars_matching))}[/dim]"
+                )
+            raise click.Abort()
 
         # Regenerate dbt docs to reflect source removal
         console.print("[dim]Regenerating dbt documentation...[/dim]")
         try:
-            from dango.transformation import generate_dbt_docs
+            from dango.transformation.docs_locked import generate_dbt_docs_locked
 
-            generate_dbt_docs(project_root)
-            console.print("[green]✓[/green] dbt documentation regenerated")
+            docs_ok, _docs_output = generate_dbt_docs_locked(project_root, source="cli")
         except Exception:
+            docs_ok = False
+        if docs_ok:
+            console.print("[green]✓[/green] dbt documentation regenerated")
+        else:
             console.print(
                 "[dim]Could not regenerate dbt documentation — catalog will update on next sync.[/dim]"
             )
@@ -515,7 +609,8 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
         # Offer to clean up related .env variables
         env_file = project_root / ".env"
         if env_file.exists():
-            from dango.utils.env_file import parse_env_file, serialize_env_file
+            from dango.utils.env_file import env_key_error
+            from dango.utils.project_env import EnvFileError, unset_env_value
 
             matching = result.env_vars_matching
             if matching:
@@ -524,11 +619,21 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
                     console.print(f"  [cyan]{k}[/cyan]")
                 console.print()
                 if Confirm.ask("Remove these environment variables?", default=False):
-                    env_vars = parse_env_file(env_file.read_text())
-                    for k in matching:
-                        env_vars.pop(k, None)
-                    env_file.write_text(serialize_env_file(env_vars))
-                    console.print(f"[green]✓[/green] Removed {len(matching)} env variable(s)")
+                    odd = [k for k in matching if env_key_error(k)]
+                    matching = [k for k in matching if k not in odd]
+                    if odd:
+                        console.print(
+                            "[yellow]Left in .env (not a plain variable name, remove by "
+                            f"hand if unwanted): {escape(', '.join(odd))}[/yellow]"
+                        )
+                    try:
+                        for k in matching:
+                            unset_env_value(env_file, k)
+                    except EnvFileError as exc:
+                        console.print(f"[red]Error:[/red] {escape(str(exc))}")
+                        console.print("[dim]Environment variables left unchanged.[/dim]")
+                    else:
+                        console.print(f"[green]✓[/green] Removed {len(matching)} env variable(s)")
                 else:
                     console.print("[dim]Environment variables left unchanged.[/dim]")
             else:
@@ -541,17 +646,10 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
         console.print()
         console.print("[yellow]⚠️  Important:[/yellow]")
         console.print("  • Source configuration removed from sources.yml")
-        console.print("  • [bold]Data still exists[/bold] in DuckDB tables:")
-        console.print(f"    - raw.{source_name}")
-        console.print(f"    - staging.{source_name}")
-        console.print()
-        console.print("[dim]To clean up orphaned tables:[/dim]")
-        console.print(
-            "  [cyan]dango db clean[/cyan]  # Removes tables without source config (including this one)"
-        )
-        console.print()
-        console.print("[dim]Or to check data before cleanup:[/dim]")
-        console.print(f'  [cyan]dango db query "SELECT COUNT(*) FROM raw.{source_name}"[/cyan]')
+        console.print("  • No warehouse data was deleted")
+        for warning in result.warnings:
+            if warning.startswith(PREFIX):
+                console.print(f"  • {escape(warning)}", highlight=False)
         console.print()
 
     except SourceSetupError as e:
@@ -561,7 +659,7 @@ def source_remove(ctx: click.Context, source_name: str, yes: bool) -> None:
     except click.Abort:
         raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -690,7 +788,6 @@ def source_inspect_state(ctx: click.Context, source_name: str) -> None:
       dango source inspect-state stripe
       dango source inspect-state my_dlt_native_source
     """
-    import os
 
     import duckdb
     from rich.table import Table
@@ -730,8 +827,8 @@ def source_inspect_state(ctx: click.Context, source_name: str) -> None:
                 conn = _connect_readonly_with_retry(duckdb_path)
             except duckdb.IOException as lock_err:
                 state_error = (
-                    f"Could not open the warehouse read-only (write lock busy): {lock_err}. "
-                    "Try again in a moment — a sync or the web server may be writing right now."
+                    "Could not open the warehouse read-only: "
+                    f"{rich_error_text(project_root, lock_err)}"
                 )
 
             if conn is not None:
@@ -807,12 +904,12 @@ def source_inspect_state(ctx: click.Context, source_name: str) -> None:
                 console.print("[yellow]⚠ State was found but contains no resources.[/yellow]")
             console.print()
 
-        # --- 2. Local filesystem cache (~/.dlt/pipelines/{pipeline_name}/) ---
+        # --- 2. Local filesystem cache (<project>/.dlt/pipelines/{pipeline_name}/) ---
         from datetime import datetime
-        from pathlib import Path
 
-        dlt_home = os.path.expanduser("~/.dlt")
-        local_cache_path = Path(dlt_home) / "pipelines" / pipeline_name
+        from dango.ingestion.pipeline_home import project_pipelines_dir
+
+        local_cache_path = project_pipelines_dir(project_root) / pipeline_name
         if local_cache_path.exists():
             mtime = datetime.fromtimestamp(local_cache_path.stat().st_mtime)
             console.print(
@@ -831,7 +928,7 @@ def source_inspect_state(ctx: click.Context, source_name: str) -> None:
     except click.Abort:
         raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -847,7 +944,7 @@ def source_inspect_state(ctx: click.Context, source_name: str) -> None:
 @click.option("--until", help="End date for incremental loading (YYYY-MM-DD)")
 @click.option("--backfill", help="Backfill duration (e.g. '7d', '2w', '1m')")
 @click.option("--limit", type=int, help="Limit rows per source (dev testing)")
-@click.option("--full-refresh", is_flag=True, help="Drop existing data and reload from scratch")
+@click.option("--full-refresh", is_flag=True, help="Drop and reload the tables each source loads")
 @click.option("--dry-run", is_flag=True, help="Show what would be synced without executing")
 @click.option(
     "--allow-schema-changes",
@@ -883,7 +980,7 @@ def sync(
       dango sync --since 2024-01-01            Override start date
       dango sync --backfill 30d                Backfill last 30 days
       dango sync --limit 1000                  Dev mode: limit rows per source
-      dango sync --full-refresh                Reset state and reload all data
+      dango sync --full-refresh                Reset state and reload the tables each source loads
       dango sync --dry-run                     Preview what would be synced
       dango sync chess --allow-empty-replace   Override empty-sync policy for this run
 
@@ -897,6 +994,7 @@ def sync(
     from dango.config import get_config
     from dango.ingestion import run_sync
 
+    from ..scaffold import enforce_scaffold, report_scaffold
     from ..utils import check_v01x_project, require_project_context
 
     check_v01x_project()
@@ -949,6 +1047,11 @@ def sync(
             console.print("[red]Error:[/red] --since must be before --until.")
             raise click.Abort()
 
+        if dry_run:
+            report_scaffold(project_root, "sync")  # a dry run changes nothing and never fails here
+        else:
+            enforce_scaffold(project_root, "sync")
+
         # Load configuration (before lock — needed for source resolution + first-sync check)
         config = get_config(project_root)
 
@@ -981,9 +1084,20 @@ def sync(
 
             console.print(f"Syncing {len(sources_to_sync)} enabled source(s)")
 
+        # --full-refresh drops data and asks first. With no terminal to answer (a script, an
+        # agent, a pipe nobody closes) the prompt would wait forever: say how to proceed instead.
+        if full_refresh and not yes and not stdin_is_interactive():
+            console.print(
+                "[red]Error:[/red] --full-refresh needs confirmation: add --yes, or run it in "
+                "an interactive terminal (none was detected on stdin)"
+            )
+            raise click.Abort()
+
         # Guard rail: on first sync, confirm scope
         # Placed before lock so user doesn't wait for lock if they'll cancel.
-        if not yes and not dry_run:
+        # Without a terminal nobody can answer (an open pipe would wait forever): take the
+        # default, yes, as an EOF already does.
+        if not yes and not dry_run and stdin_is_interactive():
             warehouse_path = project_root / "data" / "warehouse.duckdb"
             if not warehouse_path.exists():
                 if not safe_confirm(
@@ -1001,9 +1115,13 @@ def sync(
         check_git_branch_warning(project_root)
 
         if full_refresh:
-            console.print("[yellow]⚠️  Full refresh mode: existing data will be dropped[/yellow]")
+            console.print(
+                "[yellow]Full refresh mode: the tables each source loads this run will be "
+                "dropped and reloaded; tables it does not load stay untouched. "
+                "Rows the source can no longer return are lost.[/yellow]"
+            )
             if not yes and not safe_confirm(
-                "Full refresh will reload all data. Continue?", default=False
+                "Full refresh will reload the tables each source loads. Continue?", default=False
             ):
                 raise click.Abort()
 
@@ -1034,7 +1152,7 @@ def sync(
             for src in sources_to_sync:
                 console.print(f"  • {src.name} ({src.type.value})")
                 if src.type.value == "csv":
-                    console.print(f"    Path: {src.csv.file_path if src.csv else 'N/A'}")
+                    console.print(f"    Path: {src.csv.directory if src.csv else 'N/A'}")
                 elif src.type.value == "dlt_native":
                     console.print(
                         f"    Module: {src.dlt_native.source_module if src.dlt_native else 'N/A'}"
@@ -1083,15 +1201,16 @@ def sync(
                 allow_empty_replace=allow_empty_replace,
             )
         except KeyboardInterrupt:
-            console.print("\n[yellow]Sync interrupted — progress saved.[/yellow]")
-            console.print("[green]Resume with the same command.[/green]")
-            return
+            _exit_interrupted()
+
+        if summary.get("interrupted"):
+            _exit_interrupted()
 
         # Refresh Metabase's connection before triggering schema sync. On cloud,
         # _load_with_lock() already stopped/started Metabase around the write phase;
         # on local (the common case), stop_metabase_for_writes() is a documented no-op,
         # so Metabase's DuckDB connection is NOT guaranteed fresh here without this call.
-        if summary["failed_count"] == 0:
+        if summary["failed_count"] == 0 and not metabase_skip_reported():
             console.print()
             console.print("[dim]Updating Metabase schema...[/dim]")
             from dango.visualization.metabase import (
@@ -1100,7 +1219,9 @@ def sync(
             )
 
             mb_ok, _mb_err, mb_session_id = refresh_metabase_connection(project_root)
-            if mb_ok and sync_metabase_schema(project_root, existing_session_id=mb_session_id):
+            if _mb_err == DOCKER_UNAVAILABLE_ERROR:
+                note_metabase_skipped(console)
+            elif mb_ok and sync_metabase_schema(project_root, existing_session_id=mb_session_id):
                 console.print("[green]✓[/green] Metabase schema updated")
             else:
                 # Silent skip if Metabase isn't configured or running
@@ -1126,10 +1247,23 @@ def sync(
 
         # Exit with error code if any sources failed
         if summary["failed_count"] > 0:
+            from ..sync_report import print_failed_sources
+
+            print_failed_sources(summary, project_root)
             raise click.Abort()
 
+        # Data loaded, but dbt skipped or failed models: scripts must see a failure too.
+        if summary.get("transform_status") == "failed":
+            console.print(
+                "[red]Error:[/red] the data was loaded, but the transform did not complete, "
+                "so the sync is reported as failed"
+            )
+            raise click.Abort()
+
+    except (click.Abort, click.exceptions.Exit):
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

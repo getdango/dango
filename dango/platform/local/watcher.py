@@ -3,6 +3,7 @@
 Monitors data directories for changes and triggers sync operations with debounce logic to batch multiple file uploads.
 """
 
+import os
 import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -11,6 +12,8 @@ from typing import Any
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
+
+from dango.ingestion.file_listing import is_name_pattern, matches_pattern
 
 
 class DebouncedFileHandler(FileSystemEventHandler):
@@ -50,18 +53,53 @@ class DebouncedFileHandler(FileSystemEventHandler):
         self._lock = threading.Lock()
         self._last_trigger_time: datetime | None = None
         self._pending_files: set[str] = set()
+        self._roots: list[str] = []
+
+    def add_root(self, directory: Path) -> None:
+        """Remember a watched directory: only the path below it decides what is hidden."""
+        self._roots.append(str(directory.absolute()))
+
+    def remove_root(self, directory: Path) -> None:
+        """Forget a directory added with ``add_root``."""
+        root = str(directory.absolute())
+        if root in self._roots:
+            self._roots.remove(root)
+
+    def _parts_below_root(self, file_path: str) -> tuple[str, ...]:
+        """The parts of *file_path* below the watched directory that holds it (all, if none)."""
+        for candidate, roots in (
+            (os.path.abspath(file_path), self._roots),
+            (os.path.realpath(file_path), [os.path.realpath(r) for r in self._roots]),
+        ):
+            for root in roots:
+                try:
+                    return Path(candidate).relative_to(root).parts
+                except ValueError:
+                    continue
+        return Path(file_path).parts
 
     def _should_process_file(self, file_path: str) -> bool:
         """Check if file matches watch patterns"""
         path = Path(file_path)
 
-        # Ignore hidden files and directories
-        if any(part.startswith(".") for part in path.parts):
+        # Ignore hidden files and directories below the watched directory (a project kept under
+        # a dot-folder, such as ~/.work, is still watched), and Excel's lock files
+        if any(part.startswith(".") for part in self._parts_below_root(file_path)):
+            return False
+        if path.name.startswith("~$"):
             return False
 
         # Check if file matches any pattern
+        # (a pattern with no folder part is a file name, matched at any depth; one with a folder part
+        # or ``**`` is read as the loader reads a file_pattern, from the watched folder or any folder below)
+        parts = self._parts_below_root(file_path)
         for pattern in self.watch_patterns:
-            if path.match(pattern):
+            if is_name_pattern(pattern):
+                if matches_pattern((path.name,), pattern):
+                    return True
+            elif any(matches_pattern(parts[i:], pattern) for i in range(len(parts))):
+                # read from the watched folder, or from any folder below it (a source's own
+                # folder is usually one level down, e.g. data/uploads/<source>)
                 return True
 
         return False
@@ -71,12 +109,16 @@ class DebouncedFileHandler(FileSystemEventHandler):
         if event.is_directory:
             return
 
-        if not self._should_process_file(event.src_path):
+        # A move counts for both names: Dango saves a file by writing a temporary copy and
+        # renaming it over the old one, so the watched name is the move's destination.
+        names = [event.src_path, getattr(event, "dest_path", "")]
+        paths = [str(p) for p in names if p and self._should_process_file(str(p))]
+        if not paths:
             return
 
         with self._lock:
             # Add file to pending set
-            self._pending_files.add(event.src_path)
+            self._pending_files.update(paths)
 
             # Cancel existing timer
             if self._timer is not None:
@@ -87,7 +129,7 @@ class DebouncedFileHandler(FileSystemEventHandler):
             self._timer.daemon = True
             self._timer.start()
 
-            print(f"[FileWatcher] Detected change: {Path(event.src_path).name}")
+            print(f"[FileWatcher] Detected change: {Path(paths[-1]).name}")
             print(f"[FileWatcher] Will trigger in {self.debounce_seconds}s if no more changes...")
 
     def _trigger_callback(self):
@@ -184,13 +226,15 @@ class FileWatcher:
             }
         )
 
-    def watch_directory(self, path: Path, recursive: bool = True):
+    def watch_directory(self, path: Path, recursive: bool = True, data_files: bool = False):
         """
         Add directory to watch list
 
         Args:
             path: Directory to watch
             recursive: Watch subdirectories too
+            data_files: The directory holds the user's data files: only the path below it
+                decides what is hidden (a project under ``~/.work`` is still watched)
         """
         if not path.exists():
             raise ValueError(f"Directory does not exist: {path}")
@@ -207,6 +251,8 @@ class FileWatcher:
         # Schedule the path with observer
         watch_handle = self.observer.schedule(self.handler, str(path), recursive=recursive)
 
+        if data_files:
+            self.handler.add_root(path)
         self.watched_paths[path_str] = {
             "path": path,
             "handle": watch_handle,
@@ -227,6 +273,7 @@ class FileWatcher:
         self.observer.unschedule(watch_info["handle"])
 
         del self.watched_paths[path_str]
+        self.handler.remove_root(path)
         print(f"[FileWatcher] Stopped watching: {path}")
 
     def start(self):
@@ -305,7 +352,9 @@ class MultiTargetWatcher:
         self.watchers[name] = watcher
         print(f"[MultiTargetWatcher] Added watch target: {name} (patterns: {watch_patterns})")
 
-    def watch_directory(self, target_name: str, path: Path, recursive: bool = True):
+    def watch_directory(
+        self, target_name: str, path: Path, recursive: bool = True, data_files: bool = False
+    ):
         """
         Add directory to a watch target
 
@@ -313,11 +362,12 @@ class MultiTargetWatcher:
             target_name: Name of the watch target
             path: Directory to watch
             recursive: Watch subdirectories too
+            data_files: The directory holds the user's data files (see FileWatcher)
         """
         if target_name not in self.watchers:
             raise ValueError(f"Watch target '{target_name}' not found")
 
-        self.watchers[target_name].watch_directory(path, recursive)
+        self.watchers[target_name].watch_directory(path, recursive, data_files)
 
     def start(self):
         """Start all watchers"""
@@ -492,7 +542,7 @@ class SyncTrigger:
 
     def watch_directory(self, path: Path):
         """Add directory to watch list"""
-        self.file_watcher.watch_directory(path)
+        self.file_watcher.watch_directory(path, data_files=True)
 
     def start(self):
         """Start watching for file changes"""

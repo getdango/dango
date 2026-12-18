@@ -4,6 +4,7 @@ Project management commands (init, rename, info).
 """
 
 import click
+from rich.markup import escape
 
 from dango.cli import console
 
@@ -11,7 +12,12 @@ from dango.cli import console
 @click.command()
 @click.argument("project_name", required=False, default=".")
 @click.option("--skip-wizard", is_flag=True, help="Skip interactive wizard, create blank project")
-@click.option("--force", is_flag=True, help="Force initialization even if project exists")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Reinitialize an existing project. Keeps project.yml, sources.yml and monitors.yml; "
+    "copies the files it replaces to .dango/backups/.",
+)
 @click.pass_context
 def init(ctx: click.Context, project_name: str, skip_wizard: bool, force: bool) -> None:
     """
@@ -36,7 +42,7 @@ def init(ctx: click.Context, project_name: str, skip_wizard: bool, force: bool) 
     try:
         init_project(project_dir, skip_wizard=skip_wizard, force=force)
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -81,7 +87,7 @@ def rename(ctx: click.Context, new_name: str) -> None:
         project_root = require_project_context(ctx)
 
         # Validate new name
-        if not re.match(r"^[a-z0-9\-]+$", new_name):
+        if not re.fullmatch(r"[a-z0-9\-]+", new_name):
             console.print("[red]Error:[/red] Invalid project name")
             console.print("Project names must contain only lowercase letters, numbers, and hyphens")
             console.print("Example: my-analytics, client-reports, team-metrics")
@@ -122,8 +128,10 @@ def rename(ctx: click.Context, new_name: str) -> None:
 
         # Step 1: Update config.yml
         console.print("[cyan]1/6[/cyan] Updating project configuration...")
-        config.project.name = new_name
-        config_loader.save_config(config)
+        with config_loader.config_lock():  # a fresh read, so other changes are kept
+            config = config_loader.load_config()
+            config.project.name = new_name
+            config_loader.save_config(config)
         console.print("[green]✓[/green] Updated .dango/project.yml")
 
         # Step 2: Update routing.json
@@ -210,8 +218,10 @@ def rename(ctx: click.Context, new_name: str) -> None:
             console.print("[dim]Start the project to use the new URL:[/dim]")
             console.print("[dim]  dango start[/dim]")
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -296,8 +306,10 @@ def info(ctx: click.Context) -> None:
             )
             console.print()
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

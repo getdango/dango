@@ -4,20 +4,21 @@ UI page endpoints and API documentation.
 """
 
 import hashlib
-from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.templating import Jinja2Templates
 from jinja2 import TemplateNotFound
+from pydantic import ValidationError
 from starlette.responses import RedirectResponse
 
 import dango
 from dango.auth.audit import AuditEvent, log_auth_event
 from dango.auth.models import User
 from dango.auth.permissions import require_permission
+from dango.web.models import InviteInfoResponse, InviteTokenRequest
 
 router = APIRouter(tags=["ui"])
 
@@ -352,32 +353,62 @@ async def setup_page(request: Request) -> HTMLResponse:
     )
 
 
+@router.get("/invite/")
+async def invite_fragment_page(request: Request) -> HTMLResponse:
+    """Render the invite page for a link that carries its token after ``#``.
+
+    The browser never sends the fragment, so the token is not in this request (nor in any access
+    log). The page reads it and checks it with ``POST /api/auth/invite-info``.
+    """
+    return _invite_page(request, token=None, email=None, error=None)
+
+
 @router.get("/invite/{token}")
 async def invite_page(token: str, request: Request) -> HTMLResponse:
-    """Render the invite acceptance page."""
+    """Render the invite acceptance page for an older ``/invite/<token>`` link."""
     from dango.auth.admin import get_auth_db_path
-    from dango.auth.database import get_user_by_invite_token_hash
-    from dango.auth.security import hash_token
+    from dango.auth.invites import INVALID_INVITE, pending_invite_user
 
     error: str | None = None
     email: str | None = None
 
     try:
         project_root: Path = request.app.state.project_root
-        db_path = get_auth_db_path(project_root)
-        token_hash = hash_token(token)
-        user = get_user_by_invite_token_hash(db_path, token_hash)
-
-        invalid_msg = "This invite link is invalid or has expired."
+        user = pending_invite_user(get_auth_db_path(project_root), token)
         if user is None:
-            error = invalid_msg
-        elif user.invite_expires_at is None or user.invite_expires_at <= datetime.now(timezone.utc):
-            error = invalid_msg
+            error = INVALID_INVITE
         else:
             email = user.email
     except Exception:
         error = "Unable to process invite. Please try again later."
 
+    return _invite_page(request, token=token, email=email, error=error)
+
+
+@router.post("/api/auth/invite-info", response_model=InviteInfoResponse)
+async def invite_info(request: Request) -> JSONResponse:
+    """The email of a valid, unexpired invite token posted by the invite page; 400 otherwise.
+
+    New invite links carry the token after ``#`` (``/invite/#<token>``): the browser does not send
+    that part, so the page posts it here and the token never appears in a URL or an access log.
+    Pre-login route (public in the auth middleware).
+    """
+    from dango.auth.admin import get_auth_db_path
+    from dango.auth.invites import INVALID_INVITE, pending_invite_user
+
+    try:
+        data = InviteTokenRequest(**(await request.json()))
+    except (ValueError, ValidationError, TypeError):
+        return JSONResponse(status_code=400, content={"message": "Invalid request body"})
+    user = pending_invite_user(get_auth_db_path(request.app.state.project_root), data.token)
+    if user is None:
+        return JSONResponse(status_code=400, content={"message": INVALID_INVITE})
+    return JSONResponse(content=InviteInfoResponse(email=user.email).model_dump())
+
+
+def _invite_page(
+    request: Request, *, token: str | None, email: str | None, error: str | None
+) -> HTMLResponse:
     return _render_template(
         request,
         "invite.html",

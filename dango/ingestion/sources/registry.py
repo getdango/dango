@@ -83,6 +83,24 @@ SOURCE_REGISTRY: dict[str, dict[str, Any]] = {
                 "default": None,
                 "help": "How do you regenerate/update this CSV? (e.g., 'Run python generate_orders.py' or 'Export from Salesforce > Reports')",
             },
+            {
+                "name": "date_format",
+                "type": "string",
+                "prompt": "Date format",
+                "default": None,
+                "validator": "date_format",
+                "prompt_in_wizard": False,  # the wizard asks when it finds ambiguous dates
+                "help": "How dates like 03/04/2026 are written, as a strptime layout: '%d/%m/%Y' (day first), '%m/%d/%Y' (month first), '%d/%m/%y' (two-digit year). Set it when dates are ambiguous (day and month both 12 or below, two-digit years, or files that disagree); values that do not match fail that file. Unset: DuckDB guesses per file and Dango warns about ambiguous dates",
+            },
+            {
+                "name": "timestamp_format",
+                "type": "string",
+                "prompt": "Date-and-time format",
+                "default": None,
+                "validator": "timestamp_format",
+                "prompt_in_wizard": False,
+                "help": "How date-and-time values are written, as a strptime layout, e.g. '%d/%m/%Y %H:%M:%S' or '%m/%d/%Y %I:%M %p'. Set it when the date part is ambiguous; values that do not match fail that file. Unset: DuckDB guesses per file and Dango warns about ambiguous dates",
+            },
         ],
         "setup_guide": [
             "1. Place your CSV files in a directory",
@@ -130,6 +148,24 @@ SOURCE_REGISTRY: dict[str, dict[str, Any]] = {
                 "prompt": "Notes on how to refresh this data",
                 "default": None,
                 "help": "How do you regenerate/update this data? (e.g., 'Run python generate_orders.py' or 'Export from app')",
+            },
+            {
+                "name": "date_format",
+                "type": "string",
+                "prompt": "Date format",
+                "default": None,
+                "validator": "date_format",
+                "prompt_in_wizard": False,  # the wizard asks when it finds ambiguous dates
+                "help": "How dates like 03/04/2026 are written, as a strptime layout: '%d/%m/%Y' (day first), '%m/%d/%Y' (month first), '%d/%m/%y' (two-digit year). Set it when dates are ambiguous (day and month both 12 or below, two-digit years, or files that disagree); values that do not match fail that file. Unset: DuckDB guesses per file and Dango warns about ambiguous dates",
+            },
+            {
+                "name": "timestamp_format",
+                "type": "string",
+                "prompt": "Date-and-time format",
+                "default": None,
+                "validator": "timestamp_format",
+                "prompt_in_wizard": False,
+                "help": "How date-and-time values are written, as a strptime layout, e.g. '%d/%m/%Y %H:%M:%S' or '%m/%d/%Y %I:%M %p'. Set it when the date part is ambiguous; values that do not match fail that file. Unset: DuckDB guesses per file and Dango warns about ambiguous dates",
             },
         ],
         "setup_guide": [
@@ -654,7 +690,8 @@ SOURCE_REGISTRY: dict[str, dict[str, Any]] = {
             "4. Get GA4 Property ID from Admin > Property Settings",
             "5. Default queries load 6 tables: traffic, pages, landing_pages, geo, events, conversions",
             "6. Edit .dlt/config.toml to customize dimensions/metrics",
-            "7. WARNING: Changing dimensions after first sync requires 'dango sync --full-refresh'",
+            "7. WARNING: Changing dimensions after first sync requires 'dango sync --full-refresh'. "
+            "Rows the source can no longer return are lost.",
         ],
         "docs_url": "https://dlthub.com/docs/dlt-ecosystem/verified-sources/google_analytics",
         "cost_warning": "Subject to Google API quota limits. Data is aggregated (not event-level).",

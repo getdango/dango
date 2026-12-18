@@ -117,7 +117,8 @@ dango/                          # Python package source
 │   ├── helpers/                # CLI helper subpackage (TASK-006)
 │   │   ├── __init__.py         # Package marker
 │   │   ├── port_manager.py     # Port checking utilities
-│   │   └── process_manager.py  # FastAPI server process management
+│   │   ├── process_manager.py  # FastAPI server process management
+│   │   └── start_guard.py      # What a failed `dango start` says and undoes
 │   ├── utils.py                # CLI display helpers + project context
 │   ├── db_helpers.py           # Database inspection helpers
 │   ├── env_helpers.py          # Environment setup helpers
@@ -176,7 +177,7 @@ dango/                          # Python package source
 │   │   ├── auth.py             # Login/logout, OAuth, invite, API keys
 │   │   ├── auth_2fa.py         # TOTP 2FA endpoints
 │   │   ├── users.py            # Admin user CRUD
-│   │   ├── health.py           # /api/status, /api/watcher/status, /api/health/platform
+│   │   ├── health.py           # /api/health, /api/status, /api/watcher/status, /api/health/platform
 │   │   ├── config.py           # /api/config, /api/metabase-config
 │   │   ├── sources.py          # /api/sources, /api/sources/{name}/details
 │   │   ├── sync.py             # /api/sources/{name}/sync + run_sync_task()
@@ -336,6 +337,17 @@ Imports flow downward only. Same-level imports are allowed if non-circular. See 
 
 DuckDB allows only one writer process at a time. All write operations are serialized through `DbtLock` in `utils/dbt_lock.py` (file-based lock at `.dango/state/dbt.lock`). Concurrent reads during writes are allowed. See `ARCHITECTURE.md` §5.
 
+### Live-Data Safety Rule
+
+Never change live data until its replacement is ready. Build the new copy beside the old one, check it, then swap. A failure or kill at any step must leave the old data intact and either finish the swap or refuse the next sync with a documented recovery.
+
+Before marking such a change ready:
+
+- Kill or interrupt the code at every step of the new write sequence and show rows exact afterwards.
+- Try odd or hostile values for every file the code reads back (garbage, huge, symlink, unreadable, older format, hand-made) so the user is never trapped.
+- Run the shared-state cases (two sources sharing a pipeline_name or dataset, upgrade from 1.0.14, restore, undo, catch-up, staged refresh).
+- Make every user-facing sentence true in both the local and the server (`DLT_DATA_DIR`) layout.
+
 ### Monolithic Files
 
 These files exceed 500 lines (counts are approximate; `scripts/doc_counts.py` prints current values, and a test fails if one drifts more than 10%). One has planned refactoring; the rest are exempt (stable MVP code).
@@ -343,47 +355,47 @@ Full exemption registry: [`docs/file-exemptions.yml`](docs/file-exemptions.yml)
 
 | File | Lines (approx.) | Refactoring Task |
 |------|-----------------|-----------------|
-| `ingestion/dlt_runner.py` | 3931 | — (exempt, too risky) |
+| `ingestion/dlt_runner.py` | 5566 | — (exempt, too risky) |
 | `ingestion/sources/registry.py` | 2785 | — (metadata-only) |
 | `cli/source_wizard.py` | 2421 | — |
 | `visualization/metabase.py` | 2152 | — |
 | `cli/init.py` | 1705 | — |
 | `visualization/dashboard_manager.py` | 1279 | — |
-| `cli/commands/platform.py` | 1391 | — (extracted from main.py by TASK-005) |
+| `cli/commands/platform.py` | 1551 | — (extracted from main.py by TASK-005) |
 | `web/routes/auth.py` | 887 | — (split evaluated in DOC-025: exempt, security-critical) |
 | `cli/commands/oauth.py` | 940 | — (renamed from auth.py by TASK-093) |
 | `web/app.py` | 580 | — (background Metabase sync in v1.0.1) |
 | `web/helpers.py` | 1153 | — (extracted from app.py by TASK-085) |
-| `ingestion/csv_loader.py` | 1282 | — |
+| `ingestion/csv_loader.py` | 2338 | — |
 | `platform/sync_process.py` | 682 | — (subprocess launch + crash handling) |
 | `platform/scheduling/jobs.py` | 1654 | — (module-level job functions) |
 | `utils/db_health.py` | 654 | — (R5-N5: unified orphan detection from cli/db_helpers.py) |
 | `utils/post_sync.py` | 864 | — (post-sync hooks + sync notification) |
-| `config/schedules.py` | 699 | — (R2-D13b: trigger comparison in reload) |
+| `config/schedules.py` | 707 | — (R2-D13b: trigger comparison in reload) |
 | `web/routes/schedules.py` | 721 | — (schedule read-only, history, trigger, notifications) |
 | `web/routes/notebooks.py` | 702 | — (notebook management API + heartbeat lock expiry + WS notify) |
-| `web/routes/upload.py` | 778 | — (extracted from app.py by TASK-085) |
+| `web/routes/upload.py` | 874 | — (extracted from app.py by TASK-085) |
 | `oauth/providers.py` | 762 | — |
 | `platform/cloud/ssh.py` | 910 | — (SSH key mgmt, TOFU, exec/SFTP) |
-| `cli/commands/source.py` | 1139 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |
-| `cli/commands/remote.py` | 760 | — (remote group + push/rollback/firewall/domain) |
-| `cli/commands/remote_mgmt.py` | 645 | — (remote status/logs/ssh/query + deployment history) |
-| `platform/cloud/deployer.py` | 761 | — (push deploy workflow + deploy lock + journal) |
-| `cli/validate.py` | 1048 | — |
-| `config/models.py` | 662 | — (Pydantic config models) |
-| `cli/commands/deploy.py` | 979 | — (deploy group with DO + BYOS routing, destroy command) |
+| `cli/commands/source.py` | 1271 | — (extracted from main.py by TASK-005; 1.0.8-Q7 added `inspect-state`) |
+| `cli/commands/remote.py` | 777 | — (remote group + push/rollback/firewall/domain) |
+| `cli/commands/remote_mgmt.py` | 695 | — (remote status/logs/ssh/query + deployment history) |
+| `platform/cloud/deployer.py` | 911 | — (push deploy workflow + deploy lock + journal) |
+| `cli/validate.py` | 1182 | — |
+| `config/models.py` | 767 | — (Pydantic config models) |
+| `cli/commands/deploy.py` | 1073 | — (deploy group with DO + BYOS routing, destroy command) |
 | `cli/commands/deploy_wizard.py` | 1322 | — (interactive deploy wizard + BYOS) |
-| `transformation/generator.py` | 781 | — |
+| `transformation/generator.py` | 849 | — |
 | `web/routes/catalog.py` | 564 | — (data catalog: columns, profiling, lineage, impact, models, search, raw table discovery, per-source stats) |
 | `web/templates/catalog.html` | 1133 | — (Alpine.js data catalog page) |
 | `cli/commands/deploy_provision.py` | 1295 | — (provisioning orchestration + BYOS) |
 | `platform/cloud/digitalocean.py` | 655 | — (DO REST API v2 client) |
 | `platform/cloud/server_setup.py` | 847 | — (server setup + install source detection) |
 | `cli/commands/auth.py` | 920 | — (13 auth subcommands) |
-| `auth/database.py` | 531 | — (SQLite CRUD) |
+| `auth/database.py` | 593 | — (SQLite CRUD) |
 | `web/routes/users.py` | 535 | — (admin user CRUD + invite) |
 | `platform/local/watcher.py` | 524 | — |
-| `cli/commands/schedule.py` | 1162 | — (schedule wizard + time customization) |
+| `cli/commands/schedule.py` | 1166 | — (schedule wizard + time customization) |
 | `cli/model_wizard.py` | 510 | — |
 | `cli/commands/remote_backup.py` | 805 | — (R2-D10: --from-local flag) |
 | `platform/cloud/scheduled_backup.py` | 1384 | — (server-side scheduled backup) |
@@ -442,6 +454,8 @@ ruff format --check dango/
 mypy dango/
 ```
 
+**Local test limits** (`tests/local_limits.py`; none apply when `CI` is set): pytest-xdist is capped at 3 workers; more than 3000 selected tests are refused unless `DANGO_FULL_TESTS=1` (run the related test files, or the whole suite in CI with `gh workflow run CI --ref <branch>`); only one run of more than 500 tests per machine at a time; `tmp_path` directories are kept only for failed tests of the last run.
+
 ### Git Workflow
 
 **Integration branch:** during a release cycle, feature branches are created off that cycle's integration branch (e.g. `v1.0.13`) and PRs target it, NOT `main`. Your session prompt or task file names the exact base branch — follow it, not the general pattern below.
@@ -470,6 +484,15 @@ gh api repos/getdango/dango/pulls/NUMBER/update-branch -X PUT
 gh api repos/getdango/dango/git/refs/heads/feat/<task-name> -X DELETE
 ```
 
+### CI test tiers
+
+Tests are cheap on pull requests and complete in the merge queue (rule at the top of `.github/workflows/ci.yml`, enforced by `tests/unit/test_ci_sharding.py`):
+
+- **Pull request:** sharded tests run for Python 3.12 only. `Test (Python 3.11)` and `Test (Python 3.13)` still report, as a job that passes with the note "runs in the merge queue". `Test (Windows, Python 3.12)` (3 shards) runs on every non-draft PR, so Windows bugs surface before the queue; the queue only has to catch combination failures. Draft PRs skip every job and run them on `ready_for_review`.
+- **Merge queue (`merge_group`):** the full matrix: Python 3.11, 3.12, 3.13 sharded, plus Windows always.
+- **Push to an integration branch:** tests do not rerun; the merge queue already tested that commit. Nightly schedule runs are unchanged.
+- **Run the full matrix on demand** (e.g. before queueing a risky change): `gh workflow run ci.yml --ref <your-branch>` (or Actions > CI > Run workflow); `workflow_dispatch` runs the same full matrix as the merge queue.
+
 ### Pre-commit hooks
 
 Pre-commit hooks run automatically on `git commit`. The local hooks (`language: system`) use whatever `python3` is in your PATH.
@@ -485,3 +508,5 @@ which python3  # should point to venv/bin/python3, not /usr/bin/python3
 ```
 
 Hooks that run on every commit: trailing-whitespace, end-of-file-fixer, check-yaml, check-added-large-files, ruff, ruff-format, file-size-check, file-header-check, docstring-check, claude-md-staleness. Mypy runs only on manual invocation (`pre-commit run mypy --hook-stage manual`).
+
+**Before pushing:** run `python3 scripts/prepush.py` (from the worktree, venv active; `--base REF`, default `origin/v1.0.15`). It runs ruff, mypy, the file-size/header/docstring/CLAUDE.md checks, the bandit baseline (if installed) and the related unit tests (`-n 3`, isolated HOME, null keyring), stopping at the first failure. It prints a reminder when a change is Windows-sensitive; wait for the Windows CI run before marking such a PR ready.

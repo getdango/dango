@@ -61,7 +61,10 @@ def _assert_no_root_project_tool(command: str) -> None:
 class TestResetMetabase:
     def _run(self, tmp_path: Path) -> list[str]:
         ssh = MagicMock()
-        ssh.exec_command.side_effect = lambda c, *a, **k: _ok("a" * 32 if "print(" in c else "ok")
+        gone = CommandResult(stdout="", stderr="no such volume", exit_code=1)
+        ssh.exec_command.side_effect = lambda c, *a, **k: (
+            gone if "docker volume inspect" in c else _ok("a" * 32 if "print(" in c else "ok")
+        )
         p1, p2 = _patch_cloud(ssh, tmp_path)
         with (
             p1,
@@ -174,7 +177,8 @@ class TestRemoteSync:
         self, tmp_path: Path, flags: list[str]
     ) -> None:
         cmd = self._cmds(tmp_path, *flags)[0]
-        assert "runuser -u dango -- env DANGO_CLOUD_MODE=true " in cmd
+        # the server limit (coreutils timeout) runs as the service user, right before the sync
+        assert "runuser -u dango -- timeout --kill-after=60 3600 env DANGO_CLOUD_MODE=true " in cmd
         assert f" {_ISOLATED_PY} -m dango.platform.scheduling.sync_trigger " in cmd
         assert "sudo" not in cmd
         assert f"cd {_PROJECT}" not in cmd

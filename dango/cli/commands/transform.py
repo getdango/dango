@@ -6,8 +6,11 @@ dbt transformation commands (run, docs, generate).
 from typing import Any
 
 import click
+from rich.markup import escape
 
 from dango.cli import console
+from dango.utils.dbt_log_lock import lock_message_since, log_size
+from dango.utils.docker_hints import note_metabase_skipped
 
 
 @click.command(
@@ -33,11 +36,15 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
     See 'dbt build --help' for all available options.
     """
     import subprocess
+    import time
 
     from dango.transformation import _dbt_telemetry_env, _get_dbt_executable
-    from dango.transformation.build_finalize import finalize_dbt_build
+    from dango.transformation.build_finalize import finalize_dbt_build, summarize_run_results
+    from dango.transformation.build_outcome import stop_signal
     from dango.utils import DbtLock, DbtLockError
+    from dango.utils.inferred_tests import failures_are_only_staging_not_null
 
+    from ..scaffold import enforce_scaffold
     from ..utils import require_project_context
 
     lock = None
@@ -49,6 +56,8 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
             console.print("[red]Error:[/red] dbt directory not found")
             console.print(f"[dim]Expected: {dbt_dir}[/dim]")
             raise click.Abort()
+
+        enforce_scaffold(project_root, "run")
 
         # Build dbt command
         cmd = [
@@ -74,7 +83,7 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
             )
             lock.acquire()
         except DbtLockError as e:
-            console.print(f"[red]Error:[/red] {str(e)}")
+            console.print(f"[red]Error:[/red] {escape(str(e))}")
             raise click.Abort() from e
 
         console.print(f"[dim]Running: {' '.join(cmd)}[/dim]\n")
@@ -88,6 +97,8 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
         _metabase_was_stopped = stop_metabase_for_writes(project_root)
         try:
             # Run dbt command from dbt directory for correct path resolution
+            log_offset = log_size(dbt_dir)
+            build_started = time.time()
             result = subprocess.run(cmd, cwd=str(dbt_dir), env=_dbt_telemetry_env())
         finally:
             if _metabase_was_stopped:
@@ -111,7 +122,42 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
 
         if not build_ok:
             console.print(f"\n[red]dbt build failed with exit code {result.returncode}[/red]")
+            if (stopped_by := stop_signal(result.returncode)) is not None:
+                console.print(
+                    f"[yellow]dbt was stopped by the system (signal {stopped_by}), often because "
+                    "the computer ran out of memory. This does not point to a problem in your "
+                    "models. Close other programs to free memory, then run dango run again."
+                    "[/yellow]"
+                )
+            if busy := lock_message_since(dbt_dir, log_offset):
+                console.print(f"[yellow]{escape(busy)}[/yellow]")
+            failed = (summarize_run_results(project_root, since=build_started) or {}).get(
+                "failed", []
+            )
+            if failures_are_only_staging_not_null(project_root, failed):
+                console.print(
+                    "\nThese checks may have been generated from a sample of your data. To make "
+                    "them warnings instead, add `config: {severity: warn}` to each one in "
+                    "dbt/models/staging/stg_<source>.yml, or delete the check.",
+                    highlight=False,
+                )
             raise click.Abort()
+
+        warned = [
+            n["name"]
+            for n in (summarize_run_results(project_root, since=build_started) or {}).get(
+                "nodes", []
+            )
+            if n["resource_type"] == "test" and n["status"].lower() == "warn"
+        ]
+        if warned:
+            console.print(
+                f"\n[yellow]Note:[/yellow] the build succeeded. {len(warned)} data check(s) "
+                "raised a warning (warnings do not stop the run): "
+                f"{escape(', '.join(warned))}. Checks Dango generated from a sample of your "
+                "data are warn-only; they are in dbt/models/staging/.",
+                highlight=False,
+            )
 
         # Metabase is restarted after the dbt write phase, so it's available
         # for refresh on both local and cloud.
@@ -120,14 +166,18 @@ def run(ctx: click.Context, dbt_args: tuple[str, ...]) -> None:
             console.print("[green]✓ Metabase connection refreshed[/green]")
             if post["metabase_schema_synced"]:
                 console.print("[green]✓ Metabase schema synced[/green]")
+        elif post.get("metabase_docker_unavailable"):
+            note_metabase_skipped(console)
         else:
             console.print("[dim]ℹ Metabase not running (will sync when started)[/dim]")
 
     except KeyboardInterrupt:
         console.print("\n[yellow]Cancelled[/yellow]")
         raise click.Abort() from None
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -160,6 +210,7 @@ def docs(ctx: click.Context) -> None:
 
     from dango.config import ConfigLoader
     from dango.transformation import _dbt_telemetry_env, _get_dbt_executable
+    from dango.transformation.dbt_profile import ensure_profiles_quietly
 
     from ..utils import require_project_context
 
@@ -171,6 +222,7 @@ def docs(ctx: click.Context) -> None:
             console.print("[red]Error:[/red] dbt directory not found")
             console.print(f"[dim]Expected: {dbt_dir}[/dim]")
             raise click.Abort()
+        ensure_profiles_quietly(project_root)  # a git clone has none (Dango's .gitignore)
 
         console.print("[dim]Generating dbt documentation...[/dim]\n")
 
@@ -186,12 +238,15 @@ def docs(ctx: click.Context) -> None:
         ]
 
         # Run dbt command from dbt directory for correct path resolution
+        log_offset = log_size(dbt_dir)
         result = subprocess.run(cmd, cwd=str(dbt_dir), env=_dbt_telemetry_env())
 
         if result.returncode != 0:
             console.print(
                 f"\n[red]dbt docs generate failed with exit code {result.returncode}[/red]"
             )
+            if busy := lock_message_since(dbt_dir, log_offset):
+                console.print(f"[yellow]{escape(busy)}[/yellow]")
             raise click.Abort()
 
         console.print()
@@ -223,8 +278,10 @@ def docs(ctx: click.Context) -> None:
     except KeyboardInterrupt:
         console.print("\n[yellow]Cancelled[/yellow]")
         raise click.Abort() from None
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():
@@ -267,6 +324,7 @@ def generate(ctx: click.Context, models: bool, generate_all: bool, force: bool) 
 
     from dango.config import get_config
     from dango.transformation.generator import DbtModelGenerator
+    from dango.transformation.sources_file import report_source_notices
 
     from ..utils import require_project_context
 
@@ -339,10 +397,17 @@ def generate(ctx: click.Context, models: bool, generate_all: bool, force: bool) 
                 console.print(f"  • {item['source']}: {item['reason']}")
             console.print()
 
+        # A generation error is printed once, in the Errors list below
+        report_source_notices(
+            console,
+            project_root,
+            [n for n in summary.get("source_notices", []) if "error" not in n],
+        )
+
         if summary["errors"]:
             console.print("[red]❌ Errors:[/red]\n")
             for item in summary["errors"]:
-                console.print(f"  • {item['source']}: {item['error']}")
+                console.print(f"  • {item['source']}: {escape(str(item['error']))}")
             console.print()
 
         # Summary
@@ -360,8 +425,10 @@ def generate(ctx: click.Context, models: bool, generate_all: bool, force: bool) 
             console.print("  3. Run: [bold]dbt test[/bold]")
             console.print("  4. View docs: [bold]dbt docs generate && dbt docs serve[/bold]")
 
+    except click.Abort:
+        raise
     except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         from dango.exceptions import is_debug_mode
 
         if is_debug_mode():

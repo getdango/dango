@@ -1,7 +1,8 @@
 """dango/platform/scheduling/resilience.py
 
 Resilience features for scheduled jobs: retry with configurable backoff,
-execution timeout with thread-based kill, and cancellation flags.
+execution timeout with thread-based kill (dbt and script jobs; a scheduled sync
+enforces its own limit, see ``platform/sync_deadline.py``), and cancellation flags.
 """
 
 from __future__ import annotations
@@ -112,6 +113,7 @@ def run_with_resilience(
     scheduler_service: SchedulerService,
     job_id: str,
     resilience: ResilienceConfig | None = None,
+    inject_timeout: bool = True,
     **kwargs: Any,
 ) -> Any:
     """Execute a job function with retry, timeout, and cancellation.
@@ -128,6 +130,9 @@ def run_with_resilience(
             flag management and callbacks).
         job_id: The APScheduler job ID.
         resilience: Per-schedule resilience config. Uses defaults if None.
+        inject_timeout: False for a job that enforces its own time limit (scheduled syncs:
+            the job stops its sync subprocess at the deadline). Nothing is then injected into
+            the job's thread; retry and cancellation are unchanged.
         **kwargs: Keyword arguments forwarded to *func*.
 
     Returns:
@@ -159,6 +164,8 @@ def run_with_resilience(
                 )
 
             try:
+                if not inject_timeout:
+                    return func(*args, **kwargs)
                 return _execute_with_timeout(func, args, kwargs, timeout_seconds, cancel_flag)
             except JobTimeoutError as exc:
                 exc.user_message = format_structured_error(

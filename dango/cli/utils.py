@@ -4,10 +4,13 @@ CLI display helpers and project context utilities.
 """
 
 import subprocess
+import sys
 from pathlib import Path
+from typing import TextIO
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from dango.config import ProjectNotFoundError
@@ -44,6 +47,45 @@ def check_v01x_project() -> None:
         raise click.Abort()
 
 
+def stdin_is_interactive() -> bool:
+    """True when a person can answer a prompt: stdin is open and is a terminal.
+
+    Used for a destructive confirmation that has a ``--yes`` flag, where waiting on a pipe or a
+    closed stream would hang a script. It is not a general "no prompts" check: ``click.prompt``
+    reads piped answers and raises on EOF, and other prompts rely on that.
+    """
+    stream = sys.stdin
+    try:
+        if stream is None or stream.closed or not stream.isatty():
+            return False
+    except (ValueError, OSError, AttributeError):
+        return False
+    # Windows also calls the NUL device a terminal (``stdin=DEVNULL``, ``< NUL``)
+    return sys.platform != "win32" or _is_windows_console(stream)
+
+
+def _is_windows_console(stream: TextIO) -> bool:
+    """Windows: False when the stream's handle is not a console (the NUL device, for one).
+
+    A stream without a file descriptor (an IDE's input window) is taken at its ``isatty()``.
+    """
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    import msvcrt
+
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, OSError):
+        return True
+    try:
+        handle = msvcrt.get_osfhandle(fd)
+    except OSError:
+        return False
+    mode = ctypes.c_ulong()
+    return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+
+
 def require_project_context(ctx: click.Context) -> Path:
     """
     Ensure command is run in a Dango project.
@@ -60,8 +102,19 @@ def require_project_context(ctx: click.Context) -> Path:
     try:
         return find_project_root()
     except ProjectNotFoundError as e:
-        console.print(f"[red]Error:[/red] {e}")
+        console.print(f"[red]Error:[/red] {escape(str(e))}")
         raise click.Abort() from e
+
+
+def require_push_platform() -> None:
+    """Exit with a plain message, before any resource is made, where deploy and push cannot run."""
+    from dango.exceptions import CloudProvisioningError
+    from dango.platform.cloud.rsync_transport import require_push_supported
+
+    try:
+        require_push_supported()
+    except CloudProvisioningError as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def print_error(message: str) -> None:
@@ -100,8 +153,8 @@ def safe_confirm(
     Uses ``click.prompt`` under the hood so the prompt is explicit and
     unambiguous in non-interactive / CI environments.
 
-    When stdin is not a TTY the *default* value is returned without
-    prompting (prevents hangs in non-interactive contexts).
+    The prompt is always shown. When no input can be read (stdin closed or at end of
+    file, as in CI) the *default* value is returned, so a non-interactive run never hangs.
 
     Args:
         text: The confirmation question to display.
@@ -169,6 +222,8 @@ def get_git_branch(project_root: Path | None = None) -> str | None:
             text=True,
             cwd=cwd,
             timeout=2,
+            encoding="utf-8",
+            errors="replace",
         )
         if result.returncode == 0:
             return result.stdout.strip()
@@ -207,7 +262,7 @@ def load_cloud_config_with_ssh(ctx: click.Context) -> tuple:
     try:
         ssh.connect(cloud_cfg.droplet_ip, username="root")
     except Exception as exc:
-        console.print(f"[red]Error:[/red] SSH connection failed: {exc}")
+        console.print(f"[red]Error:[/red] SSH connection failed: {escape(str(exc))}")
         raise SystemExit(1) from exc
 
     return cloud_cfg, ssh
@@ -238,3 +293,24 @@ def check_git_branch_warning(project_root: Path | None = None) -> None:
             )
         )
         console.print()
+
+
+def current_compose_project() -> str | None:
+    """Compose project name of the project the CLI runs in, or ``None`` outside a project."""
+    try:
+        from dango.platform.docker import get_compose_project_name
+
+        return get_compose_project_name(find_project_root())
+    except Exception:
+        return None
+
+
+def class_for_missing_dir(project_id: str | None, volumes: list[str]) -> str:
+    """Classification of a docker group whose working directory is gone.
+
+    A group that owns a ``*_metabase-data`` volume (labelled with a project id, unlabelled or
+    with labels that could not be read) may be a project that moved, so it is never safe to
+    clean; only a group with no such volume is "orphaned".
+    """
+    holds_data = project_id is not None or any(v.endswith("_metabase-data") for v in volumes)
+    return "needs_attention" if holds_data else "orphaned"

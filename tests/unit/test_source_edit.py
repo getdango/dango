@@ -53,13 +53,13 @@ class TestSourceEdit:
     def test_no_project_root(self) -> None:
         runner = CliRunner()
         result = runner.invoke(source_edit, obj={"project_root": None})
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Not in a dango project" in result.output
 
     def test_no_sources_file(self, tmp_path: pytest.TempPathFactory) -> None:
         runner = CliRunner()
         result = runner.invoke(source_edit, obj={"project_root": str(tmp_path)})
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "No sources.yml found" in result.output
 
     def test_no_editor_shows_path(self, tmp_path: pytest.TempPathFactory) -> None:
@@ -70,7 +70,9 @@ class TestSourceEdit:
         sources_file.write_text("sources:\n  - name: test\n")
 
         runner = CliRunner()
-        with patch.dict("os.environ", {"EDITOR": "", "VISUAL": ""}, clear=False):
+        # COLUMNS: keep the path on one line however long the temporary directory is.
+        env = {"EDITOR": "", "VISUAL": "", "COLUMNS": "300"}
+        with patch.dict("os.environ", env, clear=False):
             result = runner.invoke(source_edit, obj={"project_root": str(tmp_path)})
         assert result.exit_code == 0
         assert "sources.yml" in result.output
@@ -114,8 +116,8 @@ class TestSourceEdit:
         dango_dir = tmp_path / ".dango"
         dango_dir.mkdir()
         sources_file = dango_dir / "sources.yml"
-        original = "sources:\n  - name: test\n"
-        edited = "sources:\n  - name: test\n    enabled: false\n"
+        original = "sources:\n  - name: test\n    type: csv\n"
+        edited = "sources:\n  - name: test\n    type: csv\n    enabled: false\n"
         sources_file.write_text(original)
 
         runner = CliRunner()
@@ -143,7 +145,7 @@ class TestSourceEdit:
             patch.dict("os.environ", {"EDITOR": "vim"}),
         ):
             result = runner.invoke(source_edit, obj={"project_root": str(tmp_path)})
-        assert result.exit_code == 0
+        assert result.exit_code == 1
         assert "Invalid YAML" in result.output
         assert "Changes NOT saved" in result.output
         assert sources_file.read_text() == original

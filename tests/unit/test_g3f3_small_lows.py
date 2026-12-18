@@ -16,6 +16,8 @@ from click.testing import CliRunner
 from dango.exceptions import CloudError, CloudProvisioningError, CloudSSHError
 from dango.platform.cloud.ssh import CommandResult
 
+pytestmark = pytest.mark.usefixtures("rsync_available")
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize(

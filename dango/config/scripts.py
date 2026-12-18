@@ -20,6 +20,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from dango.config.exceptions import ConfigValidationError
+from dango.config.source_paths import local_separators_to_posix
 
 __all__ = [
     "check_env_name",
@@ -61,6 +62,11 @@ class ScriptConfig(BaseModel):
     timeout_seconds: int | None = None
     env: list[str] = []
     warehouse: Literal["read", "write"] = "read"
+
+    @field_validator("path")
+    @classmethod
+    def _posix_path(cls, v: str) -> str:
+        return local_separators_to_posix(v)
 
     @field_validator("env")
     @classmethod

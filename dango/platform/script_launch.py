@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from dango.platform import run_as
+from dango.utils import process_group
 
 __all__ = [
     "RunnerProc",
@@ -34,7 +35,15 @@ __all__ = [
 ]
 
 _ROLE = "script"
-_PIPES: dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+# Scripts are decoded as UTF-8 and told to write UTF-8 (``PYTHONIOENCODING`` below), so the
+# parent and the child agree whatever the locale; undecodable bytes are replaced, not fatal.
+_PIPES: dict[str, Any] = {
+    "stdout": subprocess.PIPE,
+    "stderr": subprocess.PIPE,
+    "text": True,
+    "encoding": "utf-8",
+    "errors": "replace",
+}
 
 
 class RunnerProc:
@@ -100,13 +109,7 @@ class ScriptStart:
 
 
 def _group_present(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return process_group.group_alive(pgid)
 
 
 def _unisolated_env(
@@ -142,6 +145,7 @@ def start_script(
     state = run_as.require_isolation_ready()
     if state != "on":
         env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
         env["DANGO_PROJECT_ROOT"] = str(project_root)
         if run_id is not None:
             env["DANGO_SCRIPT_RUN_ID"] = run_id
@@ -173,7 +177,11 @@ def start_script(
     )
     _report(log, launch.missing)
     proc = subprocess.Popen(
-        launch.argv, cwd=str(project_root), env=launch.env, start_new_session=True, **_PIPES
+        launch.argv,
+        cwd=str(project_root),
+        env=launch.env,
+        **process_group.detach_kwargs(),
+        **_PIPES,
     )
     return ScriptStart(RunnerProc(proc), isolated=True)
 

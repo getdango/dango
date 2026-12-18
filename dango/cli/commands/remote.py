@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import click
+from rich.markup import escape
 
 from dango.cli import console
 from dango.cli.commands import remote_report
@@ -328,10 +329,12 @@ def remote_push(
     """
     from rich.status import Status
 
+    from dango.cli.utils import require_push_platform
     from dango.exceptions import CloudError
     from dango.platform.cloud.deployer import push_deploy
     from dango.utils.git_info import check_git_guardrails, collect_git_info
 
+    require_push_platform()  # native Windows: refuse before anything is read or sent
     cloud_cfg, project_root = _require_cloud_deployment(ctx)
 
     # Git guard rails
@@ -373,7 +376,7 @@ def remote_push(
     try:
         ssh = _connect_ssh(cloud_cfg, project_root)
     except CloudError as exc:  # e.g. a changed host key: one clean line, like `remote status`
-        console.print(f"[red]Error:[/red] Failed to connect to server: {exc}")
+        console.print(f"[red]Error:[/red] Failed to connect to server: {escape(str(exc))}")
         raise SystemExit(1) from exc
 
     try:
@@ -447,8 +450,12 @@ def remote_push(
             remote_report.warning(warning)
 
     except Exception as exc:
+        from dango.platform.cloud.deployer import DeployLockHeldError
+
         remote_report.failure("Push failed", exc)
-        if not dry_run:
+        if not dry_run and not isinstance(
+            exc, DeployLockHeldError
+        ):  # a lock refusal changed nothing
             console.print(
                 "[dim]A pre-deploy backup may have been created. "
                 "Use [bold]dango remote rollback[/bold] to check and restore.[/dim]"
@@ -634,7 +641,7 @@ def _reopen_web_ports_for_certificate(cloud_cfg: Any) -> None:
         allow_all_web(client, cloud_cfg.firewall_id)
     except CloudError as exc:
         console.print(
-            f"[yellow]Warning:[/yellow] Could not check the firewall: {exc}\n"
+            f"[yellow]Warning:[/yellow] Could not check the firewall: {escape(str(exc))}\n"
             "  The certificate may fail to issue until ports 80/443 are open to all. Run "
             "[bold]dango remote firewall allow-all[/bold]"
         )

@@ -204,7 +204,8 @@ class TestRootSafety:
 
     def test_audit_source_runs_and_writes(self, tmp_path: Path) -> None:
         log_dir = tmp_path / "logs"
-        src = ri_cli.AUDIT_SOURCE.replace(ri_cli.AUDIT_LOG_DIR, str(log_dir))
+        # as_posix: the path is pasted into a Python string literal, where "\\U" is an escape
+        src = ri_cli.AUDIT_SOURCE.replace(ri_cli.AUDIT_LOG_DIR, log_dir.as_posix())
         env = {
             **os.environ,
             "PYTHON_KEYRING_BACKEND": "keyring.backends.fail.Keyring",

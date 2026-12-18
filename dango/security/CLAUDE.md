@@ -11,8 +11,9 @@ storage.
 |------|---------|----------------------|
 | `__init__.py` | Public exports | `SecureTokenStorage`, `MetabaseCredentialStore` |
 | `metabase_credentials.py` | Per-project Metabase admin-password storage outside the project tree | `MetabaseCredentialStore` |
-| `metabase_config.py` | Metabase metadata and administrator-credential access boundary | `load_metabase_metadata`, `resolve_metabase_url` (host-side URL: metadata, then configured port, then 3000; tested by `test_resolve_metabase_url.py`), `load_metabase_admin_credentials`, `write_metabase_metadata` |
+| `metabase_config.py` | Metabase metadata and administrator-credential access boundary | `load_metabase_metadata`, `resolve_metabase_url` (host-side URL: metadata, then configured port, then 3000; tested by `test_resolve_metabase_url.py`), `load_metabase_admin_credentials`, `write_metabase_metadata`, `update_metabase_metadata` (atomic one-key rewrite of an existing file; refuses any password-like key except an unchanged legacy `admin.password`) |
 | `token_storage.py` | Token encryption/decryption with OS keychain key storage | `SecureTokenStorage` |
+| `legacy_backup_artifacts.py` | Lists files in `.dango/backups` and `dango-backup-*` that Dango did not make, for the "restrict access or remove old backups" warning. Dango's own `pre-upgrade-<UTC time>` folders, `pre-restore-<time>-<id>.tar.gz` (and `.part`) archives, `init-force-<UTC time>` folders and the `ssh-keys` folder are never listed, so the warning never advises deleting them; the `comments` folder counts as Dango's | `find_legacy_backup_artifacts` |
 
 ## Common Tasks
 
@@ -34,6 +35,16 @@ storage.
 `metabase_credentials.py` uses `keyring` where available and an owner-only
 fallback outside the project directory. It must not be redirected to a
 project-local file, sync path, or backup archive.
+
+Both stores keep a keychain copy and a fallback file, and the keychain can answer
+differently between runs (allow, deny, locked). `SecureTokenStorage` therefore
+decrypts with every key it can find (keychain, then `.dlt/.encryption_key`),
+never creates a key while decrypting, and reuses an existing file key before
+generating one. `MetabaseCredentialStore.load()` reads the fallback file when
+the keychain has no entry, a keychain save removes a stale fallback copy once
+the keychain reads back the same value, and `delete()` cleans both places.
+Tests: `tests/unit/test_keychain_*_continuity.py` (scripted keyring in
+`tests/factories/scripted_keyring.py`).
 
 `metabase_config.py` is the only access boundary for project-local Metabase
 metadata and administrator credentials. It preserves a read-only legacy YAML

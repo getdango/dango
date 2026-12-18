@@ -170,8 +170,8 @@ def _compute_local_hashes(local_dir: Path, glob_pattern: str) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for fpath in local_dir.rglob(glob_pattern):
         if fpath.is_file():
-            md5_hash = hashlib.md5(fpath.read_bytes()).hexdigest()  # noqa: S324
-            rel_path = str(fpath.relative_to(local_dir))
+            md5_hash = hashlib.md5(fpath.read_bytes(), usedforsecurity=False).hexdigest()
+            rel_path = fpath.relative_to(local_dir).as_posix()  # "/", like the server's keys
             hashes[rel_path] = md5_hash
     return hashes
 

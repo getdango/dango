@@ -10,7 +10,7 @@ import json
 import os
 import re
 import subprocess
-import sys
+import sysconfig
 from pathlib import Path
 
 import duckdb
@@ -19,6 +19,7 @@ import yaml
 
 from dango.config.models import DataSource, SourceType
 from dango.transformation.generator import DbtModelGenerator, _quote_column_name
+from dango.utils.generated_file_hashes import record_current
 
 CANARY_VALUE = "CANARY_SECRET_9f3a"
 HOSTILE_NAMES = [
@@ -157,11 +158,12 @@ class TestDbtDoesNotEvaluateGeneratedText:
         staging = dbt_dir / "models" / "staging"
         staging.mkdir(parents=True)
         (dbt_dir / "dbt_project.yml").write_text(
-            "name: t\nversion: '1.0.0'\nprofile: t\nmodel-paths: [models]\n"
+            "name: t\nversion: '1.0.0'\nprofile: t\nmodel-paths: [models]\n", encoding="utf-8"
         )
         (dbt_dir / "profiles.yml").write_text(
             "t:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n"
-            f"      path: {tmp_path / 'w.duckdb'}\n"
+            f"      path: {tmp_path / 'w.duckdb'}\n",
+            encoding="utf-8",
         )
         hostile = "{{ env_var('CANARY') }}"
         gen = DbtModelGenerator(tmp_path)
@@ -179,7 +181,8 @@ class TestDbtDoesNotEvaluateGeneratedText:
                         ],
                     }
                 ],
-            )
+            ),
+            encoding="utf-8",
         )
         (staging / "stg_payments.yml").write_text(
             gen.generate_staging_schema_yml(
@@ -191,7 +194,8 @@ class TestDbtDoesNotEvaluateGeneratedText:
                         "columns": [{"name": hostile, "tests": []}],
                     }
                 ],
-            )
+            ),
+            encoding="utf-8",
         )
         (staging / "stg_payments__t.sql").write_text(
             gen.generate_staging_model(
@@ -199,7 +203,8 @@ class TestDbtDoesNotEvaluateGeneratedText:
                 hostile,
                 schema_name="raw_payments",
                 staging_columns=[{"name": hostile, "type": "VARCHAR"}],
-            )
+            ),
+            encoding="utf-8",
         )
 
         env = dict(os.environ)
@@ -208,7 +213,7 @@ class TestDbtDoesNotEvaluateGeneratedText:
             HOME=str(tmp_path / "home"),
             DBT_SEND_ANONYMOUS_USAGE_STATS="False",
         )
-        dbt = Path(sys.executable).parent / "dbt"
+        dbt = Path(sysconfig.get_path("scripts")) / "dbt"
         result = subprocess.run(
             [str(dbt), "parse", "--project-dir", str(dbt_dir), "--profiles-dir", str(dbt_dir)],
             capture_output=True,
@@ -218,7 +223,7 @@ class TestDbtDoesNotEvaluateGeneratedText:
             stdin=subprocess.DEVNULL,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        manifest_text = (dbt_dir / "target" / "manifest.json").read_text()
+        manifest_text = (dbt_dir / "target" / "manifest.json").read_text(encoding="utf-8")
         assert CANARY_VALUE not in manifest_text
         manifest = json.loads(manifest_text)
         source_names = {s["name"] for s in manifest["sources"].values()}
@@ -302,6 +307,7 @@ class TestPostSyncEnrichmentWithDelimiters:
                 }
             )
         )
+        record_current(tmp_path, staging_dir / "stg_shop.yml")
         mock_conn = MagicMock()
         mock_conn.execute.return_value.fetchall.return_value = [(hostile,)]
         mock_conn.__enter__ = MagicMock(return_value=mock_conn)
@@ -309,4 +315,6 @@ class TestPostSyncEnrichmentWithDelimiters:
         with patch("dango.utils.post_sync.connect", return_value=mock_conn):
             _enrich_staging_tests(tmp_path, ["shop"])
         data = yaml.safe_load((staging_dir / "stg_shop.yml").read_text())
-        assert data["models"][0]["columns"][0]["tests"] == ["not_null"]
+        assert data["models"][0]["columns"][0]["tests"] == [
+            {"not_null": {"config": {"severity": "warn"}}}
+        ]

@@ -3,7 +3,6 @@
 Non-interactive source setup: schema, parameter validation, and persistence shared by the wizard and MCP.
 """
 
-import os
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -12,7 +11,10 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from dango.config.comment_backup import CommentCopyError
+from dango.config.transaction import config_transaction, write_config_text
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
+from dango.ingestion.sources.setup_default_config import write_default_config
 from dango.ingestion.sources.setup_hosts import destination_host
 from dango.ingestion.sources.setup_schema import (
     MCP_UNSUPPORTED_SOURCE_TYPES,
@@ -30,6 +32,10 @@ from dango.ingestion.sources.setup_schema import (
     require_agent_setup_supported,
 )
 from dango.logging import get_logger
+from dango.utils.atomic_files import write_text_atomic
+from dango.utils.paths import is_inside
+from dango.utils.project_env import EnvFileError
+from dango.utils.project_env import env_has as _dotenv_has
 
 logger = get_logger(__name__)
 
@@ -107,60 +113,14 @@ def build_source_config(
     return config
 
 
-def write_default_config(
-    project_root: Path,
-    source_type: str,
-    *,
-    confirm_overwrite: Callable[[str], bool] | None = None,
-) -> bool:
-    """Write the registry default_config to .dlt/config.toml. True if the file was written."""
-    try:
-        import tomlkit
-
-        default_config = (get_source_metadata(source_type) or {}).get("default_config", {})
-        if not default_config:
-            return False
-        dlt_dir = project_root / ".dlt"
-        config_path = dlt_dir / "config.toml"
-        dlt_dir.mkdir(parents=True, exist_ok=True)
-        if config_path.exists():
-            doc = tomlkit.parse(config_path.read_text())
-        else:
-            doc = tomlkit.document()
-        if "sources" not in doc:
-            doc.add("sources", tomlkit.table())
-        if source_type not in doc["sources"]:  # type: ignore[operator]
-            doc["sources"].add(source_type, tomlkit.table())  # type: ignore[union-attr]
-        source_table = doc["sources"][source_type]  # type: ignore[index]
-
-        for key, value in default_config.items():
-            if key in source_table:
-                if confirm_overwrite is None or not confirm_overwrite(key):
-                    continue  # keep existing value
-                source_table[key] = value  # in-place update preserves key position
-                continue
-            if key == "queries":
-                for note in (
-                    "",
-                    "Default queries for Google Analytics 4",
-                    "Each query creates a table with the specified dimensions and metrics",
-                    "Customize by editing, adding, or removing queries",
-                    "GA4 API limits: max 9 dimensions, 10 metrics per query",
-                    "Docs: https://developers.google.com/analytics/devguides/reporting/data/v1",
-                    "",
-                ):
-                    source_table.add(tomlkit.comment(note))
-            source_table.add(key, value)
-
-        config_path.write_text(tomlkit.dumps(doc))
-        return True
-    except Exception as exc:
-        logger.warning("default_config_write_failed", source_type=source_type, error=str(exc))
-        return False
-
-
 def provision_geo_targets(project_root: Path, source_name: str) -> list[str]:
-    """Provision the geo_targets seed + staging join model (Google Ads). Returns new paths."""
+    """Provision the geo_targets seed (Google Ads). Returns new paths.
+
+    The ``stg_<name>__geo_names`` join model is not written here: it reads
+    ``raw_<name>.geographic_stats``, which does not exist until the first sync, and a model
+    over a missing source stops every dbt run in the project. The model generator writes it
+    once that table exists.
+    """
     templates_dir = Path(__file__).resolve().parents[2] / "templates" / "dbt"
     created: list[str] = []
     seeds_dir = project_root / "dbt" / "seeds"
@@ -168,15 +128,8 @@ def provision_geo_targets(project_root: Path, source_name: str) -> list[str]:
     if not seed_dest.exists():
         seeds_dir.mkdir(parents=True, exist_ok=True)
         seed_src = templates_dir / "seeds" / "geo_targets.csv"
-        seed_dest.write_text(seed_src.read_text(encoding="utf-8"), encoding="utf-8")
+        write_text_atomic(seed_dest, seed_src.read_text(encoding="utf-8"))
         created.append("dbt/seeds/geo_targets.csv")
-    staging_dir = project_root / "dbt" / "models" / "staging"
-    model_dest = staging_dir / f"stg_{source_name}__geo_names.sql"
-    if not model_dest.exists():
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        template = (templates_dir / "stg_geo_names.sql").read_text(encoding="utf-8")
-        model_dest.write_text(template.replace("__SOURCE_NAME__", source_name), encoding="utf-8")
-        created.append(f"dbt/models/staging/stg_{source_name}__geo_names.sql")
     return created
 
 
@@ -198,9 +151,9 @@ def prepare_source_directory(
         if rel_path is not None:
             warnings.append(
                 f"'{raw_directory}' is an absolute path. "
-                f"Using relative path '{rel_path}' instead — portable across machines/cloud."
+                f"Using relative path '{rel_path.as_posix()}' instead — portable across machines/cloud."
             )
-            params["directory"] = str(rel_path)
+            params["directory"] = rel_path.as_posix()
         else:
             warnings.append(
                 f"'{raw_directory}' is an absolute path outside the project. "
@@ -225,16 +178,16 @@ def write_secrets_toml_template(
     secrets_template = (get_source_metadata(source_type) or {}).get("secrets_toml_template")
     if not secrets_template:
         return None
-    dlt_dir = project_root / ".dlt"
-    secrets_path = dlt_dir / "secrets.toml"
-    dlt_dir.mkdir(parents=True, exist_ok=True)
-    existing = secrets_path.read_text() if secrets_path.exists() else ""
-    if f"[sources.{source_name}." in existing:
-        return None
-    template_vars = defaultdict(str, source_name=source_name, **params)
-    template_text = secrets_template.format_map(template_vars)
-    prefix = existing.rstrip() + "\n\n" if existing.strip() else ""
-    secrets_path.write_text(prefix + template_text + "\n")
+    secrets_path = project_root / ".dlt" / "secrets.toml"
+    with config_transaction(project_root):  # read what is there, append, write: nothing in between
+        existing = secrets_path.read_text(encoding="utf-8") if secrets_path.exists() else ""
+        if f"[sources.{source_name}." in existing:
+            return None
+        template_vars = defaultdict(str, source_name=source_name, **params)
+        template_text = secrets_template.format_map(template_vars)
+        prefix = existing.rstrip() + "\n\n" if existing.strip() else ""
+        text = prefix + template_text + "\n"
+        write_config_text(project_root, secrets_path, text, private=True, comment_copy=False)
     return ".dlt/secrets.toml"
 
 
@@ -244,26 +197,19 @@ def append_source(project_root: Path, source_config: dict[str, Any]) -> None:
     from dango.config.helpers import load_config
     from dango.config.models import DataSource
 
-    config = load_config(project_root)
-    if config.sources.get_source(source_config["name"]) is not None:
-        raise SourceSetupError([f"Source '{source_config['name']}' already exists"])
-    try:
-        source = DataSource(**source_config)
-    except ValidationError as exc:
-        raise SourceSetupError(
-            [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
-        ) from exc
-    config.sources.sources.append(source)
-    ConfigLoader(project_root).save_sources_config(config.sources)
-
-
-def _dotenv_has(project_root: Path, name: str) -> bool:
-    from dotenv import dotenv_values
-
-    if os.environ.get(name):
-        return True
-    env_file = project_root / ".env"
-    return env_file.exists() and bool(dotenv_values(env_file).get(name))
+    loader = ConfigLoader(project_root)
+    with loader.config_lock():
+        config = load_config(project_root)
+        if config.sources.get_source(source_config["name"]) is not None:
+            raise SourceSetupError([f"Source '{source_config['name']}' already exists"])
+        try:
+            source = DataSource(**source_config)
+        except ValidationError as exc:
+            raise SourceSetupError(
+                [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()]
+            ) from exc
+        config.sources.sources.append(source)
+        loader.save_sources_config(config.sources)
 
 
 def prepare_source(
@@ -312,9 +258,15 @@ def prepare_source(
             )
         except SourceSetupError as exc:
             errors.extend(exc.errors)
-    taken = [
-        r.name for r in reqs if r.name and r.kind == "env_var" and _dotenv_has(project_root, r.name)
-    ]
+    try:
+        taken = [
+            r.name
+            for r in reqs
+            if r.name and r.kind == "env_var" and _dotenv_has(project_root, r.name)
+        ]
+    except EnvFileError as exc:
+        errors.append(str(exc))
+        taken = []
     if reject_existing_credentials:
         errors.extend(credential_collision_errors(taken))
     reqs = [r for r in reqs if r.name not in taken]
@@ -325,8 +277,7 @@ def prepare_source(
 
     directory = norm_params.get("directory")
     if source_type in ("csv", "local_files") and isinstance(directory, str):
-        root = project_root.resolve()
-        if not (root / directory).resolve().is_relative_to(root):
+        if not is_inside(project_root, directory):
             errors.append(f"directory '{directory}' must be inside the project")
 
     source_config: dict[str, Any] = {}
@@ -394,10 +345,6 @@ def apply_source(
         credentials_required=list(prepared.credentials_required),
     )
 
-    if meta.get("default_config") and write_default_config(
-        project_root, st, confirm_overwrite=confirm_overwrite
-    ):
-        result.files_changed.append(".dlt/config.toml")
     if st == "google_ads":
         result.files_changed.extend(provision_geo_targets(project_root, name))
     if st in ("csv", "local_files") and "directory" in prepared.params:
@@ -417,6 +364,13 @@ def apply_source(
 
     append_source(project_root, config)
     result.files_changed.append(".dango/sources.yml")
+
+    # After the source is registered, never before: a removal of another source of this type that
+    # runs in between then sees this one and keeps the type's section in config.toml.
+    if meta.get("default_config") and write_default_config(
+        project_root, st, confirm_overwrite=confirm_overwrite
+    ):
+        result.files_changed.append(".dlt/config.toml")
 
     if not env_reqs and meta.get("auth_type") != AuthType.OAUTH:
         try:
@@ -486,5 +440,8 @@ def add_analysis_monitors(project_root: Path, source_type: str, source_name: str
             )
         add_monitors_to_config(project_root, templates, header_comment=header)
         return len(templates)
+    except CommentCopyError as exc:
+        logger.warning("analysis_monitors_not_added", reason=str(exc))
+        return 0
     except Exception:
         return 0

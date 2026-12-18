@@ -10,8 +10,15 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from dango.config.transaction import config_transaction, write_config_text
+from dango.ingestion.sources.kept_data import kept_data_warnings, owned_staging
 from dango.ingestion.sources.registry import AuthType, get_source_metadata
 from dango.ingestion.sources.setup_hosts import HOST_BEARING_PARAMS, destination_host
+from dango.ingestion.sources.setup_removal_scan import (
+    _downstream_models,
+    _env_vars_matching,
+    _source_monitors,
+)
 from dango.ingestion.sources.setup_schema import (
     MCP_UNSUPPORTED_SOURCE_TYPES,
     REPLACE_MODE_SOURCE_TYPES,
@@ -27,6 +34,7 @@ from dango.ingestion.sources.setup_schema import (
 )
 from dango.ingestion.sources.setup_service import _dotenv_has, prepare_source_directory
 from dango.logging import get_logger
+from dango.utils.paths import is_inside
 
 logger = get_logger(__name__)
 
@@ -62,12 +70,14 @@ class SourceRemovalResult:
 
     source_name: str
     source_type: str
-    status: str  # "removed" | "dry_run"
+    status: str  # "removed" | "dry_run" | "partial" (a staging file stayed)
     files_removed: list[str] = field(default_factory=list)  # project-relative
+    files_failed: list[str] = field(default_factory=list)  # project-relative, not deleted
     config_toml_section_removed: bool = False
     downstream_models: list[str] = field(default_factory=list)  # "layer.name"
     env_vars_matching: list[str] = field(default_factory=list)  # names only, never values
     monitors_removed: list[str] = field(default_factory=list)  # analysis monitor names
+    pipeline_state_cleared: bool = False  # the source's local dlt state (cursor) was removed
     warnings: list[str] = field(default_factory=list)
 
 
@@ -180,6 +190,27 @@ def update_source(
     description: str | None = None,
     empty_sync_policy: str | None = None,
 ) -> SourceSetupResult:
+    """Update a source's settings. Reads and saves sources.yml under the config lock."""
+    from dango.config import ConfigLoader
+
+    with ConfigLoader(project_root).config_lock():
+        return _update_source_locked(
+            project_root,
+            source_name,
+            params,
+            description=description,
+            empty_sync_policy=empty_sync_policy,
+        )
+
+
+def _update_source_locked(
+    project_root: Path,
+    source_name: str,
+    params: dict[str, Any] | None = None,
+    *,
+    description: str | None = None,
+    empty_sync_policy: str | None = None,
+) -> SourceSetupResult:
     """Update a source's settings with the same validation as create_source.
 
     Existing values are never rewritten unless the caller supplies that key. Supplying a key as
@@ -272,8 +303,7 @@ def update_source(
         st in ("csv", "local_files") and "directory" in params and "directory" in final
     )
     if directory_changed:
-        root = project_root.resolve()
-        if not (root / str(final["directory"])).resolve().is_relative_to(root):
+        if not is_inside(project_root, str(final["directory"])):
             errors.append(f"directory '{final['directory']}' must be inside the project")
 
     new["generic_config" if st not in DataSource.model_fields else st] = final
@@ -305,75 +335,14 @@ def set_source_enabled(project_root: Path, source_name: str, enabled: bool) -> b
     """Enable/disable a source. True if changed, False if it was already in that state."""
     from dango.config import ConfigLoader
 
-    config, source = _load_with_source(project_root, source_name)
-    if source.enabled == enabled:
-        return False
-    source.enabled = enabled
-    ConfigLoader(project_root).save_sources_config(config.sources)
+    loader = ConfigLoader(project_root)
+    with loader.config_lock():
+        config, source = _load_with_source(project_root, source_name)
+        if source.enabled == enabled:
+            return False
+        source.enabled = enabled
+        loader.save_sources_config(config.sources)
     return True
-
-
-def _owned_staging(stem: str, name: str, other_names: list[str]) -> bool:
-    """True if staging model/table `stem` belongs to source `name` (not a `name__x` source)."""
-    if not stem.startswith(f"stg_{name}__"):
-        return False
-    return not any(stem.startswith(f"stg_{o}__") for o in other_names if o.startswith(f"{name}__"))
-
-
-def _env_vars_matching(project_root: Path, name: str, other_names: list[str]) -> list[str]:
-    """Names (never values) of .env vars for this source, minus longer-named sources' vars."""
-    env_file = project_root / ".env"
-    if not env_file.exists():
-        return []
-    from dango.utils.env_file import parse_env_file
-
-    def token(n: str) -> str:
-        """Env var prefix for a source name."""
-        return n.upper().replace("-", "_")
-
-    def belongs(var: str, n: str) -> bool:
-        """True if var is named for source n."""
-        return var.startswith(token(n) + "_") or var == token(n)
-
-    longer = [o for o in other_names if o.startswith(f"{name}_")]
-    return [
-        k
-        for k in parse_env_file(env_file.read_text())
-        if belongs(k, name) and not any(belongs(k, o) for o in longer)
-    ]
-
-
-def _downstream_models(project_root: Path, name: str, other_names: list[str]) -> list[str]:
-    from dango.transformation.model_common import CUSTOM_MODEL_LAYERS, iter_model_files
-    from dango.transformation.model_sql import extract_refs
-
-    found: list[str] = []
-    for path, layer in iter_model_files(project_root):
-        if layer not in CUSTOM_MODEL_LAYERS:
-            continue
-        try:
-            refs, sources = extract_refs(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError):
-            continue  # unreadable model file: cannot be shown to depend on the source
-        if any(_owned_staging(r, name, other_names) for r in refs) or any(
-            s.split(".")[0] == name for s in sources
-        ):
-            found.append(f"{layer}.{path.stem}")
-    return found
-
-
-def _source_monitors(project_root: Path, name: str, other_names: list[str]) -> list[str]:
-    """Monitors on raw_{name}.<t> or staging.stg_{name}__<x> (how add_analysis_monitors writes)."""
-    from dango.analysis.config import load_monitors_config
-
-    out: list[str] = []
-    for m in load_monitors_config(project_root).monitors:
-        schema, _, table = m.source_table.partition(".")
-        if schema == f"raw_{name}" or (
-            schema == "staging" and _owned_staging(table, name, other_names)
-        ):
-            out.append(m.name)
-    return out
 
 
 def _remove_config_toml_section(
@@ -385,7 +354,7 @@ def _remove_config_toml_section(
     try:
         import tomlkit
 
-        doc = tomlkit.parse(config_toml.read_text())
+        doc = tomlkit.parse(config_toml.read_text(encoding="utf-8"))
         sources_section: Any = doc.get("sources", {})
         if st not in sources_section:
             return
@@ -400,7 +369,7 @@ def _remove_config_toml_section(
         del sources_section[st]
         if not sources_section:
             del doc["sources"]
-        config_toml.write_text(tomlkit.dumps(doc))
+        write_config_text(project_root, config_toml, tomlkit.dumps(doc))
     except Exception as exc:
         result.config_toml_section_removed = False
         result.warnings.append(f"Could not clean up .dlt/config.toml: {exc}")
@@ -443,7 +412,7 @@ def remove_source(
         staging_files = [
             p
             for p in sorted(staging_dir.glob(f"stg_{source_name}__*.sql"))
-            if _owned_staging(p.stem, source_name, other_names)
+            if owned_staging(p.stem, source_name, other_names)
         ]
         staging_files += [
             p
@@ -460,27 +429,47 @@ def remove_source(
     except Exception as exc:
         result.warnings.append(f"Could not read monitors config: {exc}")
 
+    if dry_run:
+        _remove_config_toml_section(
+            project_root, st, source_name, [s.name for s in others if s.type.value == st], result
+        )
+    else:
+        # One transaction: the sources.yml entry, and whether [sources.<type>] in config.toml is
+        # still used, both decided from a fresh read (sources another command added or changed
+        # since the first read stay as they are).
+        loader = ConfigLoader(project_root)
+        with config_transaction(project_root):
+            fresh, _ = _load_with_source(project_root, source_name)
+            fresh.sources.sources = [s for s in fresh.sources.sources if s.name != source_name]
+            loader.save_sources_config(fresh.sources)
+            same_type = [s.name for s in fresh.sources.sources if s.type.value == st]
+            _remove_config_toml_section(project_root, st, source_name, same_type, result)
     if not dry_run:
-        config.sources.sources = others
-        ConfigLoader(project_root).save_sources_config(config.sources)
-    _remove_config_toml_section(
-        project_root, st, source_name, [s.name for s in others if s.type.value == st], result
-    )
-    if not dry_run:
+        from dango.ingestion.pipeline_cleanup import clear_state_of_removed_source
+
+        clear_state_of_removed_source(project_root, source, others, result)
         for path in staging_files:
-            path.unlink()
+            rel = str(path.relative_to(project_root))
+            try:
+                path.unlink()
+            except OSError as exc:
+                result.files_removed.remove(rel)
+                result.files_failed.append(rel)
+                result.warnings.append(f"Could not remove {rel}: {exc}")
+                result.status = "partial"
         if result.monitors_removed:
             try:
                 from dango.analysis.config import load_monitors_config, save_monitors_config
                 from dango.analysis.models import MonitorsConfig
 
-                cfg = load_monitors_config(project_root)
-                kept = [m for m in cfg.monitors if m.name not in result.monitors_removed]
-                save_monitors_config(
-                    project_root, MonitorsConfig(enabled=cfg.enabled, monitors=kept)
-                )
+                with config_transaction(project_root):
+                    cfg = load_monitors_config(project_root)
+                    kept = [m for m in cfg.monitors if m.name not in result.monitors_removed]
+                    save_monitors_config(
+                        project_root, MonitorsConfig(enabled=cfg.enabled, monitors=kept)
+                    )
             except Exception as exc:
                 result.monitors_removed = []
                 result.warnings.append(f"Could not update monitors.yml: {exc}")
-    result.warnings.append("Warehouse data is not deleted — run `dango db clean` to remove it")
+    result.warnings += kept_data_warnings(project_root, config, source, others)
     return result

@@ -14,6 +14,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -25,6 +26,28 @@ from dango.platform.cloud.project_files import AS_DANGO
 
 if TYPE_CHECKING:
     from dango.platform.cloud.ssh import SSHManager
+
+
+def native_windows() -> bool:
+    """True on Windows itself (not WSL, which reports Linux)."""
+    return sys.platform == "win32"
+
+
+def require_push_supported() -> None:
+    """Refuse, before anything is created or changed, where ``rsync`` cannot be used.
+
+    ``dango deploy`` and ``dango remote push`` send files with ``rsync``, which native Windows
+    does not provide (and which can read ``C:\\...`` as a host name).  They work from WSL.
+
+    Raises:
+        CloudProvisioningError: On native Windows.
+    """
+    if native_windows():
+        raise CloudProvisioningError(
+            "dango deploy and dango remote push cannot run on Windows itself: they send files "
+            "with rsync, which Windows does not provide. Run them from WSL (Windows Subsystem "
+            "for Linux), or from a macOS or Linux computer. Nothing was created or changed."
+        )
 
 
 @dataclass(frozen=True)

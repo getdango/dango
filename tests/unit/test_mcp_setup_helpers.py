@@ -11,6 +11,7 @@ CLI command tests.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ class TestResolveDangoCmd:
         venv_bin.mkdir(parents=True)
         fake_python = venv_bin / "python3.11"
         fake_python.write_text("")
-        fake_dango = venv_bin / "dango"
+        fake_dango = venv_bin / ("dango.exe" if sys.platform == "win32" else "dango")
         fake_dango.write_text("")
         monkeypatch.setattr("sys.executable", str(fake_python))
 
